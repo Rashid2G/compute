@@ -122,6 +122,7 @@ type Worker struct {
 	ConnectedAt    time.Time
 	conn           *websocket.Conn
 	writeMu        sync.Mutex
+	statusOpMu     sync.Mutex
 	heartbeatSeen  atomic.Bool
 
 	rpcMu      sync.Mutex
@@ -169,6 +170,16 @@ func (w *Worker) SetStatus(status string) {
 	w.stateMu.Lock()
 	w.Status = status
 	w.stateMu.Unlock()
+}
+
+// WithStatusLock serializes worker status transitions against concurrent heartbeats and disconnects.
+func (w *Worker) WithStatusLock(fn func()) {
+	if w == nil || fn == nil {
+		return
+	}
+	w.statusOpMu.Lock()
+	defer w.statusOpMu.Unlock()
+	fn()
 }
 
 func (w *Worker) closeAll(err error) {

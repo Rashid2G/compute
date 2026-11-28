@@ -4984,13 +4984,15 @@ func (s *Server) handleWorkerConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() {
-		if st != nil {
-			if cur, connected := s.workers.Get(workerID); !connected || cur == workerObj {
-				if existing, err := st.GetWorkerNode(context.Background(), workerID); err == nil && existing != nil && existing.Status != "cordoned" {
-					_ = st.UpdateWorkerNodeStatus(context.Background(), workerID, "offline")
+		workerObj.WithStatusLock(func() {
+			if st != nil {
+				if cur, connected := s.workers.Get(workerID); !connected || cur == workerObj {
+					if existing, err := st.GetWorkerNode(context.Background(), workerID); err == nil && existing != nil && existing.Status != "cordoned" {
+						_ = st.UpdateWorkerNodeStatus(context.Background(), workerID, "offline")
+					}
 				}
 			}
-		}
+		})
 		s.broadcastClusterUpdate()
 	}()
 	s.broadcastClusterUpdate()
@@ -5527,37 +5529,61 @@ func (s *Server) handleWorkerActions(w http.ResponseWriter, r *http.Request) {
 	}
 	switch action {
 	case "cordon":
-		if err := st.UpdateWorkerNodeStatus(ctx, id, "cordoned"); err != nil {
-			httpError(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
+		var rw *scheduler.Worker
 		if s.workers != nil {
-			if rw, ok := s.workers.Get(id); ok && rw != nil {
+			rw, _ = s.workers.Get(id)
+		}
+		var saveErr error
+		apply := func() {
+			saveErr = st.UpdateWorkerNodeStatus(ctx, id, "cordoned")
+			if saveErr == nil && rw != nil {
 				rw.SetStatus("cordoned")
 			}
+		}
+		if rw != nil {
+			rw.WithStatusLock(apply)
+		} else {
+			apply()
+		}
+		if saveErr != nil {
+			httpError(w, saveErr.Error(), http.StatusInternalServerError)
+			return
 		}
 		s.broadcastClusterUpdate()
 		s.recordEvent("worker.cordon", getActor(r), id, "delivered", 15, nil)
 		json.NewEncoder(w).Encode(map[string]string{"status": "cordoned"})
 	case "uncordon":
 		newStatus := "offline"
-		if id == "nod_host_local" && s.hasLocalRuntime() {
-			newStatus = "ready"
-		} else if s.workers != nil {
-			if rw, ok := s.workers.Get(id); ok && rw != nil {
+		var rw *scheduler.Worker
+		if s.workers != nil {
+			rw, _ = s.workers.Get(id)
+		}
+		var saveErr error
+		apply := func() {
+			if id == "nod_host_local" && s.hasLocalRuntime() {
+				newStatus = "ready"
+			} else if rw != nil {
 				newStatus = "ready"
 				rw.SetStatus("ready")
-				_ = s.workers.Send(ctx, id, api.WorkerMessage{
-					Version:  1,
-					Type:     "worker.undrain",
-					ID:       uuid.NewString(),
-					WorkerID: id,
-				})
 			}
+			saveErr = st.UpdateWorkerNodeStatus(ctx, id, newStatus)
 		}
-		if err := st.UpdateWorkerNodeStatus(ctx, id, newStatus); err != nil {
-			httpError(w, err.Error(), http.StatusInternalServerError)
+		if rw != nil {
+			rw.WithStatusLock(apply)
+		} else {
+			apply()
+		}
+		if saveErr != nil {
+			httpError(w, saveErr.Error(), http.StatusInternalServerError)
 			return
+		}
+		if rw != nil && newStatus == "ready" {
+			_ = s.workers.Send(ctx, id, api.WorkerMessage{
+				Version:  1,
+				Type:     "worker.undrain",
+				ID:       uuid.NewString(),
+				WorkerID: id,
+			})
 		}
 		if newStatus == "ready" && s.scheduler != nil {
 			go func() {
@@ -5568,23 +5594,36 @@ func (s *Server) handleWorkerActions(w http.ResponseWriter, r *http.Request) {
 		s.recordEvent("worker.uncordon", getActor(r), id, "delivered", 15, nil)
 		json.NewEncoder(w).Encode(map[string]string{"status": newStatus})
 	case "drain":
-		if err := st.UpdateWorkerNodeStatus(ctx, id, "draining"); err != nil {
-			httpError(w, err.Error(), http.StatusInternalServerError)
+		var rw *scheduler.Worker
+		if s.workers != nil {
+			rw, _ = s.workers.Get(id)
+		}
+		var saveErr error
+		apply := func() {
+			saveErr = st.UpdateWorkerNodeStatus(ctx, id, "draining")
+			if saveErr == nil && rw != nil {
+				rw.SetStatus("draining")
+			}
+		}
+		if rw != nil {
+			rw.WithStatusLock(apply)
+		} else {
+			apply()
+		}
+		if saveErr != nil {
+			httpError(w, saveErr.Error(), http.StatusInternalServerError)
 			return
 		}
-		if s.workers != nil {
-			if rw, ok := s.workers.Get(id); ok && rw != nil {
-				rw.SetStatus("draining")
-				_ = s.workers.Send(ctx, id, api.WorkerDrain{
-					WorkerMessage: api.WorkerMessage{
-						Version:  1,
-						Type:     "worker.drain",
-						ID:       uuid.NewString(),
-						WorkerID: id,
-					},
-					Reason: "drain requested via control plane API",
-				})
-			}
+		if rw != nil {
+			_ = s.workers.Send(ctx, id, api.WorkerDrain{
+				WorkerMessage: api.WorkerMessage{
+					Version:  1,
+					Type:     "worker.drain",
+					ID:       uuid.NewString(),
+					WorkerID: id,
+				},
+				Reason: "drain requested via control plane API",
+			})
 		}
 		s.broadcastClusterUpdate()
 		s.recordEvent("worker.drain", getActor(r), id, "delivered", 15, nil)

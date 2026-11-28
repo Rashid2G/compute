@@ -482,85 +482,100 @@ func (s *Scheduler) HandleWorkerMessage(ctx context.Context, w *Worker, envelope
 		var hb api.WorkerHeartbeat
 		_ = json.Unmarshal(raw, &hb)
 		now := time.Now().UTC()
-		w.UpdateHeartbeatState(hb.Capabilities, hb.Metrics, "")
-		workerPoolID, _, _, _, _ := w.SnapshotState()
-		capJSON, _ := json.Marshal(hb.Capabilities)
+		var logLine bool
+		var logPoolID, logStatus string
+		var logAvailMem, logAvailDisk int
+		w.WithStatusLock(func() {
+			workerPoolID, _, _, _, _ := w.SnapshotState()
+			capJSON, _ := json.Marshal(hb.Capabilities)
 
-		node, err := s.store.GetWorkerNode(ctx, w.ID)
-		var prevStatus string
-		if err != nil || node == nil {
-			node = &db.WorkerNode{
-				ID:        w.ID,
-				Name:      w.ID,
-				PoolID:    workerPoolID,
-				Role:      "worker",
-				Status:    "ready",
-				CreatedAt: now,
-			}
-		} else {
-			prevStatus = node.Status
-		}
-		if node.PoolID == "" {
-			node.PoolID = workerPoolID
-		}
-		if node.Role == "" {
-			node.Role = "worker"
-		}
-		if node.Status != "cordoned" && node.Status != "draining" {
-			if hb.Status != "" {
-				node.Status = hb.Status
+			node, err := s.store.GetWorkerNode(ctx, w.ID)
+			var prevStatus string
+			if err != nil || node == nil {
+				node = &db.WorkerNode{
+					ID:        w.ID,
+					Name:      w.ID,
+					PoolID:    workerPoolID,
+					Role:      "worker",
+					Status:    "ready",
+					CreatedAt: now,
+				}
 			} else {
-				node.Status = "ready"
+				prevStatus = node.Status
 			}
-		}
-		if node.Status != "" {
-			w.UpdateHeartbeatState(hb.Capabilities, hb.Metrics, node.Status)
-		}
-		if v := integerCapability(hb.Capabilities, "vcpus"); v > 0 {
-			node.PhysicalVCPUs = v
-			if node.TotalVCPUs == 0 {
-				node.TotalVCPUs = v
+			if node.PoolID == "" {
+				node.PoolID = workerPoolID
 			}
-		}
-		if v := integerCapability(hb.Capabilities, "memory_mb"); v > 0 {
-			node.PhysicalMemMB = v
-			if node.TotalMemMB == 0 {
-				node.TotalMemMB = v
+			if node.Role == "" {
+				node.Role = "worker"
 			}
-		}
-		if v := integerCapability(hb.Capabilities, "disk_mb"); v > 0 {
-			node.PhysicalDiskMB = v
-			if node.TotalDiskMB == 0 {
-				node.TotalDiskMB = v
+			if node.Status != "cordoned" && node.Status != "draining" {
+				// Heartbeats must not let stale in-flight worker frames transition a node
+				// back into admin-controlled states ("draining" or "cordoned").
+				if hb.Status != "" && hb.Status != "draining" && hb.Status != "cordoned" {
+					node.Status = hb.Status
+				} else {
+					node.Status = "ready"
+				}
 			}
-		}
-		if v, ok := metricInt(hb.Metrics, hb.Capabilities, "used_vcpus"); ok {
-			node.UsedVCPUs = v
-		}
-		if v, ok := metricInt(hb.Metrics, hb.Capabilities, "used_mem_mb", "used_memory_mb"); ok {
-			node.UsedMemMB = v
-		}
-		if v, ok := metricInt(hb.Metrics, hb.Capabilities, "used_disk_mb"); ok {
-			node.UsedDiskMB = v
-		}
-		if v, ok := metricInt(hb.Metrics, hb.Capabilities, "running_vms"); ok {
-			node.RunningVMs = v
-		}
-		if v, ok := metricInt(hb.Metrics, hb.Capabilities, "memory_available_mb"); ok && v > 0 {
-			node.AvailableMemMB = v
-		}
-		if v, ok := metricInt(hb.Metrics, hb.Capabilities, "disk_available_mb"); ok && v > 0 {
-			node.AvailableDiskMB = v
-		}
-		node.CapabilitiesJSON = string(capJSON)
-		node.LastHeartbeat = &now
-		node.UpdatedAt = now
-		_ = s.store.SaveWorkerNode(ctx, node)
-		firstHeartbeat := !w.heartbeatSeen.Swap(true)
-		statusChanged := prevStatus != "" && prevStatus != node.Status
-		if firstHeartbeat || statusChanged {
+			if node.Status != "" {
+				w.UpdateHeartbeatState(hb.Capabilities, hb.Metrics, node.Status)
+			} else {
+				w.UpdateHeartbeatState(hb.Capabilities, hb.Metrics, "")
+			}
+			if v := integerCapability(hb.Capabilities, "vcpus"); v > 0 {
+				node.PhysicalVCPUs = v
+				if node.TotalVCPUs == 0 {
+					node.TotalVCPUs = v
+				}
+			}
+			if v := integerCapability(hb.Capabilities, "memory_mb"); v > 0 {
+				node.PhysicalMemMB = v
+				if node.TotalMemMB == 0 {
+					node.TotalMemMB = v
+				}
+			}
+			if v := integerCapability(hb.Capabilities, "disk_mb"); v > 0 {
+				node.PhysicalDiskMB = v
+				if node.TotalDiskMB == 0 {
+					node.TotalDiskMB = v
+				}
+			}
+			if v, ok := metricInt(hb.Metrics, hb.Capabilities, "used_vcpus"); ok {
+				node.UsedVCPUs = v
+			}
+			if v, ok := metricInt(hb.Metrics, hb.Capabilities, "used_mem_mb", "used_memory_mb"); ok {
+				node.UsedMemMB = v
+			}
+			if v, ok := metricInt(hb.Metrics, hb.Capabilities, "used_disk_mb"); ok {
+				node.UsedDiskMB = v
+			}
+			if v, ok := metricInt(hb.Metrics, hb.Capabilities, "running_vms"); ok {
+				node.RunningVMs = v
+			}
+			if v, ok := metricInt(hb.Metrics, hb.Capabilities, "memory_available_mb"); ok && v > 0 {
+				node.AvailableMemMB = v
+			}
+			if v, ok := metricInt(hb.Metrics, hb.Capabilities, "disk_available_mb"); ok && v > 0 {
+				node.AvailableDiskMB = v
+			}
+			node.CapabilitiesJSON = string(capJSON)
+			node.LastHeartbeat = &now
+			node.UpdatedAt = now
+			_ = s.store.SaveWorkerNode(ctx, node)
+			firstHeartbeat := !w.heartbeatSeen.Swap(true)
+			statusChanged := prevStatus != "" && prevStatus != node.Status
+			if firstHeartbeat || statusChanged {
+				logLine = true
+				logPoolID = node.PoolID
+				logStatus = node.Status
+				logAvailMem = node.AvailableMemMB
+				logAvailDisk = node.AvailableDiskMB
+			}
+		})
+		if logLine {
 			log.Printf("[scheduler] worker heartbeat id=%s pool=%s status=%s avail_mem=%dMB avail_disk=%dMB",
-				w.ID, node.PoolID, node.Status, node.AvailableMemMB, node.AvailableDiskMB)
+				w.ID, logPoolID, logStatus, logAvailMem, logAvailDisk)
 		}
 		_ = s.registry.Send(ctx, w.ID, api.WorkerHeartbeatAck{
 			WorkerMessage: api.WorkerMessage{

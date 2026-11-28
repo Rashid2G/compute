@@ -388,24 +388,37 @@ func (s *Server) handleWorkerUpdate(w http.ResponseWriter, r *http.Request, id s
 			}
 		}
 	}
+	var liveWorker *scheduler.Worker
+	if s.workers != nil {
+		liveWorker, _ = s.workers.Get(node.ID)
+	}
+	var nextStatus string
 	if req.Status != nil {
 		stVal := strings.ToLower(strings.TrimSpace(*req.Status))
 		switch stVal {
 		case "ready", "cordoned", "draining", "offline":
 			node.Status = stVal
-			if s.workers != nil {
-				if live, ok := s.workers.Get(node.ID); ok {
-					live.SetStatus(stVal)
-				}
-			}
+			nextStatus = stVal
 		default:
 			httpError(w, fmt.Sprintf("invalid status %q (allowed: ready, cordoned, draining, offline)", stVal), http.StatusBadRequest)
 			return
 		}
 	}
 
-	if err := st.SaveWorkerNode(ctx, node); err != nil {
-		httpError(w, err.Error(), http.StatusInternalServerError)
+	var saveErr error
+	saveNode := func() {
+		if liveWorker != nil && nextStatus != "" {
+			liveWorker.SetStatus(nextStatus)
+		}
+		saveErr = st.SaveWorkerNode(ctx, node)
+	}
+	if liveWorker != nil {
+		liveWorker.WithStatusLock(saveNode)
+	} else {
+		saveNode()
+	}
+	if saveErr != nil {
+		httpError(w, saveErr.Error(), http.StatusInternalServerError)
 		return
 	}
 
