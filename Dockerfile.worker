@@ -19,9 +19,10 @@ RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /bin/compute-agent ./cmd/compute-
 FROM alpine:3.21
 
 # e2fsprogs/xfsprogs provide mkfs/fsck/resize tools, e2fsprogs-extra provides
-# debugfs, mount/losetup provide loop mount fallback, and arptables/ebtables/
-# iptables provide host bridge firewall and ARP anti-spoofing rules.
-RUN apk add --no-cache ca-certificates curl iproute2 iptables ebtables arptables xfsprogs tar gzip bash socat openssh-client e2fsprogs e2fsprogs-extra mount losetup
+# debugfs, mount/losetup provide loop mount fallback, and Alpine's iptables
+# package bundles arptables and ebtables for host bridge firewalling and ARP
+# anti-spoofing rules.
+RUN apk add --no-cache ca-certificates curl iproute2 iptables ebtables xfsprogs tar gzip bash socat openssh-client e2fsprogs e2fsprogs-extra mount losetup
 
 # Install Firecracker & Jailer static binaries with pinned SHA-256 verification
 ARG FIRECRACKER_VERSION=v1.17.0
