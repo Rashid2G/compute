@@ -219,9 +219,22 @@ func ExportFileChunk(path string, offset int64, length int) (*api.WorkerVMExport
 		return nil, fmt.Errorf("read %s at %d: %w", path, offset, err)
 	}
 	buf = buf[:n]
+	if isAllZero(buf) {
+		return &api.WorkerVMExportDiskResponse{
+			Offset:    offset,
+			RawLength: n,
+			TotalSize: totalSize,
+			Data:      "",
+			EOF:       offset+int64(n) >= totalSize,
+			Gzipped:   false,
+		}, nil
+	}
 
 	var gzBuf bytes.Buffer
-	gw := gzip.NewWriter(&gzBuf)
+	gw, err := gzip.NewWriterLevel(&gzBuf, gzip.BestSpeed)
+	if err != nil {
+		return nil, err
+	}
 	if _, err := gw.Write(buf); err != nil {
 		_ = gw.Close()
 		return nil, err
@@ -245,7 +258,11 @@ func ImportFileChunk(path string, offset, totalSize int64, dataB64 string, gzipp
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return fmt.Errorf("mkdir %s: %w", filepath.Dir(path), err)
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0644)
+	flags := os.O_CREATE | os.O_RDWR
+	if offset == 0 {
+		flags |= os.O_TRUNC
+	}
+	f, err := os.OpenFile(path, flags, 0644)
 	if err != nil {
 		return fmt.Errorf("open %s: %w", path, err)
 	}
@@ -285,11 +302,18 @@ func ImportFileChunk(path string, offset, totalSize int64, dataB64 string, gzipp
 	return nil
 }
 
+var zeroBlock [64 * 1024]byte
+
 func isAllZero(b []byte) bool {
-	for _, v := range b {
-		if v != 0 {
+	for len(b) > 0 {
+		n := len(b)
+		if n > len(zeroBlock) {
+			n = len(zeroBlock)
+		}
+		if !bytes.Equal(b[:n], zeroBlock[:n]) {
 			return false
 		}
+		b = b[n:]
 	}
 	return true
 }

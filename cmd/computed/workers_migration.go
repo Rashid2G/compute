@@ -732,39 +732,42 @@ func (s *Server) migrateSingleVM(ctx context.Context, v *db.VM, req api.MigrateV
 			}
 
 			finalize := isLastKind && chunk.EOF
-			importReq := api.WorkerVMImportDiskRequest{
-				VMID:      vmKey,
-				Kind:      kind,
-				Offset:    chunk.Offset,
-				TotalSize: chunk.TotalSize,
-				Data:      chunk.Data,
-				Gzipped:   chunk.Gzipped,
-				Finalize:  finalize,
-			}
-			if finalize || (offset == 0 && kind == "disk") {
-				importReq.VM = vmMetaJSON
-			}
+			skipImport := chunk.Data == "" && chunk.Offset > 0 && !finalize
+			if !skipImport {
+				importReq := api.WorkerVMImportDiskRequest{
+					VMID:      vmKey,
+					Kind:      kind,
+					Offset:    chunk.Offset,
+					TotalSize: chunk.TotalSize,
+					Data:      chunk.Data,
+					Gzipped:   chunk.Gzipped,
+					Finalize:  finalize,
+				}
+				if finalize || (offset == 0 && kind == "disk") {
+					importReq.VM = vmMetaJSON
+				}
 
-			var targetResult db.VM
-			if targetNode.ID == "nod_host_local" {
-				res, impErr := s.vmMgr.ImportVMArtifactChunk(ctx, importReq)
-				if impErr != nil {
-					cleanupTargetOnErr()
-					restartSourceOnErr()
-					return nil, fmt.Errorf("import %s to local node: %w", kind, impErr)
+				var targetResult db.VM
+				if targetNode.ID == "nod_host_local" {
+					res, impErr := s.vmMgr.ImportVMArtifactChunk(ctx, importReq)
+					if impErr != nil {
+						cleanupTargetOnErr()
+						restartSourceOnErr()
+						return nil, fmt.Errorf("import %s to local node: %w", kind, impErr)
+					}
+					if res != nil {
+						targetResult = *res
+					}
+				} else {
+					if impErr := s.workers.CallRPC(ctx, targetNode.ID, "vm.import_disk", importReq, &targetResult); impErr != nil {
+						cleanupTargetOnErr()
+						restartSourceOnErr()
+						return nil, fmt.Errorf("import %s to worker %s: %w", kind, targetNode.ID, impErr)
+					}
 				}
-				if res != nil {
-					targetResult = *res
+				if finalize {
+					importedVM = &targetResult
 				}
-			} else {
-				if impErr := s.workers.CallRPC(ctx, targetNode.ID, "vm.import_disk", importReq, &targetResult); impErr != nil {
-					cleanupTargetOnErr()
-					restartSourceOnErr()
-					return nil, fmt.Errorf("import %s to worker %s: %w", kind, targetNode.ID, impErr)
-				}
-			}
-			if finalize {
-				importedVM = &targetResult
 			}
 			if chunk.EOF {
 				break
