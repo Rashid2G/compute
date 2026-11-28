@@ -26,7 +26,7 @@ _compute_completion() {
     local auth_keys_subcommands="list create revoke delete rm"
     local sandbox_subcommands="list ls create start run stop save-state snapshot resume delete rm protect unprotect network-isolation images templates file cp process ps info inspect show url expose ports unexpose exec ssh"
     local job_subcommands="run list ls info logs cancel"
-    local worker_subcommands="token list ls info cordon drain delete rm"
+    local worker_subcommands="token list ls info cordon uncordon drain delete rm"
     local pool_subcommands="list ls create delete rm"
     local image_subcommands="list ls build create inspect show delete rm"
     local template_subcommands="list ls create launch inspect show delete rm"
@@ -437,7 +437,7 @@ _compute() {
             subcommands=('run:Run a job' 'list:List jobs' 'info:Inspect a job' 'logs:Show job logs' 'cancel:Cancel a job')
             ;;
         worker|workers)
-            subcommands=('token:Manage enrollment tokens' 'list:List workers' 'info:Inspect a worker' 'cordon:Cordon a worker' 'drain:Drain a worker' 'delete:Delete a worker')
+            subcommands=('token:Manage enrollment tokens' 'list:List workers' 'info:Inspect a worker' 'cordon:Cordon a worker' 'uncordon:Uncordon a worker' 'drain:Drain a worker' 'delete:Delete a worker')
             ;;
         pool|pools)
             subcommands=('list:List pools' 'create:Create a pool' 'delete:Delete a pool')
@@ -506,7 +506,7 @@ complete -c compute -n "not __fish_seen_subcommand_from $commands" -a help -d "S
 complete -c compute -n "__fish_seen_subcommand_from auth" -a "login signup whoami keys logout"
 complete -c compute -n "__fish_seen_subcommand_from sandbox vm" -a "list ls create start run stop save-state snapshot resume delete rm protect unprotect network-isolation info inspect show url expose ports unexpose file cp process ps exec ssh"
 complete -c compute -n "__fish_seen_subcommand_from job jobs" -a "run list ls info logs cancel"
-complete -c compute -n "__fish_seen_subcommand_from worker workers" -a "token list ls info cordon drain delete rm"
+complete -c compute -n "__fish_seen_subcommand_from worker workers" -a "token list ls info cordon uncordon drain delete rm"
 complete -c compute -n "__fish_seen_subcommand_from pool pools" -a "list ls create delete rm"
 complete -c compute -n "__fish_seen_subcommand_from image images" -a "list ls build create inspect show delete rm"
 complete -c compute -n "__fish_seen_subcommand_from template templates" -a "list ls create launch inspect show delete rm"

@@ -65,7 +65,7 @@ type ProcessKillRequest struct {
 // handleVMFiles manages sandbox filesystem operations (read, write, list, mkdir, remove).
 func (s *Server) handleVMFiles(w http.ResponseWriter, r *http.Request, vmID string, subParts []string) {
 	ctx := r.Context()
-	v, err := s.vmMgr.GetVM(ctx, vmID)
+	v, err := s.getVMRecord(ctx, vmID)
 	if err != nil || v == nil {
 		httpError(w, "sandbox not found", http.StatusNotFound)
 		return
@@ -80,6 +80,10 @@ func (s *Server) handleVMFiles(w http.ResponseWriter, r *http.Request, vmID stri
 	}
 	if vm.IsRemoteVM(v) {
 		s.proxyRemoteFiles(w, r, v, subParts)
+		return
+	}
+	if !s.hasLocalRuntime() {
+		httpError(w, s.errLocalRuntimeUnavailable().Error(), http.StatusNotImplemented)
 		return
 	}
 
@@ -306,7 +310,7 @@ func (s *Server) handleVMFiles(w http.ResponseWriter, r *http.Request, vmID stri
 // handleVMProcesses manages sandbox process inspection and execution.
 func (s *Server) handleVMProcesses(w http.ResponseWriter, r *http.Request, vmID string, subParts []string) {
 	ctx := r.Context()
-	v, err := s.vmMgr.GetVM(ctx, vmID)
+	v, err := s.getVMRecord(ctx, vmID)
 	if err != nil || v == nil {
 		httpError(w, "sandbox not found", http.StatusNotFound)
 		return
@@ -321,6 +325,10 @@ func (s *Server) handleVMProcesses(w http.ResponseWriter, r *http.Request, vmID 
 	}
 	if vm.IsRemoteVM(v) {
 		s.proxyRemoteProcesses(w, r, v, subParts)
+		return
+	}
+	if !s.hasLocalRuntime() {
+		httpError(w, s.errLocalRuntimeUnavailable().Error(), http.StatusNotImplemented)
 		return
 	}
 

@@ -43,10 +43,10 @@ func validateRepoSlug(repo string) (owner string, name string, ok bool) {
 // booted sandbox: secret variables become ~/.compute-env (sourced by bash), and
 // enabled GitHub repositories are cloned into /workspace in the background.
 func (s *Server) applyEnvironment(ctx context.Context, v *db.VM) {
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil || v == nil {
+	st := s.getStore()
+	if st == nil || v == nil {
 		return
 	}
-	st := s.vmMgr.GetStore()
 	envs, err := st.ListEnvironmentsByOwner(ctx, v.OwnerID)
 	if err != nil || len(envs) == 0 {
 		return
@@ -76,7 +76,7 @@ func (s *Server) applyEnvironment(ctx context.Context, v *db.VM) {
 cat > "$HOME/.compute-env"
 grep -q '.compute-env' "$HOME/.bashrc" 2>/dev/null || printf '\n[ -f "$HOME/.compute-env" ] && . "$HOME/.compute-env"\n' >> "$HOME/.bashrc"
 `
-		res, err := s.vmMgr.ExecVMInput(ctx, v.ID, vm.ExecRequest{
+		res, err := s.execOnVM(ctx, v, vm.ExecRequest{
 			Command: script,
 			User:    "compute",
 			Timeout: 20,
@@ -106,7 +106,7 @@ grep -q '.compute-env' "$HOME/.bashrc" 2>/dev/null || printf '\n[ -f "$HOME/.com
 					`sh -c 'sudo mkdir -p /workspace && sudo chown compute:compute /workspace && [ -d "/workspace/$2" ] || git clone --depth 1 -- "https://github.com/$1.git" "/workspace/$2"' _ %q %q`,
 					slug, name,
 				)
-				res, err := s.vmMgr.ExecVM(cloneCtx, v.ID, vm.ExecRequest{Command: cmd, User: "compute", Timeout: 120})
+				res, err := s.execOnVM(cloneCtx, v, vm.ExecRequest{Command: cmd, User: "compute", Timeout: 120}, nil)
 				if err != nil || (res != nil && res.ExitCode != 0) {
 					detail := ""
 					if res != nil {

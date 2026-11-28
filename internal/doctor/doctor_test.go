@@ -102,3 +102,59 @@ func TestHostNetworkCheck(t *testing.T) {
 		t.Fatalf("host network check failed: %+v", c)
 	}
 }
+
+func TestMasterModeSkipsHostVirtualizationChecks(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Server.Mode = config.ModeMaster
+	cfg.Server.DBPath = filepath.Join(t.TempDir(), "master", "state.db")
+	cfg.Server.FirecrackerBin = "/does/not/exist/firecracker"
+	cfg.Images.ImagesDir = filepath.Join(t.TempDir(), "missing-images")
+	cfg.Images.SSHKeyPath = filepath.Join(t.TempDir(), "missing-ssh")
+
+	report := Preflight(cfg)
+	if !report.OK {
+		t.Fatalf("expected master preflight to pass without KVM/images/firecracker, got failures: %+v", report.Failures())
+	}
+	seenMode := false
+	for _, c := range report.Checks {
+		if c.Name == "mode" && c.Detail == config.ModeMaster {
+			seenMode = true
+		}
+		if c.Name == "kvm" || c.Name == "firecracker" || c.Name == "kernel" || c.Name == "rootfs" {
+			t.Fatalf("unexpected local runtime check %q in master mode", c.Name)
+		}
+	}
+	if !seenMode {
+		t.Fatalf("expected mode check in report: %+v", report.Checks)
+	}
+}
+
+func TestRunWorkerChecks(t *testing.T) {
+	dir := t.TempDir()
+	imagesDir := filepath.Join(dir, "images")
+	if err := os.MkdirAll(imagesDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeFakeImages(t, imagesDir)
+	notExecFC := filepath.Join(dir, "firecracker")
+	if err := os.WriteFile(notExecFC, []byte("stub"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	report := PreflightWorker(WorkerCheckConfig{
+		DataDir:        dir,
+		ImagesDir:      imagesDir,
+		DBPath:         filepath.Join(dir, "worker", "worker.db"),
+		FirecrackerBin: notExecFC,
+	})
+	if report.OK {
+		t.Fatal("expected worker preflight to fail when firecracker and ssh key are missing")
+	}
+	names := map[string]bool{}
+	for _, c := range report.Failures() {
+		names[c.Name] = true
+	}
+	if !names["firecracker"] || !names["ssh_key"] {
+		t.Fatalf("expected firecracker and ssh_key failures, got %+v", report.Failures())
+	}
+}

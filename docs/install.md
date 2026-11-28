@@ -225,10 +225,18 @@ Workers connect **outbound** via WebSocket RPC and multiplexed TCP tunnels to th
 
    **Pool precedence**: When a worker enrolls, its pool resolves in order: `token.pool_id` (if set on the token) -> `--pool` / `COMPUTE_POOL_ID` -> `default`. Missing pools are auto-created on enrollment.
 
-2. Start `compute-worker` on the remote KVM host (binary or Docker Compose `--profile worker`):
+2. Prepare each KVM worker host and start `compute-worker` (`docker-compose.worker.yml` for standalone worker hosts, `docker compose --profile worker` on the same host, or the bare-metal `compute-worker` binary):
 
    ```bash
-   # Standalone binary
+   # Docker Compose on a dedicated KVM worker host
+   ./scripts/install.sh --worker
+   COMPUTE_CONTROL_PLANE=http://<control-plane-host>:18080 \
+   COMPUTE_WORKER_TOKEN=<printed-token> \
+   COMPUTE_WORKER_NAME=worker-eu-1 \
+   COMPUTE_POOL_ID=gpu-pool \
+   docker compose -f docker-compose.worker.yml up -d
+
+   # Or standalone binary
    compute-worker run \
      --control-plane http://<control-plane-host>:18080 \
      --token <printed-token> \
@@ -237,12 +245,7 @@ Workers connect **outbound** via WebSocket RPC and multiplexed TCP tunnels to th
      --max-vcpus 16 --max-memory-mb 32768 --max-disk-mb 204800
    ```
 
-   Or with Docker Compose on a worker host:
-
-   ```bash
-   # Put COMPUTE_CONTROL_PLANE, COMPUTE_WORKER_TOKEN, COMPUTE_WORKER_NAME, and COMPUTE_POOL_ID in .env
-   docker compose --profile worker up -d
-   ```
+   To run an **unprivileged master-only control plane** (no `/dev/kvm` on the control-plane host), deploy `docker-compose.master.yml` (`COMPUTE_MODE=master`) as documented in [multi-node.md](multi-node.md) and [architecture.md](architecture.md).
 
    `--name` pins the token to that worker name (without `--name`, the token binds to the first worker that enrolls). The worker may reconnect with the same name and token after restarts, even past the 30-minute enrollment window.
 
@@ -371,7 +374,7 @@ On a typical host, a full archive of a small install is roughly 500 MB and takes
 several minutes, mostly gzip on the multi-gigabyte images.
 
 If you only need the control-plane state (no VM disks), back up
-`data/data/compute.db` and `data/images/ssh/` instead.
+`data/data/state.db`, `data/data/master.key`, and `data/images/ssh/` (or `<master-data>/data/` in master mode) instead.
 
 ## Uninstall
 
@@ -411,7 +414,7 @@ When troubleshooting a live deployment, inspecting the host data directory (`./d
 | `./data/vms/<sandbox_id>/firecracker.sock` | **Firecracker API socket:** Exists while the microVM process is alive. If missing for a running sandbox, the process terminated unexpectedly. |
 | `./data/vms/<sandbox_id>/rootfs.ext4` | **Persistent VM root disk:** Check integrity with `e2fsck -f` or mount locally read-only (`mount -o loop,ro ...`) to inspect guest `/var/log` or SSH host keys. |
 | `./data/vms/<sandbox_id>/snapshot.state` | **MicroVM CPU/device snapshot state:** Present for paused, snapshotted, or auto-hibernated sandboxes. |
-| `./data/data/compute.db` | **Primary state database:** Inspect with `sqlite3 ./data/data/compute.db "SELECT id, name, status, ip_address, error FROM vms;"`. |
+| `./data/data/state.db` | **Primary state database:** Inspect with `sqlite3 ./data/data/state.db "SELECT id, name, status, ip_address, error FROM vms;"` (migrates legacy `compute.db` automatically). |
 | `./data/images/ssh/id_ed25519` | **Internal daemon SSH key:** Must have strict `0600` permissions. Used for web terminal proxying and `compute sandbox ssh`. |
 | `/sys/fs/cgroup/compute/<sandbox_id>/` | **Resource limits & OOM checks:** Inspect `memory.current` vs `memory.max` to determine if a guest was terminated due to host cgroup OOM. |
 | `~/.compute/config.json` | **CLI configuration:** Local credentials and active API token for the `compute` CLI. |

@@ -31,6 +31,7 @@ func main() {
 	}
 
 	configFile := flag.String("config", "", "Path to global daemon configuration JSON file (e.g. config/daemon.json)")
+	modeFlag := flag.String("mode", "", "Daemon mode: 'all-in-one' (default) or 'master' (control-plane only)")
 	configPathFlag := flag.Bool("config-path", false, "Display the path to the resolved configuration file and exit")
 	flag.BoolVar(configPathFlag, "show-config-path", false, "Display the path to the resolved configuration file and exit")
 	listenAddr := flag.String("listen", "", "Address to listen on (e.g. 0.0.0.0:18080 or unix:///run/compute.sock)")
@@ -97,6 +98,17 @@ func main() {
 	}
 
 	// Apply CLI overrides if explicitly passed
+	if *modeFlag != "" {
+		normMode, mErr := config.NormalizeMode(*modeFlag)
+		if mErr != nil {
+			log.Fatalf("Invalid --mode flag: %v", mErr)
+		}
+		globalCfg.Server.Mode = normMode
+	} else if normMode, mErr := config.NormalizeMode(globalCfg.Server.Mode); mErr != nil {
+		log.Fatalf("Invalid configured mode: %v", mErr)
+	} else {
+		globalCfg.Server.Mode = normMode
+	}
 	if *listenAddr != "" {
 		globalCfg.Server.ListenAddr = *listenAddr
 	}
@@ -166,27 +178,32 @@ func main() {
 		log.Fatalf("Startup preflight failed. Fix the critical checks above or set COMPUTE_ALLOW_UNREADY_STARTUP=true to start in a degraded state.")
 	}
 
+	isMaster := globalCfg.IsMasterOnly()
 	isWired := globalCfg.Network.Mode == network.ModeNIC || globalCfg.Network.Mode == network.ModeWired
 
-	log.Printf("[computed] Starting daemon...")
+	log.Printf("[computed] Starting daemon (mode=%s)...", globalCfg.EffectiveMode())
 	log.Printf("[computed] Config file: %s", loadedPath)
 	log.Printf("[computed] Listening on: %s", globalCfg.Server.ListenAddr)
 	log.Printf("[computed] Database: %s", globalCfg.Server.DBPath)
-	log.Printf("[computed] Images dir: %s", globalCfg.Images.ImagesDir)
-	log.Printf("[computed] VMs dir: %s", globalCfg.Images.VMsDir)
-	log.Printf("[computed] Default VM specs: %d vCPUs, %d MB RAM, %d MB Disk, Image: %s",
-		globalCfg.Defaults.VCPUs, globalCfg.Defaults.MemoryMB, globalCfg.Defaults.DiskSizeMB, globalCfg.Defaults.Image)
-	log.Printf("[computed] Resource limits: max_running_vms=%d max_vcpus=%d max_ram=%dMB max_disk=%dMB min_free_disk=%dMB",
-		globalCfg.Resources.MaxRunningVMs, globalCfg.Resources.MaxTotalVCPUs, globalCfg.Resources.MaxTotalMemoryMB,
-		globalCfg.Resources.MaxTotalDiskMB, globalCfg.Resources.MinFreeDiskSpaceMB)
-	log.Printf("[computed] Network: mode=%s bridge=%s ip=%s subnet=%s",
-		globalCfg.Network.Mode, globalCfg.Network.BridgeName, globalCfg.Network.BridgeIP, globalCfg.Network.SubnetCIDR)
-	log.Printf("[computed] Jailer: enabled=%v bin=%s base_dir=%s",
-		globalCfg.Server.JailerEnabled, globalCfg.Server.JailerBinary, globalCfg.Server.JailerBaseDir)
-	log.Printf("[computed] Cgroups: enforce=%v", globalCfg.Server.CgroupEnforce)
-	if isWired {
-		log.Printf("[computed] Wired dedicated IPs enabled on physical interface: %s (gateway: %s)",
-			globalCfg.Network.PhysicalNIC, globalCfg.Network.GatewayIP)
+	if !isMaster {
+		log.Printf("[computed] Images dir: %s", globalCfg.Images.ImagesDir)
+		log.Printf("[computed] VMs dir: %s", globalCfg.Images.VMsDir)
+		log.Printf("[computed] Default VM specs: %d vCPUs, %d MB RAM, %d MB Disk, Image: %s",
+			globalCfg.Defaults.VCPUs, globalCfg.Defaults.MemoryMB, globalCfg.Defaults.DiskSizeMB, globalCfg.Defaults.Image)
+		log.Printf("[computed] Resource limits: max_running_vms=%d max_vcpus=%d max_ram=%dMB max_disk=%dMB min_free_disk=%dMB",
+			globalCfg.Resources.MaxRunningVMs, globalCfg.Resources.MaxTotalVCPUs, globalCfg.Resources.MaxTotalMemoryMB,
+			globalCfg.Resources.MaxTotalDiskMB, globalCfg.Resources.MinFreeDiskSpaceMB)
+		log.Printf("[computed] Network: mode=%s bridge=%s ip=%s subnet=%s",
+			globalCfg.Network.Mode, globalCfg.Network.BridgeName, globalCfg.Network.BridgeIP, globalCfg.Network.SubnetCIDR)
+		log.Printf("[computed] Jailer: enabled=%v bin=%s base_dir=%s",
+			globalCfg.Server.JailerEnabled, globalCfg.Server.JailerBinary, globalCfg.Server.JailerBaseDir)
+		log.Printf("[computed] Cgroups: enforce=%v", globalCfg.Server.CgroupEnforce)
+		if isWired {
+			log.Printf("[computed] Wired dedicated IPs enabled on physical interface: %s (gateway: %s)",
+				globalCfg.Network.PhysicalNIC, globalCfg.Network.GatewayIP)
+		}
+	} else {
+		log.Printf("[computed] Running stateless control plane only; microVMs and jobs schedule onto enrolled remote workers.")
 	}
 
 	// 2. Initialize SQLite Store
@@ -203,87 +220,95 @@ func main() {
 		}
 	}
 
-	// 3. Initialize Network Manager
-	netMgr, err := network.NewManager(globalCfg.Network, nil)
-	if err != nil {
-		log.Fatalf("Failed to initialize network manager: %v", err)
-	}
+	var vmMgr *vm.Manager
+	var server *Server
+	if isMaster {
+		server = NewMasterServer(store, globalCfg)
+	} else {
+		// 3. Initialize Network Manager
+		netMgr, err := network.NewManager(globalCfg.Network, nil)
+		if err != nil {
+			log.Fatalf("Failed to initialize network manager: %v", err)
+		}
 
-	// Ensure network topology is ready on startup
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	if err := netMgr.EnsureNetwork(ctx); err != nil {
-		log.Printf("[computed] Warning: could not initialize network (%v). Ensure running with appropriate permissions or sudo.", err)
-	}
-	cancel()
+		// Ensure network topology is ready on startup
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		if err := netMgr.EnsureNetwork(ctx); err != nil {
+			log.Printf("[computed] Warning: could not initialize network (%v). Ensure running with appropriate permissions or sudo.", err)
+		}
+		cancel()
 
-	// 4. Initialize Storage Manager
-	var imageProfiles []storage.ImageProfile
-	for _, img := range globalCfg.Images.Available {
-		imageProfiles = append(imageProfiles, storage.ImageProfile{
-			Name:        img.Name,
-			Kernel:      img.Kernel,
-			Rootfs:      img.Rootfs,
-			Description: img.Description,
+		// 4. Initialize Storage Manager
+		var imageProfiles []storage.ImageProfile
+		for _, img := range globalCfg.Images.Available {
+			imageProfiles = append(imageProfiles, storage.ImageProfile{
+				Name:        img.Name,
+				Kernel:      img.Kernel,
+				Rootfs:      img.Rootfs,
+				Description: img.Description,
+			})
+		}
+		storMgr, err := storage.NewManager(storage.Config{
+			BaseImagesDir:   globalCfg.Images.ImagesDir,
+			VMsDir:          globalCfg.Images.VMsDir,
+			AvailableImages: imageProfiles,
 		})
-	}
-	storMgr, err := storage.NewManager(storage.Config{
-		BaseImagesDir:   globalCfg.Images.ImagesDir,
-		VMsDir:          globalCfg.Images.VMsDir,
-		AvailableImages: imageProfiles,
-	})
-	if err != nil {
-		log.Fatalf("Failed to initialize storage manager: %v", err)
-	}
+		if err != nil {
+			log.Fatalf("Failed to initialize storage manager: %v", err)
+		}
 
-	// Enforce physical ownership ceilings for RAM and Disk on daemon startup.
-	_, physMemMB, physDiskMB := getHostResources(0, 0, 0)
-	if physMemMB > 0 && globalCfg.Resources.MaxTotalMemoryMB > physMemMB {
-		log.Printf("[computed] Warning: configured max_total_memory_mb (%d MB) exceeds physical RAM (%d MB); clamping to physical capacity", globalCfg.Resources.MaxTotalMemoryMB, physMemMB)
-		globalCfg.Resources.MaxTotalMemoryMB = physMemMB
+		// Enforce physical ownership ceilings for RAM and Disk on daemon startup.
+		_, physMemMB, physDiskMB := getHostResources(0, 0, 0)
+		if physMemMB > 0 && globalCfg.Resources.MaxTotalMemoryMB > physMemMB {
+			log.Printf("[computed] Warning: configured max_total_memory_mb (%d MB) exceeds physical RAM (%d MB); clamping to physical capacity", globalCfg.Resources.MaxTotalMemoryMB, physMemMB)
+			globalCfg.Resources.MaxTotalMemoryMB = physMemMB
+		}
+		if physDiskMB > 0 && globalCfg.Resources.MaxTotalDiskMB > int64(physDiskMB) {
+			log.Printf("[computed] Warning: configured max_total_disk_mb (%d MB) exceeds physical disk (%d MB); clamping to physical capacity", globalCfg.Resources.MaxTotalDiskMB, physDiskMB)
+			globalCfg.Resources.MaxTotalDiskMB = int64(physDiskMB)
+		}
+
+		// 5. Initialize VM Manager with Defaults, Resource Limits, Jailer, and Cgroups
+		vmMgr = vm.NewManager(vm.Config{
+			FirecrackerBinary: globalCfg.Server.FirecrackerBin,
+			JailerBinary:      globalCfg.Server.JailerBinary,
+			JailerEnabled:     globalCfg.Server.JailerEnabled,
+			JailerBaseDir:     globalCfg.Server.JailerBaseDir,
+			CgroupEnforce:     globalCfg.Server.CgroupEnforce,
+			CgroupDevOverride: !globalCfg.Server.CgroupEnforce,
+			Defaults:          globalCfg.Defaults,
+			Resources:         globalCfg.Resources,
+		}, store, netMgr, storMgr)
+
+		// Reconcile and prune any leftover orphan TAPs from previous runs
+		reconcileCtx, reconcileCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		if pruned, err := vmMgr.ReconcileAndPrune(reconcileCtx); err != nil {
+			log.Printf("[computed] Warning: reconciliation failed: %v", err)
+		} else if len(pruned) > 0 {
+			log.Printf("[computed] Pruned %d orphaned TAP interface(s): %v", len(pruned), pruned)
+		}
+		_ = vmMgr.RecoverQueue(reconcileCtx)
+		reconcileCancel()
+
+		// 6. Setup Server
+		server = NewServer(vmMgr, globalCfg)
+
+		// Restore sandboxes that were running before the daemon/host restarted.
+		desiredCtx, desiredCancel := context.WithTimeout(context.Background(), 120*time.Second)
+		vmMgr.StartDesiredVMs(desiredCtx)
+		desiredCancel()
+
+		// Start continuous background status monitor to detect microVM exits and maintain synced status
+		vmMgr.StartStatusMonitor(context.Background(), 3*time.Second)
 	}
-	if physDiskMB > 0 && globalCfg.Resources.MaxTotalDiskMB > int64(physDiskMB) {
-		log.Printf("[computed] Warning: configured max_total_disk_mb (%d MB) exceeds physical disk (%d MB); clamping to physical capacity", globalCfg.Resources.MaxTotalDiskMB, physDiskMB)
-		globalCfg.Resources.MaxTotalDiskMB = int64(physDiskMB)
-	}
-
-	// 5. Initialize VM Manager with Defaults, Resource Limits, Jailer, and Cgroups
-	vmMgr := vm.NewManager(vm.Config{
-		FirecrackerBinary: globalCfg.Server.FirecrackerBin,
-		JailerBinary:      globalCfg.Server.JailerBinary,
-		JailerEnabled:     globalCfg.Server.JailerEnabled,
-		JailerBaseDir:     globalCfg.Server.JailerBaseDir,
-		CgroupEnforce:     globalCfg.Server.CgroupEnforce,
-		CgroupDevOverride: !globalCfg.Server.CgroupEnforce,
-		Defaults:          globalCfg.Defaults,
-		Resources:         globalCfg.Resources,
-	}, store, netMgr, storMgr)
-
-	// Reconcile and prune any leftover orphan TAPs from previous runs
-	reconcileCtx, reconcileCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	if pruned, err := vmMgr.ReconcileAndPrune(reconcileCtx); err != nil {
-		log.Printf("[computed] Warning: reconciliation failed: %v", err)
-	} else if len(pruned) > 0 {
-		log.Printf("[computed] Pruned %d orphaned TAP interface(s): %v", len(pruned), pruned)
-	}
-	_ = vmMgr.RecoverQueue(reconcileCtx)
-	reconcileCancel()
-
-	// 6. Setup Server
-	server := NewServer(vmMgr, globalCfg)
-
-	// Restore sandboxes that were running before the daemon/host restarted.
-	desiredCtx, desiredCancel := context.WithTimeout(context.Background(), 120*time.Second)
-	vmMgr.StartDesiredVMs(desiredCtx)
-	desiredCancel()
 
 	// Re-apply stored host port-forwarding and guest runtime state.
 	pfCtx, pfCancel := context.WithTimeout(context.Background(), 60*time.Second)
 	server.ReconcilePortForwards(pfCtx)
-	server.ReconcileRunningVMState(pfCtx)
+	if !isMaster {
+		server.ReconcileRunningVMState(pfCtx)
+	}
 	pfCancel()
-
-	// Start continuous background status monitor to detect microVM exits and maintain synced status
-	vmMgr.StartStatusMonitor(context.Background(), 3*time.Second)
 
 	// Built-in DNS responder: gives every sandbox a routable
 	// <sandbox>.<username>.<base-domain> name. SSH carries no hostname, so the
@@ -356,11 +381,13 @@ func main() {
 	// Firecracker children die with this container's PID namespace. Give
 	// running guests a moment to flush dirty pages so sandbox disks stay
 	// consistent and recent writes are not lost on restart.
-	flushCtx, flushCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	if flushed := vmMgr.FlushGuestFilesystems(flushCtx); flushed > 0 {
-		log.Printf("[computed] flushed %d running sandbox filesystem(s)", flushed)
+	if vmMgr != nil {
+		flushCtx, flushCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		if flushed := vmMgr.FlushGuestFilesystems(flushCtx); flushed > 0 {
+			log.Printf("[computed] flushed %d running sandbox filesystem(s)", flushed)
+		}
+		flushCancel()
 	}
-	flushCancel()
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutdownCancel()
 	_ = httpServer.Shutdown(shutdownCtx)

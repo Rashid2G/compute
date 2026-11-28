@@ -305,7 +305,7 @@ func printUsageTo(w io.Writer) {
 	fmt.Fprintln(w, "  auth               User accounts, authentication and API keys (login, signup, whoami, keys, logout)")
 	fmt.Fprintln(w, "  sandbox, vm        Manage isolated compute sandboxes (list, create, start, stop, exec, ssh, delete, info)")
 	fmt.Fprintln(w, "  job, jobs          Run and monitor distributed compute jobs (run, list, info, logs, cancel)")
-	fmt.Fprintln(w, "  worker, workers    Manage worker nodes and enrollments (token create, list, info, cordon, drain, delete)")
+	fmt.Fprintln(w, "  worker, workers    Manage worker nodes and enrollments (token create, list, info, cordon, uncordon, drain, delete)")
 	fmt.Fprintln(w, "  pool, pools        Manage worker pools (list, create, delete)")
 	fmt.Fprintln(w, "  image, images      Manage base and custom rootfs images (list, build, inspect, delete)")
 	fmt.Fprintln(w, "  template, templates Manage VM disk templates (list, create, launch, inspect, delete)")
@@ -1575,8 +1575,17 @@ func handleWorkerCommand(ctx context.Context, client *DaemonClient, args []strin
 		fmt.Println("Worker Enrollment Token Generated:")
 		fmt.Printf("  Token: %s\n", resp.Token)
 		fmt.Println()
-		fmt.Println("Run this command on your worker machine to enroll:")
-		fmt.Printf("  compute-worker run --control-plane %s --token %s --pool %s\n", client.baseURL, resp.Token, *pool)
+		nameFlag := ""
+		dockerNameEnv := ""
+		if *name != "" {
+			nameFlag = fmt.Sprintf(" --name %s", *name)
+			dockerNameEnv = fmt.Sprintf(" COMPUTE_WORKER_NAME=%s", *name)
+		}
+		fmt.Println("Run with Docker Compose on your worker host:")
+		fmt.Printf("  COMPUTE_CONTROL_PLANE=%s COMPUTE_WORKER_TOKEN=%s%s COMPUTE_POOL_ID=%s docker compose -f docker-compose.worker.yml up -d\n", client.baseURL, resp.Token, dockerNameEnv, *pool)
+		fmt.Println()
+		fmt.Println("Or run with the compute-worker binary directly:")
+		fmt.Printf("  sudo compute-worker run --control-plane %s --token %s%s --pool %s\n", client.baseURL, resp.Token, nameFlag, *pool)
 
 	case "info":
 		if len(args) < 2 {
@@ -1603,6 +1612,16 @@ func handleWorkerCommand(ctx context.Context, client *DaemonClient, args []strin
 			os.Exit(1)
 		}
 		fmt.Printf("Worker %s cordoned\n", args[1])
+
+	case "uncordon":
+		if len(args) < 2 {
+			printCommandError("missing required worker ID.", "Usage: compute worker uncordon <id>", "worker")
+		}
+		if err := client.UncordonWorker(ctx, args[1]); err != nil {
+			fmt.Fprintf(os.Stderr, "Error uncordoning worker: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("Worker %s uncordoned\n", args[1])
 
 	case "drain":
 		if len(args) < 2 {
@@ -2195,6 +2214,9 @@ func handleVersionCommand(ctx context.Context, client *DaemonClient, args []stri
 
 	if daemonInfo != nil {
 		fmt.Printf("\nDaemon (%s):\n", client.baseURL)
+		if daemonInfo.Mode != "" {
+			fmt.Printf("  Mode:        %s\n", daemonInfo.Mode)
+		}
 		fmt.Print(daemonInfo.Detailed("  "))
 		fmt.Println()
 	}

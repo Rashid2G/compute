@@ -1,0 +1,48 @@
+# Multi-stage Dockerfile for Unprivileged Compute Master Control Plane
+FROM golang:1.26-alpine AS builder
+
+WORKDIR /src
+ENV GOTOOLCHAIN=auto
+
+RUN apk add --no-cache git make gcc musl-dev
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY . .
+
+# Build control-plane daemon and CLI binaries (no host virtualization deps)
+RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /bin/computed ./cmd/computed
+RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /bin/compute ./cmd/compute
+
+# Minimal unprivileged runtime image (SQLite WAL + HTTPS/WebSocket API + embedded Web UI)
+FROM alpine:3.21
+
+RUN apk add --no-cache ca-certificates curl tzdata && \
+    addgroup -g 1000 -S compute && \
+    adduser -u 1000 -S -G compute compute
+
+WORKDIR /var/lib/compute
+
+RUN mkdir -p /var/lib/compute/data /var/lib/compute/data/ssh /etc/compute && \
+    chown -R compute:compute /var/lib/compute /etc/compute
+
+COPY --from=builder /bin/computed /usr/local/bin/computed
+COPY --from=builder /bin/compute /usr/local/bin/compute
+COPY config/daemon.json /etc/compute/daemon.json
+RUN chown compute:compute /etc/compute/daemon.json
+
+USER compute
+
+ENV COMPUTE_MODE=master \
+    COMPUTE_DATA_DIR=/var/lib/compute
+
+EXPOSE 18080
+
+VOLUME ["/var/lib/compute"]
+
+HEALTHCHECK --interval=10s --timeout=5s --retries=6 --start-period=15s \
+  CMD sh -c 'if [ -n "${COMPUTE_TLS_CERT_FILE:-}" ]; then curl -fsSk "https://127.0.0.1:${COMPUTE_API_PORT:-18080}/api/v1/ready"; else curl -fsS "http://127.0.0.1:${COMPUTE_API_PORT:-18080}/api/v1/ready"; fi'
+
+ENTRYPOINT ["/usr/local/bin/computed"]
+CMD ["--mode", "master", "--config", "/etc/compute/daemon.json"]

@@ -5,10 +5,17 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Rashid2G/compute/internal/config"
+	"github.com/Rashid2G/compute/internal/db"
+	"github.com/Rashid2G/compute/internal/network"
+	"github.com/Rashid2G/compute/internal/storage"
+	"github.com/Rashid2G/compute/internal/vm"
 	"github.com/Rashid2G/compute/pkg/api"
 	"github.com/coder/websocket"
 )
@@ -222,5 +229,247 @@ func TestWorkerClient_SendsPoolIDAndMaxCaps(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatalf("timed out waiting for WorkerHello")
+	}
+}
+
+func TestValidateTunnelTarget(t *testing.T) {
+	blocked := []string{
+		"169.254.169.254:80",
+		"169.254.0.1:443",
+		"0.0.0.0:22",
+		"[::]:22",
+		"224.0.0.1:80",
+		"172.16.0.2:0",
+		"172.16.0.2:65536",
+		"172.16.0.2",
+		"",
+	}
+	for _, target := range blocked {
+		if err := validateTunnelTarget(target); err == nil {
+			t.Fatalf("expected tunnel target %q to be rejected", target)
+		}
+	}
+
+	allowed := []string{
+		"172.16.0.2:22",
+		"127.0.0.1:8080",
+		"localhost:3000",
+	}
+	for _, target := range allowed {
+		if err := validateTunnelTarget(target); err != nil {
+			t.Fatalf("expected tunnel target %q to be allowed, got %v", target, err)
+		}
+	}
+}
+
+func TestWorkerClient_DrainUndrainAndRejectsAssignments(t *testing.T) {
+	rejectCh := make(chan api.WorkerAssignmentReject, 1)
+	hbStatuses := make(chan string, 16)
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		defer conn.Close(websocket.StatusNormalClosure, "")
+
+		// 1. Handshake
+		if _, _, err := conn.Read(r.Context()); err != nil {
+			return
+		}
+		ack, _ := json.Marshal(api.WorkerHelloAck{
+			WorkerMessage: api.WorkerMessage{Version: 1, Type: "worker.hello_ack", WorkerID: "wrk-drain-1"},
+			Accepted:      true,
+			WorkerID:      "wrk-drain-1",
+			PoolID:        "default",
+		})
+		_ = conn.Write(r.Context(), websocket.MessageText, ack)
+
+		// 2. Send worker.drain
+		drain, _ := json.Marshal(api.WorkerDrain{
+			WorkerMessage: api.WorkerMessage{Version: 1, Type: "worker.drain", WorkerID: "wrk-drain-1"},
+			Reason:        "rolling upgrade",
+		})
+		_ = conn.Write(r.Context(), websocket.MessageText, drain)
+
+		// 3. Send worker.assignment while draining
+		time.Sleep(80 * time.Millisecond)
+		assign, _ := json.Marshal(api.WorkerAssignment{
+			WorkerMessage: api.WorkerMessage{Version: 1, Type: "worker.assignment", JobID: "job-drain-1", WorkerID: "wrk-drain-1"},
+			LeaseID:       "lease-drain-1",
+			AttemptID:     "att-drain-1",
+			Spec:          api.JobSpec{Command: []string{"echo", "should-not-run"}},
+		})
+		_ = conn.Write(r.Context(), websocket.MessageText, assign)
+
+		sentUndrain := false
+		for {
+			_, raw, err := conn.Read(r.Context())
+			if err != nil {
+				return
+			}
+			var head api.WorkerMessage
+			if err := json.Unmarshal(raw, &head); err != nil {
+				continue
+			}
+			switch head.Type {
+			case "worker.heartbeat":
+				var hb api.WorkerHeartbeat
+				if err := json.Unmarshal(raw, &hb); err == nil {
+					select {
+					case hbStatuses <- hb.Status:
+					default:
+					}
+					if hb.Status == "draining" && !sentUndrain {
+						sentUndrain = true
+						go func() {
+							time.Sleep(120 * time.Millisecond)
+							undrain, _ := json.Marshal(api.WorkerDrain{
+								WorkerMessage: api.WorkerMessage{Version: 1, Type: "worker.undrain", WorkerID: "wrk-drain-1"},
+							})
+							_ = conn.Write(r.Context(), websocket.MessageText, undrain)
+						}()
+					}
+				}
+			case "worker.assignment_reject":
+				var rej api.WorkerAssignmentReject
+				if err := json.Unmarshal(raw, &rej); err == nil {
+					select {
+					case rejectCh <- rej:
+					default:
+					}
+				}
+			}
+		}
+	})
+
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	client := &Client{
+		Config: Config{
+			ControlPlaneURL: srv.URL,
+			Name:            "drain-worker",
+			Token:           "tok-drain",
+			HealthListen:    "-",
+		},
+	}
+	go func() { _ = client.Run(ctx) }()
+
+	select {
+	case rej := <-rejectCh:
+		if rej.Code != "draining" || rej.LeaseID != "lease-drain-1" {
+			t.Fatalf("expected draining rejection for lease-drain-1, got %+v", rej)
+		}
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for worker.assignment_reject")
+	}
+
+	sawDrainingHB := false
+	sawReadyHB := false
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && (!sawDrainingHB || !sawReadyHB) {
+		select {
+		case st := <-hbStatuses:
+			if st == "draining" {
+				sawDrainingHB = true
+			} else if st == "ready" && sawDrainingHB {
+				sawReadyHB = true
+			}
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	if !sawDrainingHB || !sawReadyHB {
+		t.Fatalf("expected heartbeat transition draining->ready, got sawDraining=%v sawReady=%v", sawDrainingHB, sawReadyHB)
+	}
+	if client.Draining() {
+		t.Fatalf("expected client.Draining() == false after worker.undrain")
+	}
+}
+
+type noopNetRunner struct{}
+
+func (noopNetRunner) Run(context.Context, string, ...string) ([]byte, error) {
+	return nil, nil
+}
+
+func TestWorkerRPC_VMListAndUpdateConfig(t *testing.T) {
+	root := t.TempDir()
+	store, err := db.NewStore(filepath.Join(root, "worker.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	imagesDir := filepath.Join(root, "images")
+	if err := os.MkdirAll(imagesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(imagesDir, "ubuntu-24.04.ext4"), []byte("dummy rootfs"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	storMgr, err := storage.NewManager(storage.Config{
+		BaseImagesDir: imagesDir,
+		VMsDir:        filepath.Join(root, "vms"),
+		DefaultRootfs: "ubuntu-24.04.ext4",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	netMgr, err := network.NewManager(network.Config{SubnetCIDR: "10.91.0.0/24"}, noopNetRunner{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vmMgr := vm.NewManager(vm.Config{
+		Resources: config.ResourceLimits{
+			MaxTotalVCPUs:      4,
+			MaxTotalMemoryMB:   2048,
+			MaxTotalDiskMB:     20480,
+			MinFreeDiskSpaceMB: 0,
+		},
+	}, store, netMgr, storMgr)
+
+	created, err := vmMgr.CreateVM(context.Background(), vm.CreateRequest{
+		Name:     "rpc-test-vm",
+		VCPUs:    1,
+		MemoryMB: 256,
+		DiskMB:   512,
+	})
+	if err != nil {
+		t.Fatalf("CreateVM failed: %v", err)
+	}
+
+	client := &Client{VMManager: vmMgr}
+
+	listRes, err := client.dispatchRPC(context.Background(), api.WorkerRPCRequest{
+		Method: "vm.list",
+	})
+	if err != nil {
+		t.Fatalf("vm.list rpc failed: %v", err)
+	}
+	vms, ok := listRes.([]*db.VM)
+	if !ok || len(vms) != 1 || vms[0].ID != created.ID {
+		t.Fatalf("unexpected vm.list response: %#v", listRes)
+	}
+
+	prot := true
+	desc := "updated over rpc"
+	updPayload, _ := json.Marshal(api.WorkerVMUpdateConfigRequest{
+		VMID:        created.ID,
+		Protected:   &prot,
+		Description: &desc,
+	})
+	updRes, err := client.dispatchRPC(context.Background(), api.WorkerRPCRequest{
+		Method:  "vm.update_config",
+		Payload: updPayload,
+	})
+	if err != nil {
+		t.Fatalf("vm.update_config rpc failed: %v", err)
+	}
+	updatedVM, ok := updRes.(*db.VM)
+	if !ok || !updatedVM.Protected || updatedVM.Description != desc {
+		t.Fatalf("unexpected vm.update_config response: %#v", updRes)
 	}
 }

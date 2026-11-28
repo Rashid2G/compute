@@ -105,12 +105,34 @@ func (c *Client) closeAllTunnels() {
 	}
 }
 
+func validateTunnelTarget(targetAddr string) error {
+	host, portStr, err := net.SplitHostPort(strings.TrimSpace(targetAddr))
+	if err != nil {
+		return fmt.Errorf("invalid tunnel target %q: %w", targetAddr, err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("invalid tunnel port %q", portStr)
+	}
+	ip := net.ParseIP(strings.TrimSpace(host))
+	if ip != nil {
+		if ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
+			return fmt.Errorf("disallowed tunnel target IP %s", ip.String())
+		}
+	}
+	return nil
+}
+
 func (c *Client) handleTunnelOpen(ctx context.Context, open api.WorkerTunnelOpen) {
 	if open.TunnelID == "" || open.TargetAddr == "" {
 		return
 	}
-	dialer := &net.Dialer{Timeout: 10 * time.Second}
-	conn, err := dialer.DialContext(ctx, "tcp", open.TargetAddr)
+	var conn net.Conn
+	err := validateTunnelTarget(open.TargetAddr)
+	if err == nil {
+		dialer := &net.Dialer{Timeout: 10 * time.Second}
+		conn, err = dialer.DialContext(ctx, "tcp", open.TargetAddr)
+	}
 	if err != nil {
 		_ = c.send(ctx, api.WorkerTunnelClose{
 			WorkerMessage: api.WorkerMessage{
@@ -271,43 +293,22 @@ func (c *Client) dispatchRPC(ctx context.Context, req api.WorkerRPCRequest) (int
 	}
 
 	switch req.Method {
+	case "vm.list":
+		vms, err := mgr.ListVMs(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if vms == nil {
+			vms = []*db.VM{}
+		}
+		return vms, nil
+
 	case "vm.create":
 		var payload api.WorkerVMCreateRequest
 		if err := json.Unmarshal(req.Payload, &payload); err != nil {
 			return nil, fmt.Errorf("invalid vm.create payload: %w", err)
 		}
-		createReq := vm.CreateRequest{
-			Name:              payload.Name,
-			OwnerID:           payload.OwnerID,
-			Tier:              payload.Tier,
-			VCPUs:             payload.VCPUs,
-			MemoryMB:          payload.MemoryMB,
-			DiskMB:            payload.DiskMB,
-			DiskGB:            payload.DiskGB,
-			Description:       payload.Description,
-			AutoStart:         payload.AutoStart,
-			Image:             payload.Image,
-			Template:          payload.Template,
-			IPAddress:         payload.IPAddress,
-			MACAddress:        payload.MACAddress,
-			PublicIP:          payload.PublicIP,
-			PublicIPEnabled:   payload.PublicIPEnabled,
-			DedicatedIP:       payload.DedicatedIP,
-			NetworkIsolation:  payload.NetworkIsolation,
-			Isolated:          payload.Isolated,
-			NetworkIsolated:   payload.NetworkIsolated,
-			DHCP:              payload.DHCP,
-			SSHPublicKey:      payload.SSHPublicKey,
-			AuthorizedSSHKeys: payload.AuthorizedSSHKeys,
-			SSHPassword:       payload.SSHPassword,
-			Protected:         payload.Protected,
-			StartupScript:     payload.StartupScript,
-			Command:           payload.Command,
-			BuildCommand:      payload.BuildCommand,
-			ExecUser:          payload.ExecUser,
-			PoolID:            payload.PoolID,
-			// On the worker itself, leave WorkerID local ("nod_host_local").
-		}
+		createReq := vmCreateRequestFromWorkerPayload(payload)
 		created, err := mgr.CreateVM(ctx, createReq)
 		if err != nil {
 			return nil, err
@@ -322,6 +323,51 @@ func (c *Client) dispatchRPC(ctx context.Context, req api.WorkerRPCRequest) (int
 			}
 		}
 		return created, nil
+
+	case "vm.clone":
+		var payload api.WorkerVMCloneRequest
+		if err := json.Unmarshal(req.Payload, &payload); err != nil {
+			return nil, fmt.Errorf("invalid vm.clone payload: %w", err)
+		}
+		if strings.TrimSpace(payload.SourceVMID) == "" {
+			return nil, fmt.Errorf("source_vm_id is required")
+		}
+		cloneReq := vmCreateRequestFromWorkerPayload(payload.Create)
+		cloned, err := mgr.CloneVM(ctx, payload.SourceVMID, cloneReq)
+		if err != nil {
+			return nil, err
+		}
+		if payload.Create.AutoStart {
+			if runErr := mgr.RunVM(ctx, cloned.ID); runErr != nil {
+				_ = mgr.DeleteVM(context.Background(), cloned.ID)
+				return nil, runErr
+			}
+			if updated, gerr := mgr.GetVM(ctx, cloned.ID); gerr == nil && updated != nil {
+				cloned = updated
+			}
+		}
+		return cloned, nil
+
+	case "vm.update_config":
+		var payload api.WorkerVMUpdateConfigRequest
+		if err := json.Unmarshal(req.Payload, &payload); err != nil {
+			return nil, fmt.Errorf("invalid vm.update_config payload: %w", err)
+		}
+		if strings.TrimSpace(payload.VMID) == "" {
+			return nil, fmt.Errorf("vm_id is required")
+		}
+		updReq := vm.UpdateVMConfigRequest{
+			PublicIP:           payload.PublicIP,
+			PublicIPEnabled:    payload.PublicIPEnabled,
+			DedicatedIP:        payload.DedicatedIP,
+			Protected:          payload.Protected,
+			NetworkIsolation:   payload.NetworkIsolation,
+			Isolated:           payload.Isolated,
+			Description:        payload.Description,
+			SSHPasswordEnabled: payload.SSHPasswordEnabled,
+			PoolID:             payload.PoolID,
+		}
+		return mgr.UpdateVMConfig(ctx, payload.VMID, updReq)
 
 	case "vm.start":
 		var payload api.WorkerVMIDRequest
@@ -446,6 +492,41 @@ func (c *Client) dispatchRPC(ctx context.Context, req api.WorkerRPCRequest) (int
 
 	default:
 		return nil, fmt.Errorf("unsupported rpc method %q", req.Method)
+	}
+}
+
+func vmCreateRequestFromWorkerPayload(payload api.WorkerVMCreateRequest) vm.CreateRequest {
+	return vm.CreateRequest{
+		Name:              payload.Name,
+		OwnerID:           payload.OwnerID,
+		Tier:              payload.Tier,
+		VCPUs:             payload.VCPUs,
+		MemoryMB:          payload.MemoryMB,
+		DiskMB:            payload.DiskMB,
+		DiskGB:            payload.DiskGB,
+		Description:       payload.Description,
+		AutoStart:         payload.AutoStart,
+		Image:             payload.Image,
+		Template:          payload.Template,
+		IPAddress:         payload.IPAddress,
+		MACAddress:        payload.MACAddress,
+		PublicIP:          payload.PublicIP,
+		PublicIPEnabled:   payload.PublicIPEnabled,
+		DedicatedIP:       payload.DedicatedIP,
+		NetworkIsolation:  payload.NetworkIsolation,
+		Isolated:          payload.Isolated,
+		NetworkIsolated:   payload.NetworkIsolated,
+		DHCP:              payload.DHCP,
+		SSHPublicKey:      payload.SSHPublicKey,
+		AuthorizedSSHKeys: payload.AuthorizedSSHKeys,
+		SSHPassword:       payload.SSHPassword,
+		Protected:         payload.Protected,
+		StartupScript:     payload.StartupScript,
+		Command:           payload.Command,
+		BuildCommand:      payload.BuildCommand,
+		ExecUser:          payload.ExecUser,
+		PoolID:            payload.PoolID,
+		// On the worker itself, leave WorkerID local ("nod_host_local").
 	}
 }
 

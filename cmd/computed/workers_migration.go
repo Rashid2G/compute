@@ -29,37 +29,39 @@ const migrationChunkBytes = 4 * 1024 * 1024 // 4 MiB
 // Disconnected remote nodes are marked "offline" in the returned slice without mutating DB status.
 func (s *Server) buildPlacementNodes(ctx context.Context) ([]*db.WorkerNode, *db.WorkerNode, db.ClusterSchedulingPolicy, error) {
 	policy := db.DefaultSchedulingPolicy()
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil {
+	st := s.getStore()
+	if st == nil {
 		return nil, nil, policy, fmt.Errorf("store not available")
 	}
-	st := s.vmMgr.GetStore()
 	if p, err := st.GetSchedulingPolicy(ctx); err == nil {
 		policy = p
 	}
 
-	// Refresh nod_host_local metrics/limits in DB before listing.
-	if localNode, err := st.GetWorkerNode(ctx, "nod_host_local"); err == nil && localNode != nil {
-		now := time.Now().UTC()
-		localNode.LastHeartbeat = &now
-		limits := s.vmMgr.GetResourceLimits()
-		physVCPUs, physMemMB, physDiskMB := getHostResources(0, 0, 0)
-		vcpus, memMB, diskMB := getHostResources(limits.MaxTotalVCPUs, limits.MaxTotalMemoryMB, int(limits.MaxTotalDiskMB))
-		localNode.TotalVCPUs = vcpus
-		localNode.TotalMemMB = memMB
-		localNode.TotalDiskMB = diskMB
-		localNode.PhysicalVCPUs = physVCPUs
-		localNode.PhysicalMemMB = physMemMB
-		localNode.PhysicalDiskMB = physDiskMB
-		if limits.MaxTotalVCPUs > 0 {
-			localNode.AllocatedVCPUs = limits.MaxTotalVCPUs
+	// Refresh nod_host_local metrics/limits in DB before listing only when local runtime is active.
+	if s.hasLocalRuntime() {
+		if localNode, err := st.GetWorkerNode(ctx, "nod_host_local"); err == nil && localNode != nil {
+			now := time.Now().UTC()
+			localNode.LastHeartbeat = &now
+			limits := s.vmMgr.GetResourceLimits()
+			physVCPUs, physMemMB, physDiskMB := getHostResources(0, 0, 0)
+			vcpus, memMB, diskMB := getHostResources(limits.MaxTotalVCPUs, limits.MaxTotalMemoryMB, int(limits.MaxTotalDiskMB))
+			localNode.TotalVCPUs = vcpus
+			localNode.TotalMemMB = memMB
+			localNode.TotalDiskMB = diskMB
+			localNode.PhysicalVCPUs = physVCPUs
+			localNode.PhysicalMemMB = physMemMB
+			localNode.PhysicalDiskMB = physDiskMB
+			if limits.MaxTotalVCPUs > 0 {
+				localNode.AllocatedVCPUs = limits.MaxTotalVCPUs
+			}
+			if limits.MaxTotalMemoryMB > 0 {
+				localNode.AllocatedMemMB = limits.MaxTotalMemoryMB
+			}
+			if limits.MaxTotalDiskMB > 0 {
+				localNode.AllocatedDiskMB = int(limits.MaxTotalDiskMB)
+			}
+			_ = st.SaveWorkerNode(ctx, localNode)
 		}
-		if limits.MaxTotalMemoryMB > 0 {
-			localNode.AllocatedMemMB = limits.MaxTotalMemoryMB
-		}
-		if limits.MaxTotalDiskMB > 0 {
-			localNode.AllocatedDiskMB = int(limits.MaxTotalDiskMB)
-		}
-		_ = st.SaveWorkerNode(ctx, localNode)
 	}
 
 	nodes, err := st.ListWorkerNodes(ctx)
@@ -76,7 +78,9 @@ func (s *Server) buildPlacementNodes(ctx context.Context) ([]*db.WorkerNode, *db
 		}
 		cp := *n
 		if cp.ID == "nod_host_local" {
-			localNode = &cp
+			if s.hasLocalRuntime() {
+				localNode = &cp
+			}
 			continue
 		}
 		if s.workers != nil {
@@ -91,10 +95,10 @@ func (s *Server) buildPlacementNodes(ctx context.Context) ([]*db.WorkerNode, *db
 
 // resolveCreateSSHKeys resolves explicit SSH key and owner-wide global keys for remote worker VM creation.
 func (s *Server) resolveCreateSSHKeys(ctx context.Context, req vm.CreateRequest) (string, []string, error) {
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil {
+	st := s.getStore()
+	if st == nil {
 		return req.SSHPublicKey, nil, nil
 	}
-	st := s.vmMgr.GetStore()
 	explicitPubKey := strings.TrimSpace(req.SSHPublicKey)
 	if explicitPubKey == "" && req.SSHKeyID != "" {
 		var key *db.SSHKey
@@ -122,7 +126,7 @@ func (s *Server) resolveCreateSSHKeys(ctx context.Context, req vm.CreateRequest)
 		}
 		explicitPubKey = strings.TrimSpace(key.PublicKey)
 	}
-	globalKeys, err := s.vmMgr.GlobalSSHKeys(ctx, req.OwnerID)
+	globalKeys, err := s.globalSSHKeys(ctx, req.OwnerID)
 	if err != nil {
 		return explicitPubKey, nil, err
 	}
@@ -130,6 +134,7 @@ func (s *Server) resolveCreateSSHKeys(ctx context.Context, req vm.CreateRequest)
 }
 
 // dispatchRemoteVMCreate sends vm.create RPC to targetNode and mirrors the resulting VM record locally.
+// AutoStart is always kept false on create so executeCreateVM starts the sandbox once via startVM without double-booting.
 func (s *Server) dispatchRemoteVMCreate(ctx context.Context, req vm.CreateRequest, targetNode *db.WorkerNode) (*db.VM, error) {
 	if s.workers == nil {
 		return nil, fmt.Errorf("worker registry not available")
@@ -138,9 +143,12 @@ func (s *Server) dispatchRemoteVMCreate(ctx context.Context, req vm.CreateReques
 	if err != nil {
 		return nil, err
 	}
-	if len(req.AuthorizedSSHKeys) > 0 {
-		globalKeys = append(globalKeys, req.AuthorizedSSHKeys...)
+	allKeys := append([]string(nil), globalKeys...)
+	allKeys = append(allKeys, req.AuthorizedSSHKeys...)
+	if hostPub := s.masterHostPublicKey(); hostPub != "" {
+		allKeys = append(allKeys, hostPub)
 	}
+	allKeys = dedupeSSHKeys(allKeys...)
 
 	poolID := strings.TrimSpace(req.PoolID)
 	if poolID == "" {
@@ -159,7 +167,7 @@ func (s *Server) dispatchRemoteVMCreate(ctx context.Context, req vm.CreateReques
 		DiskMB:            req.DiskMB,
 		DiskGB:            req.DiskGB,
 		Description:       req.Description,
-		AutoStart:         req.AutoStart,
+		AutoStart:         false, // Started explicitly by control plane after saving record.
 		Image:             req.Image,
 		Template:          req.Template,
 		IPAddress:         req.IPAddress,
@@ -172,7 +180,7 @@ func (s *Server) dispatchRemoteVMCreate(ctx context.Context, req vm.CreateReques
 		NetworkIsolated:   req.NetworkIsolated,
 		DHCP:              req.DHCP,
 		SSHPublicKey:      explicitPubKey,
-		AuthorizedSSHKeys: globalKeys,
+		AuthorizedSSHKeys: allKeys,
 		SSHPassword:       req.SSHPassword,
 		Protected:         req.Protected,
 		StartupScript:     req.StartupScript,
@@ -192,7 +200,7 @@ func (s *Server) dispatchRemoteVMCreate(ctx context.Context, req vm.CreateReques
 	if remoteVM.InternalID == "" {
 		remoteVM.InternalID = remoteVM.ID
 	}
-	if err := s.vmMgr.SaveVMRecord(ctx, &remoteVM); err != nil {
+	if err := s.saveVMRecord(ctx, &remoteVM); err != nil {
 		// Clean up on worker if DB persistence fails.
 		_ = s.workers.CallRPC(context.Background(), targetNode.ID, "vm.delete", api.WorkerVMIDRequest{VMID: remoteVM.ID}, nil)
 		return nil, err
@@ -219,6 +227,10 @@ func (s *Server) syncRemoteVMRecord(ctx context.Context, local *db.VM, remote *d
 		local.DiskPath = remote.DiskPath
 		local.SnapshotPath = remote.SnapshotPath
 		local.MemFilePath = remote.MemFilePath
+		local.Description = remote.Description
+		local.Protected = remote.Protected
+		local.NetworkIsolation = remote.NetworkIsolation
+		local.SSHPasswordEnabled = remote.SSHPasswordEnabled
 		local.UpdatedAt = time.Now().UTC()
 		if workerID != "" {
 			local.WorkerID = workerID
@@ -226,7 +238,7 @@ func (s *Server) syncRemoteVMRecord(ctx context.Context, local *db.VM, remote *d
 		if poolID != "" {
 			local.PoolID = poolID
 		}
-		if err := s.vmMgr.SaveVMRecord(ctx, local); err != nil {
+		if err := s.saveVMRecord(ctx, local); err != nil {
 			return local, err
 		}
 	}
@@ -255,16 +267,20 @@ func (s *Server) callRemoteVMLifecycle(ctx context.Context, v *db.VM, method str
 }
 
 func (s *Server) syncRemoteVMSSHKeys(ctx context.Context, v *db.VM) error {
-	if s.workers == nil || s.vmMgr == nil {
+	if s.workers == nil || s.getStore() == nil {
 		return fmt.Errorf("worker registry not available")
 	}
-	keys, err := s.vmMgr.GlobalSSHKeys(ctx, v.OwnerID)
+	keys, err := s.globalSSHKeys(ctx, v.OwnerID)
 	if err != nil {
 		return err
 	}
 	if strings.TrimSpace(v.SSHPublicKey) != "" {
 		keys = append(keys, strings.TrimSpace(v.SSHPublicKey))
 	}
+	if hostPub := s.masterHostPublicKey(); hostPub != "" {
+		keys = append(keys, hostPub)
+	}
+	keys = dedupeSSHKeys(keys...)
 	return s.workers.CallRPC(ctx, v.WorkerID, "vm.ssh_sync", api.WorkerVMSSHSyncRequest{
 		VMID:       s.remoteVMTargetID(v),
 		PublicKeys: keys,
@@ -285,7 +301,7 @@ func (s *Server) dialVMAddress(ctx context.Context, v *db.VM, networkName, addr 
 // handleWorkerUpdate handles PATCH/PUT /api/v1/workers/:id.
 func (s *Server) handleWorkerUpdate(w http.ResponseWriter, r *http.Request, id string) {
 	ctx := r.Context()
-	st := s.vmMgr.GetStore()
+	st := s.getStore()
 
 	node, err := st.GetWorkerNode(ctx, id)
 	if err != nil {
@@ -418,12 +434,12 @@ func (s *Server) handleSchedulerPolicy(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAdminAccess(w, r) {
 		return
 	}
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil {
+	st := s.getStore()
+	if st == nil {
 		httpError(w, "store not available", http.StatusInternalServerError)
 		return
 	}
 	ctx := r.Context()
-	st := s.vmMgr.GetStore()
 
 	switch r.Method {
 	case http.MethodGet:
@@ -601,6 +617,10 @@ func (s *Server) migrateSingleVM(ctx context.Context, v *db.VM, req api.MigrateV
 	}, policy)
 	if err != nil {
 		return nil, err
+	}
+
+	if (sourceWorkerID == "nod_host_local" || targetNode.ID == "nod_host_local") && !s.hasLocalRuntime() {
+		return nil, s.errLocalRuntimeUnavailable()
 	}
 
 	wasRunning := v.Status == db.StatusRunning
@@ -791,7 +811,7 @@ func (s *Server) migrateSingleVM(ctx context.Context, v *db.VM, req api.MigrateV
 	v.PID = 0
 	v.SocketPath = ""
 	v.UpdatedAt = time.Now().UTC()
-	if err := s.vmMgr.SaveVMRecord(ctx, v); err != nil {
+	if err := s.saveVMRecord(ctx, v); err != nil {
 		*v = prevVM
 		cleanupTargetOnErr()
 		restartSourceOnErr()
@@ -863,7 +883,7 @@ func (s *Server) handlePoolMigrate(w http.ResponseWriter, r *http.Request, poolI
 
 	actor := getActor(r)
 	resp, err, disconnected := runDetached(r, func(bgCtx context.Context) (api.PoolMigrationResponse, error) {
-		st := s.vmMgr.GetStore()
+		st := s.getStore()
 		allVMs, err := st.ListVMs(bgCtx)
 		if err != nil {
 			return api.PoolMigrationResponse{}, err
@@ -937,7 +957,7 @@ func (s *Server) handlePoolMigrate(w http.ResponseWriter, r *http.Request, poolI
 					if movedWorkerSet[wid] && v.PoolID != req.TargetPoolID {
 						v.PoolID = req.TargetPoolID
 						v.UpdatedAt = time.Now().UTC()
-						if serr := s.vmMgr.SaveVMRecord(bgCtx, v); serr != nil {
+						if serr := s.saveVMRecord(bgCtx, v); serr != nil {
 							out.Errors = append(out.Errors, fmt.Sprintf("update pool_id for vm %s: %v", v.ID, serr))
 						}
 					}
@@ -956,7 +976,7 @@ func (s *Server) handlePoolMigrate(w http.ResponseWriter, r *http.Request, poolI
 					if v.PoolID != req.TargetPoolID {
 						v.PoolID = req.TargetPoolID
 						v.UpdatedAt = time.Now().UTC()
-						if serr := s.vmMgr.SaveVMRecord(bgCtx, v); serr != nil {
+						if serr := s.saveVMRecord(bgCtx, v); serr != nil {
 							out.SandboxesFailed++
 							out.Errors = append(out.Errors, fmt.Sprintf("vm %s: %v", v.ID, serr))
 						}
@@ -1139,23 +1159,12 @@ func (s *Server) handleBulkDeleteVMs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	execOneDelete := func(bgCtx context.Context, v *db.VM) error {
-		vmKey := vmIdentifier(v)
 		s.removePortForwardsForVM(bgCtx, v, true)
-		var delErr error
-		if vm.IsRemoteVM(v) {
-			if s.workers != nil {
-				delErr = s.workers.CallRPC(bgCtx, v.WorkerID, "vm.delete", api.WorkerVMIDRequest{VMID: s.remoteVMTargetID(v)}, nil)
-				if delErr != nil && strings.Contains(strings.ToLower(delErr.Error()), "not found") {
-					delErr = nil
-				}
-			}
-			if delErr == nil {
-				delErr = s.vmMgr.DeleteVMRecord(bgCtx, vmKey)
-			}
-		} else {
-			delErr = s.vmMgr.DeleteVMDeferred(bgCtx, vmKey)
+		exec, err := s.executorForVM(v)
+		if err != nil {
+			return err
 		}
-		return delErr
+		return exec.DeleteVM(bgCtx, true, true, v)
 	}
 
 	taskID := "task_" + uuid.NewString()[:8]
@@ -1460,33 +1469,23 @@ func (s *Server) handleBulkActionVMs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	execOneAction := func(bgCtx context.Context, v *db.VM) error {
-		vmKey := vmIdentifier(v)
 		switch action {
 		case "delete":
 			s.removePortForwardsForVM(bgCtx, v, true)
-			if vm.IsRemoteVM(v) {
-				var opErr error
-				if s.workers != nil {
-					opErr = s.workers.CallRPC(bgCtx, v.WorkerID, "vm.delete", api.WorkerVMIDRequest{VMID: s.remoteVMTargetID(v)}, nil)
-					if opErr != nil && strings.Contains(strings.ToLower(opErr.Error()), "not found") {
-						opErr = nil
-					}
-				}
-				if opErr == nil {
-					opErr = s.vmMgr.DeleteVMRecord(bgCtx, vmKey)
-				}
-				return opErr
+			exec, err := s.executorForVM(v)
+			if err != nil {
+				return err
 			}
-			return s.vmMgr.DeleteVMDeferred(bgCtx, vmKey)
+			return exec.DeleteVM(bgCtx, true, true, v)
 
 		case "protect":
 			t := true
-			_, opErr := s.vmMgr.UpdateVMConfig(bgCtx, vmKey, vm.UpdateVMConfigRequest{Protected: &t})
+			_, opErr := s.updateVMConfig(bgCtx, v, vm.UpdateVMConfigRequest{Protected: &t})
 			return opErr
 
 		case "unprotect":
 			f := false
-			_, opErr := s.vmMgr.UpdateVMConfig(bgCtx, vmKey, vm.UpdateVMConfigRequest{Protected: &f})
+			_, opErr := s.updateVMConfig(bgCtx, v, vm.UpdateVMConfigRequest{Protected: &f})
 			return opErr
 
 		case "restart":
@@ -1494,63 +1493,45 @@ func (s *Server) handleBulkActionVMs(w http.ResponseWriter, r *http.Request) {
 			return opErr
 		}
 
-		if vm.IsRemoteVM(v) {
-			var method string
-			switch action {
-			case "start", "run":
-				method = "vm.start"
-			case "stop":
-				method = "vm.stop"
-			case "save-state", "snapshot":
-				method = "vm.save_state"
-			case "resume":
-				method = "vm.resume"
-			}
-			_, opErr := s.callRemoteVMLifecycle(bgCtx, v, method)
-			if opErr == nil && action == "stop" {
-				s.removePortForwardsForVM(bgCtx, v, false)
-			}
-			return opErr
+		exec, err := s.executorForVM(v)
+		if err != nil {
+			return err
 		}
-
 		switch action {
 		case "start", "run":
 			if qErr := s.enforceRunQuotaWithAdmin(bgCtx, isAdmin, v); qErr != nil {
 				return qErr
 			}
-			opErr := s.vmMgr.RunVM(bgCtx, vmKey)
-			if opErr == nil {
-				if refreshed, gErr := s.vmMgr.GetVM(bgCtx, vmKey); gErr == nil && refreshed != nil && refreshed.Status == db.StatusRunning {
-					s.mountAttachedVolumes(bgCtx, refreshed)
-					s.applyEnvironment(bgCtx, refreshed)
-					s.applyPortForwardsForVM(bgCtx, refreshed)
-					if strings.TrimSpace(refreshed.StartupScript) != "" {
-						s.schedulePostBootStartupScript(bgCtx, refreshed, refreshed.StartupScript, "")
-					}
+			refreshed, opErr := exec.StartVM(bgCtx, v)
+			if opErr == nil && refreshed != nil && refreshed.Status == db.StatusRunning {
+				s.mountAttachedVolumes(bgCtx, refreshed)
+				s.applyEnvironment(bgCtx, refreshed)
+				s.applyPortForwardsForVM(bgCtx, refreshed)
+				if strings.TrimSpace(refreshed.StartupScript) != "" {
+					s.schedulePostBootStartupScript(bgCtx, refreshed, refreshed.StartupScript, "")
 				}
 			}
 			return opErr
 		case "stop":
-			opErr := s.vmMgr.StopVMDeferred(bgCtx, vmKey)
+			_, opErr := exec.StopVM(bgCtx, isAdmin, v)
 			if opErr == nil {
 				s.removePortForwardsForVM(bgCtx, v, false)
 			}
 			return opErr
 		case "save-state", "snapshot":
-			return s.vmMgr.SaveState(bgCtx, vmKey)
+			_, opErr := exec.SaveState(bgCtx, v)
+			return opErr
 		case "resume":
 			if qErr := s.enforceRunQuotaWithAdmin(bgCtx, isAdmin, v); qErr != nil {
 				return qErr
 			}
-			opErr := s.vmMgr.ResumeVM(bgCtx, vmKey)
-			if opErr == nil {
-				if refreshed, gErr := s.vmMgr.GetVM(bgCtx, vmKey); gErr == nil && refreshed != nil && refreshed.Status == db.StatusRunning {
-					s.mountAttachedVolumes(bgCtx, refreshed)
-					s.applyEnvironment(bgCtx, refreshed)
-					s.applyPortForwardsForVM(bgCtx, refreshed)
-					if strings.TrimSpace(refreshed.StartupScript) != "" {
-						s.schedulePostBootStartupScript(bgCtx, refreshed, refreshed.StartupScript, "")
-					}
+			refreshed, opErr := exec.ResumeVM(bgCtx, v)
+			if opErr == nil && refreshed != nil && refreshed.Status == db.StatusRunning {
+				s.mountAttachedVolumes(bgCtx, refreshed)
+				s.applyEnvironment(bgCtx, refreshed)
+				s.applyPortForwardsForVM(bgCtx, refreshed)
+				if strings.TrimSpace(refreshed.StartupScript) != "" {
+					s.schedulePostBootStartupScript(bgCtx, refreshed, refreshed.StartupScript, "")
 				}
 			}
 			return opErr
@@ -1949,10 +1930,11 @@ func (s *Server) execRemoteVMStream(ctx context.Context, v *db.VM, req vm.ExecRe
 // syncRemoteSSHKeysForOwner reconciles SSH keys on remote VMs owned by ownerID.
 func (s *Server) syncRemoteSSHKeysForOwner(ctx context.Context, ownerID string) *vm.SSHKeySyncResult {
 	res := &vm.SSHKeySyncResult{}
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil || s.workers == nil {
+	st := s.getStore()
+	if st == nil || s.workers == nil {
 		return res
 	}
-	vms, err := s.vmMgr.GetStore().ListVMsByOwner(ctx, ownerID)
+	vms, err := st.ListVMsByOwner(ctx, ownerID)
 	if err != nil {
 		return res
 	}

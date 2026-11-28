@@ -130,6 +130,7 @@ export function WorkersPage({
   const [newTokenPool, setNewTokenPool] = useState('default');
   const [generatedToken, setGeneratedToken] = useState<string | null>(null);
   const [generatedTokenName, setGeneratedTokenName] = useState('');
+  const [enrollTab, setEnrollTab] = useState<'docker' | 'binary'>('docker');
   const [copiedToken, setCopiedToken] = useState(false);
 
   const [createPoolOpen, setCreatePoolOpen] = useState(false);
@@ -508,9 +509,23 @@ export function WorkersPage({
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="font-display text-[22px] font-medium tracking-tight text-foreground">
-            Worker Nodes
-          </h1>
+          <div className="flex items-center gap-2.5">
+            <h1 className="font-display text-[22px] font-medium tracking-tight text-foreground">
+              Worker Nodes
+            </h1>
+            <span
+              className={cn(
+                'inline-flex items-center border px-2 py-0.5 font-mono text-[10.5px] uppercase tracking-wider',
+                config?.server?.mode === 'master'
+                  ? 'border-primary/40 bg-primary/10 text-primary'
+                  : 'border-border bg-muted/40 text-muted-foreground',
+              )}
+            >
+              {config?.server?.mode === 'master'
+                ? 'Master (Control Plane)'
+                : 'All-in-One'}
+            </span>
+          </div>
           <p className="text-[12px] text-muted-foreground">
             Bare-metal KVM hypervisor nodes, placement pools, and mTLS lease
             heartbeats.
@@ -720,36 +735,69 @@ export function WorkersPage({
             </button>
           </form>
 
-          {generatedToken && (
-            <div className="border border-primary bg-selected/60 p-3 space-y-2">
-              <div className="flex items-center justify-between text-[11.5px]">
-                <span className="font-medium text-foreground">
-                  Run on target KVM host:
-                </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    void navigator.clipboard.writeText(
-                      `sudo compute-worker run --control-plane ${window.location.origin} --token ${generatedToken}${generatedTokenName ? ` --name ${generatedTokenName}` : ''} --pool ${newTokenPool}`,
-                    );
-                    setCopiedToken(true);
-                    setTimeout(() => setCopiedToken(false), 1500);
-                  }}
-                  className="inline-flex items-center gap-1 text-foreground hover:underline"
-                >
-                  {copiedToken ? (
-                    <Check className="h-3.5 w-3.5 text-success" />
-                  ) : (
-                    <Copy className="h-3.5 w-3.5" />
-                  )}
-                  <span>Copy Command</span>
-                </button>
+          {generatedToken && (() => {
+            const nameArg = generatedTokenName ? ` --name ${generatedTokenName}` : '';
+            const dockerNameEnv = generatedTokenName ? ` COMPUTE_WORKER_NAME=${generatedTokenName}` : '';
+            const dockerCmd = `COMPUTE_CONTROL_PLANE=${window.location.origin} COMPUTE_WORKER_TOKEN=${generatedToken}${dockerNameEnv} COMPUTE_POOL_ID=${newTokenPool} docker compose -f docker-compose.worker.yml up -d`;
+            const binaryCmd = `sudo compute-worker run --control-plane ${window.location.origin} --token ${generatedToken}${nameArg} --pool ${newTokenPool}`;
+            const activeCmd = enrollTab === 'docker' ? dockerCmd : binaryCmd;
+            return (
+              <div className="border border-primary bg-selected/60 p-3 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
+                  <div className="flex items-center gap-2">
+                    <span className="font-medium text-foreground">
+                      Run on target KVM host:
+                    </span>
+                    <div className="inline-flex border border-border bg-background text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => setEnrollTab('docker')}
+                        className={cn(
+                          'px-2 py-0.5 transition-colors',
+                          enrollTab === 'docker'
+                            ? 'bg-primary text-primary-foreground font-medium'
+                            : 'text-muted-foreground hover:text-foreground',
+                        )}
+                      >
+                        Docker Compose
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEnrollTab('binary')}
+                        className={cn(
+                          'px-2 py-0.5 transition-colors',
+                          enrollTab === 'binary'
+                            ? 'bg-primary text-primary-foreground font-medium'
+                            : 'text-muted-foreground hover:text-foreground',
+                        )}
+                      >
+                        Binary
+                      </button>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard.writeText(activeCmd);
+                      setCopiedToken(true);
+                      setTimeout(() => setCopiedToken(false), 1500);
+                    }}
+                    className="inline-flex items-center gap-1 text-foreground hover:underline"
+                  >
+                    {copiedToken ? (
+                      <Check className="h-3.5 w-3.5 text-success" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )}
+                    <span>Copy Command</span>
+                  </button>
+                </div>
+                <pre className="overflow-x-auto bg-[#0a0a0b] p-2.5 font-mono text-[11.5px] text-[#f5f5f4]">
+                  {activeCmd}
+                </pre>
               </div>
-              <pre className="overflow-x-auto bg-[#0a0a0b] p-2.5 font-mono text-[11.5px] text-[#f5f5f4]">
-                {`sudo compute-worker run --control-plane ${window.location.origin} --token ${generatedToken}${generatedTokenName ? ` --name ${generatedTokenName}` : ''} --pool ${newTokenPool}`}
-              </pre>
-            </div>
-          )}
+            );
+          })()}
 
           {tokens.length > 0 && (
             <div className="space-y-1.5">

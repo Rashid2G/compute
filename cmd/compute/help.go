@@ -214,6 +214,7 @@ Usage:
   compute worker token create [--pool <pool>] [--name <worker-name>]
   compute worker info <id>
   compute worker cordon <id>
+  compute worker uncordon <id>
   compute worker drain <id>
   compute worker delete <id>
 
@@ -225,6 +226,7 @@ Commands:
                            --name pins the token to one worker name.
   info                     Display detailed worker specifications and capabilities.
   cordon                   Mark a worker as unschedulable.
+  uncordon                 Restore a cordoned worker to ready/schedulable state.
   drain                    Evict running jobs and cordon worker.
   delete, rm               Remove a worker from the cluster.`,
 

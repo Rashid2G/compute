@@ -11,15 +11,17 @@ RUN go mod download
 
 COPY . .
 
-# Build worker client
+# Build worker agent and in-guest helper agent
 RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /bin/compute-worker ./cmd/compute-worker
+RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /bin/compute-agent ./cmd/compute-agent
 
 # Final runtime image
 FROM alpine:3.21
 
-# e2fsprogs-extra provides debugfs, mount/losetup provide loop mount fallback,
-# and arptables provides ARP anti-spoofing filter rules for worker host networking.
-RUN apk add --no-cache ca-certificates curl iproute2 iptables ebtables arptables tar gzip bash socat openssh-client e2fsprogs-extra mount losetup
+# e2fsprogs/xfsprogs provide mkfs/fsck/resize tools, e2fsprogs-extra provides
+# debugfs, mount/losetup provide loop mount fallback, and arptables/ebtables/
+# iptables provide host bridge firewall and ARP anti-spoofing rules.
+RUN apk add --no-cache ca-certificates curl iproute2 iptables ebtables arptables xfsprogs tar gzip bash socat openssh-client e2fsprogs e2fsprogs-extra mount losetup
 
 # Install Firecracker & Jailer static binaries with pinned SHA-256 verification
 ARG FIRECRACKER_VERSION=v1.17.0
@@ -48,9 +50,17 @@ RUN set -eux; \
 
 WORKDIR /var/lib/compute-worker
 
-COPY --from=builder /bin/compute-worker /usr/local/bin/compute-worker
+RUN mkdir -p /var/lib/compute-worker/vms /var/lib/compute/images/ssh /usr/local/share/compute
 
-VOLUME ["/var/lib/compute-worker"]
+COPY --from=builder /bin/compute-worker /usr/local/bin/compute-worker
+COPY --from=builder /bin/compute-agent /usr/local/bin/compute-agent
+COPY scripts/build-rootfs-chroot.sh /usr/local/share/compute/build-rootfs-chroot.sh
+RUN chmod +x /usr/local/share/compute/build-rootfs-chroot.sh
+
+VOLUME ["/var/lib/compute-worker", "/var/lib/compute/images"]
+
+HEALTHCHECK --interval=15s --timeout=5s --retries=4 --start-period=15s \
+  CMD sh -c 'curl -fsS "http://127.0.0.1:${COMPUTE_WORKER_HEALTH_PORT:-18081}/healthz"'
 
 ENTRYPOINT ["/usr/local/bin/compute-worker"]
 CMD ["run"]

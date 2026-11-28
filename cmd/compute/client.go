@@ -42,6 +42,7 @@ type DaemonClient struct {
 // externally reachable base URL the daemon advertises (empty when unset).
 type DaemonVersion struct {
 	version.Info
+	Mode      string `json:"mode,omitempty"`
 	PublicURL string `json:"public_url,omitempty"`
 }
 
@@ -594,6 +595,10 @@ func (c *DaemonClient) GetWorker(ctx context.Context, id string) (*db.WorkerNode
 
 func (c *DaemonClient) CordonWorker(ctx context.Context, id string) error {
 	return c.doRequest(ctx, http.MethodPost, "/api/v1/workers/"+id+"/cordon", nil, nil)
+}
+
+func (c *DaemonClient) UncordonWorker(ctx context.Context, id string) error {
+	return c.doRequest(ctx, http.MethodPost, "/api/v1/workers/"+id+"/uncordon", nil, nil)
 }
 
 func (c *DaemonClient) DrainWorker(ctx context.Context, id string) error {

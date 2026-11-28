@@ -308,3 +308,23 @@ type WorkerVMImportDiskRequest struct {
 	Finalize  bool            `json:"finalize,omitempty"`
 	VM        json.RawMessage `json:"vm,omitempty"`
 }
+
+// WorkerVMCloneRequest clones an existing sandbox on a worker node.
+type WorkerVMCloneRequest struct {
+	SourceVMID string                `json:"source_vm_id"`
+	Create     WorkerVMCreateRequest `json:"create"`
+}
+
+// WorkerVMUpdateConfigRequest updates mutable sandbox configuration on a worker.
+type WorkerVMUpdateConfigRequest struct {
+	VMID               string  `json:"vm_id"`
+	PublicIP           *bool   `json:"public_ip,omitempty"`
+	PublicIPEnabled    *bool   `json:"public_ip_enabled,omitempty"`
+	DedicatedIP        *bool   `json:"dedicated_ip,omitempty"`
+	Protected          *bool   `json:"protected,omitempty"`
+	NetworkIsolation   *string `json:"network_isolation,omitempty"`
+	Isolated           *bool   `json:"isolated,omitempty"`
+	Description        *string `json:"description,omitempty"`
+	SSHPasswordEnabled *bool   `json:"ssh_password_enabled,omitempty"`
+	PoolID             *string `json:"pool_id,omitempty"`
+}

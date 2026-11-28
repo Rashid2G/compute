@@ -2,9 +2,13 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -14,6 +18,8 @@ import (
 
 	"github.com/Rashid2G/compute/internal/config"
 	"github.com/Rashid2G/compute/internal/db"
+	"github.com/Rashid2G/compute/internal/doctor"
+	"github.com/Rashid2G/compute/internal/image"
 	"github.com/Rashid2G/compute/internal/network"
 	"github.com/Rashid2G/compute/internal/storage"
 	"github.com/Rashid2G/compute/internal/vm"
@@ -22,16 +28,161 @@ import (
 )
 
 func main() {
-	if len(os.Args) >= 2 && (os.Args[1] == "version" || os.Args[1] == "-v" || os.Args[1] == "--version") {
+	if len(os.Args) < 2 {
+		printUsage(os.Stderr)
+		os.Exit(2)
+	}
+	switch os.Args[1] {
+	case "version", "-v", "--version":
 		info := version.Get("compute-worker", "Compute Worker")
 		fmt.Printf("%s\n\n", info.String())
 		fmt.Print(info.Detailed(""))
 		fmt.Println()
-		return
+	case "help", "-h", "--help":
+		printUsage(os.Stdout)
+	case "check":
+		runCheckCommand(os.Args[2:])
+	case "init-images":
+		runInitImagesCommand(os.Args[2:])
+	case "run":
+		runWorkerCommand(os.Args[2:])
+	default:
+		printUsage(os.Stderr)
+		os.Exit(2)
 	}
-	if len(os.Args) < 2 || os.Args[1] != "run" {
-		log.Fatal("usage: compute-worker run --control-plane URL --token TOKEN --name NAME --pool POOL")
+}
+
+func printUsage(w io.Writer) {
+	fmt.Fprintln(w, "Compute Worker Agent — Firecracker microVM and job executor")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "Usage:")
+	fmt.Fprintln(w, "  compute-worker run [flags]          Connect to control plane and execute sandboxes/jobs")
+	fmt.Fprintln(w, "  compute-worker check [flags]        Run host KVM/Firecracker/network/image readiness checks")
+	fmt.Fprintln(w, "  compute-worker init-images [flags]  Bootstrap base kernel, rootfs, and SSH key")
+	fmt.Fprintln(w, "  compute-worker version              Show worker binary version")
+}
+
+func loadWorkerConfigAllowingMissingCP(path string) (worker.Config, error) {
+	c, err := worker.LoadConfig(path)
+	if err != nil && err.Error() == "control plane URL is required" {
+		return c, nil
 	}
+	return c, err
+}
+
+func runCheckCommand(args []string) {
+	fs := flag.NewFlagSet("check", flag.ExitOnError)
+	configPath := fs.String("config", "", "config file")
+	jsonOut := fs.Bool("json", false, "Print the report as JSON")
+	imagesDir := fs.String("images-dir", "", "images directory")
+	vmsDir := fs.String("vms-dir", "", "VMs working directory")
+	stateDir := fs.String("state-dir", "", "worker state directory")
+	firecrackerBin := fs.String("firecracker-bin", "", "path to firecracker binary")
+	jailer := fs.Bool("jailer", false, "require Firecracker jailer binary")
+	jailerSet := false
+	jailerBin := fs.String("jailer-bin", "", "path to jailer binary")
+	jailerDir := fs.String("jailer-dir", "", "jailer chroot base directory")
+	bridge := fs.String("bridge", "", "host sandbox bridge name")
+	_ = fs.Parse(args)
+	fs.Visit(func(fl *flag.Flag) {
+		if fl.Name == "jailer" {
+			jailerSet = true
+		}
+	})
+
+	c, err := loadWorkerConfigAllowingMissingCP(*configPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: invalid configuration: %v\n", err)
+		os.Exit(1)
+	}
+	if *stateDir != "" {
+		c.StateDir = *stateDir
+		if *vmsDir == "" && strings.TrimSpace(os.Getenv("COMPUTE_VMS_DIR")) == "" {
+			c.VMsDir = filepath.Join(c.StateDir, "vms")
+		}
+	}
+	if *imagesDir != "" {
+		c.ImagesDir = *imagesDir
+		if strings.TrimSpace(os.Getenv("COMPUTE_SSH_KEY_PATH")) == "" {
+			c.SSHKeyPath = filepath.Join(c.ImagesDir, "ssh", "id_ed25519")
+		}
+	}
+	if *vmsDir != "" {
+		c.VMsDir = *vmsDir
+	}
+	if *firecrackerBin != "" {
+		c.FirecrackerBin = *firecrackerBin
+	}
+	if jailerSet {
+		c.JailerEnabled = *jailer
+	}
+	if *jailerBin != "" {
+		c.JailerBinary = *jailerBin
+	}
+	if *jailerDir != "" {
+		c.JailerBaseDir = *jailerDir
+	}
+	if *bridge != "" {
+		c.BridgeName = *bridge
+	}
+
+	report := doctor.RunWorker(workerCheckConfig(c))
+	if *jsonOut {
+		_ = json.NewEncoder(os.Stdout).Encode(report)
+	} else {
+		printWorkerDoctorReport(report)
+	}
+	if !report.OK {
+		os.Exit(1)
+	}
+}
+
+func runInitImagesCommand(args []string) {
+	fs := flag.NewFlagSet("init-images", flag.ExitOnError)
+	configPath := fs.String("config", "", "config file")
+	imagesDir := fs.String("images-dir", "", "images directory")
+	kernelName := fs.String("kernel", "", "kernel filename under images-dir")
+	rootfsName := fs.String("rootfs", "", "rootfs filename under images-dir")
+	sshKeyPath := fs.String("ssh-key", "", "SSH private key path")
+	mode := fs.String("mode", "", "bootstrap mode (auto|download|prebuilt|build)")
+	_ = fs.Parse(args)
+
+	c, err := loadWorkerConfigAllowingMissingCP(*configPath)
+	if err != nil {
+		log.Fatalf("[worker] invalid configuration: %v", err)
+	}
+	if *imagesDir != "" {
+		c.ImagesDir = *imagesDir
+		if *sshKeyPath == "" && strings.TrimSpace(os.Getenv("COMPUTE_SSH_KEY_PATH")) == "" {
+			c.SSHKeyPath = filepath.Join(c.ImagesDir, "ssh", "id_ed25519")
+		}
+	}
+	if *kernelName != "" {
+		c.DefaultKernel = *kernelName
+	}
+	if *rootfsName != "" {
+		c.DefaultRootfs = *rootfsName
+	}
+	if *sshKeyPath != "" {
+		c.SSHKeyPath = *sshKeyPath
+	}
+
+	bootMode := strings.TrimSpace(*mode)
+	if bootMode == "" {
+		bootMode = strings.TrimSpace(os.Getenv("COMPUTE_IMAGES_MODE"))
+	}
+	if bootMode == "" {
+		bootMode = image.ModeAuto
+	}
+
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	if err := bootstrapWorkerImages(ctx, c, bootMode); err != nil {
+		log.Fatalf("[worker] image initialization failed: %v", err)
+	}
+}
+
+func runWorkerCommand(args []string) {
 	f := flag.NewFlagSet("run", flag.ExitOnError)
 	configPath := f.String("config", "", "config file")
 	cp := f.String("control-plane", "", "control plane URL")
@@ -41,7 +192,37 @@ func main() {
 	maxVCPUs := f.Int("max-vcpus", 0, "maximum vCPUs to allocate on this worker")
 	maxMemoryMB := f.Int("max-memory-mb", 0, "maximum memory MB to allocate on this worker")
 	maxDiskMB := f.Int("max-disk-mb", 0, "maximum disk MB to allocate on this worker")
-	_ = f.Parse(os.Args[2:])
+	healthListen := f.String("health-listen", "", "HTTP health probe listen address (empty/- disables)")
+	jailer := f.Bool("jailer", false, "run Firecracker under jailer")
+	jailerSet := false
+	jailerBin := f.String("jailer-bin", "", "path to jailer binary")
+	jailerDir := f.String("jailer-dir", "", "jailer chroot base directory")
+	autoInitImages := f.Bool("auto-init-images", false, "bootstrap missing kernel/rootfs/SSH key on startup")
+	autoInitSet := false
+	imagesDir := f.String("images-dir", "", "images directory")
+	vmsDir := f.String("vms-dir", "", "VMs working directory")
+	stateDir := f.String("state-dir", "", "worker state directory")
+	firecrackerBin := f.String("firecracker-bin", "", "path to firecracker binary")
+	bridge := f.String("bridge", "", "host sandbox bridge name")
+	networkMode := f.String("network-mode", "", "sandbox network mode (nat|bridge|nic|wired)")
+	_ = f.Parse(args)
+	f.Visit(func(fl *flag.Flag) {
+		switch fl.Name {
+		case "jailer":
+			jailerSet = true
+		case "auto-init-images":
+			autoInitSet = true
+		case "health-listen":
+			// handled below via Visit check
+		}
+	})
+	healthListenSet := false
+	f.Visit(func(fl *flag.Flag) {
+		if fl.Name == "health-listen" {
+			healthListenSet = true
+		}
+	})
+
 	c, e := worker.LoadConfig(*configPath)
 	if e != nil && *cp == "" {
 		log.Fatal(e)
@@ -67,16 +248,75 @@ func main() {
 	if *maxDiskMB > 0 {
 		c.MaxDiskMB = *maxDiskMB
 	}
-	if c.Token == "" && !c.AllowLocalExec {
-		log.Fatal("COMPUTE_WORKER_TOKEN is required to enroll a worker; create one with `compute worker token --name <name>`")
+	if healthListenSet {
+		c.HealthListen = *healthListen
 	}
+	if jailerSet {
+		c.JailerEnabled = *jailer
+	}
+	if *jailerBin != "" {
+		c.JailerBinary = *jailerBin
+	}
+	if *jailerDir != "" {
+		c.JailerBaseDir = *jailerDir
+	}
+	if autoInitSet {
+		c.AutoInitImages = *autoInitImages
+	}
+	if *stateDir != "" {
+		c.StateDir = *stateDir
+		if *vmsDir == "" && strings.TrimSpace(os.Getenv("COMPUTE_VMS_DIR")) == "" {
+			c.VMsDir = filepath.Join(c.StateDir, "vms")
+		}
+	}
+	if *imagesDir != "" {
+		c.ImagesDir = *imagesDir
+		if strings.TrimSpace(os.Getenv("COMPUTE_SSH_KEY_PATH")) == "" {
+			c.SSHKeyPath = filepath.Join(c.ImagesDir, "ssh", "id_ed25519")
+		}
+	}
+	if *vmsDir != "" {
+		c.VMsDir = *vmsDir
+	}
+	if *firecrackerBin != "" {
+		c.FirecrackerBin = *firecrackerBin
+	}
+	if *bridge != "" {
+		c.BridgeName = *bridge
+	}
+	if *networkMode != "" {
+		c.NetworkMode = *networkMode
+	}
+
+	if c.Token == "" && !c.AllowLocalExec {
+		log.Fatal("COMPUTE_WORKER_TOKEN is required to enroll a worker; create one with `compute worker token create --name <name>`")
+	}
+
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
 
 	client := &worker.Client{Config: c}
 	if c.AllowLocalExec {
 		log.Printf("[worker] WARNING: COMPUTE_WORKER_ALLOW_LOCAL_EXEC=true runs assignments with the host shell. Use only for development; sandbox isolation is disabled.")
 		client.Supervisor = worker.NewLocalSandboxSupervisor(c.StateDir)
 	} else {
-		supervisor, cleanup, err := newMicroVMSupervisor(c)
+		if c.AutoInitImages {
+			bootMode := strings.TrimSpace(os.Getenv("COMPUTE_IMAGES_MODE"))
+			if bootMode == "" {
+				bootMode = image.ModeAuto
+			}
+			if err := bootstrapWorkerImages(ctx, c, bootMode); err != nil {
+				log.Fatalf("[worker] auto-init-images failed: %v", err)
+			}
+		}
+		if !isTruthyEnv("COMPUTE_ALLOW_UNREADY_STARTUP") {
+			report := doctor.PreflightWorker(workerCheckConfig(c))
+			if !report.OK {
+				printWorkerDoctorReport(report)
+				log.Fatalf("[worker] preflight readiness checks failed (set COMPUTE_ALLOW_UNREADY_STARTUP=true to bypass)")
+			}
+		}
+		supervisor, cleanup, err := newMicroVMSupervisor(ctx, c)
 		if err != nil {
 			log.Fatalf("[worker] failed to initialize the Firecracker runtime: %v", err)
 		}
@@ -85,10 +325,173 @@ func main() {
 		client.VMManager = supervisor.VMManager()
 	}
 
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer cancel()
+	stopHealth := startWorkerHealthServer(ctx, c.HealthListen, client)
+	defer stopHealth()
+
 	if e = client.Run(ctx); e != nil && ctx.Err() == nil {
 		log.Fatal(e)
+	}
+}
+
+func bootstrapWorkerImages(ctx context.Context, c worker.Config, mode string) error {
+	res, err := image.Bootstrap(ctx, image.BootstrapOptions{
+		Mode:         mode,
+		ManifestURL:  os.Getenv("COMPUTE_IMAGE_MANIFEST_URL"),
+		ImagesDir:    c.ImagesDir,
+		KernelName:   c.DefaultKernel,
+		RootfsName:   c.DefaultRootfs,
+		SSHKeyPath:   c.SSHKeyPath,
+		KernelSrc:    os.Getenv("COMPUTE_KERNEL_SRC"),
+		KernelURL:    os.Getenv("COMPUTE_KERNEL_URL"),
+		KernelSHA256: os.Getenv("COMPUTE_KERNEL_SHA256"),
+		Logf: func(format string, args ...any) {
+			log.Printf("[worker-images] "+format, args...)
+		},
+	})
+	if err != nil {
+		return err
+	}
+	log.Printf("[worker-images] ready mode=%s kernel=%s rootfs=%s ssh_key=%s", res.State.Mode, res.State.Kernel.File, res.State.Rootfs.File, res.KeyPath)
+	return nil
+}
+
+func workerCheckConfig(c worker.Config) doctor.WorkerCheckConfig {
+	stateDir := c.StateDir
+	if stateDir == "" {
+		stateDir = "/var/lib/compute-worker"
+	}
+	imagesDir := c.ImagesDir
+	if imagesDir == "" {
+		imagesDir = "/var/lib/compute/images"
+	}
+	vmsDir := c.VMsDir
+	if vmsDir == "" {
+		vmsDir = filepath.Join(stateDir, "vms")
+	}
+	sshKeyPath := c.SSHKeyPath
+	if sshKeyPath == "" {
+		sshKeyPath = filepath.Join(imagesDir, "ssh", "id_ed25519")
+	}
+	bridge := c.BridgeName
+	if bridge == "" {
+		bridge = "mft3br0"
+	}
+	return doctor.WorkerCheckConfig{
+		DataDir:        stateDir,
+		ImagesDir:      imagesDir,
+		VMsDir:         vmsDir,
+		DBPath:         filepath.Join(stateDir, "worker.db"),
+		FirecrackerBin: c.FirecrackerBin,
+		DefaultKernel:  c.DefaultKernel,
+		DefaultRootfs:  c.DefaultRootfs,
+		SSHKeyPath:     sshKeyPath,
+		BridgeName:     bridge,
+		JailerEnabled:  c.JailerEnabled,
+		JailerBinary:   c.JailerBinary,
+	}
+}
+
+func printWorkerDoctorReport(report doctor.Report) {
+	for _, check := range report.Checks {
+		status := "OK"
+		if !check.OK {
+			status = strings.ToUpper(string(check.Severity))
+		}
+		fmt.Printf("[%-8s] %-14s %s\n", status, check.Name, check.Detail)
+		if !check.OK && check.Remediation != "" {
+			fmt.Printf("           fix: %s\n", check.Remediation)
+		}
+	}
+	if report.OK {
+		fmt.Println("\nAll worker critical checks passed.")
+	} else {
+		fmt.Println("\nWorker critical checks failed; fix the items above before enrolling.")
+	}
+}
+
+func isTruthyEnv(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
+}
+
+func newWorkerHealthHandler(client *worker.Client) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		var workerID string
+		var connected, draining bool
+		if client != nil {
+			workerID = client.WorkerID()
+			connected = client.Connected()
+			draining = client.Draining()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status":    "ok",
+			"worker_id": workerID,
+			"connected": connected,
+			"draining":  draining,
+			"version":   version.Version,
+		})
+	})
+	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
+		var workerID string
+		var connected, draining bool
+		if client != nil {
+			workerID = client.WorkerID()
+			connected = client.Connected()
+			draining = client.Draining()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		status := "not_ready"
+		code := http.StatusServiceUnavailable
+		if draining {
+			status = "draining"
+		} else if connected {
+			status = "ready"
+			code = http.StatusOK
+		}
+		w.WriteHeader(code)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status":    status,
+			"worker_id": workerID,
+			"connected": connected,
+			"draining":  draining,
+			"version":   version.Version,
+		})
+	})
+	return mux
+}
+
+func startWorkerHealthServer(ctx context.Context, addr string, client *worker.Client) func() {
+	addr = strings.TrimSpace(addr)
+	if addr == "" || addr == "-" {
+		return func() {}
+	}
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           newWorkerHealthHandler(client),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	go func() {
+		log.Printf("[worker] health probe listening on http://%s (/healthz, /readyz)", addr)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("[worker] health probe server error on %s: %v", addr, err)
+		}
+	}()
+	go func() {
+		<-ctx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+	}()
+	return func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
 	}
 }
 
@@ -96,7 +499,7 @@ func main() {
 // VM managers. A worker never shares the control-plane database: it keeps its
 // own SQLite state and re-adopts its running microVMs after a restart through
 // the VM manager's reconciliation path.
-func newMicroVMSupervisor(c worker.Config) (*worker.MicroVMSupervisor, func(), error) {
+func newMicroVMSupervisor(ctx context.Context, c worker.Config) (*worker.MicroVMSupervisor, func(), error) {
 	stateDir := c.StateDir
 	if stateDir == "" {
 		stateDir = "/var/lib/compute-worker"
@@ -109,7 +512,6 @@ func newMicroVMSupervisor(c worker.Config) (*worker.MicroVMSupervisor, func(), e
 	if err != nil {
 		return nil, nil, fmt.Errorf("open worker database: %w", err)
 	}
-	cleanup := func() { _ = store.Close() }
 
 	netCfg := network.DefaultNATConfig()
 	if strings.TrimSpace(c.NetworkMode) != "" {
@@ -141,14 +543,14 @@ func newMicroVMSupervisor(c worker.Config) (*worker.MicroVMSupervisor, func(), e
 	}
 	netMgr, err := network.NewManager(netCfg, nil)
 	if err != nil {
-		cleanup()
+		_ = store.Close()
 		return nil, nil, fmt.Errorf("initialize network manager: %w", err)
 	}
 	netCtx, netCancel := context.WithTimeout(context.Background(), 15*time.Second)
 	err = netMgr.EnsureNetwork(netCtx)
 	netCancel()
 	if err != nil {
-		cleanup()
+		_ = store.Close()
 		return nil, nil, fmt.Errorf("initialize sandbox network: %w", err)
 	}
 
@@ -163,12 +565,15 @@ func newMicroVMSupervisor(c worker.Config) (*worker.MicroVMSupervisor, func(), e
 		},
 	})
 	if err != nil {
-		cleanup()
+		_ = store.Close()
 		return nil, nil, fmt.Errorf("initialize storage manager: %w", err)
 	}
 
 	vmMgr := vm.NewManager(vm.Config{
 		FirecrackerBinary: c.FirecrackerBin,
+		JailerBinary:      c.JailerBinary,
+		JailerEnabled:     c.JailerEnabled,
+		JailerBaseDir:     c.JailerBaseDir,
 		CgroupEnforce:     c.CgroupEnforce,
 		CgroupDevOverride: !c.CgroupEnforce,
 		Defaults: config.DefaultsConfig{
@@ -184,14 +589,25 @@ func newMicroVMSupervisor(c worker.Config) (*worker.MicroVMSupervisor, func(), e
 		},
 	}, store, netMgr, storMgr)
 
-	// Re-adopt microVMs that survived a worker restart. ReconcileAndPrune keeps
-	// live processes and removes stale records so a restarted worker does not
-	// leak disks or TAP devices.
-	reconcileCtx, reconcileCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	// Re-adopt microVMs that survived a worker restart, then resume VMs whose
+	// desired_running flag remained true.
+	reconcileCtx, reconcileCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	if _, err := vmMgr.ReconcileAndPrune(reconcileCtx); err != nil {
 		log.Printf("[worker] VM reconciliation warning: %v", err)
 	}
+	vmMgr.StartDesiredVMs(reconcileCtx)
 	reconcileCancel()
+
+	vmMgr.StartStatusMonitor(ctx, 3*time.Second)
+
+	cleanup := func() {
+		flushCtx, flushCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if flushed := vmMgr.FlushGuestFilesystems(flushCtx); flushed > 0 {
+			log.Printf("[worker] flushed filesystems for %d running microVM(s) on shutdown", flushed)
+		}
+		flushCancel()
+		_ = store.Close()
+	}
 
 	bootTimeout := time.Duration(c.BootTimeout) * time.Second
 	if bootTimeout <= 0 {

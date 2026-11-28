@@ -275,6 +275,7 @@ export interface LaunchTemplateRequest {
 
 export interface DaemonConfig {
   server: {
+    mode?: string;
     listen: string;
     db_path: string;
     firecracker_bin: string;

@@ -46,6 +46,14 @@ func ApplyEnvOverrides(cfg *GlobalConfig) error {
 	}
 
 	// Server / API.
+	if rawMode := env.str("COMPUTE_MODE"); rawMode != "" {
+		mode, err := NormalizeMode(rawMode)
+		if err != nil {
+			env.fail("COMPUTE_MODE", `one of "all-in-one" or "master"`, rawMode)
+		} else {
+			cfg.Server.Mode = mode
+		}
+	}
 	listen := env.str("COMPUTE_LISTEN")
 	bind := env.str("COMPUTE_BIND_ADDRESS")
 	port := env.intValue("COMPUTE_API_PORT")

@@ -26,7 +26,24 @@ const (
 
 	DefaultImageName  = "ubuntu-24"
 	DefaultRootfsName = "ubuntu-24.04.ext4"
+
+	// ModeAllInOne runs both the control plane and the local Firecracker runtime.
+	ModeAllInOne = "all-in-one"
+	// ModeMaster runs the control plane only; all microVMs run on remote workers.
+	ModeMaster = "master"
 )
+
+// NormalizeMode canonicalizes a daemon mode string. Empty defaults to all-in-one.
+func NormalizeMode(mode string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "", ModeAllInOne, "allinone", "standalone", "local":
+		return ModeAllInOne, nil
+	case ModeMaster, "control-plane", "controlplane":
+		return ModeMaster, nil
+	default:
+		return "", fmt.Errorf("invalid mode %q: expected %q or %q", mode, ModeAllInOne, ModeMaster)
+	}
+}
 
 // VMTier defines a fixed specification tier for VMs
 type VMTier struct {
@@ -151,6 +168,7 @@ type DNSConfig struct {
 
 // ServerConfig holds daemon server settings
 type ServerConfig struct {
+	Mode           string `json:"mode,omitempty"`
 	ListenAddr     string `json:"listen"`
 	DBPath         string `json:"db_path"`
 	FirecrackerBin string `json:"firecracker_bin"`
@@ -404,6 +422,19 @@ type GlobalConfig struct {
 // Config is an alias for GlobalConfig for backward compatibility and package consistency.
 type Config = GlobalConfig
 
+// EffectiveMode returns the normalized daemon operating mode ("all-in-one" or "master").
+func (c GlobalConfig) EffectiveMode() string {
+	if mode, err := NormalizeMode(c.Server.Mode); err == nil {
+		return mode
+	}
+	return ModeAllInOne
+}
+
+// IsMasterOnly reports whether the daemon runs as a control-plane-only master without a local Firecracker runtime.
+func (c GlobalConfig) IsMasterOnly() bool {
+	return c.EffectiveMode() == ModeMaster
+}
+
 // DNSBaseDomains returns the effective DNS zones in priority order (primary
 // first, longest-suffix matching is applied by the DNS server). An empty
 // result means DNS naming is not configured.
@@ -454,6 +485,7 @@ func (c GlobalConfig) EdgeListenResolved() string {
 func DefaultConfig() GlobalConfig {
 	return GlobalConfig{
 		Server: ServerConfig{
+			Mode: ModeAllInOne,
 			// Bind loopback by default: a fresh install must not expose the
 			// API/GUI to the network until the operator sets COMPUTE_BIND_ADDRESS.
 			ListenAddr:     "127.0.0.1:18080",
@@ -547,6 +579,11 @@ func LoadConfigFile(path string) (GlobalConfig, error) {
 	cfg.ConfigPath = path
 
 	// Normalize defaults if omitted in custom config
+	if normMode, err := NormalizeMode(cfg.Server.Mode); err != nil {
+		return cfg, fmt.Errorf("invalid server.mode in config %s: %w", path, err)
+	} else {
+		cfg.Server.Mode = normMode
+	}
 	if cfg.Server.ListenAddr == "" {
 		cfg.Server.ListenAddr = DefaultConfig().Server.ListenAddr
 	}
@@ -611,16 +648,18 @@ func LoadConfigFile(path string) (GlobalConfig, error) {
 		}
 	}
 
-	// Auto-locate Firecracker and Jailer if configured path doesn't exist
-	if _, err := os.Stat(cfg.Server.FirecrackerBin); err != nil {
-		if path, err := exec.LookPath("firecracker"); err == nil {
-			cfg.Server.FirecrackerBin = path
+	// Auto-locate Firecracker and Jailer if configured path doesn't exist (only needed when running local microVMs).
+	if !cfg.IsMasterOnly() {
+		if _, err := os.Stat(cfg.Server.FirecrackerBin); err != nil {
+			if path, err := exec.LookPath("firecracker"); err == nil {
+				cfg.Server.FirecrackerBin = path
+			}
 		}
-	}
-	if cfg.Server.JailerBinary != "" {
-		if _, err := os.Stat(cfg.Server.JailerBinary); err != nil {
-			if path, err := exec.LookPath("jailer"); err == nil {
-				cfg.Server.JailerBinary = path
+		if cfg.Server.JailerBinary != "" {
+			if _, err := os.Stat(cfg.Server.JailerBinary); err != nil {
+				if path, err := exec.LookPath("jailer"); err == nil {
+					cfg.Server.JailerBinary = path
+				}
 			}
 		}
 	}
