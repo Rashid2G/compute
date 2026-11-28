@@ -275,8 +275,18 @@ func TestManagerVsockAgentOperations(t *testing.T) {
 	}
 
 	// 6. flushGuest must execute sync without triggering guest shutdown/poweroff
+	mockBinDir := t.TempDir()
+	mockSync := filepath.Join(mockBinDir, "sync")
+	if err := os.WriteFile(mockSync, []byte("#!/bin/sh\nprintf ok > \"${0}.called\"\n"), 0o755); err != nil {
+		t.Fatalf("write mock sync: %v", err)
+	}
+	t.Setenv("PATH", mockBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
 	if err := m.flushGuest(ctx, vm); err != nil {
 		t.Fatalf("flushGuest via vsock agent failed: %v", err)
+	}
+	if _, err := os.Stat(mockSync + ".called"); err != nil {
+		t.Fatalf("expected flushGuest to invoke sync via vsock agent: %v", err)
 	}
 	select {
 	case <-shutdownTriggered:
