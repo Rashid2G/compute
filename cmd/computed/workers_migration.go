@@ -23,7 +23,12 @@ import (
 	"github.com/google/uuid"
 )
 
-const migrationChunkBytes = 4 * 1024 * 1024 // 4 MiB
+const (
+	migrationChunkBytes       = 4 * 1024 * 1024 // 4 MiB
+	migrationChunkConcurrency = 4
+	migrationVMConcurrency    = 3
+	pendingMigrationRetryWait = 30 * time.Second
+)
 
 // buildPlacementNodes gathers live enriched worker nodes, the local node, and cluster scheduling policy.
 // Disconnected remote nodes are marked "offline" in the returned slice without mutating DB status.
@@ -510,15 +515,49 @@ func (s *Server) handleSchedulerPolicy(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// handleVMMigrate handles POST /api/v1/vms/:id/migrate.
+// handleVMMigrate handles POST /api/v1/vms/:id/migrate and DELETE /api/v1/vms/:id/migrate.
 func (s *Server) handleVMMigrate(w http.ResponseWriter, r *http.Request, v *db.VM) {
 	if !s.requireAdminAccess(w, r) {
 		return
 	}
-	if r.Method != http.MethodPost {
+	ctx := r.Context()
+	actor := getActor(r)
+
+	switch r.Method {
+	case http.MethodDelete:
+		if s.isVMMigrating(v) {
+			httpError(w, "sandbox is currently migrating", http.StatusConflict)
+			return
+		}
+		release, ok := s.acquireVMMigrationLock(v)
+		if !ok {
+			httpError(w, "sandbox is currently migrating", http.StatusConflict)
+			return
+		}
+		defer release()
+
+		if fresh, err := s.getVMRecord(ctx, vmIdentifier(v)); err == nil && fresh != nil {
+			v = fresh
+		}
+		v.ClearPendingMigration()
+		v.UpdatedAt = time.Now().UTC()
+		if err := s.saveVMRecord(ctx, v); err != nil {
+			httpError(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		s.recordEvent("sandbox.migration_cancelled", actor, v.Name, "delivered", 100, map[string]interface{}{
+			"vm_id": v.ID,
+		})
+		s.broadcastClusterUpdate()
+		s.encodeVM(w, v)
+		return
+
+	case http.MethodPost:
+	default:
 		httpError(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+
 	var req api.MigrateVMRequest
 	if r.Body != nil {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
@@ -527,29 +566,91 @@ func (s *Server) handleVMMigrate(w http.ResponseWriter, r *http.Request, v *db.V
 		}
 	}
 
-	actor := getActor(r)
-	ctx := r.Context()
+	mode, err := normalizeMigrationMode(req.Mode, req.Force)
+	if err != nil {
+		httpError(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	req.Mode = mode
+	req.Force = mode == api.MigrationModeForce
+
+	if isVMRunningForMigration(v.Status) && mode == api.MigrationModeDeferred {
+		if s.isVMMigrating(v) {
+			httpError(w, "sandbox is currently migrating", http.StatusConflict)
+			return
+		}
+		release, ok := s.acquireVMMigrationLock(v)
+		if !ok {
+			httpError(w, "sandbox is currently migrating", http.StatusConflict)
+			return
+		}
+		defer release()
+
+		if fresh, err := s.getVMRecord(ctx, vmIdentifier(v)); err == nil && fresh != nil {
+			v = fresh
+		}
+		if _, _, _, valErr := s.selectMigrationTarget(ctx, v, req.TargetWorkerID, req.TargetPoolID); valErr != nil {
+			writeMigrationError(w, r, valErr)
+			return
+		}
+
+		now := time.Now().UTC()
+		v.PendingMigrationWorkerID = strings.TrimSpace(req.TargetWorkerID)
+		v.PendingMigrationPoolID = strings.TrimSpace(req.TargetPoolID)
+		v.PendingMigrationRequestedAt = &now
+		v.UpdatedAt = now
+		if err := s.saveVMRecord(ctx, v); err != nil {
+			httpError(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		s.clearPendingMigrationRetry(v)
+		s.recordEvent("sandbox.migration_scheduled", actor, v.Name, "delivered", 100, map[string]interface{}{
+			"vm_id":            v.ID,
+			"target_worker_id": v.PendingMigrationWorkerID,
+			"target_pool_id":   v.PendingMigrationPoolID,
+			"mode":             string(mode),
+		})
+		s.broadcastClusterUpdate()
+		w.WriteHeader(http.StatusAccepted)
+		s.encodeVM(w, v)
+		return
+	}
+
+	release, ok := s.acquireVMMigrationLock(v)
+	if !ok {
+		httpError(w, fmt.Sprintf("sandbox %s is already migrating", v.Name), http.StatusConflict)
+		return
+	}
+
 	op, opErr := s.createOperation(ctx, operationSpec{
 		OwnerID:    v.OwnerID,
 		Kind:       "sandbox.migrate",
 		TargetID:   vmIdentifier(v),
 		TargetName: v.Name,
 		Actor:      actor,
-		Request:    map[string]interface{}{"target_worker_id": req.TargetWorkerID, "target_pool_id": req.TargetPoolID, "force": req.Force},
+		Request: map[string]interface{}{
+			"target_worker_id": req.TargetWorkerID,
+			"target_pool_id":   req.TargetPoolID,
+			"mode":             string(mode),
+			"force":            req.Force,
+		},
 	})
 	if opErr != nil {
+		release()
 		httpError(w, "could not record operation: "+opErr.Error(), http.StatusInternalServerError)
 		return
 	}
 	migrated, err, disconnected := runDetached(r, func(bgCtx context.Context) (*db.VM, error) {
+		defer release()
 		s.startOperation(bgCtx, op)
-		m, mErr := s.migrateSingleVM(bgCtx, v, req)
+		m, mErr := s.migrateSingleVMInternal(bgCtx, v, req, true)
 		s.finishOperation(bgCtx, op, m, mErr)
 		if mErr == nil && m != nil {
 			s.recordEvent("sandbox.migrated", actor, m.Name, "delivered", 100, map[string]interface{}{
 				"vm_id":     m.ID,
 				"worker_id": m.WorkerID,
 				"pool_id":   m.PoolID,
+				"mode":      string(mode),
 			})
 			s.broadcastClusterUpdate()
 		}
@@ -560,26 +661,30 @@ func (s *Server) handleVMMigrate(w http.ResponseWriter, r *http.Request, v *db.V
 	}
 	w.Header().Set("X-Compute-Operation-ID", op.ID)
 	if err != nil {
-		if writeResourceLimitError(w, r, err) {
-			return
-		}
-		var conflictErr *migrationConflictError
-		if errors.As(err, &conflictErr) {
-			httpError(w, conflictErr.Error(), http.StatusConflict)
-			return
-		}
-		if strings.Contains(err.Error(), "not found") {
-			httpError(w, err.Error(), http.StatusNotFound)
-			return
-		}
-		if strings.Contains(err.Error(), "already on") || strings.Contains(err.Error(), "invalid") || strings.Contains(err.Error(), "not ready") {
-			httpError(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		httpError(w, err.Error(), http.StatusInternalServerError)
+		writeMigrationError(w, r, err)
 		return
 	}
 	s.encodeVM(w, migrated)
+}
+
+func writeMigrationError(w http.ResponseWriter, r *http.Request, err error) {
+	if writeResourceLimitError(w, r, err) {
+		return
+	}
+	var conflictErr *migrationConflictError
+	if errors.As(err, &conflictErr) {
+		httpError(w, conflictErr.Error(), http.StatusConflict)
+		return
+	}
+	if strings.Contains(err.Error(), "not found") {
+		httpError(w, err.Error(), http.StatusNotFound)
+		return
+	}
+	if strings.Contains(err.Error(), "already on") || strings.Contains(err.Error(), "invalid") || strings.Contains(err.Error(), "not ready") || strings.Contains(err.Error(), "must differ") || strings.Contains(err.Error(), "no workers available") || strings.Contains(err.Error(), "no ready workers") {
+		httpError(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	httpError(w, err.Error(), http.StatusInternalServerError)
 }
 
 type migrationConflictError struct {
@@ -588,27 +693,84 @@ type migrationConflictError struct {
 
 func (e *migrationConflictError) Error() string { return e.msg }
 
-func (s *Server) migrateSingleVM(ctx context.Context, v *db.VM, req api.MigrateVMRequest) (*db.VM, error) {
-	if v == nil {
-		return nil, fmt.Errorf("vm not found")
+func normalizeMigrationMode(mode api.MigrationMode, force bool) (api.MigrationMode, error) {
+	raw := strings.ToLower(strings.TrimSpace(string(mode)))
+	switch raw {
+	case "":
+		if force {
+			return api.MigrationModeForce, nil
+		}
+		return api.MigrationModeDeferred, nil
+	case "deferred", "graceful", "when_stopped", "on_stop", "paused_only":
+		if force {
+			return api.MigrationModeForce, nil
+		}
+		return api.MigrationModeDeferred, nil
+	case "force", "immediate", "pause_resume":
+		return api.MigrationModeForce, nil
+	default:
+		return "", fmt.Errorf("invalid migration mode %q (allowed: deferred, force)", mode)
 	}
-	sourceWorkerID := v.WorkerID
-	if sourceWorkerID == "" {
-		sourceWorkerID = "nod_host_local"
-	}
-	if req.TargetWorkerID != "" && req.TargetWorkerID == sourceWorkerID {
-		return nil, fmt.Errorf("sandbox %s is already on worker %s", v.Name, sourceWorkerID)
-	}
+}
 
-	if v.Status == db.StatusRunning && !req.Force {
-		return nil, &migrationConflictError{msg: fmt.Sprintf("sandbox %s is currently running; stop/snapshot it first or pass force=true", v.Name)}
+func isVMRunningForMigration(status db.VMStatus) bool {
+	return status.IsActiveRunning() || status == db.StatusBooting || status == db.StatusQueued
+}
+
+func effectiveVMWorkerID(v *db.VM) string {
+	if v == nil || strings.TrimSpace(v.WorkerID) == "" {
+		return "nod_host_local"
+	}
+	return v.WorkerID
+}
+
+func vmMigrationKey(v *db.VM) string {
+	if v == nil {
+		return ""
+	}
+	if v.InternalID != "" {
+		return v.InternalID
+	}
+	return v.ID
+}
+
+func (s *Server) isVMMigrating(v *db.VM) bool {
+	key := vmMigrationKey(v)
+	if key == "" {
+		return false
+	}
+	_, ok := s.migratingVMs.Load(key)
+	return ok
+}
+
+func (s *Server) acquireVMMigrationLock(v *db.VM) (func(), bool) {
+	key := vmMigrationKey(v)
+	if key == "" {
+		return func() {}, true
+	}
+	if _, loaded := s.migratingVMs.LoadOrStore(key, struct{}{}); loaded {
+		return nil, false
+	}
+	return func() {
+		s.migratingVMs.Delete(key)
+	}, true
+}
+
+func (s *Server) selectMigrationTarget(ctx context.Context, v *db.VM, targetWorkerID, targetPoolID string) (*db.WorkerNode, string, db.ClusterSchedulingPolicy, error) {
+	if v == nil {
+		return nil, "", db.DefaultSchedulingPolicy(), fmt.Errorf("vm not found")
+	}
+	sourceWorkerID := effectiveVMWorkerID(v)
+	targetWorkerID = strings.TrimSpace(targetWorkerID)
+	targetPoolID = strings.TrimSpace(targetPoolID)
+	if targetWorkerID != "" && targetWorkerID == sourceWorkerID {
+		return nil, sourceWorkerID, db.DefaultSchedulingPolicy(), fmt.Errorf("sandbox %s is already on worker %s", v.Name, sourceWorkerID)
 	}
 
 	workers, localNode, policy, err := s.buildPlacementNodes(ctx)
 	if err != nil {
-		return nil, err
+		return nil, sourceWorkerID, policy, err
 	}
-	// Exclude the source node when choosing an automatic target.
 	var filteredWorkers []*db.WorkerNode
 	for _, n := range workers {
 		if n.ID == sourceWorkerID {
@@ -622,247 +784,984 @@ func (s *Server) migrateSingleVM(ctx context.Context, v *db.VM, req api.MigrateV
 	}
 
 	targetNode, err := scheduler.SelectNodeForSandbox(ctx, filteredWorkers, filteredLocal, scheduler.SandboxPlacementRequest{
-		WorkerID: req.TargetWorkerID,
-		PoolID:   req.TargetPoolID,
+		WorkerID: targetWorkerID,
+		PoolID:   targetPoolID,
 		VCPUs:    v.VCPUs,
 		MemoryMB: v.MemoryMB,
 		DiskMB:   v.DiskMB,
 	}, policy)
 	if err != nil {
+		return nil, sourceWorkerID, policy, err
+	}
+	if (sourceWorkerID == "nod_host_local" || targetNode.ID == "nod_host_local") && !s.hasLocalRuntime() {
+		return nil, sourceWorkerID, policy, s.errLocalRuntimeUnavailable()
+	}
+	return targetNode, sourceWorkerID, policy, nil
+}
+
+func (s *Server) scheduleDeferredMigration(ctx context.Context, v *db.VM, targetWorkerID, targetPoolID, actor string) (*db.VM, error) {
+	if s.isVMMigrating(v) {
+		return nil, &migrationConflictError{msg: fmt.Sprintf("sandbox %s is currently migrating", v.Name)}
+	}
+	release, ok := s.acquireVMMigrationLock(v)
+	if !ok {
+		return nil, &migrationConflictError{msg: fmt.Sprintf("sandbox %s is currently migrating", v.Name)}
+	}
+	defer release()
+
+	if fresh, err := s.getVMRecord(ctx, vmIdentifier(v)); err == nil && fresh != nil {
+		v = fresh
+	}
+	if _, _, _, err := s.selectMigrationTarget(ctx, v, targetWorkerID, targetPoolID); err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+	v.PendingMigrationWorkerID = strings.TrimSpace(targetWorkerID)
+	v.PendingMigrationPoolID = strings.TrimSpace(targetPoolID)
+	v.PendingMigrationRequestedAt = &now
+	v.UpdatedAt = now
+	if err := s.saveVMRecord(ctx, v); err != nil {
+		return nil, err
+	}
+	s.clearPendingMigrationRetry(v)
+	s.recordEvent("sandbox.migration_scheduled", actor, v.Name, "delivered", 100, map[string]interface{}{
+		"vm_id":            v.ID,
+		"target_worker_id": v.PendingMigrationWorkerID,
+		"target_pool_id":   v.PendingMigrationPoolID,
+		"mode":             string(api.MigrationModeDeferred),
+	})
+	return v, nil
+}
+
+func (s *Server) migrateSingleVM(ctx context.Context, v *db.VM, req api.MigrateVMRequest) (*db.VM, error) {
+	return s.migrateSingleVMInternal(ctx, v, req, false)
+}
+
+func (s *Server) migrateSingleVMInternal(ctx context.Context, v *db.VM, req api.MigrateVMRequest, alreadyLocked bool) (*db.VM, error) {
+	if v == nil {
+		return nil, fmt.Errorf("vm not found")
+	}
+	if !alreadyLocked {
+		release, ok := s.acquireVMMigrationLock(v)
+		if !ok {
+			return nil, &migrationConflictError{msg: fmt.Sprintf("sandbox %s is already migrating", v.Name)}
+		}
+		defer release()
+	}
+
+	if fresh, err := s.getVMRecord(ctx, vmIdentifier(v)); err == nil && fresh != nil {
+		v = fresh
+	}
+
+	mode, err := normalizeMigrationMode(req.Mode, req.Force)
+	if err != nil {
 		return nil, err
 	}
 
-	if (sourceWorkerID == "nod_host_local" || targetNode.ID == "nod_host_local") && !s.hasLocalRuntime() {
-		return nil, s.errLocalRuntimeUnavailable()
+	if isVMRunningForMigration(v.Status) && mode != api.MigrationModeForce {
+		return nil, &migrationConflictError{msg: fmt.Sprintf("sandbox %s is currently running; deferred migration applies once stopped or paused, or pass mode=force", v.Name)}
 	}
 
-	wasRunning := v.Status == db.StatusRunning
-	if wasRunning {
-		if sourceWorkerID == "nod_host_local" {
-			if err := s.vmMgr.StopVM(ctx, vmIdentifier(v)); err != nil {
-				return nil, fmt.Errorf("stop source vm before migration: %w", err)
+	targetNode, sourceWorkerID, _, err := s.selectMigrationTarget(ctx, v, req.TargetWorkerID, req.TargetPoolID)
+	if err != nil {
+		return nil, err
+	}
+
+	vmKey := s.remoteVMTargetID(v)
+	cleanupTargetOnErr := func(prevSnapshot *db.VM) {
+		if targetNode.ID == "nod_host_local" {
+			_ = s.vmMgr.CleanupLocalVMFiles(context.Background(), vmKey)
+			if prevSnapshot != nil {
+				cp := *prevSnapshot
+				_ = s.saveVMRecord(context.Background(), &cp)
 			}
-			if refreshed, gerr := s.vmMgr.GetVM(ctx, vmIdentifier(v)); gerr == nil && refreshed != nil {
-				v = refreshed
-			}
-		} else {
-			updated, err := s.callRemoteVMLifecycle(ctx, v, "vm.stop")
-			if err != nil {
-				return nil, fmt.Errorf("stop source remote vm before migration: %w", err)
-			}
-			v = updated
+		} else if s.workers != nil {
+			_ = s.workers.CallRPC(context.Background(), targetNode.ID, "vm.delete", api.WorkerVMIDRequest{VMID: vmKey, Force: true}, nil)
 		}
 	}
 
-	prevVM := *v
-	vmKey := s.remoteVMTargetID(v)
+	if v.Status.IsActiveRunning() {
+		return s.migrateRunningVMForce(ctx, v, sourceWorkerID, targetNode, req.TargetPoolID, vmKey, cleanupTargetOnErr)
+	}
 
-	restartSourceOnErr := func() {
-		if !wasRunning {
+	return s.migrateQuiescentVM(ctx, v, sourceWorkerID, targetNode, req.TargetPoolID, vmKey, cleanupTargetOnErr)
+}
+
+type artifactChunkKey struct {
+	kind   string
+	offset int64
+}
+
+type chunkTransferTask struct {
+	kind      string
+	offset    int64
+	length    int
+	totalSize int64
+	isDelta   bool
+}
+
+func (s *Server) scanArtifactMap(ctx context.Context, sourceWorkerID, vmKey, kind string, includeHashes bool) (*api.WorkerVMArtifactMapResponse, error) {
+	if sourceWorkerID == "nod_host_local" {
+		m, err := s.vmMgr.ScanVMArtifactMap(ctx, vmKey, kind, migrationChunkBytes, includeHashes)
+		if err != nil {
+			if kind != "disk" && os.IsNotExist(err) {
+				return nil, os.ErrNotExist
+			}
+			return nil, err
+		}
+		return m, nil
+	}
+	var m api.WorkerVMArtifactMapResponse
+	err := s.workers.CallRPC(ctx, sourceWorkerID, "vm.artifact_map", api.WorkerVMArtifactMapRequest{
+		VMID:          vmKey,
+		Kind:          kind,
+		ChunkSize:     migrationChunkBytes,
+		IncludeHashes: includeHashes,
+	}, &m)
+	if err == nil {
+		return &m, nil
+	}
+	if kind != "disk" && strings.Contains(strings.ToLower(err.Error()), "no such file") {
+		return nil, os.ErrNotExist
+	}
+	if strings.Contains(strings.ToLower(err.Error()), "unsupported rpc method") {
+		return s.sequentialArtifactMapFallback(ctx, sourceWorkerID, vmKey, kind)
+	}
+	return nil, err
+}
+
+func (s *Server) sequentialArtifactMapFallback(ctx context.Context, sourceWorkerID, vmKey, kind string) (*api.WorkerVMArtifactMapResponse, error) {
+	out := &api.WorkerVMArtifactMapResponse{
+		ChunkSize: migrationChunkBytes,
+		Chunks:    []api.MigrationChunkSpec{},
+	}
+	var offset int64
+	for {
+		c, err := s.exportArtifactChunk(ctx, sourceWorkerID, vmKey, kind, offset, migrationChunkBytes)
+		if err != nil {
+			if kind != "disk" && (os.IsNotExist(err) || strings.Contains(strings.ToLower(err.Error()), "no such file")) {
+				return nil, os.ErrNotExist
+			}
+			return nil, err
+		}
+		out.TotalSize = c.TotalSize
+		if c.Data != "" && c.RawLength > 0 {
+			out.Chunks = append(out.Chunks, api.MigrationChunkSpec{
+				Offset: c.Offset,
+				Length: c.RawLength,
+				SHA256: c.SHA256,
+			})
+		}
+		if c.EOF || c.RawLength <= 0 {
+			break
+		}
+		offset += int64(c.RawLength)
+	}
+	return out, nil
+}
+
+func (s *Server) exportArtifactChunk(ctx context.Context, sourceWorkerID, vmKey, kind string, offset int64, length int) (*api.WorkerVMExportDiskResponse, error) {
+	if sourceWorkerID == "nod_host_local" {
+		return s.vmMgr.ExportVMArtifactChunk(ctx, vmKey, kind, offset, length)
+	}
+	var c api.WorkerVMExportDiskResponse
+	if err := s.workers.CallRPC(ctx, sourceWorkerID, "vm.export_disk", api.WorkerVMExportDiskRequest{
+		VMID:   vmKey,
+		Kind:   kind,
+		Offset: offset,
+		Length: length,
+	}, &c); err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
+
+func (s *Server) importArtifactChunk(ctx context.Context, targetWorkerID string, req api.WorkerVMImportDiskRequest) (*db.VM, error) {
+	if targetWorkerID == "nod_host_local" {
+		return s.vmMgr.ImportVMArtifactChunk(ctx, req)
+	}
+	var res db.VM
+	if err := s.workers.CallRPC(ctx, targetWorkerID, "vm.import_disk", req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (s *Server) initTargetArtifact(ctx context.Context, targetWorkerID, vmKey, kind string, totalSize int64, vmMetaJSON []byte) error {
+	req := api.WorkerVMImportDiskRequest{
+		VMID:      vmKey,
+		Kind:      kind,
+		Offset:    0,
+		TotalSize: totalSize,
+		Init:      true,
+	}
+	if kind == "disk" && len(vmMetaJSON) > 0 {
+		req.VM = vmMetaJSON
+	}
+	_, err := s.importArtifactChunk(ctx, targetWorkerID, req)
+	return err
+}
+
+func (s *Server) transferChunksPipelined(
+	parentCtx context.Context,
+	sourceWorkerID, targetWorkerID, vmKey string,
+	tasks []chunkTransferTask,
+) (map[artifactChunkKey]string, map[artifactChunkKey]int, error) {
+	hashes := make(map[artifactChunkKey]string, len(tasks))
+	lengths := make(map[artifactChunkKey]int, len(tasks))
+	if len(tasks) == 0 {
+		return hashes, lengths, nil
+	}
+
+	ctx, cancel := context.WithCancel(parentCtx)
+	defer cancel()
+
+	var errOnce sync.Once
+	var firstErr error
+	recordErr := func(err error) {
+		if err == nil {
 			return
 		}
+		errOnce.Do(func() {
+			firstErr = err
+			cancel()
+		})
+	}
+
+	taskCh := make(chan chunkTransferTask, len(tasks))
+	for _, t := range tasks {
+		taskCh <- t
+	}
+	close(taskCh)
+
+	type exportedChunk struct {
+		task chunkTransferTask
+		resp *api.WorkerVMExportDiskResponse
+	}
+	exportCh := make(chan exportedChunk, migrationChunkConcurrency*2)
+
+	nWorkers := migrationChunkConcurrency
+	if len(tasks) < nWorkers {
+		nWorkers = len(tasks)
+	}
+
+	var mu sync.Mutex
+	var expWG sync.WaitGroup
+	for i := 0; i < nWorkers; i++ {
+		expWG.Add(1)
+		go func() {
+			defer expWG.Done()
+			for t := range taskCh {
+				if ctx.Err() != nil {
+					return
+				}
+				resp, err := s.exportArtifactChunk(ctx, sourceWorkerID, vmKey, t.kind, t.offset, t.length)
+				if err != nil {
+					recordErr(fmt.Errorf("export %s chunk at %d from %s: %w", t.kind, t.offset, sourceWorkerID, err))
+					return
+				}
+				if resp.Data != "" {
+					key := artifactChunkKey{kind: t.kind, offset: resp.Offset}
+					mu.Lock()
+					if resp.SHA256 != "" {
+						hashes[key] = resp.SHA256
+					}
+					lengths[key] = resp.RawLength
+					mu.Unlock()
+				} else if !t.isDelta {
+					continue
+				}
+				select {
+				case exportCh <- exportedChunk{task: t, resp: resp}:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}()
+	}
+
+	go func() {
+		expWG.Wait()
+		close(exportCh)
+	}()
+
+	var impWG sync.WaitGroup
+	for i := 0; i < nWorkers; i++ {
+		impWG.Add(1)
+		go func() {
+			defer impWG.Done()
+			for item := range exportCh {
+				if ctx.Err() != nil {
+					return
+				}
+				impReq := api.WorkerVMImportDiskRequest{
+					VMID:       vmKey,
+					Kind:       item.task.kind,
+					Offset:     item.resp.Offset,
+					TotalSize:  item.task.totalSize,
+					Data:       item.resp.Data,
+					Gzipped:    item.resp.Gzipped,
+					NoTruncate: true,
+					RawLength:  item.resp.RawLength,
+				}
+				if item.resp.Data == "" {
+					impReq.WriteZero = true
+					if impReq.RawLength <= 0 {
+						impReq.RawLength = item.task.length
+					}
+				}
+				if _, err := s.importArtifactChunk(ctx, targetWorkerID, impReq); err != nil {
+					recordErr(fmt.Errorf("import %s chunk at %d to %s: %w", item.task.kind, item.resp.Offset, targetWorkerID, err))
+					return
+				}
+			}
+		}()
+	}
+	impWG.Wait()
+
+	if firstErr != nil {
+		return nil, nil, firstErr
+	}
+	return hashes, lengths, nil
+}
+
+func (s *Server) cleanupSourceAfterMigration(ctx context.Context, sourceWorkerID, vmKey string) {
+	if sourceWorkerID == "nod_host_local" {
+		if err := s.vmMgr.CleanupLocalVMFiles(ctx, vmKey); err != nil {
+			log.Printf("[migration] warning: local cleanup for %s failed: %v", vmKey, err)
+		}
+		return
+	}
+	if s.workers != nil {
+		if err := s.workers.CallRPC(ctx, sourceWorkerID, "vm.delete", api.WorkerVMIDRequest{VMID: vmKey, Force: true}, nil); err != nil {
+			log.Printf("[migration] warning: source worker %s cleanup for %s failed: %v", sourceWorkerID, vmKey, err)
+		}
+	}
+}
+
+func (s *Server) applyTargetMigrationFields(v, targetVM *db.VM, targetNode *db.WorkerNode, requestedPoolID string, desiredRunning bool) {
+	v.WorkerID = targetNode.ID
+	if requestedPoolID != "" {
+		v.PoolID = requestedPoolID
+	} else if targetNode.PoolID != "" {
+		v.PoolID = targetNode.PoolID
+	}
+	if targetVM != nil {
+		v.IPAddress = targetVM.IPAddress
+		v.PublicIP = targetVM.PublicIP
+		v.PublicIPEnabled = targetVM.PublicIPEnabled
+		v.MACAddress = targetVM.MACAddress
+		v.TAPDevice = targetVM.TAPDevice
+		v.DiskPath = targetVM.DiskPath
+		v.KernelPath = targetVM.KernelPath
+		v.RootfsPath = targetVM.RootfsPath
+		v.SSHKeyPath = targetVM.SSHKeyPath
+		v.SnapshotPath = targetVM.SnapshotPath
+		v.MemFilePath = targetVM.MemFilePath
+		v.Status = targetVM.Status
+		v.PID = targetVM.PID
+		v.SocketPath = targetVM.SocketPath
+	}
+	v.DesiredRunning = desiredRunning
+	v.ClearPendingMigration()
+	v.UpdatedAt = time.Now().UTC()
+}
+
+func (s *Server) migrateRunningVMForce(
+	ctx context.Context,
+	v *db.VM,
+	sourceWorkerID string,
+	targetNode *db.WorkerNode,
+	requestedPoolID string,
+	vmKey string,
+	cleanupTargetOnErr func(prevSnapshot *db.VM),
+) (*db.VM, error) {
+	initialMetaJSON, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+
+	// Phase 1 (live, zero downtime): pre-copy disk image to target and verify target disk capacity before pausing.
+	phase1DiskMap, err := s.scanArtifactMap(ctx, sourceWorkerID, vmKey, "disk", false)
+	if err != nil {
+		return nil, fmt.Errorf("scan live source disk on %s: %w", sourceWorkerID, err)
+	}
+	if err := s.initTargetArtifact(ctx, targetNode.ID, vmKey, "disk", phase1DiskMap.TotalSize, initialMetaJSON); err != nil {
+		cleanupTargetOnErr(nil)
+		return nil, fmt.Errorf("prepare target disk on %s: %w", targetNode.ID, err)
+	}
+	phase1Tasks := make([]chunkTransferTask, 0, len(phase1DiskMap.Chunks))
+	for _, c := range phase1DiskMap.Chunks {
+		phase1Tasks = append(phase1Tasks, chunkTransferTask{
+			kind:      "disk",
+			offset:    c.Offset,
+			length:    c.Length,
+			totalSize: phase1DiskMap.TotalSize,
+		})
+	}
+	phase1Hashes, phase1Lengths, err := s.transferChunksPipelined(ctx, sourceWorkerID, targetNode.ID, vmKey, phase1Tasks)
+	if err != nil {
+		cleanupTargetOnErr(nil)
+		return nil, err
+	}
+
+	// Phase 2 (pause source -> transfer disk delta + snapshot + mem -> resume target).
+	if sourceWorkerID == "nod_host_local" {
+		if err := s.vmMgr.SaveState(ctx, vmIdentifier(v)); err != nil {
+			cleanupTargetOnErr(nil)
+			return nil, fmt.Errorf("pause local source vm before migration: %w", err)
+		}
+		if refreshed, gerr := s.vmMgr.GetVM(ctx, vmIdentifier(v)); gerr == nil && refreshed != nil {
+			v = refreshed
+		}
+	} else {
+		updated, err := s.callRemoteVMLifecycle(ctx, v, "vm.save_state")
+		if err != nil {
+			cleanupTargetOnErr(nil)
+			return nil, fmt.Errorf("pause remote source vm on %s before migration: %w", sourceWorkerID, err)
+		}
+		v = updated
+	}
+
+	prevPausedVM := *v
+	resumeSourceOnErr := func() {
 		bgCtx, bgCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer bgCancel()
 		if sourceWorkerID == "nod_host_local" {
-			if rerr := s.vmMgr.RunVM(bgCtx, vmIdentifier(&prevVM)); rerr != nil {
-				log.Printf("[migration] warning: rollback restart local source vm %s failed: %v", vmKey, rerr)
+			if rerr := s.vmMgr.ResumeVM(bgCtx, vmIdentifier(&prevPausedVM)); rerr != nil {
+				log.Printf("[migration] warning: rollback resume local source vm %s failed: %v", vmKey, rerr)
 			}
 		} else {
-			srcCopy := prevVM
-			if _, rerr := s.callRemoteVMLifecycle(bgCtx, &srcCopy, "vm.start"); rerr != nil {
-				log.Printf("[migration] warning: rollback restart remote source vm %s on %s failed: %v", vmKey, sourceWorkerID, rerr)
+			srcCopy := prevPausedVM
+			if _, rerr := s.callRemoteVMLifecycle(bgCtx, &srcCopy, "vm.resume"); rerr != nil {
+				log.Printf("[migration] warning: rollback resume remote source vm %s on %s failed: %v", vmKey, sourceWorkerID, rerr)
 			}
 		}
 	}
 
-	vmMetaJSON, err := json.Marshal(v)
+	pausedMetaJSON, err := json.Marshal(v)
 	if err != nil {
-		restartSourceOnErr()
+		cleanupTargetOnErr(&prevPausedVM)
+		resumeSourceOnErr()
 		return nil, err
 	}
 
-	// Determine artifact kinds to transfer.
+	phase2DiskMap, err := s.scanArtifactMap(ctx, sourceWorkerID, vmKey, "disk", true)
+	if err != nil {
+		cleanupTargetOnErr(&prevPausedVM)
+		resumeSourceOnErr()
+		return nil, fmt.Errorf("scan quiescent source disk on %s: %w", sourceWorkerID, err)
+	}
+	if phase2DiskMap.TotalSize != phase1DiskMap.TotalSize {
+		if _, rerr := s.importArtifactChunk(ctx, targetNode.ID, api.WorkerVMImportDiskRequest{
+			VMID:       vmKey,
+			Kind:       "disk",
+			TotalSize:  phase2DiskMap.TotalSize,
+			NoTruncate: true,
+			Resize:     true,
+		}); rerr != nil {
+			cleanupTargetOnErr(&prevPausedVM)
+			resumeSourceOnErr()
+			return nil, fmt.Errorf("resize target disk on %s: %w", targetNode.ID, rerr)
+		}
+	}
+
+	var phase2Tasks []chunkTransferTask
+	seenPhase2 := make(map[int64]bool, len(phase2DiskMap.Chunks))
+	for _, c := range phase2DiskMap.Chunks {
+		seenPhase2[c.Offset] = true
+		oldHash, existed := phase1Hashes[artifactChunkKey{kind: "disk", offset: c.Offset}]
+		if !existed || oldHash == "" || c.SHA256 == "" || oldHash != c.SHA256 {
+			phase2Tasks = append(phase2Tasks, chunkTransferTask{
+				kind:      "disk",
+				offset:    c.Offset,
+				length:    c.Length,
+				totalSize: phase2DiskMap.TotalSize,
+				isDelta:   true,
+			})
+		}
+	}
+
+	// Zero any chunks that existed in Phase 1 and became all-zero before Phase 2.
+	for key, oldLen := range phase1Lengths {
+		if key.kind != "disk" || seenPhase2[key.offset] {
+			continue
+		}
+		if _, zerr := s.importArtifactChunk(ctx, targetNode.ID, api.WorkerVMImportDiskRequest{
+			VMID:       vmKey,
+			Kind:       "disk",
+			Offset:     key.offset,
+			TotalSize:  phase2DiskMap.TotalSize,
+			NoTruncate: true,
+			WriteZero:  true,
+			RawLength:  oldLen,
+		}); zerr != nil {
+			cleanupTargetOnErr(&prevPausedVM)
+			resumeSourceOnErr()
+			return nil, fmt.Errorf("zero reclaimed disk chunk at %d on %s: %w", key.offset, targetNode.ID, zerr)
+		}
+	}
+
+	for _, kind := range []string{"snapshot", "mem"} {
+		artMap, mapErr := s.scanArtifactMap(ctx, sourceWorkerID, vmKey, kind, false)
+		if mapErr != nil {
+			if os.IsNotExist(mapErr) {
+				continue
+			}
+			cleanupTargetOnErr(&prevPausedVM)
+			resumeSourceOnErr()
+			return nil, fmt.Errorf("scan source %s on %s: %w", kind, sourceWorkerID, mapErr)
+		}
+		if initErr := s.initTargetArtifact(ctx, targetNode.ID, vmKey, kind, artMap.TotalSize, nil); initErr != nil {
+			cleanupTargetOnErr(&prevPausedVM)
+			resumeSourceOnErr()
+			return nil, fmt.Errorf("init target %s on %s: %w", kind, targetNode.ID, initErr)
+		}
+		for _, c := range artMap.Chunks {
+			phase2Tasks = append(phase2Tasks, chunkTransferTask{
+				kind:      kind,
+				offset:    c.Offset,
+				length:    c.Length,
+				totalSize: artMap.TotalSize,
+			})
+		}
+	}
+
+	if _, _, err := s.transferChunksPipelined(ctx, sourceWorkerID, targetNode.ID, vmKey, phase2Tasks); err != nil {
+		cleanupTargetOnErr(&prevPausedVM)
+		resumeSourceOnErr()
+		return nil, err
+	}
+
+	if _, err := s.importArtifactChunk(ctx, targetNode.ID, api.WorkerVMImportDiskRequest{
+		VMID:       vmKey,
+		Kind:       "disk",
+		NoTruncate: true,
+		Finalize:   true,
+		VM:         pausedMetaJSON,
+	}); err != nil {
+		cleanupTargetOnErr(&prevPausedVM)
+		resumeSourceOnErr()
+		return nil, fmt.Errorf("finalize target import on %s: %w", targetNode.ID, err)
+	}
+
+	// Resume on target BEFORE deleting source so rollback can restore exact guest state on source.
+	var resumedTarget *db.VM
+	if targetNode.ID == "nod_host_local" {
+		if err := s.vmMgr.ResumeVM(ctx, vmKey); err != nil {
+			cleanupTargetOnErr(&prevPausedVM)
+			resumeSourceOnErr()
+			return nil, fmt.Errorf("resume migrated vm on local node: %w", err)
+		}
+		resumedTarget, _ = s.vmMgr.GetVM(ctx, vmKey)
+	} else {
+		var remote db.VM
+		if err := s.workers.CallRPC(ctx, targetNode.ID, "vm.resume", api.WorkerVMIDRequest{VMID: vmKey}, &remote); err != nil {
+			cleanupTargetOnErr(&prevPausedVM)
+			resumeSourceOnErr()
+			return nil, fmt.Errorf("resume migrated vm on worker %s: %w", targetNode.ID, err)
+		}
+		resumedTarget = &remote
+	}
+
+	// Phase 3: Commit authoritative control-plane DB record, re-apply serve routes, then delete source.
+	s.applyTargetMigrationFields(v, resumedTarget, targetNode, requestedPoolID, true)
+	if err := s.saveVMRecord(ctx, v); err != nil {
+		*v = prevPausedVM
+		cleanupTargetOnErr(&prevPausedVM)
+		resumeSourceOnErr()
+		return nil, err
+	}
+	if v.Status == db.StatusRunning {
+		s.applyPortForwardsForVM(ctx, v)
+	}
+	s.cleanupSourceAfterMigration(ctx, sourceWorkerID, vmKey)
+	return v, nil
+}
+
+func (s *Server) migrateQuiescentVM(
+	ctx context.Context,
+	v *db.VM,
+	sourceWorkerID string,
+	targetNode *db.WorkerNode,
+	requestedPoolID string,
+	vmKey string,
+	cleanupTargetOnErr func(prevSnapshot *db.VM),
+) (*db.VM, error) {
+	prevVM := *v
+	vmMetaJSON, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+
 	kinds := []string{"disk"}
 	if v.Status == db.StatusPaused {
 		kinds = append(kinds, "snapshot", "mem")
 	}
 
-	cleanupTargetOnErr := func() {
-		if targetNode.ID == "nod_host_local" {
-			_ = s.vmMgr.CleanupLocalVMFiles(context.Background(), vmKey)
-		} else if s.workers != nil {
-			_ = s.workers.CallRPC(context.Background(), targetNode.ID, "vm.delete", api.WorkerVMIDRequest{VMID: vmKey}, nil)
+	var tasks []chunkTransferTask
+	for _, kind := range kinds {
+		artMap, mapErr := s.scanArtifactMap(ctx, sourceWorkerID, vmKey, kind, false)
+		if mapErr != nil {
+			if kind != "disk" && os.IsNotExist(mapErr) {
+				continue
+			}
+			cleanupTargetOnErr(&prevVM)
+			return nil, fmt.Errorf("scan source %s on %s: %w", kind, sourceWorkerID, mapErr)
+		}
+		var meta []byte
+		if kind == "disk" {
+			meta = vmMetaJSON
+		}
+		if initErr := s.initTargetArtifact(ctx, targetNode.ID, vmKey, kind, artMap.TotalSize, meta); initErr != nil {
+			cleanupTargetOnErr(&prevVM)
+			return nil, fmt.Errorf("prepare target %s on %s: %w", kind, targetNode.ID, initErr)
+		}
+		for _, c := range artMap.Chunks {
+			tasks = append(tasks, chunkTransferTask{
+				kind:      kind,
+				offset:    c.Offset,
+				length:    c.Length,
+				totalSize: artMap.TotalSize,
+			})
 		}
 	}
 
-	var importedVM *db.VM
-	for ki, kind := range kinds {
-		isLastKind := ki == len(kinds)-1
-		var offset int64
-		for {
-			var chunk *api.WorkerVMExportDiskResponse
-			if sourceWorkerID == "nod_host_local" {
-				c, exportErr := s.vmMgr.ExportVMArtifactChunk(ctx, vmKey, kind, offset, migrationChunkBytes)
-				if exportErr != nil {
-					if kind != "disk" && os.IsNotExist(exportErr) {
-						break
-					}
-					cleanupTargetOnErr()
-					restartSourceOnErr()
-					return nil, fmt.Errorf("export local %s: %w", kind, exportErr)
-				}
-				chunk = c
-			} else {
-				var c api.WorkerVMExportDiskResponse
-				exportErr := s.workers.CallRPC(ctx, sourceWorkerID, "vm.export_disk", api.WorkerVMExportDiskRequest{
-					VMID:   vmKey,
-					Kind:   kind,
-					Offset: offset,
-					Length: migrationChunkBytes,
-				}, &c)
-				if exportErr != nil {
-					if kind != "disk" && strings.Contains(exportErr.Error(), "no such file") {
-						break
-					}
-					cleanupTargetOnErr()
-					restartSourceOnErr()
-					return nil, fmt.Errorf("export remote %s from %s: %w", kind, sourceWorkerID, exportErr)
-				}
-				chunk = &c
-			}
-
-			finalize := isLastKind && chunk.EOF
-			skipImport := chunk.Data == "" && chunk.Offset > 0 && !finalize
-			if !skipImport {
-				importReq := api.WorkerVMImportDiskRequest{
-					VMID:      vmKey,
-					Kind:      kind,
-					Offset:    chunk.Offset,
-					TotalSize: chunk.TotalSize,
-					Data:      chunk.Data,
-					Gzipped:   chunk.Gzipped,
-					Finalize:  finalize,
-				}
-				if finalize || (offset == 0 && kind == "disk") {
-					importReq.VM = vmMetaJSON
-				}
-
-				var targetResult db.VM
-				if targetNode.ID == "nod_host_local" {
-					res, impErr := s.vmMgr.ImportVMArtifactChunk(ctx, importReq)
-					if impErr != nil {
-						cleanupTargetOnErr()
-						restartSourceOnErr()
-						return nil, fmt.Errorf("import %s to local node: %w", kind, impErr)
-					}
-					if res != nil {
-						targetResult = *res
-					}
-				} else {
-					if impErr := s.workers.CallRPC(ctx, targetNode.ID, "vm.import_disk", importReq, &targetResult); impErr != nil {
-						cleanupTargetOnErr()
-						restartSourceOnErr()
-						return nil, fmt.Errorf("import %s to worker %s: %w", kind, targetNode.ID, impErr)
-					}
-				}
-				if finalize {
-					importedVM = &targetResult
-				}
-			}
-			if chunk.EOF {
-				break
-			}
-			offset += int64(chunk.RawLength)
-			if chunk.RawLength <= 0 {
-				break
-			}
-		}
-	}
-
-	if importedVM == nil {
-		// Ensure finalization ran if optional trailing kinds were skipped.
-		var targetResult db.VM
-		finReq := api.WorkerVMImportDiskRequest{
-			VMID:     vmKey,
-			Kind:     "disk",
-			Finalize: true,
-			VM:       vmMetaJSON,
-		}
-		if targetNode.ID == "nod_host_local" {
-			res, impErr := s.vmMgr.ImportVMArtifactChunk(ctx, finReq)
-			if impErr != nil {
-				cleanupTargetOnErr()
-				restartSourceOnErr()
-				return nil, impErr
-			}
-			if res != nil {
-				targetResult = *res
-			}
-		} else {
-			if impErr := s.workers.CallRPC(ctx, targetNode.ID, "vm.import_disk", finReq, &targetResult); impErr != nil {
-				cleanupTargetOnErr()
-				restartSourceOnErr()
-				return nil, impErr
-			}
-		}
-		importedVM = &targetResult
-	}
-
-	// Update authoritative control-plane DB record to point to targetNode.
-	v.WorkerID = targetNode.ID
-	if targetNode.PoolID != "" {
-		v.PoolID = targetNode.PoolID
-	}
-	v.IPAddress = importedVM.IPAddress
-	v.PublicIP = importedVM.PublicIP
-	v.MACAddress = importedVM.MACAddress
-	v.TAPDevice = importedVM.TAPDevice
-	v.DiskPath = importedVM.DiskPath
-	v.KernelPath = importedVM.KernelPath
-	v.RootfsPath = importedVM.RootfsPath
-	v.SSHKeyPath = importedVM.SSHKeyPath
-	v.SnapshotPath = importedVM.SnapshotPath
-	v.MemFilePath = importedVM.MemFilePath
-	v.Status = importedVM.Status
-	v.PID = 0
-	v.SocketPath = ""
-	v.UpdatedAt = time.Now().UTC()
-	if err := s.saveVMRecord(ctx, v); err != nil {
-		*v = prevVM
-		cleanupTargetOnErr()
-		restartSourceOnErr()
+	if _, _, err := s.transferChunksPipelined(ctx, sourceWorkerID, targetNode.ID, vmKey, tasks); err != nil {
+		cleanupTargetOnErr(&prevVM)
 		return nil, err
 	}
 
-	// Clean up source artifacts only after target import and DB update succeeded.
-	if sourceWorkerID == "nod_host_local" {
-		if err := s.vmMgr.CleanupLocalVMFiles(ctx, vmKey); err != nil {
-			log.Printf("[migration] warning: local cleanup for %s failed: %v", vmKey, err)
-		}
-	} else if s.workers != nil {
-		if err := s.workers.CallRPC(ctx, sourceWorkerID, "vm.delete", api.WorkerVMIDRequest{VMID: vmKey}, nil); err != nil {
-			log.Printf("[migration] warning: source worker %s cleanup for %s failed: %v", sourceWorkerID, vmKey, err)
-		}
+	importedVM, err := s.importArtifactChunk(ctx, targetNode.ID, api.WorkerVMImportDiskRequest{
+		VMID:       vmKey,
+		Kind:       "disk",
+		NoTruncate: true,
+		Finalize:   true,
+		VM:         vmMetaJSON,
+	})
+	if err != nil {
+		cleanupTargetOnErr(&prevVM)
+		return nil, fmt.Errorf("finalize import on %s: %w", targetNode.ID, err)
 	}
 
-	if wasRunning {
-		if targetNode.ID == "nod_host_local" {
-			if err := s.vmMgr.RunVM(ctx, vmIdentifier(v)); err != nil {
-				return v, fmt.Errorf("migrated to %s but failed to restart vm: %w", targetNode.ID, err)
-			}
-			if refreshed, gerr := s.vmMgr.GetVM(ctx, vmIdentifier(v)); gerr == nil && refreshed != nil {
-				v = refreshed
-			}
-		} else {
-			if updated, err := s.callRemoteVMLifecycle(ctx, v, "vm.start"); err != nil {
-				return v, fmt.Errorf("migrated to %s but failed to restart remote vm: %w", targetNode.ID, err)
-			} else {
-				v = updated
-			}
-		}
+	s.applyTargetMigrationFields(v, importedVM, targetNode, requestedPoolID, false)
+	if err := s.saveVMRecord(ctx, v); err != nil {
+		*v = prevVM
+		cleanupTargetOnErr(&prevVM)
+		return nil, err
 	}
 
+	s.cleanupSourceAfterMigration(ctx, sourceWorkerID, vmKey)
 	return v, nil
+}
+
+func (s *Server) clearPendingMigrationRetry(v *db.VM) {
+	key := vmMigrationKey(v)
+	if key == "" {
+		return
+	}
+	s.pendingMigRetryMu.Lock()
+	if s.pendingMigNextTry != nil {
+		delete(s.pendingMigNextTry, key)
+	}
+	s.pendingMigRetryMu.Unlock()
+}
+
+func (s *Server) allowPendingMigrationAttempt(v *db.VM) bool {
+	key := vmMigrationKey(v)
+	if key == "" {
+		return true
+	}
+	s.pendingMigRetryMu.Lock()
+	defer s.pendingMigRetryMu.Unlock()
+	if s.pendingMigNextTry == nil {
+		return true
+	}
+	nextTry, ok := s.pendingMigNextTry[key]
+	if !ok {
+		return true
+	}
+	return !time.Now().Before(nextTry)
+}
+
+func (s *Server) recordPendingMigrationFailure(v *db.VM) {
+	key := vmMigrationKey(v)
+	if key == "" {
+		return
+	}
+	s.pendingMigRetryMu.Lock()
+	if s.pendingMigNextTry == nil {
+		s.pendingMigNextTry = make(map[string]time.Time)
+	}
+	s.pendingMigNextTry[key] = time.Now().Add(pendingMigrationRetryWait)
+	s.pendingMigRetryMu.Unlock()
+}
+
+// maybeTriggerPendingMigration immediately runs a deferred migration in the background
+// once a VM reaches paused or stopped state.
+func (s *Server) maybeTriggerPendingMigration(v *db.VM) {
+	if v == nil || !v.HasPendingMigration() {
+		return
+	}
+	if v.Status != db.StatusPaused && v.Status != db.StatusStopped {
+		return
+	}
+	if !s.allowPendingMigrationAttempt(v) {
+		return
+	}
+	release, ok := s.acquireVMMigrationLock(v)
+	if !ok {
+		return
+	}
+	vmCopy := *v
+	go func() {
+		defer release()
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+		defer cancel()
+
+		cur, err := s.getVMRecord(ctx, vmIdentifier(&vmCopy))
+		if err != nil || cur == nil || !cur.HasPendingMigration() {
+			return
+		}
+		if cur.Status != db.StatusPaused && cur.Status != db.StatusStopped {
+			return
+		}
+		sourceWorkerID := effectiveVMWorkerID(cur)
+		if cur.PendingMigrationWorkerID != "" && cur.PendingMigrationWorkerID == sourceWorkerID {
+			cur.ClearPendingMigration()
+			cur.UpdatedAt = time.Now().UTC()
+			_ = s.saveVMRecord(ctx, cur)
+			s.clearPendingMigrationRetry(cur)
+			s.broadcastClusterUpdate()
+			return
+		}
+
+		req := api.MigrateVMRequest{
+			TargetWorkerID: cur.PendingMigrationWorkerID,
+			TargetPoolID:   cur.PendingMigrationPoolID,
+			Mode:           api.MigrationModeDeferred,
+		}
+		migrated, migErr := s.migrateSingleVMInternal(ctx, cur, req, true)
+		if migErr != nil {
+			s.recordPendingMigrationFailure(cur)
+			log.Printf("[migration] deferred migration failed for %s (%s): %v", cur.Name, cur.ID, migErr)
+			s.recordEvent("sandbox.migration_deferred_retry", "system", cur.Name, "failed", 100, map[string]interface{}{
+				"vm_id": cur.ID,
+				"error": migErr.Error(),
+			})
+			return
+		}
+		s.clearPendingMigrationRetry(cur)
+		if migrated != nil {
+			s.recordEvent("sandbox.migrated", "system", migrated.Name, "delivered", 100, map[string]interface{}{
+				"vm_id":     migrated.ID,
+				"worker_id": migrated.WorkerID,
+				"pool_id":   migrated.PoolID,
+				"deferred":  true,
+			})
+			s.broadcastClusterUpdate()
+		}
+	}()
+}
+
+// StartPendingMigrationMonitor periodically sweeps VMs with pending deferred migrations
+// so guest-initiated shutdowns, idle SSD hibernations, or transient target recoveries execute automatically.
+func (s *Server) StartPendingMigrationMonitor(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = 5 * time.Second
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				s.sweepPendingMigrations(ctx)
+			}
+		}
+	}()
+}
+
+func (s *Server) sweepPendingMigrations(ctx context.Context) {
+	st := s.getStore()
+	if st == nil {
+		return
+	}
+	vms, err := st.ListVMs(ctx)
+	if err != nil {
+		return
+	}
+	for _, v := range vms {
+		if v == nil || !v.HasPendingMigration() {
+			continue
+		}
+		if s.isVMMigrating(v) {
+			continue
+		}
+		if isVMRunningForMigration(v.Status) && vm.IsRemoteVM(v) && s.workers != nil {
+			// Check whether remote worker paused or stopped the VM autonomously (e.g. guest poweroff or idle hibernate).
+			pollCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			var remote db.VM
+			rpcErr := s.workers.CallRPC(pollCtx, v.WorkerID, "vm.status", api.WorkerVMIDRequest{VMID: s.remoteVMTargetID(v)}, &remote)
+			cancel()
+			if rpcErr == nil && (remote.Status == db.StatusPaused || remote.Status == db.StatusStopped) {
+				if synced, serr := s.syncRemoteVMRecord(ctx, v, &remote); serr == nil && synced != nil {
+					v = synced
+					s.broadcastClusterUpdate()
+				}
+			}
+		}
+		if v.Status == db.StatusPaused || v.Status == db.StatusStopped {
+			s.maybeTriggerPendingMigration(v)
+		}
+	}
+}
+
+// handleWorkerMigrate handles POST /api/v1/workers/:id/migrate.
+func (s *Server) handleWorkerMigrate(w http.ResponseWriter, r *http.Request, workerID string) {
+	if !s.requireAdminAccess(w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		httpError(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	st := s.getStore()
+	if st == nil {
+		httpError(w, "store not available", http.StatusInternalServerError)
+		return
+	}
+	ctx := r.Context()
+	node, err := st.GetWorkerNode(ctx, workerID)
+	if err != nil {
+		httpError(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if node == nil {
+		httpError(w, "worker not found", http.StatusNotFound)
+		return
+	}
+
+	var req api.MigrateWorkerRequest
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			httpError(w, "invalid request payload: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+	}
+	req.TargetWorkerID = strings.TrimSpace(req.TargetWorkerID)
+	req.TargetPoolID = strings.TrimSpace(req.TargetPoolID)
+	if req.TargetWorkerID != "" && req.TargetWorkerID == workerID {
+		httpError(w, "target_worker_id must differ from source worker", http.StatusBadRequest)
+		return
+	}
+
+	mode, err := normalizeMigrationMode(req.Mode, req.Force)
+	if err != nil {
+		httpError(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	req.Mode = mode
+	req.Force = mode == api.MigrationModeForce
+
+	actor := getActor(r)
+	if req.CordonSource && node.Status != "cordoned" {
+		var rw *scheduler.Worker
+		if s.workers != nil {
+			rw, _ = s.workers.Get(workerID)
+		}
+		var saveErr error
+		apply := func() {
+			saveErr = st.UpdateWorkerNodeStatus(ctx, workerID, "cordoned")
+			if saveErr == nil && rw != nil {
+				rw.SetStatus("cordoned")
+			}
+		}
+		if rw != nil {
+			rw.WithStatusLock(apply)
+		} else {
+			apply()
+		}
+		if saveErr != nil {
+			httpError(w, saveErr.Error(), http.StatusInternalServerError)
+			return
+		}
+		s.recordEvent("worker.cordon", actor, workerID, "delivered", 15, map[string]string{"reason": "worker_migration"})
+		s.broadcastClusterUpdate()
+	}
+
+	resp, err, disconnected := runDetached(r, func(bgCtx context.Context) (api.WorkerMigrationResponse, error) {
+		allVMs, listErr := st.ListVMs(bgCtx)
+		if listErr != nil {
+			return api.WorkerMigrationResponse{}, listErr
+		}
+		var candidates []*db.VM
+		for _, v := range allVMs {
+			if v == nil {
+				continue
+			}
+			if effectiveVMWorkerID(v) == workerID {
+				candidates = append(candidates, v)
+			}
+		}
+
+		out := api.WorkerMigrationResponse{
+			SourceWorkerID: workerID,
+			TargetWorkerID: req.TargetWorkerID,
+			TargetPoolID:   req.TargetPoolID,
+			Mode:           string(mode),
+			MigratedVMIDs:  []string{},
+			DeferredVMIDs:  []string{},
+		}
+
+		var immediateVMs []*db.VM
+		for _, v := range candidates {
+			if isVMRunningForMigration(v.Status) && mode == api.MigrationModeDeferred {
+				if _, schedErr := s.scheduleDeferredMigration(bgCtx, v, req.TargetWorkerID, req.TargetPoolID, actor); schedErr != nil {
+					out.SandboxesFailed++
+					out.Errors = append(out.Errors, fmt.Sprintf("vm %s: %v", v.ID, schedErr))
+				} else {
+					out.SandboxesDeferred++
+					out.DeferredVMIDs = append(out.DeferredVMIDs, v.ID)
+				}
+				continue
+			}
+			immediateVMs = append(immediateVMs, v)
+		}
+
+		if len(immediateVMs) > 0 {
+			assignedTargets, planErr := s.planMigrationTargets(bgCtx, immediateVMs, req.TargetWorkerID, req.TargetPoolID)
+			if planErr != nil {
+				var rle *api.ResourceLimitError
+				if errors.As(planErr, &rle) {
+					return out, planErr
+				}
+				if strings.Contains(planErr.Error(), "not found") {
+					return out, &httpStatusError{code: http.StatusNotFound, err: planErr}
+				}
+				return out, &httpStatusError{code: http.StatusBadRequest, err: planErr}
+			}
+			migratedIDs, errs := s.executeConcurrentVMMigrations(bgCtx, immediateVMs, assignedTargets, req.TargetPoolID, mode)
+			out.SandboxesMigrated = len(migratedIDs)
+			out.MigratedVMIDs = migratedIDs
+			out.SandboxesFailed += len(errs)
+			out.Errors = append(out.Errors, errs...)
+		}
+
+		s.recordEvent("worker.migrated", actor, workerID, "delivered", 100, out)
+		s.broadcastClusterUpdate()
+		return out, nil
+	})
+	if disconnected {
+		return
+	}
+	if err != nil {
+		writeDetachedError(w, r, err)
+		return
+	}
+	json.NewEncoder(w).Encode(resp)
 }
 
 // handlePoolMigrate handles POST /api/v1/pools/:id/migrate.
@@ -889,6 +1788,14 @@ func (s *Server) handlePoolMigrate(w http.ResponseWriter, r *http.Request, poolI
 		httpError(w, "target_pool_id must differ from source pool", http.StatusBadRequest)
 		return
 	}
+
+	mode, err := normalizeMigrationMode(req.Mode, req.Force)
+	if err != nil {
+		httpError(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	req.Mode = mode
+	req.Force = mode == api.MigrationModeForce
 
 	migrateWorkers := req.MigrateWorkers
 	migrateSandboxes := req.MigrateSandboxes || !req.MigrateWorkers
@@ -921,11 +1828,7 @@ func (s *Server) handlePoolMigrate(w http.ResponseWriter, r *http.Request, poolI
 			}
 			effectivePool := v.PoolID
 			if effectivePool == "" {
-				wid := v.WorkerID
-				if wid == "" {
-					wid = "nod_host_local"
-				}
-				effectivePool = workerPoolBefore[wid]
+				effectivePool = workerPoolBefore[effectiveVMWorkerID(v)]
 			}
 			if effectivePool == poolID {
 				candidates = append(candidates, v)
@@ -935,8 +1838,10 @@ func (s *Server) handlePoolMigrate(w http.ResponseWriter, r *http.Request, poolI
 		out := api.PoolMigrationResponse{
 			SourcePoolID:   poolID,
 			TargetPoolID:   req.TargetPoolID,
+			Mode:           string(mode),
 			MovedWorkerIDs: []string{},
 			MigratedVMIDs:  []string{},
+			DeferredVMIDs:  []string{},
 		}
 
 		movedWorkerSet := make(map[string]bool)
@@ -966,10 +1871,7 @@ func (s *Server) handlePoolMigrate(w http.ResponseWriter, r *http.Request, poolI
 					if v == nil {
 						continue
 					}
-					wid := v.WorkerID
-					if wid == "" {
-						wid = "nod_host_local"
-					}
+					wid := effectiveVMWorkerID(v)
 					if movedWorkerSet[wid] && v.PoolID != req.TargetPoolID {
 						v.PoolID = req.TargetPoolID
 						v.UpdatedAt = time.Now().UTC()
@@ -984,10 +1886,7 @@ func (s *Server) handlePoolMigrate(w http.ResponseWriter, r *http.Request, poolI
 		if migrateSandboxes {
 			var toMigrate []*db.VM
 			for _, v := range candidates {
-				wid := v.WorkerID
-				if wid == "" {
-					wid = "nod_host_local"
-				}
+				wid := effectiveVMWorkerID(v)
 				if movedWorkerSet[wid] && (req.TargetWorkerID == "" || req.TargetWorkerID == wid) {
 					if v.PoolID != req.TargetPoolID {
 						v.PoolID = req.TargetPoolID
@@ -1002,32 +1901,38 @@ func (s *Server) handlePoolMigrate(w http.ResponseWriter, r *http.Request, poolI
 				toMigrate = append(toMigrate, v)
 			}
 
-			if len(toMigrate) > 0 {
-				if err := s.preflightPoolMigrationCapacity(bgCtx, toMigrate, req); err != nil {
-					var rle *api.ResourceLimitError
-					if errors.As(err, &rle) {
-						return out, err
+			var immediateVMs []*db.VM
+			for _, v := range toMigrate {
+				if isVMRunningForMigration(v.Status) && mode == api.MigrationModeDeferred {
+					if _, schedErr := s.scheduleDeferredMigration(bgCtx, v, req.TargetWorkerID, req.TargetPoolID, actor); schedErr != nil {
+						out.SandboxesFailed++
+						out.Errors = append(out.Errors, fmt.Sprintf("vm %s: %v", v.ID, schedErr))
+					} else {
+						out.SandboxesDeferred++
+						out.DeferredVMIDs = append(out.DeferredVMIDs, v.ID)
 					}
-					if strings.Contains(err.Error(), "not found") {
-						return out, &httpStatusError{code: http.StatusNotFound, err: err}
-					}
-					return out, &httpStatusError{code: http.StatusBadRequest, err: err}
+					continue
 				}
+				immediateVMs = append(immediateVMs, v)
 			}
 
-			for _, v := range toMigrate {
-				_, merr := s.migrateSingleVM(bgCtx, v, api.MigrateVMRequest{
-					TargetWorkerID: req.TargetWorkerID,
-					TargetPoolID:   req.TargetPoolID,
-					Force:          req.Force,
-				})
-				if merr != nil {
-					out.SandboxesFailed++
-					out.Errors = append(out.Errors, fmt.Sprintf("vm %s: %v", v.ID, merr))
-				} else {
-					out.SandboxesMigrated++
-					out.MigratedVMIDs = append(out.MigratedVMIDs, v.ID)
+			if len(immediateVMs) > 0 {
+				assignedTargets, planErr := s.planMigrationTargets(bgCtx, immediateVMs, req.TargetWorkerID, req.TargetPoolID)
+				if planErr != nil {
+					var rle *api.ResourceLimitError
+					if errors.As(planErr, &rle) {
+						return out, planErr
+					}
+					if strings.Contains(planErr.Error(), "not found") {
+						return out, &httpStatusError{code: http.StatusNotFound, err: planErr}
+					}
+					return out, &httpStatusError{code: http.StatusBadRequest, err: planErr}
 				}
+				migratedIDs, errs := s.executeConcurrentVMMigrations(bgCtx, immediateVMs, assignedTargets, req.TargetPoolID, mode)
+				out.SandboxesMigrated = len(migratedIDs)
+				out.MigratedVMIDs = migratedIDs
+				out.SandboxesFailed += len(errs)
+				out.Errors = append(out.Errors, errs...)
 			}
 		}
 
@@ -1045,10 +1950,10 @@ func (s *Server) handlePoolMigrate(w http.ResponseWriter, r *http.Request, poolI
 	json.NewEncoder(w).Encode(resp)
 }
 
-func (s *Server) preflightPoolMigrationCapacity(ctx context.Context, candidates []*db.VM, req api.MigratePoolRequest) error {
+func (s *Server) planMigrationTargets(ctx context.Context, candidates []*db.VM, targetWorkerID, targetPoolID string) (map[string]string, error) {
 	workers, localNode, policy, err := s.buildPlacementNodes(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	simWorkers := make([]*db.WorkerNode, 0, len(workers))
 	for _, n := range workers {
@@ -1064,10 +1969,11 @@ func (s *Server) preflightPoolMigrationCapacity(ctx context.Context, candidates 
 		simLocal = &cp
 	}
 
+	assigned := make(map[string]string, len(candidates))
 	for _, v := range candidates {
-		sourceWorkerID := v.WorkerID
-		if sourceWorkerID == "" {
-			sourceWorkerID = "nod_host_local"
+		sourceWorkerID := effectiveVMWorkerID(v)
+		if targetWorkerID != "" && targetWorkerID == sourceWorkerID {
+			return nil, fmt.Errorf("sandbox %s is already on worker %s", v.Name, sourceWorkerID)
 		}
 		var filteredWorkers []*db.WorkerNode
 		for _, n := range simWorkers {
@@ -1082,15 +1988,20 @@ func (s *Server) preflightPoolMigrationCapacity(ctx context.Context, candidates 
 		}
 
 		chosen, selErr := scheduler.SelectNodeForSandbox(ctx, filteredWorkers, filteredLocal, scheduler.SandboxPlacementRequest{
-			WorkerID: req.TargetWorkerID,
-			PoolID:   req.TargetPoolID,
+			WorkerID: targetWorkerID,
+			PoolID:   targetPoolID,
 			VCPUs:    v.VCPUs,
 			MemoryMB: v.MemoryMB,
 			DiskMB:   v.DiskMB,
 		}, policy)
 		if selErr != nil {
-			return selErr
+			return nil, selErr
 		}
+		if (sourceWorkerID == "nod_host_local" || chosen.ID == "nod_host_local") && !s.hasLocalRuntime() {
+			return nil, s.errLocalRuntimeUnavailable()
+		}
+
+		assigned[vmIdentifier(v)] = chosen.ID
 
 		chosen.UsedDiskMB += v.DiskMB
 		if chosen.AvailableDiskMB > 0 {
@@ -1100,9 +2011,7 @@ func (s *Server) preflightPoolMigrationCapacity(ctx context.Context, candidates 
 				chosen.AvailableDiskMB = 0
 			}
 		}
-		if v.Status == db.StatusRunning {
-			chosen.RunningVMs++
-			chosen.UsedVCPUs += v.VCPUs
+		if v.Status != db.StatusPaused {
 			chosen.UsedMemMB += v.MemoryMB
 			if chosen.AvailableMemMB > 0 {
 				if chosen.AvailableMemMB > v.MemoryMB {
@@ -1112,8 +2021,58 @@ func (s *Server) preflightPoolMigrationCapacity(ctx context.Context, candidates 
 				}
 			}
 		}
+		if v.Status.IsActiveRunning() || v.Status == db.StatusQueued {
+			chosen.RunningVMs++
+			chosen.UsedVCPUs += v.VCPUs
+		}
 	}
-	return nil
+	return assigned, nil
+}
+
+func (s *Server) executeConcurrentVMMigrations(
+	ctx context.Context,
+	candidates []*db.VM,
+	assignedTargets map[string]string,
+	targetPoolID string,
+	mode api.MigrationMode,
+) ([]string, []string) {
+	type vmOutcome struct {
+		vmID string
+		err  error
+	}
+	outcomes := make([]vmOutcome, len(candidates))
+	sem := make(chan struct{}, migrationVMConcurrency)
+	var wg sync.WaitGroup
+
+	for i, cand := range candidates {
+		wg.Add(1)
+		go func(idx int, v *db.VM) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			targetWID := assignedTargets[vmIdentifier(v)]
+			_, merr := s.migrateSingleVM(ctx, v, api.MigrateVMRequest{
+				TargetWorkerID: targetWID,
+				TargetPoolID:   targetPoolID,
+				Mode:           mode,
+				Force:          mode == api.MigrationModeForce,
+			})
+			outcomes[idx] = vmOutcome{vmID: v.ID, err: merr}
+		}(i, cand)
+	}
+	wg.Wait()
+
+	migratedIDs := make([]string, 0, len(candidates))
+	var errs []string
+	for _, o := range outcomes {
+		if o.err != nil {
+			errs = append(errs, fmt.Sprintf("vm %s: %v", o.vmID, o.err))
+		} else {
+			migratedIDs = append(migratedIDs, o.vmID)
+		}
+	}
+	return migratedIDs, errs
 }
 
 // handleBulkDeleteVMs handles POST /api/v1/vms/bulk-delete and /api/v1/sandboxes/bulk-delete.
@@ -1466,6 +2425,10 @@ func (s *Server) handleBulkActionVMs(w http.ResponseWriter, r *http.Request) {
 			targets[i] = actionTarget{requestedID: id, resolveErr: "vm not found"}
 			continue
 		}
+		if s.isVMMigrating(v) {
+			targets[i] = actionTarget{requestedID: id, resolveErr: "sandbox is currently migrating"}
+			continue
+		}
 		if action == "delete" && v.Protected {
 			display := v.Name
 			if display == "" {
@@ -1529,13 +2492,19 @@ func (s *Server) handleBulkActionVMs(w http.ResponseWriter, r *http.Request) {
 			}
 			return opErr
 		case "stop":
-			_, opErr := exec.StopVM(bgCtx, isAdmin, v)
+			out, opErr := exec.StopVM(bgCtx, isAdmin, v)
 			if opErr == nil {
 				s.removePortForwardsForVM(bgCtx, v, false)
+				if out != nil {
+					s.maybeTriggerPendingMigration(out)
+				}
 			}
 			return opErr
 		case "save-state", "snapshot":
-			_, opErr := exec.SaveState(bgCtx, v)
+			out, opErr := exec.SaveState(bgCtx, v)
+			if opErr == nil && out != nil {
+				s.maybeTriggerPendingMigration(out)
+			}
 			return opErr
 		case "resume":
 			if qErr := s.enforceRunQuotaWithAdmin(bgCtx, isAdmin, v); qErr != nil {

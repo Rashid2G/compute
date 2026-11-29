@@ -57,6 +57,9 @@ export interface VM {
   startup_script?: string;
   pool_id?: string;
   worker_id?: string;
+  pending_migration_worker_id?: string;
+  pending_migration_pool_id?: string;
+  pending_migration_requested_at?: string | null;
   last_activity_at?: string | null;
   auto_hibernated?: boolean;
   hibernate_reason?: string;
@@ -858,9 +861,12 @@ export interface UpdateWorkerRequest {
   status?: 'ready' | 'cordoned' | 'draining' | 'offline' | string;
 }
 
+export type MigrationMode = 'deferred' | 'force';
+
 export interface MigrateVMRequest {
   target_worker_id?: string;
   target_pool_id?: string;
+  mode?: MigrationMode;
   force?: boolean;
 }
 
@@ -869,18 +875,43 @@ export interface MigratePoolRequest {
   target_worker_id?: string;
   migrate_workers?: boolean;
   migrate_sandboxes?: boolean;
+  mode?: MigrationMode;
   force?: boolean;
 }
 
 export interface PoolMigrationResponse {
   source_pool_id: string;
   target_pool_id: string;
+  mode?: string;
   workers_moved: number;
   workers_failed: number;
   sandboxes_migrated: number;
+  sandboxes_deferred?: number;
   sandboxes_failed: number;
   moved_worker_ids: string[];
   migrated_vm_ids: string[];
+  deferred_vm_ids?: string[];
+  errors?: string[];
+}
+
+export interface MigrateWorkerRequest {
+  target_worker_id?: string;
+  target_pool_id?: string;
+  mode?: MigrationMode;
+  force?: boolean;
+  cordon_source?: boolean;
+}
+
+export interface WorkerMigrationResponse {
+  source_worker_id: string;
+  target_worker_id?: string;
+  target_pool_id?: string;
+  mode?: string;
+  sandboxes_migrated: number;
+  sandboxes_deferred?: number;
+  sandboxes_failed: number;
+  migrated_vm_ids: string[];
+  deferred_vm_ids?: string[];
   errors?: string[];
 }
 

@@ -97,6 +97,9 @@ type Server struct {
 	tasks             map[string]*taskRecord
 	taskOrder         []string
 	feedbackTrackers  sync.Map // vmID -> *vmFeedbackTracker
+	migratingVMs      sync.Map // vmKey -> struct{}
+	pendingMigRetryMu sync.Mutex
+	pendingMigNextTry map[string]time.Time
 
 	rateLimiter          *RateLimiter
 	webhookStatsMu       sync.Mutex
@@ -1875,6 +1878,10 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 		case http.MethodGet:
 			s.encodeVM(w, v)
 		case http.MethodDelete:
+			if s.isVMMigrating(v) {
+				httpError(w, "sandbox is currently migrating", http.StatusConflict)
+				return
+			}
 			if v.Protected {
 				httpError(w, fmt.Sprintf("item %s is protected against deletion", displayName), http.StatusBadRequest)
 				return
@@ -1924,6 +1931,10 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 			json.NewEncoder(w).Encode(map[string]string{"status": "deleted", "id": requestedID})
 
 		case http.MethodPatch, http.MethodPut:
+			if s.isVMMigrating(v) {
+				httpError(w, "sandbox is currently migrating", http.StatusConflict)
+				return
+			}
 			var req vm.UpdateVMConfigRequest
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				httpError(w, "invalid request payload: "+err.Error(), http.StatusBadRequest)
@@ -1982,15 +1993,16 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 		s.handleServeToken(w, r, v)
 		return
 	}
+	if action == "migrate" {
+		s.handleVMMigrate(w, r, v)
+		return
+	}
 	if r.Method != http.MethodPost {
 		httpError(w, "action requires POST", http.StatusMethodNotAllowed)
 		return
 	}
 
 	switch action {
-	case "migrate":
-		s.handleVMMigrate(w, r, v)
-
 	case "clone":
 		var req vm.CreateRequest
 		if r.Body != nil {
@@ -2053,6 +2065,10 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 		s.encodeVM(w, cloned)
 
 	case "run", "start":
+		if s.isVMMigrating(v) {
+			httpError(w, "sandbox is currently migrating", http.StatusConflict)
+			return
+		}
 		_, isAdmin := s.currentOwnerID(r)
 		actor := getActor(r)
 		op, opErr := s.createOperation(ctx, operationSpec{
@@ -2104,6 +2120,10 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 		s.encodeVM(w, startedVM)
 
 	case "restart":
+		if s.isVMMigrating(v) {
+			httpError(w, "sandbox is currently migrating", http.StatusConflict)
+			return
+		}
 		_, isAdmin := s.currentOwnerID(r)
 		actor := getActor(r)
 		op, opErr := s.createOperation(ctx, operationSpec{
@@ -2137,6 +2157,10 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 		s.encodeVM(w, restartedVM)
 
 	case "save-state", "snapshot":
+		if s.isVMMigrating(v) {
+			httpError(w, "sandbox is currently migrating", http.StatusConflict)
+			return
+		}
 		actor := getActor(r)
 		op, opErr := s.createOperation(ctx, operationSpec{
 			OwnerID:    v.OwnerID,
@@ -2164,6 +2188,9 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 			s.recordEvent("snapshot.created", actor, vmID, "delivered", 50, nil)
 			s.broadcastClusterUpdate()
 			s.finishOperation(bgCtx, op, out, nil)
+			if out != nil {
+				s.maybeTriggerPendingMigration(out)
+			}
 			return out, nil
 		})
 		if disconnected {
@@ -2177,6 +2204,10 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 		s.encodeVM(w, savedVM)
 
 	case "resume":
+		if s.isVMMigrating(v) {
+			httpError(w, "sandbox is currently migrating", http.StatusConflict)
+			return
+		}
 		_, isAdmin := s.currentOwnerID(r)
 		actor := getActor(r)
 		op, opErr := s.createOperation(ctx, operationSpec{
@@ -2225,6 +2256,10 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 		s.encodeVM(w, resumedVM)
 
 	case "stop":
+		if s.isVMMigrating(v) {
+			httpError(w, "sandbox is currently migrating", http.StatusConflict)
+			return
+		}
 		_, isAdmin := s.currentOwnerID(r)
 		actor := getActor(r)
 		op, opErr := s.createOperation(ctx, operationSpec{
@@ -2256,6 +2291,9 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 			s.recordEvent("sandbox.stopped", actor, vmID, "delivered", 30, nil)
 			s.broadcastClusterUpdate()
 			s.finishOperation(bgCtx, op, out, nil)
+			if out != nil {
+				s.maybeTriggerPendingMigration(out)
+			}
 			return out, nil
 		})
 		if disconnected {
@@ -5667,6 +5705,8 @@ func (s *Server) handleWorkerActions(w http.ResponseWriter, r *http.Request) {
 		s.broadcastClusterUpdate()
 		s.recordEvent("worker.reconcile", getActor(r), id, "delivered", 15, nil)
 		json.NewEncoder(w).Encode(map[string]string{"status": node.Status})
+	case "migrate":
+		s.handleWorkerMigrate(w, r, id)
 	default:
 		httpError(w, "unknown action", http.StatusNotFound)
 	}

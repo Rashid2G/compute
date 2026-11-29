@@ -24,10 +24,10 @@ _compute_completion() {
 
     local auth_subcommands="login signup whoami me keys logout"
     local auth_keys_subcommands="list create revoke delete rm"
-    local sandbox_subcommands="list ls create start run stop save-state snapshot resume delete rm protect unprotect network-isolation images templates file cp process ps info inspect show url expose ports unexpose exec ssh"
+    local sandbox_subcommands="list ls create start run stop save-state snapshot resume migrate delete rm protect unprotect network-isolation images templates file cp process ps info inspect show url expose ports unexpose exec ssh"
     local job_subcommands="run list ls info logs cancel"
-    local worker_subcommands="token list ls info cordon uncordon drain delete rm"
-    local pool_subcommands="list ls create delete rm"
+    local worker_subcommands="token list ls info cordon uncordon drain migrate delete rm"
+    local pool_subcommands="list ls create migrate delete rm"
     local image_subcommands="list ls build create inspect show delete rm"
     local template_subcommands="list ls create launch inspect show delete rm"
     local keys_subcommands="list ls add create new apply reconcile repair update set edit set-default show info get delete rm remove"
@@ -132,6 +132,10 @@ _compute_completion() {
                     start|run|stop|save-state|snapshot|resume|delete|rm|info|inspect|show|protect|unprotect)
                         local vms=$("$completion_command" __complete vms 2>/dev/null)
                         COMPREPLY=( $(compgen -W "$vms --help" -- "$cur") )
+                        ;;
+                    migrate)
+                        local vms=$("$completion_command" __complete vms 2>/dev/null)
+                        COMPREPLY=( $(compgen -W "$vms --worker --pool --mode --force --cancel --help" -- "$cur") )
                         ;;
                     network-isolation)
                         if [[ $cword -eq 3 ]]; then
@@ -246,9 +250,13 @@ _compute_completion() {
                             COMPREPLY=( $(compgen -W "--pool --name --help" -- "$cur") )
                         fi
                         ;;
-                    info|cordon|drain|delete|rm)
+                    info|cordon|uncordon|drain|delete|rm)
                         local workers=$("$completion_command" __complete workers 2>/dev/null)
                         COMPREPLY=( $(compgen -W "$workers --help" -- "$cur") )
+                        ;;
+                    migrate)
+                        local workers=$("$completion_command" __complete workers 2>/dev/null)
+                        COMPREPLY=( $(compgen -W "$workers --target-worker --target-pool --mode --force --cordon --help" -- "$cur") )
                         ;;
                     list|ls)
                         COMPREPLY=( $(compgen -W "--help" -- "$cur") )
@@ -267,6 +275,10 @@ _compute_completion() {
                     delete|rm)
                         local pools=$("$completion_command" __complete pools 2>/dev/null)
                         COMPREPLY=( $(compgen -W "$pools --help" -- "$cur") )
+                        ;;
+                    migrate)
+                        local pools=$("$completion_command" __complete pools 2>/dev/null)
+                        COMPREPLY=( $(compgen -W "$pools --target-pool --target-worker --mode --force --move-workers --help" -- "$cur") )
                         ;;
                     list|ls|create)
                         COMPREPLY=( $(compgen -W "--help" -- "$cur") )
@@ -417,6 +429,7 @@ _compute() {
                 'stop:Stop sandboxes'
                 'save-state:Save sandbox snapshot'
                 'resume:Resume sandbox from snapshot'
+                'migrate:Migrate sandbox to another worker or pool'
                 'delete:Delete sandboxes'
                 'protect:Enable deletion protection'
                 'unprotect:Disable deletion protection'
@@ -437,10 +450,10 @@ _compute() {
             subcommands=('run:Run a job' 'list:List jobs' 'info:Inspect a job' 'logs:Show job logs' 'cancel:Cancel a job')
             ;;
         worker|workers)
-            subcommands=('token:Manage enrollment tokens' 'list:List workers' 'info:Inspect a worker' 'cordon:Cordon a worker' 'uncordon:Uncordon a worker' 'drain:Drain a worker' 'delete:Delete a worker')
+            subcommands=('token:Manage enrollment tokens' 'list:List workers' 'info:Inspect a worker' 'cordon:Cordon a worker' 'uncordon:Uncordon a worker' 'drain:Drain a worker' 'migrate:Migrate sandboxes off a worker' 'delete:Delete a worker')
             ;;
         pool|pools)
-            subcommands=('list:List pools' 'create:Create a pool' 'delete:Delete a pool')
+            subcommands=('list:List pools' 'create:Create a pool' 'migrate:Migrate a pool and its sandboxes' 'delete:Delete a pool')
             ;;
         image|images)
             subcommands=('list:List images' 'build:Build a custom image' 'inspect:Inspect an image' 'delete:Delete an image')
@@ -504,10 +517,10 @@ complete -c compute -n "not __fish_seen_subcommand_from $commands" -a completion
 complete -c compute -n "not __fish_seen_subcommand_from $commands" -a help -d "Show help documentation"
 
 complete -c compute -n "__fish_seen_subcommand_from auth" -a "login signup whoami keys logout"
-complete -c compute -n "__fish_seen_subcommand_from sandbox vm" -a "list ls create start run stop save-state snapshot resume delete rm protect unprotect network-isolation info inspect show url expose ports unexpose file cp process ps exec ssh"
+complete -c compute -n "__fish_seen_subcommand_from sandbox vm" -a "list ls create start run stop save-state snapshot resume migrate delete rm protect unprotect network-isolation info inspect show url expose ports unexpose file cp process ps exec ssh"
 complete -c compute -n "__fish_seen_subcommand_from job jobs" -a "run list ls info logs cancel"
-complete -c compute -n "__fish_seen_subcommand_from worker workers" -a "token list ls info cordon uncordon drain delete rm"
-complete -c compute -n "__fish_seen_subcommand_from pool pools" -a "list ls create delete rm"
+complete -c compute -n "__fish_seen_subcommand_from worker workers" -a "token list ls info cordon uncordon drain migrate delete rm"
+complete -c compute -n "__fish_seen_subcommand_from pool pools" -a "list ls create migrate delete rm"
 complete -c compute -n "__fish_seen_subcommand_from image images" -a "list ls build create inspect show delete rm"
 complete -c compute -n "__fish_seen_subcommand_from template templates" -a "list ls create launch inspect show delete rm"
 complete -c compute -n "__fish_seen_subcommand_from keys key ssh-keys" -a "list ls add create apply reconcile repair update set-default show info get delete rm remove"

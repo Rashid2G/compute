@@ -310,6 +310,9 @@ func main() {
 	}
 	pfCancel()
 
+	// Monitor pending deferred sandbox migrations (executes automatically once running VMs pause or stop).
+	server.StartPendingMigrationMonitor(context.Background(), 5*time.Second)
+
 	// Built-in DNS responder: gives every sandbox a routable
 	// <sandbox>.<username>.<base-domain> name. SSH carries no hostname, so the
 	// wildcard dispatch for SSH happens here, at the DNS layer.

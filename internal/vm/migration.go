@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -12,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Rashid2G/compute/internal/db"
@@ -21,6 +24,46 @@ import (
 )
 
 const defaultMigrationChunkSize = 4 * 1024 * 1024 // 4 MiB
+
+var (
+	migrationBufPool = sync.Pool{
+		New: func() interface{} {
+			b := make([]byte, defaultMigrationChunkSize)
+			return &b
+		},
+	}
+	migrationGzipPool = sync.Pool{
+		New: func() interface{} {
+			w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+			return w
+		},
+	}
+)
+
+func getChunkBuffer(size int) ([]byte, func()) {
+	if size <= defaultMigrationChunkSize {
+		ptr := migrationBufPool.Get().(*[]byte)
+		return (*ptr)[:size], func() { migrationBufPool.Put(ptr) }
+	}
+	return make([]byte, size), func() {}
+}
+
+func writeZeroRange(f *os.File, offset, length int64) error {
+	remaining := length
+	pos := offset
+	for remaining > 0 {
+		n := remaining
+		if n > int64(len(zeroBlock)) {
+			n = int64(len(zeroBlock))
+		}
+		if _, err := f.WriteAt(zeroBlock[:n], pos); err != nil {
+			return fmt.Errorf("zero %s at %d: %w", f.Name(), pos, err)
+		}
+		pos += n
+		remaining -= n
+	}
+	return nil
+}
 
 func validateSafeVMKey(key string) error {
 	if key == "" {
@@ -156,6 +199,102 @@ func (m *Manager) targetArtifactPath(vmKey, kind string) (string, error) {
 	return targetPath, nil
 }
 
+// ScanVMArtifactMap scans a local VM artifact and returns its non-zero chunk extents and optional SHA-256 hashes.
+func (m *Manager) ScanVMArtifactMap(ctx context.Context, vmID, kind string, chunkSize int, includeHashes bool) (*api.WorkerVMArtifactMapResponse, error) {
+	if err := validateSafeVMKey(vmID); err != nil {
+		return nil, err
+	}
+	vm, err := m.GetVM(ctx, vmID)
+	if err != nil {
+		return nil, err
+	}
+	if vm == nil {
+		return nil, fmt.Errorf("vm %s not found", vmID)
+	}
+	path, err := m.ArtifactPath(vm, kind)
+	if err != nil {
+		return nil, err
+	}
+	return ScanFileDataChunks(path, chunkSize, includeHashes)
+}
+
+// ScanFileDataChunks scans path using SEEK_DATA where supported and returns all non-zero chunks.
+func ScanFileDataChunks(path string, chunkSize int, includeHashes bool) (*api.WorkerVMArtifactMapResponse, error) {
+	if chunkSize <= 0 {
+		chunkSize = defaultMigrationChunkSize
+	}
+	if chunkSize > 16*1024*1024 {
+		chunkSize = 16 * 1024 * 1024
+	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", path, err)
+	}
+	defer f.Close()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat %s: %w", path, err)
+	}
+	totalSize := fi.Size()
+	resp := &api.WorkerVMArtifactMapResponse{
+		TotalSize: totalSize,
+		ChunkSize: chunkSize,
+		Chunks:    []api.MigrationChunkSpec{},
+	}
+	if totalSize == 0 {
+		return resp, nil
+	}
+
+	buf, releaseBuf := getChunkBuffer(chunkSize)
+	defer releaseBuf()
+
+	var offset int64
+	chunkSz64 := int64(chunkSize)
+	for offset < totalSize {
+		dataPos, eof, seekErr := seekFileData(f, offset)
+		if seekErr != nil {
+			return nil, fmt.Errorf("seek data %s at %d: %w", path, offset, seekErr)
+		}
+		if eof || dataPos >= totalSize {
+			break
+		}
+		// Align dataPos down to chunk boundary so chunk offsets match ExportFileChunk offsets.
+		aligned := (dataPos / chunkSz64) * chunkSz64
+		if aligned > offset {
+			offset = aligned
+		}
+
+		toRead := chunkSz64
+		if offset+toRead > totalSize {
+			toRead = totalSize - offset
+		}
+		n, readErr := f.ReadAt(buf[:toRead], offset)
+		if readErr != nil && readErr != io.EOF {
+			return nil, fmt.Errorf("read %s at %d: %w", path, offset, readErr)
+		}
+		if n <= 0 {
+			break
+		}
+		slice := buf[:n]
+		if !isAllZero(slice) {
+			spec := api.MigrationChunkSpec{
+				Offset: offset,
+				Length: n,
+			}
+			if includeHashes {
+				sum := sha256.Sum256(slice)
+				spec.SHA256 = hex.EncodeToString(sum[:])
+			}
+			resp.Chunks = append(resp.Chunks, spec)
+		}
+		offset += int64(n)
+	}
+
+	return resp, nil
+}
+
 // ExportVMArtifactChunk reads a chunk from a VM's local disk or snapshot file, gzips it, and returns base64 data.
 func (m *Manager) ExportVMArtifactChunk(ctx context.Context, vmID, kind string, offset int64, length int) (*api.WorkerVMExportDiskResponse, error) {
 	if err := validateSafeVMKey(vmID); err != nil {
@@ -175,7 +314,7 @@ func (m *Manager) ExportVMArtifactChunk(ctx context.Context, vmID, kind string, 
 	return ExportFileChunk(path, offset, length)
 }
 
-// ExportFileChunk reads up to length bytes at offset from path, compresses with gzip, and base64 encodes them.
+// ExportFileChunk reads up to length bytes at offset from path, compresses with gzip when beneficial, and base64 encodes them.
 func ExportFileChunk(path string, offset int64, length int) (*api.WorkerVMExportDiskResponse, error) {
 	if offset < 0 {
 		offset = 0
@@ -213,7 +352,9 @@ func ExportFileChunk(path string, offset int64, length int) (*api.WorkerVMExport
 	if offset+toRead > totalSize {
 		toRead = totalSize - offset
 	}
-	buf := make([]byte, toRead)
+	buf, releaseBuf := getChunkBuffer(int(toRead))
+	defer releaseBuf()
+
 	n, err := f.ReadAt(buf, offset)
 	if err != nil && err != io.EOF {
 		return nil, fmt.Errorf("read %s at %d: %w", path, offset, err)
@@ -230,36 +371,57 @@ func ExportFileChunk(path string, offset int64, length int) (*api.WorkerVMExport
 		}, nil
 	}
 
+	sum := sha256.Sum256(buf)
+	hashHex := hex.EncodeToString(sum[:])
+
 	var gzBuf bytes.Buffer
-	gw, err := gzip.NewWriterLevel(&gzBuf, gzip.BestSpeed)
-	if err != nil {
-		return nil, err
-	}
+	gw := migrationGzipPool.Get().(*gzip.Writer)
+	gw.Reset(&gzBuf)
 	if _, err := gw.Write(buf); err != nil {
 		_ = gw.Close()
+		gw.Reset(io.Discard)
+		migrationGzipPool.Put(gw)
 		return nil, err
 	}
 	if err := gw.Close(); err != nil {
+		gw.Reset(io.Discard)
+		migrationGzipPool.Put(gw)
 		return nil, err
+	}
+	gw.Reset(io.Discard)
+	migrationGzipPool.Put(gw)
+
+	payload := gzBuf.Bytes()
+	gzipped := true
+	if len(payload) >= len(buf) {
+		// Incompressible chunk: skip gzip inflation and save decompression CPU on target.
+		payload = buf
+		gzipped = false
 	}
 
 	return &api.WorkerVMExportDiskResponse{
 		Offset:    offset,
 		RawLength: n,
 		TotalSize: totalSize,
-		Data:      base64.StdEncoding.EncodeToString(gzBuf.Bytes()),
+		Data:      base64.StdEncoding.EncodeToString(payload),
 		EOF:       offset+int64(n) >= totalSize,
-		Gzipped:   true,
+		Gzipped:   gzipped,
+		SHA256:    hashHex,
 	}, nil
 }
 
 // ImportFileChunk decodes (and optionally gunzips) a chunk and writes non-zero bytes at offset, preserving sparseness.
 func ImportFileChunk(path string, offset, totalSize int64, dataB64 string, gzipped bool) error {
+	return ImportFileChunkWithOptions(path, offset, totalSize, dataB64, gzipped, offset == 0, false, false, 0)
+}
+
+// ImportFileChunkWithOptions writes or clears an artifact chunk with explicit truncation/resize/hole-punching flags.
+func ImportFileChunkWithOptions(path string, offset, totalSize int64, dataB64 string, gzipped, truncate, resize, writeZero bool, rawLength int) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return fmt.Errorf("mkdir %s: %w", filepath.Dir(path), err)
 	}
 	flags := os.O_CREATE | os.O_RDWR
-	if offset == 0 {
+	if truncate {
 		flags |= os.O_TRUNC
 	}
 	f, err := os.OpenFile(path, flags, 0644)
@@ -268,9 +430,15 @@ func ImportFileChunk(path string, offset, totalSize int64, dataB64 string, gzipp
 	}
 	defer f.Close()
 
-	if offset == 0 && totalSize >= 0 {
+	if (truncate || resize) && totalSize >= 0 {
 		if err := f.Truncate(totalSize); err != nil {
 			return fmt.Errorf("truncate %s to %d: %w", path, totalSize, err)
+		}
+	}
+
+	if writeZero && rawLength > 0 {
+		if err := punchFileHole(f, offset, int64(rawLength)); err != nil {
+			return err
 		}
 	}
 
@@ -294,6 +462,9 @@ func ImportFileChunk(path string, offset, totalSize int64, dataB64 string, gzipp
 		raw = decompressed
 	}
 	if len(raw) == 0 || isAllZero(raw) {
+		if !truncate && rawLength > 0 {
+			return punchFileHole(f, offset, int64(rawLength))
+		}
 		return nil
 	}
 	if _, err := f.WriteAt(raw, offset); err != nil {
@@ -363,7 +534,8 @@ func (m *Manager) ImportVMArtifactChunk(ctx context.Context, req api.WorkerVMImp
 		return nil, err
 	}
 
-	if req.Offset == 0 && kind == "disk" && req.TotalSize > 0 {
+	truncate := req.Init || (req.Offset == 0 && !req.NoTruncate)
+	if truncate && kind == "disk" && req.TotalSize > 0 {
 		// Check local disk capacity before writing a new migrated disk.
 		reqMB := req.TotalSize / (1024 * 1024)
 		if reqMB <= 0 && incoming != nil && incoming.DiskMB > 0 {
@@ -376,8 +548,8 @@ func (m *Manager) ImportVMArtifactChunk(ctx context.Context, req api.WorkerVMImp
 		}
 	}
 
-	if req.Data != "" || (req.Offset == 0 && req.TotalSize >= 0) {
-		if err := ImportFileChunk(targetPath, req.Offset, req.TotalSize, req.Data, req.Gzipped); err != nil {
+	if req.Init || req.Resize || req.WriteZero || req.Data != "" || (req.Offset == 0 && !req.NoTruncate && req.TotalSize >= 0) {
+		if err := ImportFileChunkWithOptions(targetPath, req.Offset, req.TotalSize, req.Data, req.Gzipped, truncate, req.Resize, req.WriteZero, req.RawLength); err != nil {
 			return nil, err
 		}
 	}
@@ -429,9 +601,10 @@ func (m *Manager) ImportVMArtifactChunk(ctx context.Context, req api.WorkerVMImp
 	if vm.ID == "" {
 		vm.ID = req.VMID
 	}
-	if vm.Status == "" || vm.Status == db.StatusRunning {
+	if vm.Status == "" || vm.Status.IsActiveRunning() {
 		vm.Status = db.StatusStopped
 	}
+	vm.ClearPendingMigration()
 	vm.DesiredRunning = false
 	vm.PID = 0
 	vm.SocketPath = ""
@@ -500,7 +673,11 @@ func (m *Manager) assignLocalNetworkForImportedVM(ctx context.Context, vm *db.VM
 			return fmt.Errorf("allocate local ip for imported vm: %w", err)
 		}
 		vm.IPAddress = ip
-		vm.MACAddress = mac
+		// Firecracker snapshots bake the virtio-net MAC address into device state,
+		// so preserve MACAddress for paused sandboxes to keep host anti-spoof rules valid.
+		if vm.Status != db.StatusPaused || vm.MACAddress == "" {
+			vm.MACAddress = mac
+		}
 	} else if vm.MACAddress == "" {
 		vm.MACAddress = network.GenerateMAC(net.ParseIP(vm.IPAddress))
 	}

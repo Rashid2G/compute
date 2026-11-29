@@ -241,7 +241,8 @@ type WorkerVMCreateRequest struct {
 
 // WorkerVMIDRequest identifies a sandbox for lifecycle RPCs.
 type WorkerVMIDRequest struct {
-	VMID string `json:"vm_id"`
+	VMID  string `json:"vm_id"`
+	Force bool   `json:"force,omitempty"`
 }
 
 // WorkerVMExecRequest executes a command inside a sandbox on a worker.
@@ -279,6 +280,28 @@ type WorkerVMSSHSyncRequest struct {
 	PublicKeys []string `json:"public_keys"`
 }
 
+// WorkerVMArtifactMapRequest asks a worker to scan an artifact for sparse non-zero chunks and optional hashes.
+type WorkerVMArtifactMapRequest struct {
+	VMID          string `json:"vm_id"`
+	Kind          string `json:"kind,omitempty"`
+	ChunkSize     int    `json:"chunk_size,omitempty"`
+	IncludeHashes bool   `json:"include_hashes,omitempty"`
+}
+
+// MigrationChunkSpec describes a single non-zero chunk extent inside a VM artifact.
+type MigrationChunkSpec struct {
+	Offset int64  `json:"offset"`
+	Length int    `json:"length"`
+	SHA256 string `json:"sha256,omitempty"`
+}
+
+// WorkerVMArtifactMapResponse describes the non-zero chunks and size of a VM artifact.
+type WorkerVMArtifactMapResponse struct {
+	TotalSize int64                `json:"total_size"`
+	ChunkSize int                  `json:"chunk_size"`
+	Chunks    []MigrationChunkSpec `json:"chunks"`
+}
+
 // WorkerVMExportDiskRequest requests a gzipped chunk of a VM disk or snapshot file.
 type WorkerVMExportDiskRequest struct {
 	VMID   string `json:"vm_id"`
@@ -295,18 +318,24 @@ type WorkerVMExportDiskResponse struct {
 	Data      string `json:"data"`
 	EOF       bool   `json:"eof"`
 	Gzipped   bool   `json:"gzipped"`
+	SHA256    string `json:"sha256,omitempty"`
 }
 
 // WorkerVMImportDiskRequest streams a disk/snapshot chunk to a target worker and optionally registers the VM.
 type WorkerVMImportDiskRequest struct {
-	VMID      string          `json:"vm_id"`
-	Kind      string          `json:"kind,omitempty"` // "disk" (default), "snapshot", "mem"
-	Offset    int64           `json:"offset"`
-	TotalSize int64           `json:"total_size"`
-	Data      string          `json:"data"`
-	Gzipped   bool            `json:"gzipped"`
-	Finalize  bool            `json:"finalize,omitempty"`
-	VM        json.RawMessage `json:"vm,omitempty"`
+	VMID       string          `json:"vm_id"`
+	Kind       string          `json:"kind,omitempty"` // "disk" (default), "snapshot", "mem"
+	Offset     int64           `json:"offset"`
+	TotalSize  int64           `json:"total_size"`
+	Data       string          `json:"data"`
+	Gzipped    bool            `json:"gzipped"`
+	Init       bool            `json:"init,omitempty"`
+	NoTruncate bool            `json:"no_truncate,omitempty"`
+	Resize     bool            `json:"resize,omitempty"`
+	WriteZero  bool            `json:"write_zero,omitempty"`
+	RawLength  int             `json:"raw_length,omitempty"`
+	Finalize   bool            `json:"finalize,omitempty"`
+	VM         json.RawMessage `json:"vm,omitempty"`
 }
 
 // WorkerVMCloneRequest clones an existing sandbox on a worker node.

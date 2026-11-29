@@ -37,6 +37,7 @@ import { toast } from 'sonner';
 
 import { Button } from '@/components/ui/button';
 import { CopyButton } from '@/components/copy-button';
+import { MigrationModeSelector } from '@/components/migration-mode-selector';
 import {
   Dialog,
   DialogContent,
@@ -50,6 +51,7 @@ import { formatDateTime, formatMemory, formatRelativeTime } from '@/lib/format';
 import { openSSHTerminalWindow } from '@/lib/terminal';
 import { primarySandboxAddress, sandboxAccess } from '@/lib/sandbox-access';
 import type {
+  MigrationMode,
   NetworkInspectResult,
   NetworkIsolationMode,
   PortForwardRecord,
@@ -127,7 +129,6 @@ export function SandboxOptionsDialog({
   onSnapshot,
   onClone,
   onResize,
-  onMigrate,
   onToggleProtection,
   onInspectJson,
   onRefresh,
@@ -173,7 +174,7 @@ export function SandboxOptionsDialog({
   // In-dialog Migrate state
   const [migrateWorkerId, setMigrateWorkerId] = useState('');
   const [migratePoolId, setMigratePoolId] = useState('');
-  const [migrateForce, setMigrateForce] = useState(false);
+  const [migrateMode, setMigrateMode] = useState<MigrationMode>('deferred');
   const [isMigrating, setIsMigrating] = useState(false);
 
   const vmId = vm?.id ?? null;
@@ -201,8 +202,9 @@ export function SandboxOptionsDialog({
       setResizeMemoryMb(vm.memory_mb || 2048);
       setResizeDiskGb(Math.max(1, Math.round((vm.disk_mb || DEFAULT_DISK_MB) / 1024)));
       setResizeAutoStart(vm.status === 'running');
-      setMigrateWorkerId(vm.worker_id || '');
+      setMigrateWorkerId('');
       setMigratePoolId(vm.pool_id || 'default');
+      setMigrateMode('deferred');
     }
 
     // Inspect network
@@ -474,24 +476,42 @@ export function SandboxOptionsDialog({
   async function handleMigrateSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!vm) return;
-    if (onMigrate) {
-      onOpenChange(false);
-      onMigrate(vm);
-      return;
-    }
     setIsMigrating(true);
     const toastID = toast.loading(`Migrating sandbox ${vm.name}…`);
     try {
-      await api.migrateVM(vm.id, {
+      const res = await api.migrateVM(vm.id, {
         target_worker_id: migrateWorkerId || undefined,
         target_pool_id: migratePoolId || undefined,
-        force: migrateForce,
+        mode: migrateMode,
+        force: migrateMode === 'force',
       });
-      toast.success(`Migrated sandbox ${vm.name}`, { id: toastID });
+      if (res?.pending_migration_requested_at) {
+        toast.success(`Scheduled migration for ${vm.name}`, {
+          id: toastID,
+          description: 'Running sandbox stayed online; it will migrate automatically once stopped or paused.',
+        });
+      } else {
+        toast.success(`Migrated sandbox ${vm.name}`, { id: toastID });
+      }
       onOpenChange(false);
       await onRefresh?.();
     } catch (err) {
       toast.error(`Migration failed: ${errorMessage(err)}`, { id: toastID });
+    } finally {
+      setIsMigrating(false);
+    }
+  }
+
+  async function handleCancelPendingMigration() {
+    if (!vm) return;
+    setIsMigrating(true);
+    const toastID = toast.loading(`Cancelling pending migration for ${vm.name}…`);
+    try {
+      await api.cancelVMMigration(vm.id);
+      toast.success(`Cancelled pending migration for ${vm.name}`, { id: toastID });
+      await onRefresh?.();
+    } catch (err) {
+      toast.error(`Failed to cancel pending migration: ${errorMessage(err)}`, { id: toastID });
     } finally {
       setIsMigrating(false);
     }
@@ -1699,6 +1719,30 @@ export function SandboxOptionsDialog({
                   <p className="text-[11px] text-muted-foreground">
                     Move execution to a different cluster worker node.
                   </p>
+                  {vm.pending_migration_requested_at && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 border border-warning/40 bg-warning/10 px-3 py-2 text-xs">
+                      <div className="min-w-0">
+                        <div className="font-mono text-[10.5px] font-semibold uppercase text-warning">
+                          Migration Pending
+                        </div>
+                        <div className="text-[11px] text-muted-foreground">
+                          Scheduled to auto-migrate once stopped or paused
+                          {vm.pending_migration_worker_id ? ` → worker ${vm.pending_migration_worker_id}` : ''}
+                          {vm.pending_migration_pool_id ? ` (pool ${vm.pending_migration_pool_id})` : ''}.
+                        </div>
+                      </div>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={isMigrating}
+                        onClick={() => void handleCancelPendingMigration()}
+                        className="h-7 text-xs"
+                      >
+                        Cancel Pending Migration
+                      </Button>
+                    </div>
+                  )}
                   <form onSubmit={(e) => void handleMigrateSubmit(e)} className="space-y-3 pt-1">
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <div>
@@ -1706,16 +1750,19 @@ export function SandboxOptionsDialog({
                           Target Worker Node
                         </label>
                         <select
+                          aria-label="Target Worker Node"
                           value={migrateWorkerId}
                           onChange={(e) => setMigrateWorkerId(e.target.value)}
                           className="h-8 w-full border border-border bg-background px-2 font-mono text-xs text-foreground"
                         >
                           <option value="">Automatic (Scheduler)</option>
-                          {workers.map((w) => (
-                            <option key={w.id} value={w.id}>
-                              {w.name} ({w.id})
-                            </option>
-                          ))}
+                          {workers
+                            .filter((w) => w.id !== vm.worker_id)
+                            .map((w) => (
+                              <option key={w.id} value={w.id}>
+                                {w.name} ({w.id})
+                              </option>
+                            ))}
                         </select>
                       </div>
                       <div>
@@ -1723,6 +1770,7 @@ export function SandboxOptionsDialog({
                           Target Worker Pool
                         </label>
                         <select
+                          aria-label="Target Worker Pool"
                           value={migratePoolId}
                           onChange={(e) => setMigratePoolId(e.target.value)}
                           className="h-8 w-full border border-border bg-background px-2 font-mono text-xs text-foreground"
@@ -1737,23 +1785,25 @@ export function SandboxOptionsDialog({
                       </div>
                     </div>
 
-                    <div className="flex items-center justify-between pt-1">
-                      <label className="flex items-center gap-2 text-xs text-muted-foreground cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={migrateForce}
-                          onChange={(e) => setMigrateForce(e.target.checked)}
-                          className="h-3.5 w-3.5 accent-primary"
-                        />
-                        <span>Force migration even if target node is under load</span>
-                      </label>
+                    <MigrationModeSelector
+                      mode={migrateMode}
+                      onChange={setMigrateMode}
+                      isRunning={vm.status === 'running'}
+                      disabled={isMigrating}
+                    />
+
+                    <div className="flex justify-end pt-1">
                       <Button
                         type="submit"
                         disabled={isMigrating}
                         size="sm"
                         className="h-7 text-xs"
                       >
-                        {isMigrating ? 'Migrating…' : 'Migrate Sandbox'}
+                        {isMigrating
+                          ? 'Migrating…'
+                          : vm.status === 'running' && migrateMode === 'deferred'
+                            ? 'Schedule Migration'
+                            : 'Migrate Sandbox'}
                       </Button>
                     </div>
                   </form>

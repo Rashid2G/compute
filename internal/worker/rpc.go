@@ -394,8 +394,14 @@ func (c *Client) dispatchRPC(ctx context.Context, req api.WorkerRPCRequest) (int
 		if err := json.Unmarshal(req.Payload, &payload); err != nil {
 			return nil, fmt.Errorf("invalid vm.delete payload: %w", err)
 		}
-		if err := mgr.DeleteVM(ctx, payload.VMID); err != nil {
-			return nil, err
+		if payload.Force {
+			if err := mgr.ForceDeleteVM(ctx, payload.VMID); err != nil {
+				return nil, err
+			}
+		} else {
+			if err := mgr.DeleteVM(ctx, payload.VMID); err != nil {
+				return nil, err
+			}
 		}
 		return map[string]interface{}{"deleted": true, "vm_id": payload.VMID}, nil
 
@@ -475,6 +481,13 @@ func (c *Client) dispatchRPC(ctx context.Context, req api.WorkerRPCRequest) (int
 			return nil, err
 		}
 		return map[string]interface{}{"status": "synced", "vm_id": payload.VMID}, nil
+
+	case "vm.artifact_map":
+		var payload api.WorkerVMArtifactMapRequest
+		if err := json.Unmarshal(req.Payload, &payload); err != nil {
+			return nil, fmt.Errorf("invalid vm.artifact_map payload: %w", err)
+		}
+		return mgr.ScanVMArtifactMap(ctx, payload.VMID, payload.Kind, payload.ChunkSize, payload.IncludeHashes)
 
 	case "vm.export_disk":
 		var payload api.WorkerVMExportDiskRequest

@@ -581,20 +581,36 @@ func TestMilestone2_VMMigrationAndPoolMigration(t *testing.T) {
 		t.Fatalf("disk checksum mismatch after local->w1 migration")
 	}
 
-	// 2. Start VM on w1, verify migrate without force returns 409, then migrate w1 -> w2 with force=true
+	// 2. Start VM on w1, verify deferred migrate returns 202 (stays running until stopped/paused),
+	// test DELETE /migrate cancel, then migrate w1 -> w2 with mode=force
 	rRun, bRun := doJSONRequest(t, http.MethodPost, h.ts.URL+"/api/v1/vms/"+v.ID+"/run", nil)
 	if rRun.StatusCode != http.StatusOK {
 		t.Fatalf("run on w1 failed: %d %s", rRun.StatusCode, string(bRun))
 	}
-	conflictResp, _ := doJSONRequest(t, http.MethodPost, h.ts.URL+"/api/v1/vms/"+v.ID+"/migrate", api.MigrateVMRequest{
+	deferResp, deferBody := doJSONRequest(t, http.MethodPost, h.ts.URL+"/api/v1/vms/"+v.ID+"/migrate", api.MigrateVMRequest{
 		TargetWorkerID: w2.id,
 	})
-	if conflictResp.StatusCode != http.StatusConflict {
-		t.Fatalf("expected 409 Conflict migrating running VM without force, got %d", conflictResp.StatusCode)
+	if deferResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted migrating running VM in deferred mode, got %d: %s", deferResp.StatusCode, string(deferBody))
+	}
+	var deferredVM db.VM
+	_ = json.Unmarshal(deferBody, &deferredVM)
+	if deferredVM.PendingMigrationRequestedAt == nil || deferredVM.PendingMigrationWorkerID != w2.id || deferredVM.Status != db.StatusRunning || deferredVM.WorkerID != w1.id {
+		t.Fatalf("expected pending migration keeping VM running on %s, got %+v", w1.id, deferredVM)
+	}
+	cancelResp, cancelBody := doJSONRequest(t, http.MethodDelete, h.ts.URL+"/api/v1/vms/"+v.ID+"/migrate", nil)
+	if cancelResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK cancelling pending migration, got %d: %s", cancelResp.StatusCode, string(cancelBody))
+	}
+	var cancelledVM db.VM
+	_ = json.Unmarshal(cancelBody, &cancelledVM)
+	if cancelledVM.PendingMigrationRequestedAt != nil {
+		t.Fatalf("expected pending migration cleared on cancel, got %+v", cancelledVM)
 	}
 
 	m2Resp, m2Body := doJSONRequest(t, http.MethodPost, h.ts.URL+"/api/v1/vms/"+v.ID+"/migrate", api.MigrateVMRequest{
 		TargetWorkerID: w2.id,
+		Mode:           api.MigrationModeForce,
 		Force:          true,
 	})
 	if m2Resp.StatusCode != http.StatusOK {
@@ -963,5 +979,373 @@ func TestMilestone2_MigrateRollbackRestartsRunningSourceVM(t *testing.T) {
 	}
 	if targetVM, _ := w2.vmMgr.GetVM(context.Background(), created.ID); targetVM != nil {
 		t.Fatalf("expected target worker to have no VM record after rollback, got %+v", targetVM)
+	}
+}
+
+func waitForVM(t *testing.T, store *db.Store, vmID string, timeout time.Duration, pred func(*db.VM) bool, desc string) *db.VM {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	var last *db.VM
+	for time.Now().Before(deadline) {
+		v, err := store.GetVM(context.Background(), vmID)
+		if err == nil && v != nil {
+			last = v
+			if pred(v) {
+				return v
+			}
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s (last=%+v)", desc, last)
+	return nil
+}
+
+func TestMilestone2_DeferredMigrationAutoTriggersOnPauseAndStop(t *testing.T) {
+	h := newM2Harness(t, config.ResourceLimits{
+		MaxTotalVCPUs:    8,
+		MaxTotalMemoryMB: 1024,
+		MaxTotalDiskMB:   20000,
+	})
+	w1 := h.connectWorker(t, "def-w1", "def-src", config.ResourceLimits{
+		MaxTotalVCPUs:    8,
+		MaxTotalMemoryMB: 1024,
+		MaxTotalDiskMB:   20000,
+	}, "192.168.73.0/24")
+	w2 := h.connectWorker(t, "def-w2", "def-dst", config.ResourceLimits{
+		MaxTotalVCPUs:    8,
+		MaxTotalMemoryMB: 1024,
+		MaxTotalDiskMB:   20000,
+	}, "192.168.74.0/24")
+
+	createRunning := func(name string) db.VM {
+		resp, body := doJSONRequest(t, http.MethodPost, h.ts.URL+"/api/v1/vms", map[string]interface{}{
+			"name":       name,
+			"worker_id":  w1.id,
+			"vcpus":      1,
+			"memory_mb":  128,
+			"disk_mb":    512,
+			"auto_start": true,
+		})
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("create %s failed: %d %s", name, resp.StatusCode, string(body))
+		}
+		var out db.VM
+		_ = json.Unmarshal(body, &out)
+		return out
+	}
+
+	vmPause := createRunning("def-pause")
+	vmStop := createRunning("def-stop")
+
+	for _, id := range []string{vmPause.ID, vmStop.ID} {
+		resp, body := doJSONRequest(t, http.MethodPost, h.ts.URL+"/api/v1/vms/"+id+"/migrate", api.MigrateVMRequest{
+			TargetWorkerID: w2.id,
+			TargetPoolID:   "def-dst",
+			Mode:           api.MigrationModeDeferred,
+		})
+		if resp.StatusCode != http.StatusAccepted {
+			t.Fatalf("expected 202 for deferred migrate on %s, got %d: %s", id, resp.StatusCode, string(body))
+		}
+	}
+
+	// Pause vmPause -> auto-migrates paused state & snapshot/mem to w2
+	pResp, pBody := doJSONRequest(t, http.MethodPost, h.ts.URL+"/api/v1/vms/"+vmPause.ID+"/save-state", nil)
+	if pResp.StatusCode != http.StatusOK {
+		t.Fatalf("save-state failed: %d %s", pResp.StatusCode, string(pBody))
+	}
+	migratedPaused := waitForVM(t, h.store, vmPause.ID, 10*time.Second, func(v *db.VM) bool {
+		return v.WorkerID == w2.id && !v.HasPendingMigration()
+	}, "paused VM auto-migration to w2")
+	if migratedPaused.Status != db.StatusPaused || migratedPaused.PoolID != "def-dst" {
+		t.Fatalf("expected paused VM migrated to w2/def-dst, got %+v", migratedPaused)
+	}
+	w2Paused, _ := w2.vmMgr.GetVM(context.Background(), vmPause.ID)
+	if w2Paused == nil || w2Paused.SnapshotPath == "" || w2Paused.MemFilePath == "" {
+		t.Fatalf("expected snapshot/mem transferred to w2, got %+v", w2Paused)
+	}
+	if _, err := os.Stat(w2Paused.SnapshotPath); err != nil {
+		t.Fatalf("expected snapshot file on w2: %v", err)
+	}
+	if _, err := os.Stat(w2Paused.MemFilePath); err != nil {
+		t.Fatalf("expected mem file on w2: %v", err)
+	}
+
+	// Stop vmStop -> auto-migrates stopped VM to w2
+	sResp, sBody := doJSONRequest(t, http.MethodPost, h.ts.URL+"/api/v1/vms/"+vmStop.ID+"/stop", nil)
+	if sResp.StatusCode != http.StatusOK {
+		t.Fatalf("stop failed: %d %s", sResp.StatusCode, string(sBody))
+	}
+	migratedStopped := waitForVM(t, h.store, vmStop.ID, 10*time.Second, func(v *db.VM) bool {
+		return v.WorkerID == w2.id && !v.HasPendingMigration()
+	}, "stopped VM auto-migration to w2")
+	if migratedStopped.Status != db.StatusStopped || migratedStopped.PoolID != "def-dst" {
+		t.Fatalf("expected stopped VM migrated to w2/def-dst, got %+v", migratedStopped)
+	}
+}
+
+func TestMilestone2_ForceMigrationLivePreCopyDeltaPauseAndResume(t *testing.T) {
+	h := newM2Harness(t, config.ResourceLimits{
+		MaxTotalVCPUs:    8,
+		MaxTotalMemoryMB: 1024,
+		MaxTotalDiskMB:   20000,
+	})
+	w1 := h.connectWorker(t, "precpy-w1", "precpy-pool-1", config.ResourceLimits{
+		MaxTotalVCPUs:    8,
+		MaxTotalMemoryMB: 1024,
+		MaxTotalDiskMB:   20000,
+	}, "192.168.75.0/24")
+	w2 := h.connectWorker(t, "precpy-w2", "precpy-pool-2", config.ResourceLimits{
+		MaxTotalVCPUs:    8,
+		MaxTotalMemoryMB: 1024,
+		MaxTotalDiskMB:   20000,
+	}, "192.168.76.0/24")
+
+	resp, body := doJSONRequest(t, http.MethodPost, h.ts.URL+"/api/v1/vms", map[string]interface{}{
+		"name":       "vm-precpy",
+		"worker_id":  w1.id,
+		"vcpus":      1,
+		"memory_mb":  128,
+		"disk_mb":    512,
+		"auto_start": true,
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create running vm failed: %d %s", resp.StatusCode, string(body))
+	}
+	var created db.VM
+	_ = json.Unmarshal(body, &created)
+
+	// Populate source disk with non-zero islands around sparse holes.
+	srcVM, _ := w1.vmMgr.GetVM(context.Background(), created.ID)
+	f, err := os.OpenFile(srcVM.DiskPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(10 * 1024 * 1024); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt([]byte("PRECOPY-BLOCK-ONE"), 0); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt([]byte("PRECOPY-BLOCK-TAIL"), 8*1024*1024+123); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	wantBytes, err := os.ReadFile(srcVM.DiskPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSum := sha256.Sum256(wantBytes)
+
+	migResp, migBody := doJSONRequest(t, http.MethodPost, h.ts.URL+"/api/v1/vms/"+created.ID+"/migrate", api.MigrateVMRequest{
+		TargetWorkerID: w2.id,
+		TargetPoolID:   "precpy-pool-2",
+		Mode:           api.MigrationModeForce,
+	})
+	if migResp.StatusCode != http.StatusOK {
+		t.Fatalf("force migrate failed: %d %s", migResp.StatusCode, string(migBody))
+	}
+	var after db.VM
+	_ = json.Unmarshal(migBody, &after)
+	if after.WorkerID != w2.id || after.PoolID != "precpy-pool-2" || after.Status != db.StatusRunning {
+		t.Fatalf("expected running VM on %s/precpy-pool-2 after pause-resume migration, got %+v", w2.id, after)
+	}
+	w2VM, _ := w2.vmMgr.GetVM(context.Background(), created.ID)
+	if w2VM == nil || w2VM.SnapshotPath == "" || w2VM.MemFilePath == "" {
+		t.Fatalf("expected snapshot/mem state preserved alongside resumed VM, got %+v", w2VM)
+	}
+	gotBytes, err := os.ReadFile(w2VM.DiskPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sha256.Sum256(gotBytes) != wantSum {
+		t.Fatalf("disk checksum mismatch after live pre-copy + pause-resume migration")
+	}
+	if stale, _ := w1.store.GetVM(context.Background(), created.ID); stale != nil {
+		t.Fatalf("expected source VM deleted from %s store", w1.id)
+	}
+}
+
+func TestMilestone2_WorkerAndPoolMigrationModes(t *testing.T) {
+	h := newM2Harness(t, config.ResourceLimits{
+		MaxTotalVCPUs:    16,
+		MaxTotalMemoryMB: 1024,
+		MaxTotalDiskMB:   20000,
+	})
+	w1 := h.connectWorker(t, "wm-w1", "wm-src", config.ResourceLimits{
+		MaxTotalVCPUs:    16,
+		MaxTotalMemoryMB: 1024,
+		MaxTotalDiskMB:   20000,
+	}, "192.168.77.0/24")
+	w2 := h.connectWorker(t, "wm-w2", "wm-dst", config.ResourceLimits{
+		MaxTotalVCPUs:    16,
+		MaxTotalMemoryMB: 1024,
+		MaxTotalDiskMB:   20000,
+	}, "192.168.78.0/24")
+
+	createVM := func(name string, autoStart bool) db.VM {
+		resp, body := doJSONRequest(t, http.MethodPost, h.ts.URL+"/api/v1/vms", map[string]interface{}{
+			"name":       name,
+			"worker_id":  w1.id,
+			"vcpus":      1,
+			"memory_mb":  128,
+			"disk_mb":    512,
+			"auto_start": autoStart,
+		})
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("create %s failed: %d %s", name, resp.StatusCode, string(body))
+		}
+		var out db.VM
+		_ = json.Unmarshal(body, &out)
+		return out
+	}
+
+	vmRun := createVM("wm-run", true)
+	vmPaused := createVM("wm-paused", true)
+	pResp, pBody := doJSONRequest(t, http.MethodPost, h.ts.URL+"/api/v1/vms/"+vmPaused.ID+"/save-state", nil)
+	if pResp.StatusCode != http.StatusOK {
+		t.Fatalf("save-state failed: %d %s", pResp.StatusCode, string(pBody))
+	}
+	vmStopped := createVM("wm-stopped", true)
+	stopResp, stopBody := doJSONRequest(t, http.MethodPost, h.ts.URL+"/api/v1/vms/"+vmStopped.ID+"/stop", nil)
+	if stopResp.StatusCode != http.StatusOK {
+		t.Fatalf("stop wm-stopped failed: %d %s", stopResp.StatusCode, string(stopBody))
+	}
+
+	// 1. Worker migrate with mode=deferred + cordon_source=true: paused & stopped migrate immediately, running deferred.
+	wmResp, wmBody := doJSONRequest(t, http.MethodPost, h.ts.URL+"/api/v1/workers/"+w1.id+"/migrate", api.MigrateWorkerRequest{
+		TargetWorkerID: w2.id,
+		TargetPoolID:   "wm-dst",
+		Mode:           api.MigrationModeDeferred,
+		CordonSource:   true,
+	})
+	if wmResp.StatusCode != http.StatusOK {
+		t.Fatalf("worker migrate deferred failed: %d %s", wmResp.StatusCode, string(wmBody))
+	}
+	var wm api.WorkerMigrationResponse
+	_ = json.Unmarshal(wmBody, &wm)
+	if wm.Mode != "deferred" || wm.SandboxesMigrated != 2 || wm.SandboxesDeferred != 1 || wm.SandboxesFailed != 0 {
+		t.Fatalf("unexpected deferred worker migration response: %+v", wm)
+	}
+	srcNode, _ := h.store.GetWorkerNode(context.Background(), w1.id)
+	if srcNode == nil || srcNode.Status != "cordoned" {
+		t.Fatalf("expected source worker %s cordoned, got %+v", w1.id, srcNode)
+	}
+	if gotPaused, _ := h.store.GetVM(context.Background(), vmPaused.ID); gotPaused == nil || gotPaused.WorkerID != w2.id || gotPaused.Status != db.StatusPaused {
+		t.Fatalf("expected paused VM migrated to %s in paused state, got %+v", w2.id, gotPaused)
+	}
+	if gotStopped, _ := h.store.GetVM(context.Background(), vmStopped.ID); gotStopped == nil || gotStopped.WorkerID != w2.id || gotStopped.Status != db.StatusStopped {
+		t.Fatalf("expected stopped VM migrated to %s in stopped state, got %+v", w2.id, gotStopped)
+	}
+	if gotRun, _ := h.store.GetVM(context.Background(), vmRun.ID); gotRun == nil || gotRun.WorkerID != w1.id || gotRun.Status != db.StatusRunning || !gotRun.HasPendingMigration() {
+		t.Fatalf("expected running VM stayed on %s with pending migration, got %+v", w1.id, gotRun)
+	}
+
+	// 2. Worker migrate with mode=force migrates the remaining running VM via pause -> resume.
+	wmForceResp, wmForceBody := doJSONRequest(t, http.MethodPost, h.ts.URL+"/api/v1/workers/"+w1.id+"/migrate", api.MigrateWorkerRequest{
+		TargetWorkerID: w2.id,
+		TargetPoolID:   "wm-dst",
+		Mode:           api.MigrationModeForce,
+		CordonSource:   true,
+	})
+	if wmForceResp.StatusCode != http.StatusOK {
+		t.Fatalf("worker migrate force failed: %d %s", wmForceResp.StatusCode, string(wmForceBody))
+	}
+	var wmForce api.WorkerMigrationResponse
+	_ = json.Unmarshal(wmForceBody, &wmForce)
+	if wmForce.Mode != "force" || wmForce.SandboxesMigrated != 1 || wmForce.SandboxesDeferred != 0 || wmForce.SandboxesFailed != 0 {
+		t.Fatalf("unexpected force worker migration response: %+v", wmForce)
+	}
+	if gotRun, _ := h.store.GetVM(context.Background(), vmRun.ID); gotRun == nil || gotRun.WorkerID != w2.id || gotRun.Status != db.StatusRunning || gotRun.HasPendingMigration() {
+		t.Fatalf("expected running VM resumed on %s without pending flag, got %+v", w2.id, gotRun)
+	}
+
+	// 3. Uncordon w1 and verify Pool Migration in deferred mode migrates paused & defers running.
+	_, _ = doJSONRequest(t, http.MethodPost, h.ts.URL+"/api/v1/workers/"+w1.id+"/uncordon", nil)
+	pmRun := createVM("pm-run", true)
+	pmPaused := createVM("pm-paused", true)
+	_, _ = doJSONRequest(t, http.MethodPost, h.ts.URL+"/api/v1/vms/"+pmPaused.ID+"/save-state", nil)
+
+	pmResp, pmBody := doJSONRequest(t, http.MethodPost, h.ts.URL+"/api/v1/pools/wm-src/migrate", api.MigratePoolRequest{
+		TargetPoolID:     "wm-dst",
+		Mode:             api.MigrationModeDeferred,
+		MigrateSandboxes: true,
+	})
+	if pmResp.StatusCode != http.StatusOK {
+		t.Fatalf("pool migrate deferred failed: %d %s", pmResp.StatusCode, string(pmBody))
+	}
+	var pm api.PoolMigrationResponse
+	_ = json.Unmarshal(pmBody, &pm)
+	if pm.Mode != "deferred" || pm.SandboxesMigrated != 1 || pm.SandboxesDeferred != 1 || len(pm.DeferredVMIDs) != 1 || pm.DeferredVMIDs[0] != pmRun.ID {
+		t.Fatalf("unexpected pool deferred migration summary: %+v", pm)
+	}
+	// CleanupLocalVMFiles safety check on w2's paused VM does not clobber paused status or remote records.
+	srcCopy := &db.VM{ID: pmPaused.ID, WorkerID: w1.id, PoolID: "wm-src", Status: db.StatusPaused}
+	if err := w1.store.SaveVM(context.Background(), srcCopy); err == nil {
+		if err := w1.vmMgr.CleanupLocalVMFiles(context.Background(), pmPaused.ID); err != nil {
+			t.Fatalf("CleanupLocalVMFiles failed: %v", err)
+		}
+		if afterClean, _ := w1.store.GetVM(context.Background(), pmPaused.ID); afterClean == nil || afterClean.Status != db.StatusPaused {
+			t.Fatalf("CleanupLocalVMFiles must preserve DB status, got %+v", afterClean)
+		}
+	}
+}
+
+func TestMilestone2_ForceMigrationTargetResumeRollback(t *testing.T) {
+	h := newM2Harness(t, config.ResourceLimits{
+		MaxTotalVCPUs:    8,
+		MaxTotalMemoryMB: 1024,
+		MaxTotalDiskMB:   20000,
+	})
+	w1 := h.connectWorker(t, "rbres-w1", "rbres-p1", config.ResourceLimits{
+		MaxTotalVCPUs:    8,
+		MaxTotalMemoryMB: 1024,
+		MaxTotalDiskMB:   20000,
+	}, "192.168.79.0/24")
+	w2 := h.connectWorker(t, "rbres-w2", "rbres-p2", config.ResourceLimits{
+		MaxTotalVCPUs:    8,
+		MaxTotalMemoryMB: 1024,
+		MaxTotalDiskMB:   20000,
+	}, "192.168.80.0/24")
+
+	resp, body := doJSONRequest(t, http.MethodPost, h.ts.URL+"/api/v1/vms", map[string]interface{}{
+		"name":       "vm-resume-rb",
+		"worker_id":  w1.id,
+		"vcpus":      1,
+		"memory_mb":  128,
+		"disk_mb":    512,
+		"auto_start": true,
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create running vm failed: %d %s", resp.StatusCode, string(body))
+	}
+	var created db.VM
+	_ = json.Unmarshal(body, &created)
+
+	// Inject failure during ResumeVM on target worker w2.
+	w2.vmMgr.SetLauncher(func(ctx context.Context, v *db.VM) error {
+		return fmt.Errorf("injected target resume failure")
+	})
+
+	migResp, migBody := doJSONRequest(t, http.MethodPost, h.ts.URL+"/api/v1/vms/"+created.ID+"/migrate", api.MigrateVMRequest{
+		TargetWorkerID: w2.id,
+		Mode:           api.MigrationModeForce,
+	})
+	if migResp.StatusCode == http.StatusOK {
+		t.Fatalf("expected force migrate to fail on target resume error, got 200: %s", string(migBody))
+	}
+
+	cpVM, _ := h.store.GetVM(context.Background(), created.ID)
+	if cpVM == nil || cpVM.WorkerID != w1.id || cpVM.Status != db.StatusRunning {
+		t.Fatalf("expected source VM resumed back to running on %s, got %+v", w1.id, cpVM)
+	}
+	srcVM, _ := w1.vmMgr.GetVM(context.Background(), created.ID)
+	if srcVM == nil || srcVM.Status != db.StatusRunning {
+		t.Fatalf("expected source worker VM status running after rollback, got %+v", srcVM)
+	}
+	if targetVM, _ := w2.vmMgr.GetVM(context.Background(), created.ID); targetVM != nil {
+		t.Fatalf("expected target worker cleaned up after resume rollback, got %+v", targetVM)
 	}
 }

@@ -681,9 +681,15 @@ func (s *Server) reconcileWorkerState(ctx context.Context, workerID string) {
 				lv.PID != rv.PID ||
 				lv.DesiredRunning != rv.DesiredRunning
 			if changed {
-				if _, err := s.syncRemoteVMRecord(rpcCtx, lv, rv); err == nil {
+				if synced, err := s.syncRemoteVMRecord(rpcCtx, lv, rv); err == nil {
 					updated++
+					if synced != nil {
+						lv = synced
+					}
 				}
+			}
+			if lv.HasPendingMigration() && (lv.Status == db.StatusStopped || lv.Status == db.StatusPaused) {
+				s.maybeTriggerPendingMigration(lv)
 			}
 			continue
 		}
@@ -694,6 +700,9 @@ func (s *Server) reconcileWorkerState(ctx context.Context, workerID string) {
 			if err := s.saveVMRecord(rpcCtx, lv); err == nil {
 				updated++
 			}
+		}
+		if lv.HasPendingMigration() && (lv.Status == db.StatusStopped || lv.Status == db.StatusPaused) {
+			s.maybeTriggerPendingMigration(lv)
 		}
 	}
 	if updated > 0 {
