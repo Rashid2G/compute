@@ -477,3 +477,71 @@ func fileExists(path string) bool {
 	info, err := os.Stat(path)
 	return err == nil && !info.IsDir()
 }
+
+func TestSSH_WakesPausedIdleVM(t *testing.T) {
+	root := t.TempDir()
+	store, err := db.NewStore(filepath.Join(root, "db", "test.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	imagesDir := filepath.Join(root, "images")
+	_ = os.MkdirAll(imagesDir, 0755)
+	_ = os.WriteFile(filepath.Join(imagesDir, "rootfs.ext4"), []byte("test rootfs"), 0600)
+
+	storMgr, err := storage.NewManager(storage.Config{
+		BaseImagesDir: imagesDir,
+		VMsDir:        filepath.Join(root, "vms"),
+		DefaultRootfs: "rootfs.ext4",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if avail, err := storMgr.GetAvailableDiskSpaceMB(); err == nil && avail < 256 {
+		t.Skipf("skipping test: insufficient free disk space on %s (%d MB < 256 MB)", root, avail)
+	}
+
+	policy := db.DefaultSchedulingPolicy()
+	policy.HostReservedDiskMB = 0
+	_ = store.SaveSchedulingPolicy(context.Background(), policy)
+
+	netMgr, err := network.NewManager(network.Config{SubnetCIDR: "192.168.51.0/24"}, testRunner{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.ConfigPath = "config/daemon.json"
+	cfg.Jobs.LocalExecution = false
+	withTestHostCapacity(&cfg)
+
+	serverObj := NewServer(vm.NewManager(vm.Config{}, store, netMgr, storMgr), cfg)
+	ts := httptest.NewServer(serverObj)
+	t.Cleanup(ts.Close)
+
+	if err := store.SaveVM(context.Background(), &db.VM{
+		ID:              "vm-paused-ssh-test",
+		Name:            "paused-ssh-test",
+		Status:          db.StatusPaused,
+		AutoHibernated:  true,
+		HibernateReason: "idle_memory_reclaim",
+		IPAddress:       "192.168.51.10",
+		OwnerID:         "default",
+	}); err != nil {
+		t.Fatalf("failed to save VM: %v", err)
+	}
+
+	resp, err := http.Get(ts.URL + "/api/v1/vms/vm-paused-ssh-test/ssh")
+	if err != nil {
+		t.Fatalf("GET /ssh failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	// Because the VM is paused (not stopped), handleVMSSH attempts to resume it
+	// rather than rejecting with 400 "is not running". Without a real snapshot on disk,
+	// ResumeVM fails and returns 500 "failed to wake paused vm".
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("expected 500 when resume is attempted without snapshot, got %d", resp.StatusCode)
+	}
+}

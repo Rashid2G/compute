@@ -4150,6 +4150,53 @@ func (s *Server) handleVMSSH(w http.ResponseWriter, r *http.Request, vmID string
 		return
 	}
 
+	if v.Status == db.StatusPaused {
+		exec, execErr := s.executorForVM(v)
+		if execErr != nil {
+			if isWS {
+				opts, ok := s.checkWebSocketOrigin(w, r)
+				if !ok {
+					return
+				}
+				if conn, wsErr := websocket.Accept(w, r, opts); wsErr == nil {
+					msg := fmt.Sprintf("\r\n\x1b[31;1m[Compute Error]\x1b[0m Failed to wake paused VM '%s': %v\r\n", v.Name, execErr)
+					_ = conn.Write(r.Context(), websocket.MessageText, []byte(msg))
+					_ = conn.Close(websocket.StatusInternalError, "resume failed")
+				}
+			} else {
+				httpError(w, fmt.Sprintf("failed to wake paused vm %s: %v", vmID, execErr), http.StatusInternalServerError)
+			}
+			return
+		}
+		out, uErr := exec.ResumeVM(r.Context(), v)
+		if uErr != nil {
+			if isWS {
+				opts, ok := s.checkWebSocketOrigin(w, r)
+				if !ok {
+					return
+				}
+				if conn, wsErr := websocket.Accept(w, r, opts); wsErr == nil {
+					msg := fmt.Sprintf("\r\n\x1b[31;1m[Compute Error]\x1b[0m Failed to wake paused VM '%s': %v\r\n", v.Name, uErr)
+					_ = conn.Write(r.Context(), websocket.MessageText, []byte(msg))
+					_ = conn.Close(websocket.StatusInternalError, "resume failed")
+				}
+			} else {
+				httpError(w, fmt.Sprintf("failed to wake paused vm %s: %v", vmID, uErr), http.StatusInternalServerError)
+			}
+			return
+		}
+		if out != nil {
+			v = out
+			if v.Status == db.StatusRunning {
+				s.schedulePostBootSetup(r.Context(), v)
+			}
+		}
+		s.recordEvent("sandbox.resumed", getActor(r), vmID, "delivered", 25, map[string]interface{}{
+			"reason": "ssh_wake",
+		})
+		s.broadcastClusterUpdate()
+	}
+
 	if v.Status != "running" {
 		if isWS {
 			opts, ok := s.checkWebSocketOrigin(w, r)
