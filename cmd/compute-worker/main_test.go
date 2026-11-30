@@ -139,3 +139,15 @@ func TestWorkerCheckConfigDefaults(t *testing.T) {
 		t.Fatalf("unexpected jailer settings: %+v", cfg)
 	}
 }
+
+func TestWorkerCgroupParent(t *testing.T) {
+	if got := workerCgroupParent(worker.Config{Name: "phys-w1"}); got != "/sys/fs/cgroup/compute-worker-phys-w1" {
+		t.Fatalf("got %q, want /sys/fs/cgroup/compute-worker-phys-w1", got)
+	}
+	if got := workerCgroupParent(worker.Config{Name: "bad/name space"}); got != "/sys/fs/cgroup/compute-worker-bad-name-space" {
+		t.Fatalf("got %q, want /sys/fs/cgroup/compute-worker-bad-name-space", got)
+	}
+	if got := workerCgroupParent(worker.Config{Name: "phys-w1", CgroupParent: "/sys/fs/cgroup/custom"}); got != "/sys/fs/cgroup/custom" {
+		t.Fatalf("got %q, want /sys/fs/cgroup/custom", got)
+	}
+}

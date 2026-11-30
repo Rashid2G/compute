@@ -2,13 +2,22 @@ package vm
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
+
+	"github.com/Rashid2G/compute/internal/db"
+	"github.com/Rashid2G/compute/internal/network"
+	"github.com/Rashid2G/compute/internal/storage"
+	"github.com/Rashid2G/compute/pkg/api"
 )
 
 func fileSHA256(t *testing.T, path string) ([sha256.Size]byte, int64) {
@@ -297,5 +306,223 @@ func TestExportFileChunk_IncompressibleSkipsGzip(t *testing.T) {
 	}
 	if !bytes.Equal(decoded, raw) {
 		t.Fatalf("decoded raw payload mismatch")
+	}
+}
+
+func TestAssignLocalNetworkForImportedVM_PausedPreservesMACAndRenewsTAP(t *testing.T) {
+	store, err := db.NewStore(filepath.Join(t.TempDir(), "net-import.db"))
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	netMgr, err := network.NewManager(network.Config{SubnetCIDR: "172.29.0.0/24"}, noopNetRunner{})
+	if err != nil {
+		t.Fatalf("network.NewManager: %v", err)
+	}
+	mgr := &Manager{store: store, netMgr: netMgr}
+
+	pausedVM := &db.VM{
+		ID:         "vm-paused-net",
+		Status:     db.StatusPaused,
+		IPAddress:  "172.25.0.10",
+		MACAddress: "06:00:ac:19:00:0a",
+		TAPDevice:  "mftap-old111",
+	}
+	if err := mgr.assignLocalNetworkForImportedVM(context.Background(), pausedVM); err != nil {
+		t.Fatalf("assignLocalNetworkForImportedVM(paused): %v", err)
+	}
+	if pausedVM.IPAddress == "172.25.0.10" || pausedVM.IPAddress == "" {
+		t.Fatalf("expected fresh subnet IP for paused import, got %q", pausedVM.IPAddress)
+	}
+	if pausedVM.MACAddress != "06:00:ac:19:00:0a" {
+		t.Fatalf("expected paused import to preserve snapshot MAC, got %q", pausedVM.MACAddress)
+	}
+	if pausedVM.TAPDevice == "" || pausedVM.TAPDevice == "mftap-old111" {
+		t.Fatalf("expected fresh TAP device for paused import, got %q", pausedVM.TAPDevice)
+	}
+
+	stoppedVM := &db.VM{
+		ID:         "vm-stopped-net",
+		Status:     db.StatusStopped,
+		IPAddress:  "172.25.0.11",
+		MACAddress: "06:00:ac:19:00:0b",
+		TAPDevice:  "mftap-old222",
+	}
+	if err := mgr.assignLocalNetworkForImportedVM(context.Background(), stoppedVM); err != nil {
+		t.Fatalf("assignLocalNetworkForImportedVM(stopped): %v", err)
+	}
+	if stoppedVM.MACAddress == "06:00:ac:19:00:0b" || stoppedVM.MACAddress == "" {
+		t.Fatalf("expected fresh MAC for stopped import, got %q", stoppedVM.MACAddress)
+	}
+	if stoppedVM.TAPDevice == "" || stoppedVM.TAPDevice == "mftap-old222" {
+		t.Fatalf("expected fresh TAP for stopped import, got %q", stoppedVM.TAPDevice)
+	}
+}
+
+func TestImportVMArtifactChunk_CanonicalRootfsAndSameSubnetTAPRenewal(t *testing.T) {
+	tmpDir := t.TempDir()
+	store, err := db.NewStore(filepath.Join(tmpDir, "import.db"))
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	vmsDir := filepath.Join(tmpDir, "vms")
+	storMgr, err := storage.NewManager(storage.Config{
+		BaseImagesDir: filepath.Join(tmpDir, "images"),
+		VMsDir:        vmsDir,
+	})
+	if err != nil {
+		t.Fatalf("storage.NewManager: %v", err)
+	}
+	netMgr, err := network.NewManager(network.Config{
+		SubnetCIDR: "172.30.0.0/24",
+		BridgeIP:   "172.30.0.1/24",
+	}, noopNetRunner{})
+	if err != nil {
+		t.Fatalf("network.NewManager: %v", err)
+	}
+
+	mgr := &Manager{
+		store:   store,
+		storMgr: storMgr,
+		netMgr:  netMgr,
+		vms:     make(map[string]*db.VM),
+	}
+
+	incoming := &db.VM{
+		ID:         "vm-rootfstest",
+		InternalID: "ins_rootfstest",
+		Name:       "rootfstest",
+		WorkerID:   "worker-src",
+		Status:     db.StatusPaused,
+		IPAddress:  "172.30.0.5",
+		MACAddress: "06:00:ac:1e:00:05",
+		TAPDevice:  "mftap-srctap",
+	}
+	metaJSON, err := json.Marshal(incoming)
+	if err != nil {
+		t.Fatalf("marshal incoming vm: %v", err)
+	}
+
+	payload := []byte("ext4")
+	imported, err := mgr.ImportVMArtifactChunk(context.Background(), api.WorkerVMImportDiskRequest{
+		VMID:      "ins_rootfstest",
+		Kind:      "disk",
+		Offset:    0,
+		TotalSize: int64(len(payload)),
+		Data:      base64.StdEncoding.EncodeToString(payload),
+		Finalize:  true,
+		VM:        metaJSON,
+	})
+	if err != nil {
+		t.Fatalf("ImportVMArtifactChunk: %v", err)
+	}
+
+	wantDisk := filepath.Join(vmsDir, "ins_rootfstest", "rootfs.ext4")
+	if imported.DiskPath != wantDisk {
+		t.Fatalf("imported.DiskPath = %q, want %q", imported.DiskPath, wantDisk)
+	}
+	gotBytes, err := os.ReadFile(wantDisk)
+	if err != nil {
+		t.Fatalf("read %s: %v", wantDisk, err)
+	}
+	if !bytes.Equal(gotBytes, payload) {
+		t.Fatalf("rootfs bytes = %q, want %q", gotBytes, payload)
+	}
+	if _, err := os.Stat(filepath.Join(vmsDir, "ins_rootfstest", "disk.ext4")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected legacy disk.ext4 file created (err=%v)", err)
+	}
+	if imported.TAPDevice == "" || imported.TAPDevice == "mftap-srctap" {
+		t.Fatalf("expected fresh local TAP even when sharing subnet, got %q", imported.TAPDevice)
+	}
+	if imported.WorkerID != "" || IsRemoteVM(imported) {
+		t.Fatalf("expected imported VM to clear source WorkerID for local ownership, got %q", imported.WorkerID)
+	}
+
+	resolved, err := mgr.ArtifactPath(&db.VM{ID: "vm-rootfstest", InternalID: "ins_rootfstest"}, "disk")
+	if err != nil {
+		t.Fatalf("ArtifactPath: %v", err)
+	}
+	if resolved != wantDisk {
+		t.Fatalf("ArtifactPath = %q, want %q", resolved, wantDisk)
+	}
+}
+
+type noopNetRunner struct{}
+
+func (noopNetRunner) Run(context.Context, string, ...string) ([]byte, error) {
+	return nil, nil
+}
+
+type recordingNetRunner struct {
+	mu   sync.Mutex
+	cmds []string
+}
+
+func (r *recordingNetRunner) Run(_ context.Context, name string, args ...string) ([]byte, error) {
+	r.mu.Lock()
+	r.cmds = append(r.cmds, strings.Join(append([]string{name}, args...), " "))
+	r.mu.Unlock()
+	return nil, nil
+}
+
+func (r *recordingNetRunner) hasCmd(substr string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, c := range r.cmds {
+		if strings.Contains(c, substr) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *recordingNetRunner) reset() {
+	r.mu.Lock()
+	r.cmds = nil
+	r.mu.Unlock()
+}
+
+func TestReconcileAndPrune_SkipsTAPDuringActiveResumeOrStart(t *testing.T) {
+	store, err := db.NewStore(filepath.Join(t.TempDir(), "reconcile.db"))
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	runner := &recordingNetRunner{}
+	netMgr, err := network.NewManager(network.Config{SubnetCIDR: "10.92.0.0/24"}, runner)
+	if err != nil {
+		t.Fatalf("network.NewManager: %v", err)
+	}
+	mgr := NewManager(Config{}, store, netMgr, nil)
+
+	pausedVM := &db.VM{
+		ID:        "vm-resume-tap",
+		Name:      "resume-tap",
+		Status:    db.StatusPaused,
+		TAPDevice: "mftap-resuming1",
+	}
+	if err := store.SaveVM(context.Background(), pausedVM); err != nil {
+		t.Fatalf("SaveVM: %v", err)
+	}
+
+	release := mgr.markTAPInUse(pausedVM.TAPDevice)
+	if _, err := mgr.ReconcileAndPrune(context.Background()); err != nil {
+		t.Fatalf("ReconcileAndPrune while in-use: %v", err)
+	}
+	if runner.hasCmd("ip link del dev mftap-resuming1") {
+		t.Fatalf("expected ReconcileAndPrune to preserve active TAP during resume/start")
+	}
+
+	release()
+	runner.reset()
+	if _, err := mgr.ReconcileAndPrune(context.Background()); err != nil {
+		t.Fatalf("ReconcileAndPrune after release: %v", err)
+	}
+	if !runner.hasCmd("ip link del dev mftap-resuming1") {
+		t.Fatalf("expected ReconcileAndPrune to prune paused VM TAP after release")
 	}
 }

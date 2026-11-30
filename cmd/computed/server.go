@@ -97,7 +97,7 @@ type Server struct {
 	tasks             map[string]*taskRecord
 	taskOrder         []string
 	feedbackTrackers  sync.Map // vmID -> *vmFeedbackTracker
-	migratingVMs      sync.Map // vmKey -> struct{}
+	migratingVMs      sync.Map // vmKey -> *vmMigrationState
 	pendingMigRetryMu sync.Mutex
 	pendingMigNextTry map[string]time.Time
 
@@ -1878,8 +1878,7 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 		case http.MethodGet:
 			s.encodeVM(w, v)
 		case http.MethodDelete:
-			if s.isVMMigrating(v) {
-				httpError(w, "sandbox is currently migrating", http.StatusConflict)
+			if s.rejectIfVMMigrating(w, r, &v) {
 				return
 			}
 			if v.Protected {
@@ -1931,8 +1930,7 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 			json.NewEncoder(w).Encode(map[string]string{"status": "deleted", "id": requestedID})
 
 		case http.MethodPatch, http.MethodPut:
-			if s.isVMMigrating(v) {
-				httpError(w, "sandbox is currently migrating", http.StatusConflict)
+			if s.rejectIfVMMigrating(w, r, &v) {
 				return
 			}
 			var req vm.UpdateVMConfigRequest
@@ -2065,8 +2063,7 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 		s.encodeVM(w, cloned)
 
 	case "run", "start":
-		if s.isVMMigrating(v) {
-			httpError(w, "sandbox is currently migrating", http.StatusConflict)
+		if s.rejectIfVMMigrating(w, r, &v) {
 			return
 		}
 		_, isAdmin := s.currentOwnerID(r)
@@ -2120,8 +2117,7 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 		s.encodeVM(w, startedVM)
 
 	case "restart":
-		if s.isVMMigrating(v) {
-			httpError(w, "sandbox is currently migrating", http.StatusConflict)
+		if s.rejectIfVMMigrating(w, r, &v) {
 			return
 		}
 		_, isAdmin := s.currentOwnerID(r)
@@ -2157,8 +2153,7 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 		s.encodeVM(w, restartedVM)
 
 	case "save-state", "snapshot":
-		if s.isVMMigrating(v) {
-			httpError(w, "sandbox is currently migrating", http.StatusConflict)
+		if s.rejectIfVMMigrating(w, r, &v) {
 			return
 		}
 		actor := getActor(r)
@@ -2204,8 +2199,7 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 		s.encodeVM(w, savedVM)
 
 	case "resume":
-		if s.isVMMigrating(v) {
-			httpError(w, "sandbox is currently migrating", http.StatusConflict)
+		if s.rejectIfVMMigrating(w, r, &v) {
 			return
 		}
 		_, isAdmin := s.currentOwnerID(r)
@@ -2256,8 +2250,7 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 		s.encodeVM(w, resumedVM)
 
 	case "stop":
-		if s.isVMMigrating(v) {
-			httpError(w, "sandbox is currently migrating", http.StatusConflict)
+		if s.rejectIfVMMigrating(w, r, &v) {
 			return
 		}
 		_, isAdmin := s.currentOwnerID(r)

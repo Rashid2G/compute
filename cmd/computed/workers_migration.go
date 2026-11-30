@@ -525,8 +525,7 @@ func (s *Server) handleVMMigrate(w http.ResponseWriter, r *http.Request, v *db.V
 
 	switch r.Method {
 	case http.MethodDelete:
-		if s.isVMMigrating(v) {
-			httpError(w, "sandbox is currently migrating", http.StatusConflict)
+		if s.rejectIfVMMigrating(w, r, &v) {
 			return
 		}
 		release, ok := s.acquireVMMigrationLock(v)
@@ -575,8 +574,7 @@ func (s *Server) handleVMMigrate(w http.ResponseWriter, r *http.Request, v *db.V
 	req.Force = mode == api.MigrationModeForce
 
 	if isVMRunningForMigration(v.Status) && mode == api.MigrationModeDeferred {
-		if s.isVMMigrating(v) {
-			httpError(w, "sandbox is currently migrating", http.StatusConflict)
+		if s.rejectIfVMMigrating(w, r, &v) {
 			return
 		}
 		release, ok := s.acquireVMMigrationLock(v)
@@ -734,6 +732,11 @@ func vmMigrationKey(v *db.VM) string {
 	return v.ID
 }
 
+type vmMigrationState struct {
+	committed atomic.Bool
+	done      chan struct{}
+}
+
 func (s *Server) isVMMigrating(v *db.VM) bool {
 	key := vmMigrationKey(v)
 	if key == "" {
@@ -748,12 +751,64 @@ func (s *Server) acquireVMMigrationLock(v *db.VM) (func(), bool) {
 	if key == "" {
 		return func() {}, true
 	}
-	if _, loaded := s.migratingVMs.LoadOrStore(key, struct{}{}); loaded {
+	st := &vmMigrationState{done: make(chan struct{})}
+	if _, loaded := s.migratingVMs.LoadOrStore(key, st); loaded {
 		return nil, false
 	}
+	var once sync.Once
 	return func() {
-		s.migratingVMs.Delete(key)
+		once.Do(func() {
+			s.migratingVMs.Delete(key)
+			close(st.done)
+		})
 	}, true
+}
+
+func (s *Server) markVMMigrationCommitted(v *db.VM) {
+	key := vmMigrationKey(v)
+	if key == "" {
+		return
+	}
+	if raw, ok := s.migratingVMs.Load(key); ok {
+		if st, ok := raw.(*vmMigrationState); ok && st != nil {
+			st.committed.Store(true)
+		}
+	}
+}
+
+func (s *Server) rejectIfVMMigrating(w http.ResponseWriter, r *http.Request, vp **db.VM) bool {
+	if vp == nil || *vp == nil {
+		return false
+	}
+	key := vmMigrationKey(*vp)
+	if key == "" {
+		return false
+	}
+	raw, ok := s.migratingVMs.Load(key)
+	if !ok {
+		return false
+	}
+	st, ok := raw.(*vmMigrationState)
+	if !ok || st == nil || !st.committed.Load() {
+		httpError(w, "sandbox is currently migrating", http.StatusConflict)
+		return true
+	}
+	waitCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	select {
+	case <-st.done:
+	case <-waitCtx.Done():
+		httpError(w, "sandbox is currently migrating", http.StatusConflict)
+		return true
+	}
+	if s.isVMMigrating(*vp) {
+		httpError(w, "sandbox is currently migrating", http.StatusConflict)
+		return true
+	}
+	if fresh, err := s.getVMRecord(r.Context(), vmIdentifier(*vp)); err == nil && fresh != nil {
+		*vp = fresh
+	}
+	return false
 }
 
 func (s *Server) selectMigrationTarget(ctx context.Context, v *db.VM, targetWorkerID, targetPoolID string) (*db.WorkerNode, string, db.ClusterSchedulingPolicy, error) {
@@ -1372,6 +1427,7 @@ func (s *Server) migrateRunningVMForce(
 		resumeSourceOnErr()
 		return nil, err
 	}
+	s.markVMMigrationCommitted(v)
 	if v.Status == db.StatusRunning {
 		s.applyPortForwardsForVM(ctx, v)
 	}
@@ -1450,6 +1506,7 @@ func (s *Server) migrateQuiescentVM(
 		cleanupTargetOnErr(&prevVM)
 		return nil, err
 	}
+	s.markVMMigrationCommitted(v)
 
 	s.cleanupSourceAfterMigration(ctx, sourceWorkerID, vmKey)
 	return v, nil
@@ -1552,6 +1609,7 @@ func (s *Server) maybeTriggerPendingMigration(v *db.VM) {
 			return
 		}
 		s.clearPendingMigrationRetry(cur)
+		release()
 		if migrated != nil {
 			s.recordEvent("sandbox.migrated", "system", migrated.Name, "delivered", 100, map[string]interface{}{
 				"vm_id":     migrated.ID,

@@ -569,11 +569,13 @@ func newMicroVMSupervisor(ctx context.Context, c worker.Config) (*worker.MicroVM
 		return nil, nil, fmt.Errorf("initialize storage manager: %w", err)
 	}
 
+	cgroupParent := workerCgroupParent(c)
 	vmMgr := vm.NewManager(vm.Config{
 		FirecrackerBinary: c.FirecrackerBin,
 		JailerBinary:      c.JailerBinary,
 		JailerEnabled:     c.JailerEnabled,
 		JailerBaseDir:     c.JailerBaseDir,
+		CgroupParent:      cgroupParent,
 		CgroupEnforce:     c.CgroupEnforce,
 		CgroupDevOverride: !c.CgroupEnforce,
 		Defaults: config.DefaultsConfig{
@@ -614,4 +616,30 @@ func newMicroVMSupervisor(ctx context.Context, c worker.Config) (*worker.MicroVM
 		bootTimeout = 90 * time.Second
 	}
 	return worker.NewMicroVMSupervisor(vmMgr, bootTimeout), cleanup, nil
+}
+
+// workerCgroupParent returns the configured cgroup v2 parent directory or derives
+// an isolated per-worker cgroup directory so multiple workers on one host never collide.
+func workerCgroupParent(c worker.Config) string {
+	if parent := strings.TrimSpace(c.CgroupParent); parent != "" {
+		return parent
+	}
+	return "/sys/fs/cgroup/compute-worker-" + sanitizeWorkerCgroupSuffix(c.Name)
+}
+
+func sanitizeWorkerCgroupSuffix(name string) string {
+	name = strings.TrimSpace(name)
+	var b strings.Builder
+	for _, r := range name {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	res := strings.Trim(b.String(), ".-")
+	if res == "" || res == "." || res == ".." {
+		return "default"
+	}
+	return res
 }

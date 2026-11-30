@@ -473,3 +473,15 @@ func TestWorkerRPC_VMListAndUpdateConfig(t *testing.T) {
 		t.Fatalf("unexpected vm.update_config response: %#v", updRes)
 	}
 }
+
+func TestLoadConfig_CgroupParentEnv(t *testing.T) {
+	t.Setenv("COMPUTE_CONTROL_PLANE", "http://127.0.0.1:8080")
+	t.Setenv("COMPUTE_CGROUP_PARENT", "/sys/fs/cgroup/custom-worker")
+	cfg, err := LoadConfig("")
+	if err != nil {
+		t.Fatalf("LoadConfig failed: %v", err)
+	}
+	if cfg.CgroupParent != "/sys/fs/cgroup/custom-worker" {
+		t.Fatalf("CgroupParent = %q, want /sys/fs/cgroup/custom-worker", cfg.CgroupParent)
+	}
+}

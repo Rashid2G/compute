@@ -28,6 +28,7 @@ type Config struct {
 	JailerBaseDir         string   `json:"jailer_base_dir,omitempty"`
 	HealthListen          string   `json:"health_listen,omitempty"`
 	AutoInitImages        bool     `json:"auto_init_images,omitempty"`
+	CgroupParent          string   `json:"cgroup_parent,omitempty"`
 	CgroupEnforce         bool     `json:"cgroup_enforce,omitempty"`
 	ImagesDir             string   `json:"images_dir,omitempty"`
 	VMsDir                string   `json:"vms_dir,omitempty"`
@@ -154,6 +155,7 @@ func LoadConfig(path string) (Config, error) {
 	if v := strings.TrimSpace(os.Getenv("COMPUTE_WORKER_ALLOW_LOCAL_EXEC")); v != "" {
 		c.AllowLocalExec = envBool(v)
 	}
+	env("COMPUTE_CGROUP_PARENT", &c.CgroupParent)
 	if v := strings.TrimSpace(os.Getenv("COMPUTE_CGROUP_ENFORCE")); v != "" {
 		c.CgroupEnforce = envBool(v)
 	}

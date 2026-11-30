@@ -140,7 +140,14 @@ func (m *Manager) ArtifactPath(vm *db.VM, kind string) (string, error) {
 		if vm.DiskPath != "" {
 			resolved = vm.DiskPath
 		} else if m.storMgr != nil && vmKey != "" {
-			resolved = filepath.Join(m.storMgr.GetVMDir(vmKey), "disk.ext4")
+			vmDir := m.storMgr.GetVMDir(vmKey)
+			resolved = filepath.Join(vmDir, "rootfs.ext4")
+			if _, err := os.Stat(resolved); os.IsNotExist(err) {
+				legacy := filepath.Join(vmDir, "disk.ext4")
+				if _, lerr := os.Stat(legacy); lerr == nil {
+					resolved = legacy
+				}
+			}
 		} else {
 			return "", fmt.Errorf("vm %s has no disk path", vm.ID)
 		}
@@ -185,7 +192,7 @@ func (m *Manager) targetArtifactPath(vmKey, kind string) (string, error) {
 	var targetPath string
 	switch strings.ToLower(strings.TrimSpace(kind)) {
 	case "", "disk":
-		targetPath = filepath.Join(vmDir, "disk.ext4")
+		targetPath = filepath.Join(vmDir, "rootfs.ext4")
 	case "snapshot":
 		targetPath = snapPath
 	case "mem":
@@ -564,6 +571,9 @@ func (m *Manager) ImportVMArtifactChunk(ctx context.Context, req api.WorkerVMImp
 			return nil, fmt.Errorf("vm metadata is required when finalizing import")
 		}
 		cp := *incoming
+		// Clear the source host's TAP device so newly imported VMs allocate a fresh
+		// local TAP even when source and target share a subnet.
+		cp.TAPDevice = ""
 		vm = &cp
 	} else if incoming != nil {
 		// Refresh fields from incoming snapshot while keeping local paths/network if desired.
@@ -605,6 +615,8 @@ func (m *Manager) ImportVMArtifactChunk(ctx context.Context, req api.WorkerVMImp
 		vm.Status = db.StatusStopped
 	}
 	vm.ClearPendingMigration()
+	// Clear source ownership so the target worker manages this imported VM locally.
+	vm.WorkerID = ""
 	vm.DesiredRunning = false
 	vm.PID = 0
 	vm.SocketPath = ""
@@ -678,6 +690,9 @@ func (m *Manager) assignLocalNetworkForImportedVM(ctx context.Context, vm *db.VM
 		if vm.Status != db.StatusPaused || vm.MACAddress == "" {
 			vm.MACAddress = mac
 		}
+		// Allocate a fresh TAP name on the target node to avoid host TAP collisions
+		// while SnapshotLoad network_overrides bind eth0 to this new TAP on resume.
+		vm.TAPDevice = ""
 	} else if vm.MACAddress == "" {
 		vm.MACAddress = network.GenerateMAC(net.ParseIP(vm.IPAddress))
 	}

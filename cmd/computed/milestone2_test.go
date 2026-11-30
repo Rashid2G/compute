@@ -1349,3 +1349,58 @@ func TestMilestone2_ForceMigrationTargetResumeRollback(t *testing.T) {
 		t.Fatalf("expected target worker cleaned up after resume rollback, got %+v", targetVM)
 	}
 }
+
+func TestVMMigrationLock_CommittedWaitAndUncommittedConflict(t *testing.T) {
+	store, err := db.NewStore(filepath.Join(t.TempDir(), "lock.db"))
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	s := &Server{store: store}
+	vmRec := &db.VM{ID: "vm-lock-test", InternalID: "ins_locktest", Name: "lock-test", Status: db.StatusPaused, WorkerID: "w1"}
+	if err := store.SaveVM(context.Background(), vmRec); err != nil {
+		t.Fatalf("SaveVM: %v", err)
+	}
+
+	release, ok := s.acquireVMMigrationLock(vmRec)
+	if !ok {
+		t.Fatalf("expected initial acquireVMMigrationLock to succeed")
+	}
+
+	// Uncommitted migration rejects immediately with 409.
+	rec1 := httptest.NewRecorder()
+	req1 := httptest.NewRequest(http.MethodPost, "/api/v1/vms/vm-lock-test/resume", nil)
+	v1 := *vmRec
+	vPtr1 := &v1
+	if !s.rejectIfVMMigrating(rec1, req1, &vPtr1) {
+		t.Fatalf("expected uncommitted lock to reject immediately")
+	}
+	if rec1.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for uncommitted lock, got %d", rec1.Code)
+	}
+
+	// Committed migration updates DB then waits cleanly for release() and refreshes VM.
+	vmRec.WorkerID = "w2"
+	if err := store.SaveVM(context.Background(), vmRec); err != nil {
+		t.Fatalf("SaveVM(w2): %v", err)
+	}
+	s.markVMMigrationCommitted(vmRec)
+
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		release()
+	}()
+
+	rec2 := httptest.NewRecorder()
+	req2 := httptest.NewRequest(http.MethodPost, "/api/v1/vms/vm-lock-test/resume", nil)
+	v2 := *vmRec
+	v2.WorkerID = "w1"
+	vPtr2 := &v2
+	if s.rejectIfVMMigrating(rec2, req2, &vPtr2) {
+		t.Fatalf("expected committed lock to wait cleanly and proceed, got code=%d", rec2.Code)
+	}
+	if vPtr2.WorkerID != "w2" {
+		t.Fatalf("expected refreshed VM WorkerID=w2 after wait, got %q", vPtr2.WorkerID)
+	}
+}
