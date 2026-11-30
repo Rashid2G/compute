@@ -98,8 +98,6 @@ type Server struct {
 	taskOrder         []string
 	feedbackTrackers  sync.Map // vmID -> *vmFeedbackTracker
 	migratingVMs      sync.Map // vmKey -> *vmMigrationState
-	pendingMigRetryMu sync.Mutex
-	pendingMigNextTry map[string]time.Time
 
 	rateLimiter          *RateLimiter
 	webhookStatsMu       sync.Mutex
@@ -1385,9 +1383,13 @@ func (s *Server) waitGuestSSH(ctx context.Context, v *db.VM, timeout time.Durati
 		return
 	}
 	addr := net.JoinHostPort(v.IPAddress, "22")
+	dialTimeout := 500 * time.Millisecond
+	if vm.IsRemoteVM(v) {
+		dialTimeout = 2 * time.Second
+	}
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		dialCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
 		conn, err := s.dialVMAddress(dialCtx, v, "tcp", addr)
 		cancel()
 		if err == nil {
@@ -2183,9 +2185,6 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 			s.recordEvent("snapshot.created", actor, vmID, "delivered", 50, nil)
 			s.broadcastClusterUpdate()
 			s.finishOperation(bgCtx, op, out, nil)
-			if out != nil {
-				s.maybeTriggerPendingMigration(out)
-			}
 			return out, nil
 		})
 		if disconnected {
@@ -2284,9 +2283,6 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 			s.recordEvent("sandbox.stopped", actor, vmID, "delivered", 30, nil)
 			s.broadcastClusterUpdate()
 			s.finishOperation(bgCtx, op, out, nil)
-			if out != nil {
-				s.maybeTriggerPendingMigration(out)
-			}
 			return out, nil
 		})
 		if disconnected {
@@ -3895,14 +3891,32 @@ func (s *Server) handleKeyActions(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// authorizedKeyFromSigner returns the authorized_keys line for signer, reading
+// privPath+".pub" when available and otherwise deriving it from the private
+// signer (and best-effort persisting the .pub sidecar).
+func authorizedKeyFromSigner(privPath string, signer ssh.Signer) string {
+	if pubData, err := os.ReadFile(privPath + ".pub"); err == nil {
+		if trimmed := strings.TrimSpace(string(pubData)); trimmed != "" {
+			return string(pubData)
+		}
+	}
+	if signer == nil {
+		return ""
+	}
+	pubLine := string(ssh.MarshalAuthorizedKey(signer.PublicKey()))
+	if privPath != "" && pubLine != "" {
+		_ = os.WriteFile(privPath+".pub", []byte(pubLine), 0644)
+	}
+	return pubLine
+}
+
 // EnsureHostSSHKey auto-generates or loads the master host Ed25519 SSH key.
 func (s *Server) EnsureHostSSHKey() (ssh.Signer, string, error) {
 	explicitPath := strings.TrimSpace(s.cfg.Images.SSHKeyPath)
 	if explicitPath != "" && explicitPath != "/var/lib/compute/images/ssh/id_ed25519" {
 		if data, err := os.ReadFile(explicitPath); err == nil {
 			if signer, err := ssh.ParsePrivateKey(data); err == nil {
-				pubData, _ := os.ReadFile(explicitPath + ".pub")
-				return signer, string(pubData), nil
+				return signer, authorizedKeyFromSigner(explicitPath, signer), nil
 			}
 		} else if os.IsNotExist(err) {
 			if signer, pubBytes, genErr := generateHostEd25519(explicitPath); genErr == nil {
@@ -3916,8 +3930,7 @@ func (s *Server) EnsureHostSSHKey() (ssh.Signer, string, error) {
 		masterKeyPath := filepath.Join(filepath.Dir(s.cfg.Server.DBPath), "ssh", "id_ed25519")
 		if data, err := os.ReadFile(masterKeyPath); err == nil {
 			if signer, err := ssh.ParsePrivateKey(data); err == nil {
-				pubData, _ := os.ReadFile(masterKeyPath + ".pub")
-				return signer, string(pubData), nil
+				return signer, authorizedKeyFromSigner(masterKeyPath, signer), nil
 			}
 		} else if os.IsNotExist(err) {
 			if signer, pubBytes, genErr := generateHostEd25519(masterKeyPath); genErr == nil {
@@ -3948,8 +3961,7 @@ func (s *Server) EnsureHostSSHKey() (ssh.Signer, string, error) {
 		if data, err := os.ReadFile(cand); err == nil {
 			signer, err := ssh.ParsePrivateKey(data)
 			if err == nil {
-				pubData, _ := os.ReadFile(cand + ".pub")
-				return signer, string(pubData), nil
+				return signer, authorizedKeyFromSigner(cand, signer), nil
 			}
 		}
 	}
@@ -4009,22 +4021,61 @@ func generateHostEd25519(privPath string) (ssh.Signer, []byte, error) {
 }
 
 func (s *Server) resolveSSHKey(keyPath, pubKey, keyName string) []ssh.AuthMethod {
-	var methods []ssh.AuthMethod
+	var signers []ssh.Signer
+	seenFP := make(map[string]bool)
+	addSigner := func(signer ssh.Signer) {
+		if signer == nil {
+			return
+		}
+		fp := ssh.FingerprintSHA256(signer.PublicKey())
+		if seenFP[fp] {
+			return
+		}
+		seenFP[fp] = true
+		signers = append(signers, signer)
+	}
+
+	seenPath := make(map[string]bool)
+	addPath := func(cand string) {
+		if cand == "" || seenPath[cand] {
+			return
+		}
+		seenPath[cand] = true
+		data, err := os.ReadFile(cand)
+		if err != nil {
+			return
+		}
+		signer, err := ssh.ParsePrivateKey(data)
+		if err != nil {
+			return
+		}
+		addSigner(signer)
+	}
+
+	// Prioritize explicit keyPath first, then always include the control-plane
+	// host key before falling back to generic host/user keys.
+	if keyPath != "" {
+		addPath(keyPath)
+	}
+	if signer, _, err := s.EnsureHostSSHKey(); err == nil && signer != nil {
+		addSigner(signer)
+	}
 
 	candidates := []string{}
-	if keyPath != "" {
-		candidates = append(candidates, keyPath)
-	}
 	if s.cfg.IsMasterOnly() && s.cfg.Server.DBPath != "" {
 		candidates = append(candidates, filepath.Join(filepath.Dir(s.cfg.Server.DBPath), "ssh", "id_ed25519"))
 	}
 	if s.cfg.Images.SSHKeyPath != "" {
 		candidates = append(candidates, s.cfg.Images.SSHKeyPath)
 	}
+	if s.cfg.Images.ImagesDir != "" {
+		candidates = append(candidates, filepath.Join(s.cfg.Images.ImagesDir, "ssh", "id_ed25519"))
+	}
 	candidates = append(candidates, "/var/lib/compute/images/ssh/id_ed25519")
 	if !s.cfg.IsMasterOnly() && s.cfg.Server.DBPath != "" {
 		candidates = append(candidates, filepath.Join(filepath.Dir(s.cfg.Server.DBPath), "ssh", "id_ed25519"))
 	}
+	candidates = append(candidates, filepath.Join(os.TempDir(), "compute-ssh", "id_ed25519"))
 
 	if home, err := os.UserHomeDir(); err == nil {
 		sshDir := filepath.Join(home, ".ssh")
@@ -4038,43 +4089,14 @@ func (s *Server) resolveSSHKey(keyPath, pubKey, keyName string) []ssh.AuthMethod
 		}
 	}
 
-	seen := make(map[string]bool)
-	var signers []ssh.Signer
 	for _, cand := range candidates {
-		if cand == "" || seen[cand] {
-			continue
-		}
-		seen[cand] = true
-		data, err := os.ReadFile(cand)
-		if err != nil {
-			continue
-		}
-		signer, err := ssh.ParsePrivateKey(data)
-		if err != nil {
-			continue
-		}
-		signers = append(signers, signer)
+		addPath(cand)
 	}
 
-	// Auto-provision master host Ed25519 private key if none exists on host
-	// or if an explicit SSHKeyPath is configured and does not exist yet.
-	needHostKey := len(signers) == 0
-	if !needHostKey && s.cfg.Images.SSHKeyPath != "" {
-		if _, err := os.Stat(s.cfg.Images.SSHKeyPath); os.IsNotExist(err) {
-			needHostKey = true
-		}
+	if len(signers) == 0 {
+		return nil
 	}
-	if needHostKey {
-		if signer, _, err := s.EnsureHostSSHKey(); err == nil && signer != nil {
-			signers = append([]ssh.Signer{signer}, signers...)
-		}
-	}
-
-	if len(signers) > 0 {
-		methods = append(methods, ssh.PublicKeys(signers...))
-	}
-
-	return methods
+	return []ssh.AuthMethod{ssh.PublicKeys(signers...)}
 }
 
 func (s *Server) handleSSHDirect(w http.ResponseWriter, r *http.Request) {
@@ -4562,6 +4584,43 @@ func (s *Server) handleVMTerminal(w http.ResponseWriter, r *http.Request, vmID s
 			httpError(w, "vm not found", http.StatusNotFound)
 		}
 		return
+	}
+
+	if v.Status == db.StatusPaused {
+		writeTerminalErr := func(wsMsg, httpMsg string) {
+			if conn, wsErr := websocket.Accept(w, r, opts); wsErr == nil {
+				_ = conn.Write(r.Context(), websocket.MessageText, []byte(wsMsg))
+				_ = conn.Close(websocket.StatusInternalError, "resume failed")
+			} else {
+				httpError(w, httpMsg, http.StatusInternalServerError)
+			}
+		}
+		exec, execErr := s.executorForVM(v)
+		if execErr != nil {
+			writeTerminalErr(
+				fmt.Sprintf("\r\n\x1b[31;1m[Compute Error]\x1b[0m Failed to wake paused VM '%s': %v\r\n", v.Name, execErr),
+				fmt.Sprintf("failed to wake paused vm %s: %v", vmID, execErr),
+			)
+			return
+		}
+		out, uErr := exec.ResumeVM(r.Context(), v)
+		if uErr != nil {
+			writeTerminalErr(
+				fmt.Sprintf("\r\n\x1b[31;1m[Compute Error]\x1b[0m Failed to wake paused VM '%s': %v\r\n", v.Name, uErr),
+				fmt.Sprintf("failed to wake paused vm %s: %v", vmID, uErr),
+			)
+			return
+		}
+		if out != nil {
+			v = out
+			if v.Status == db.StatusRunning {
+				s.schedulePostBootSetup(r.Context(), v)
+			}
+		}
+		s.recordEvent("sandbox.resumed", getActor(r), vmID, "delivered", 25, map[string]interface{}{
+			"reason": "terminal_wake",
+		})
+		s.broadcastClusterUpdate()
 	}
 
 	if !v.Status.IsActiveRunning() {

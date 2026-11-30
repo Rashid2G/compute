@@ -130,6 +130,14 @@ Once registered, `worker-01` transitions to `ready`, `/readyz` returns HTTP `200
   compute worker drain <worker-id>
   ```
 
+- **Migrate sandboxes / workers / pools** (transfers VM disks cleanly via base-image COW seeding and sparse SHA-256 delta sync; running sandboxes pre-copy online, stop briefly for final sync, and restart on the target):
+
+  ```bash
+  compute sandbox migrate <name|id> [--worker <id|name>] [--pool <id|name>] [--start=true|false]
+  compute worker migrate <worker-id> [--target-worker <id|name>] [--target-pool <id|name>]
+  compute pool migrate <pool-id> [--target-pool <id|name>] [--move-workers]
+  ```
+
 - **Reconcile worker state** (queries live hypervisor state via `vm.list` to heal drift after network partitions or restarts):
 
   ```bash

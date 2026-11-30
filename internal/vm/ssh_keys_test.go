@@ -154,3 +154,114 @@ func readGuestFileForTest(t *testing.T, disk, path string) string {
 	}
 	return string(out)
 }
+
+func TestManagedByControlPlane_SkipsMaybeSyncSSHKeys(t *testing.T) {
+	for _, tool := range []string{"truncate", "mkfs.ext4", "debugfs"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s not available: %v", tool, err)
+		}
+	}
+
+	m, store, stor, _ := testManager(t)
+	m.cfg.ManagedByControlPlane = true
+	ctx := context.Background()
+
+	// Populate worker's internal SSH pubkey (simulating worker's local disk/key,
+	// without master/user keys in worker's DB).
+	sshDir := filepath.Join(stor.GetConfig().BaseImagesDir, "ssh")
+	if err := os.MkdirAll(sshDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sshDir, "id_ed25519.pub"), []byte("ssh-ed25519 WORKERONLY worker@node\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	extDisk := filepath.Join(t.TempDir(), "worker-guest.ext4")
+	if out, err := exec.Command("truncate", "-s", "8M", extDisk).CombinedOutput(); err != nil {
+		t.Fatalf("truncate: %v: %s", err, out)
+	}
+	if out, err := exec.Command("mkfs.ext4", "-F", extDisk).CombinedOutput(); err != nil {
+		t.Fatalf("mkfs.ext4: %v: %s", err, out)
+	}
+	writeGuestFileForTest(t, extDisk, "/root/.ssh/authorized_keys", "ssh-ed25519 KEEP_MASTER master@cp\n")
+
+	v := &db.VM{
+		ID:         "vm-managed-worker",
+		InternalID: "ins_managed_worker",
+		Name:       "worker-vm",
+		OwnerID:    "usr_a",
+		Status:     db.StatusStopped,
+		DiskPath:   extDisk,
+		IPAddress:  "10.0.0.2",
+	}
+	if err := store.SaveVM(ctx, v); err != nil {
+		t.Fatal(err)
+	}
+
+	m.maybeSyncSSHKeys(v)
+	time.Sleep(150 * time.Millisecond)
+
+	keys := readGuestFileForTest(t, extDisk, "/root/.ssh/authorized_keys")
+	if !strings.Contains(keys, "KEEP_MASTER") {
+		t.Fatalf("expected maybeSyncSSHKeys to preserve master/user keys when ManagedByControlPlane is true, got:\n%s", keys)
+	}
+}
+
+func TestSyncOfflineSSHKeysIfExt4_Behavior(t *testing.T) {
+	for _, tool := range []string{"truncate", "mkfs.ext4", "debugfs"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s not available: %v", tool, err)
+		}
+	}
+
+	m, store, _, _ := testManager(t)
+	ctx := context.Background()
+
+	dir := t.TempDir()
+	extDisk := filepath.Join(dir, "stopped.ext4")
+	if out, err := exec.Command("truncate", "-s", "8M", extDisk).CombinedOutput(); err != nil {
+		t.Fatalf("truncate: %v: %s", err, out)
+	}
+	if out, err := exec.Command("mkfs.ext4", "-F", extDisk).CombinedOutput(); err != nil {
+		t.Fatalf("mkfs.ext4: %v: %s", err, out)
+	}
+
+	nonExtDisk := filepath.Join(dir, "placeholder.ext4")
+	if err := os.WriteFile(nonExtDisk, []byte("placeholder"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	stoppedVM := &db.VM{ID: "vm-off-stopped", InternalID: "ins_off_stopped", Status: db.StatusStopped, DiskPath: extDisk}
+	runningVM := &db.VM{ID: "vm-off-running", InternalID: "ins_off_running", Status: db.StatusRunning, DiskPath: extDisk}
+	pausedVM := &db.VM{ID: "vm-off-paused", InternalID: "ins_off_paused", Status: db.StatusPaused, DiskPath: extDisk}
+	nonExtVM := &db.VM{ID: "vm-off-placeholder", InternalID: "ins_off_placeholder", Status: db.StatusStopped, DiskPath: nonExtDisk}
+
+	for _, v := range []*db.VM{stoppedVM, runningVM, pausedVM, nonExtVM} {
+		if err := store.SaveVM(ctx, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Running, paused, and non-ext disks must return nil without mutating disk.
+	if err := m.SyncOfflineSSHKeysIfExt4(ctx, runningVM.ID, []string{"ssh-ed25519 RUNKEY run@host"}); err != nil {
+		t.Fatalf("running skip err: %v", err)
+	}
+	if err := m.SyncOfflineSSHKeysIfExt4(ctx, pausedVM.ID, []string{"ssh-ed25519 PAUSEKEY pause@host"}); err != nil {
+		t.Fatalf("paused skip err: %v", err)
+	}
+	if err := m.SyncOfflineSSHKeysIfExt4(ctx, nonExtVM.ID, []string{"ssh-ed25519 NOEXT no@host"}); err != nil {
+		t.Fatalf("non-ext skip err: %v", err)
+	}
+
+	// Stopped ext4 disk receives explicit keys offline.
+	if err := m.SyncOfflineSSHKeysIfExt4(ctx, stoppedVM.ID, []string{"ssh-ed25519 MASTERKEY master@cp"}); err != nil {
+		t.Fatalf("stopped ext4 offline sync failed: %v", err)
+	}
+	keys := readGuestFileForTest(t, extDisk, "/root/.ssh/authorized_keys")
+	if !strings.Contains(keys, "MASTERKEY") {
+		t.Fatalf("expected MASTERKEY in offline synced authorized_keys, got:\n%s", keys)
+	}
+	if strings.Contains(keys, "RUNKEY") || strings.Contains(keys, "PAUSEKEY") {
+		t.Fatalf("running/paused sync calls should not have modified ext4 disk, got:\n%s", keys)
+	}
+}

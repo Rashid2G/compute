@@ -299,59 +299,39 @@ type UpdateWorkerRequest struct {
 	Status          *string            `json:"status,omitempty"`
 }
 
-// MigrationMode controls how running vs paused/stopped sandboxes are handled during migration.
-type MigrationMode string
-
-const (
-	// MigrationModeDeferred migrates paused and stopped sandboxes immediately, while leaving
-	// running sandboxes on their current node until they are stopped or paused.
-	MigrationModeDeferred MigrationMode = "deferred"
-	// MigrationModeForce migrates all sandboxes immediately; running sandboxes are paused
-	// (snapshotted), transferred, and resumed on the target node.
-	MigrationModeForce MigrationMode = "force"
-)
-
-// MigrateVMRequest migrates a sandbox to a target worker or pool.
+// MigrateVMRequest migrates a sandbox disk to a target worker or pool.
 type MigrateVMRequest struct {
-	TargetWorkerID string        `json:"target_worker_id,omitempty"`
-	TargetPoolID   string        `json:"target_pool_id,omitempty"`
-	Mode           MigrationMode `json:"mode,omitempty"`
-	Force          bool          `json:"force,omitempty"`
+	TargetWorkerID string `json:"target_worker_id,omitempty"`
+	TargetPoolID   string `json:"target_pool_id,omitempty"`
+	Start          *bool  `json:"start,omitempty"`
 }
 
 // MigratePoolRequest moves workers and/or sandboxes out of a pool.
 type MigratePoolRequest struct {
-	TargetPoolID     string        `json:"target_pool_id,omitempty"`
-	TargetWorkerID   string        `json:"target_worker_id,omitempty"`
-	MigrateWorkers   bool          `json:"migrate_workers,omitempty"`
-	MigrateSandboxes bool          `json:"migrate_sandboxes,omitempty"`
-	Mode             MigrationMode `json:"mode,omitempty"`
-	Force            bool          `json:"force,omitempty"`
+	TargetPoolID     string `json:"target_pool_id,omitempty"`
+	TargetWorkerID   string `json:"target_worker_id,omitempty"`
+	MigrateWorkers   bool   `json:"migrate_workers,omitempty"`
+	MigrateSandboxes bool   `json:"migrate_sandboxes,omitempty"`
 }
 
 // PoolMigrationResponse summarizes a pool migration operation.
 type PoolMigrationResponse struct {
 	SourcePoolID      string   `json:"source_pool_id"`
 	TargetPoolID      string   `json:"target_pool_id"`
-	Mode              string   `json:"mode,omitempty"`
 	WorkersMoved      int      `json:"workers_moved"`
 	WorkersFailed     int      `json:"workers_failed"`
 	SandboxesMigrated int      `json:"sandboxes_migrated"`
-	SandboxesDeferred int      `json:"sandboxes_deferred"`
 	SandboxesFailed   int      `json:"sandboxes_failed"`
 	MovedWorkerIDs    []string `json:"moved_worker_ids"`
 	MigratedVMIDs     []string `json:"migrated_vm_ids"`
-	DeferredVMIDs     []string `json:"deferred_vm_ids,omitempty"`
 	Errors            []string `json:"errors,omitempty"`
 }
 
 // MigrateWorkerRequest migrates all sandboxes off a worker node.
 type MigrateWorkerRequest struct {
-	TargetWorkerID string        `json:"target_worker_id,omitempty"`
-	TargetPoolID   string        `json:"target_pool_id,omitempty"`
-	Mode           MigrationMode `json:"mode,omitempty"`
-	Force          bool          `json:"force,omitempty"`
-	CordonSource   bool          `json:"cordon_source,omitempty"`
+	TargetWorkerID string `json:"target_worker_id,omitempty"`
+	TargetPoolID   string `json:"target_pool_id,omitempty"`
+	CordonSource   bool   `json:"cordon_source,omitempty"`
 }
 
 // WorkerMigrationResponse summarizes a worker node migration operation.
@@ -359,12 +339,9 @@ type WorkerMigrationResponse struct {
 	SourceWorkerID    string   `json:"source_worker_id"`
 	TargetWorkerID    string   `json:"target_worker_id,omitempty"`
 	TargetPoolID      string   `json:"target_pool_id,omitempty"`
-	Mode              string   `json:"mode,omitempty"`
 	SandboxesMigrated int      `json:"sandboxes_migrated"`
-	SandboxesDeferred int      `json:"sandboxes_deferred"`
 	SandboxesFailed   int      `json:"sandboxes_failed"`
 	MigratedVMIDs     []string `json:"migrated_vm_ids"`
-	DeferredVMIDs     []string `json:"deferred_vm_ids,omitempty"`
 	Errors            []string `json:"errors,omitempty"`
 }
 

@@ -1078,3 +1078,49 @@ func TestVMNetworkIsolationModesAndAccountReconciliation(t *testing.T) {
 		t.Fatalf("expected cloned VM to inherit isolated mode, got %q", cloneOfD.NetworkIsolation)
 	}
 }
+
+func TestListVMsForIsolation_SkipsRemoteVMs(t *testing.T) {
+	m, store, _, runner := testManager(t)
+	ctx := context.Background()
+
+	localVM := &db.VM{
+		ID:         "vm-iso-local",
+		InternalID: "ins_iso_local",
+		Name:       "iso-local",
+		OwnerID:    "usr_iso",
+		Status:     db.StatusRunning,
+		IPAddress:  "172.16.0.10",
+		MACAddress: "06:00:ac:10:00:0a",
+		TAPDevice:  "mftap-isolocal",
+	}
+	remoteVM := &db.VM{
+		ID:         "vm-iso-remote",
+		InternalID: "ins_iso_remote",
+		Name:       "iso-remote",
+		OwnerID:    "usr_iso",
+		WorkerID:   "wrk-remote-1",
+		Status:     db.StatusRunning,
+		IPAddress:  "172.16.0.11",
+		MACAddress: "06:00:ac:10:00:0b",
+		TAPDevice:  "mftap-isoremote",
+	}
+	for _, v := range []*db.VM{localVM, remoteVM} {
+		if err := store.SaveVM(ctx, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	listed := m.listVMsForIsolation(ctx)
+	if len(listed) != 1 || listed[0].ID != localVM.ID {
+		t.Fatalf("expected only local VM in listVMsForIsolation, got %+v", listed)
+	}
+
+	runner.calls = nil
+	m.reconcileAccountNetworkIsolation(ctx, "usr_iso")
+	for _, call := range runner.calls {
+		line := strings.Join(call, " ")
+		if strings.Contains(line, remoteVM.TAPDevice) {
+			t.Fatalf("isolation rules must skip remote worker TAP %q, got cmd: %s", remoteVM.TAPDevice, line)
+		}
+	}
+}

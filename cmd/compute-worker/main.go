@@ -571,13 +571,14 @@ func newMicroVMSupervisor(ctx context.Context, c worker.Config) (*worker.MicroVM
 
 	cgroupParent := workerCgroupParent(c)
 	vmMgr := vm.NewManager(vm.Config{
-		FirecrackerBinary: c.FirecrackerBin,
-		JailerBinary:      c.JailerBinary,
-		JailerEnabled:     c.JailerEnabled,
-		JailerBaseDir:     c.JailerBaseDir,
-		CgroupParent:      cgroupParent,
-		CgroupEnforce:     c.CgroupEnforce,
-		CgroupDevOverride: !c.CgroupEnforce,
+		FirecrackerBinary:     c.FirecrackerBin,
+		JailerBinary:          c.JailerBinary,
+		JailerEnabled:         c.JailerEnabled,
+		JailerBaseDir:         c.JailerBaseDir,
+		CgroupParent:          cgroupParent,
+		CgroupEnforce:         c.CgroupEnforce,
+		CgroupDevOverride:     !c.CgroupEnforce,
+		ManagedByControlPlane: true,
 		Defaults: config.DefaultsConfig{
 			VCPUs:      1,
 			MemoryMB:   2048,

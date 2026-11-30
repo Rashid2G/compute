@@ -188,6 +188,7 @@ type WorkerTunnelOpen struct {
 	WorkerMessage
 	TunnelID   string `json:"tunnel_id"`
 	TargetAddr string `json:"target_addr"`
+	TimeoutMS  int    `json:"timeout_ms,omitempty"`
 }
 
 // WorkerTunnelData carries base64-encoded TCP stream bytes over the worker WebSocket.
@@ -241,8 +242,9 @@ type WorkerVMCreateRequest struct {
 
 // WorkerVMIDRequest identifies a sandbox for lifecycle RPCs.
 type WorkerVMIDRequest struct {
-	VMID  string `json:"vm_id"`
-	Force bool   `json:"force,omitempty"`
+	VMID              string   `json:"vm_id"`
+	Force             bool     `json:"force,omitempty"`
+	AuthorizedSSHKeys []string `json:"authorized_ssh_keys,omitempty"`
 }
 
 // WorkerVMExecRequest executes a command inside a sandbox on a worker.
@@ -321,21 +323,31 @@ type WorkerVMExportDiskResponse struct {
 	SHA256    string `json:"sha256,omitempty"`
 }
 
-// WorkerVMImportDiskRequest streams a disk/snapshot chunk to a target worker and optionally registers the VM.
+// WorkerBaseImageMapRequest asks a node to scan a base rootfs image for sparse non-zero chunks and hashes.
+type WorkerBaseImageMapRequest struct {
+	Image         string `json:"image,omitempty"`
+	ChunkSize     int    `json:"chunk_size,omitempty"`
+	IncludeHashes bool   `json:"include_hashes,omitempty"`
+}
+
+// WorkerVMImportDiskRequest streams a disk chunk to a target worker and optionally registers the VM.
 type WorkerVMImportDiskRequest struct {
-	VMID       string          `json:"vm_id"`
-	Kind       string          `json:"kind,omitempty"` // "disk" (default), "snapshot", "mem"
-	Offset     int64           `json:"offset"`
-	TotalSize  int64           `json:"total_size"`
-	Data       string          `json:"data"`
-	Gzipped    bool            `json:"gzipped"`
-	Init       bool            `json:"init,omitempty"`
-	NoTruncate bool            `json:"no_truncate,omitempty"`
-	Resize     bool            `json:"resize,omitempty"`
-	WriteZero  bool            `json:"write_zero,omitempty"`
-	RawLength  int             `json:"raw_length,omitempty"`
-	Finalize   bool            `json:"finalize,omitempty"`
-	VM         json.RawMessage `json:"vm,omitempty"`
+	VMID              string          `json:"vm_id"`
+	Kind              string          `json:"kind,omitempty"` // "disk" (default)
+	Offset            int64           `json:"offset"`
+	TotalSize         int64           `json:"total_size"`
+	Data              string          `json:"data"`
+	Gzipped           bool            `json:"gzipped"`
+	SHA256            string          `json:"sha256,omitempty"`
+	Init              bool            `json:"init,omitempty"`
+	SeedBaseImage     bool            `json:"seed_base_image,omitempty"`
+	NoTruncate        bool            `json:"no_truncate,omitempty"`
+	Resize            bool            `json:"resize,omitempty"`
+	WriteZero         bool            `json:"write_zero,omitempty"`
+	RawLength         int             `json:"raw_length,omitempty"`
+	Finalize          bool            `json:"finalize,omitempty"`
+	VM                json.RawMessage `json:"vm,omitempty"`
+	AuthorizedSSHKeys []string        `json:"authorized_ssh_keys,omitempty"`
 }
 
 // WorkerVMCloneRequest clones an existing sandbox on a worker node.

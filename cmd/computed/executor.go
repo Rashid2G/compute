@@ -688,9 +688,6 @@ func (s *Server) reconcileWorkerState(ctx context.Context, workerID string) {
 					}
 				}
 			}
-			if lv.HasPendingMigration() && (lv.Status == db.StatusStopped || lv.Status == db.StatusPaused) {
-				s.maybeTriggerPendingMigration(lv)
-			}
 			continue
 		}
 		if lv.Status == db.StatusRunning || lv.Status == db.StatusPaused || lv.Status == db.StatusRunningStartupScript || lv.Status == db.StatusRunningBuildScript {
@@ -700,9 +697,6 @@ func (s *Server) reconcileWorkerState(ctx context.Context, workerID string) {
 			if err := s.saveVMRecord(rpcCtx, lv); err == nil {
 				updated++
 			}
-		}
-		if lv.HasPendingMigration() && (lv.Status == db.StatusStopped || lv.Status == db.StatusPaused) {
-			s.maybeTriggerPendingMigration(lv)
 		}
 	}
 	if updated > 0 {

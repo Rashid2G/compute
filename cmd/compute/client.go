@@ -214,15 +214,6 @@ func (c *DaemonClient) MigrateVM(ctx context.Context, id string, req api.Migrate
 	return &vm, nil
 }
 
-func (c *DaemonClient) CancelVMMigration(ctx context.Context, id string) (*db.VM, error) {
-	var vm db.VM
-	err := c.doRequest(ctx, http.MethodDelete, "/api/v1/vms/"+url.PathEscape(id)+"/migrate", nil, &vm)
-	if err != nil {
-		return nil, err
-	}
-	return &vm, nil
-}
-
 func (c *DaemonClient) StopVM(ctx context.Context, id string) (*db.VM, error) {
 	var vm db.VM
 	err := c.doRequest(ctx, http.MethodPost, "/api/v1/vms/"+id+"/stop", nil, &vm)

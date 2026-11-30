@@ -309,7 +309,7 @@ func TestExportFileChunk_IncompressibleSkipsGzip(t *testing.T) {
 	}
 }
 
-func TestAssignLocalNetworkForImportedVM_PausedPreservesMACAndRenewsTAP(t *testing.T) {
+func TestAssignLocalNetworkForImportedVM_DiskOnlyRenewsMACAndTAP(t *testing.T) {
 	store, err := db.NewStore(filepath.Join(t.TempDir(), "net-import.db"))
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
@@ -322,41 +322,24 @@ func TestAssignLocalNetworkForImportedVM_PausedPreservesMACAndRenewsTAP(t *testi
 	}
 	mgr := &Manager{store: store, netMgr: netMgr}
 
-	pausedVM := &db.VM{
-		ID:         "vm-paused-net",
-		Status:     db.StatusPaused,
-		IPAddress:  "172.25.0.10",
-		MACAddress: "06:00:ac:19:00:0a",
-		TAPDevice:  "mftap-old111",
-	}
-	if err := mgr.assignLocalNetworkForImportedVM(context.Background(), pausedVM); err != nil {
-		t.Fatalf("assignLocalNetworkForImportedVM(paused): %v", err)
-	}
-	if pausedVM.IPAddress == "172.25.0.10" || pausedVM.IPAddress == "" {
-		t.Fatalf("expected fresh subnet IP for paused import, got %q", pausedVM.IPAddress)
-	}
-	if pausedVM.MACAddress != "06:00:ac:19:00:0a" {
-		t.Fatalf("expected paused import to preserve snapshot MAC, got %q", pausedVM.MACAddress)
-	}
-	if pausedVM.TAPDevice == "" || pausedVM.TAPDevice == "mftap-old111" {
-		t.Fatalf("expected fresh TAP device for paused import, got %q", pausedVM.TAPDevice)
-	}
-
-	stoppedVM := &db.VM{
+	importedVM := &db.VM{
 		ID:         "vm-stopped-net",
 		Status:     db.StatusStopped,
 		IPAddress:  "172.25.0.11",
 		MACAddress: "06:00:ac:19:00:0b",
 		TAPDevice:  "mftap-old222",
 	}
-	if err := mgr.assignLocalNetworkForImportedVM(context.Background(), stoppedVM); err != nil {
-		t.Fatalf("assignLocalNetworkForImportedVM(stopped): %v", err)
+	if err := mgr.assignLocalNetworkForImportedVM(context.Background(), importedVM); err != nil {
+		t.Fatalf("assignLocalNetworkForImportedVM: %v", err)
 	}
-	if stoppedVM.MACAddress == "06:00:ac:19:00:0b" || stoppedVM.MACAddress == "" {
-		t.Fatalf("expected fresh MAC for stopped import, got %q", stoppedVM.MACAddress)
+	if importedVM.IPAddress == "172.25.0.11" || importedVM.IPAddress == "" {
+		t.Fatalf("expected fresh subnet IP for imported VM, got %q", importedVM.IPAddress)
 	}
-	if stoppedVM.TAPDevice == "" || stoppedVM.TAPDevice == "mftap-old222" {
-		t.Fatalf("expected fresh TAP for stopped import, got %q", stoppedVM.TAPDevice)
+	if importedVM.MACAddress == "06:00:ac:19:00:0b" || importedVM.MACAddress == "" {
+		t.Fatalf("expected fresh MAC for imported VM, got %q", importedVM.MACAddress)
+	}
+	if importedVM.TAPDevice == "" || importedVM.TAPDevice == "mftap-old222" {
+		t.Fatalf("expected fresh TAP for imported VM, got %q", importedVM.TAPDevice)
 	}
 }
 
@@ -524,5 +507,223 @@ func TestReconcileAndPrune_SkipsTAPDuringActiveResumeOrStart(t *testing.T) {
 	}
 	if !runner.hasCmd("ip link del dev mftap-resuming1") {
 		t.Fatalf("expected ReconcileAndPrune to prune paused VM TAP after release")
+	}
+}
+
+func TestImportVMArtifactChunk_ConfigConsistencyAndSnapshotClearing(t *testing.T) {
+	tmpDir := t.TempDir()
+	store, err := db.NewStore(filepath.Join(tmpDir, "cfg-import.db"))
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	vmsDir := filepath.Join(tmpDir, "vms")
+	storMgr, err := storage.NewManager(storage.Config{
+		BaseImagesDir: filepath.Join(tmpDir, "images"),
+		VMsDir:        vmsDir,
+	})
+	if err != nil {
+		t.Fatalf("storage.NewManager: %v", err)
+	}
+	netMgr, err := network.NewManager(network.Config{SubnetCIDR: "172.31.0.0/24", BridgeIP: "172.31.0.1/24"}, noopNetRunner{})
+	if err != nil {
+		t.Fatalf("network.NewManager: %v", err)
+	}
+	mgr := NewManager(Config{}, store, netMgr, storMgr)
+
+	// Reject snapshot/mem artifacts under disk-only migration.
+	if _, err := mgr.ArtifactPath(&db.VM{ID: "vm-cfg", InternalID: "ins_cfg"}, "snapshot"); err == nil {
+		t.Fatalf("expected ArtifactPath(snapshot) to fail in disk-only mode")
+	}
+	if _, err := mgr.ImportVMArtifactChunk(context.Background(), api.WorkerVMImportDiskRequest{
+		VMID: "ins_cfg",
+		Kind: "mem",
+	}); err == nil {
+		t.Fatalf("expected ImportVMArtifactChunk(mem) to fail in disk-only mode")
+	}
+
+	incoming := &db.VM{
+		ID:                 "vm-cfg",
+		InternalID:         "ins_cfg",
+		Name:               "cfg-box",
+		WorkerID:           "wrk-src",
+		Status:             db.StatusPaused,
+		DesiredRunning:     true,
+		VCPUs:              4,
+		MemoryMB:           2048,
+		DiskMB:             10240,
+		Description:        "preserved desc",
+		StartupScript:      "#!/bin/bash\necho booted\n",
+		Protected:          true,
+		SSHPasswordEnabled: true,
+		PublicIPEnabled:    true,
+		NetworkIsolation:   db.NetworkIsolationIsolated,
+		SnapshotPath:       "/stale/vm.state",
+		MemFilePath:        "/stale/vm.mem",
+		AutoHibernated:     true,
+		HibernateReason:    "idle",
+	}
+	metaJSON, err := json.Marshal(incoming)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	payload := []byte("disk-bytes")
+	imported, err := mgr.ImportVMArtifactChunk(context.Background(), api.WorkerVMImportDiskRequest{
+		VMID:      "ins_cfg",
+		Kind:      "disk",
+		Offset:    0,
+		TotalSize: int64(len(payload)),
+		Data:      base64.StdEncoding.EncodeToString(payload),
+		Finalize:  true,
+		VM:        metaJSON,
+	})
+	if err != nil {
+		t.Fatalf("ImportVMArtifactChunk: %v", err)
+	}
+	if imported.Status != db.StatusStopped || imported.DesiredRunning {
+		t.Fatalf("expected stopped & DesiredRunning=false after disk import, got status=%s desired=%v", imported.Status, imported.DesiredRunning)
+	}
+	if imported.SnapshotPath != "" || imported.MemFilePath != "" || imported.AutoHibernated || imported.HibernateReason != "" {
+		t.Fatalf("expected snapshot & hibernate fields cleared, got %+v", imported)
+	}
+	if imported.StartupScript != incoming.StartupScript || imported.Description != incoming.Description || !imported.Protected || !imported.SSHPasswordEnabled {
+		t.Fatalf("expected config fields preserved on import, got %+v", imported)
+	}
+}
+
+func TestImportFileChunkWithSHA256_RejectsCorruptChunk(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "disk.ext4")
+	payload := []byte("valid-chunk-data")
+	goodSum := sha256.Sum256(payload)
+	b64 := base64.StdEncoding.EncodeToString(payload)
+
+	if err := ImportFileChunkWithSHA256(path, 0, int64(len(payload)), b64, false, true, false, false, len(payload), hex.EncodeToString(goodSum[:])); err != nil {
+		t.Fatalf("valid sha256 import failed: %v", err)
+	}
+	badErr := ImportFileChunkWithSHA256(path, 0, int64(len(payload)), b64, false, false, false, false, len(payload), strings.Repeat("0", 64))
+	if badErr == nil || !strings.Contains(badErr.Error(), "sha256 mismatch") {
+		t.Fatalf("expected sha256 mismatch error, got %v", badErr)
+	}
+}
+
+func TestScanBaseImageMap_CachesAndSeedsCOWDiskWithDelta(t *testing.T) {
+	tmpDir := t.TempDir()
+	imagesDir := filepath.Join(tmpDir, "images")
+	vmsDir := filepath.Join(tmpDir, "vms")
+	if err := os.MkdirAll(imagesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	const chunkSz = 4096
+	basePath := filepath.Join(imagesDir, "ubuntu-24.04.ext4")
+	baseBytes := make([]byte, chunkSz*3)
+	copy(baseBytes[0:], []byte("BASE-CHUNK-0-TO-BE-ZEROED"))
+	copy(baseBytes[chunkSz:], []byte("BASE-CHUNK-1-UNCHANGED"))
+	copy(baseBytes[chunkSz*2:], []byte("BASE-CHUNK-2-MODIFIED"))
+	if err := os.WriteFile(basePath, baseBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := db.NewStore(filepath.Join(tmpDir, "seed.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	storMgr, err := storage.NewManager(storage.Config{
+		BaseImagesDir: imagesDir,
+		VMsDir:        vmsDir,
+		DefaultRootfs: "ubuntu-24.04.ext4",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	netMgr, err := network.NewManager(network.Config{SubnetCIDR: "172.28.0.0/24", BridgeIP: "172.28.0.1/24"}, noopNetRunner{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(Config{}, store, netMgr, storMgr)
+
+	m1, err := mgr.ScanBaseImageMap(context.Background(), "", chunkSz, true)
+	if err != nil {
+		t.Fatalf("ScanBaseImageMap: %v", err)
+	}
+	if len(m1.Chunks) != 3 {
+		t.Fatalf("expected 3 non-zero base chunks, got %d", len(m1.Chunks))
+	}
+	m2, err := mgr.ScanBaseImageMap(context.Background(), "", chunkSz, true)
+	if err != nil || len(m2.Chunks) != 3 || m2.Chunks[1].SHA256 != m1.Chunks[1].SHA256 {
+		t.Fatalf("expected identical cached base image map, got err=%v", err)
+	}
+
+	// Seed target VM disk via COW from base image and extend to 4 chunks.
+	totalSize := int64(chunkSz * 4)
+	if _, err := mgr.ImportVMArtifactChunk(context.Background(), api.WorkerVMImportDiskRequest{
+		VMID:          "ins_seed",
+		Kind:          "disk",
+		TotalSize:     totalSize,
+		Init:          true,
+		SeedBaseImage: true,
+	}); err != nil {
+		t.Fatalf("seed Init: %v", err)
+	}
+
+	// Punch hole on chunk 0 and overwrite chunk 2.
+	if _, err := mgr.ImportVMArtifactChunk(context.Background(), api.WorkerVMImportDiskRequest{
+		VMID:       "ins_seed",
+		Kind:       "disk",
+		Offset:     0,
+		TotalSize:  totalSize,
+		NoTruncate: true,
+		WriteZero:  true,
+		RawLength:  chunkSz,
+	}); err != nil {
+		t.Fatalf("punch hole: %v", err)
+	}
+
+	deltaChunk := make([]byte, chunkSz)
+	copy(deltaChunk, []byte("DELTA-CHUNK-2-NEW-DATA"))
+	deltaSum := sha256.Sum256(deltaChunk)
+	if _, err := mgr.ImportVMArtifactChunk(context.Background(), api.WorkerVMImportDiskRequest{
+		VMID:       "ins_seed",
+		Kind:       "disk",
+		Offset:     int64(chunkSz * 2),
+		TotalSize:  totalSize,
+		Data:       base64.StdEncoding.EncodeToString(deltaChunk),
+		SHA256:     hex.EncodeToString(deltaSum[:]),
+		NoTruncate: true,
+		RawLength:  chunkSz,
+	}); err != nil {
+		t.Fatalf("delta write: %v", err)
+	}
+
+	metaJSON, _ := json.Marshal(&db.VM{ID: "vm-seed", InternalID: "ins_seed", Name: "seed-vm", DiskMB: 16})
+	finalVM, err := mgr.ImportVMArtifactChunk(context.Background(), api.WorkerVMImportDiskRequest{
+		VMID:       "ins_seed",
+		Kind:       "disk",
+		NoTruncate: true,
+		Finalize:   true,
+		VM:         metaJSON,
+	})
+	if err != nil {
+		t.Fatalf("finalize seeded import: %v", err)
+	}
+	got, err := os.ReadFile(finalVM.DiskPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if int64(len(got)) != totalSize {
+		t.Fatalf("seeded disk size=%d, want %d", len(got), totalSize)
+	}
+	if !bytes.Equal(got[:chunkSz], make([]byte, chunkSz)) {
+		t.Fatalf("expected chunk 0 to be zeroed via hole punch")
+	}
+	if !bytes.HasPrefix(got[chunkSz:chunkSz*2], []byte("BASE-CHUNK-1-UNCHANGED")) {
+		t.Fatalf("expected chunk 1 to retain seeded base image bytes")
+	}
+	if !bytes.Equal(got[chunkSz*2:chunkSz*3], deltaChunk) {
+		t.Fatalf("expected chunk 2 to have overwritten delta bytes")
 	}
 }

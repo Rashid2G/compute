@@ -503,12 +503,6 @@ export const api = {
     });
   },
 
-  cancelVMMigration(id: string): Promise<VM> {
-    return request<VM>(`/vms/${encodeURIComponent(id)}/migrate`, {
-      method: 'DELETE',
-    });
-  },
-
   updateVMConfig(
     id: string,
     payload: {

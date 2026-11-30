@@ -673,7 +673,7 @@ compute job run --image ubuntu-24 --pool gpu-pool --files ./ --cwd /workspace --
               </tr>
               <tr>
                 <td>Sandbox, Worker &amp; Pool Migration</td>
-                <td><code>POST /api/v1/vms/{id}/migrate</code>, <code>POST /api/v1/workers/{id}/migrate</code>, and <code>POST /api/v1/pools/{id}/migrate</code> support two modes: <code>mode: "deferred"</code> (default — migrates paused and stopped sandboxes immediately while running sandboxes stay online and auto-migrate when stopped or paused; cancel via <code>DELETE /api/v1/vms/{id}/migrate</code>) and <code>mode: "force"</code> (live disk pre-copy, pause/snapshot, sparse delta + snapshot/memory transfer, and automatic resume on the target node).</td>
+                <td><code>POST /api/v1/vms/{id}/migrate</code>, <code>POST /api/v1/workers/{id}/migrate</code>, and <code>POST /api/v1/pools/{id}/migrate</code> move sandboxes across worker nodes via disk-only sparse delta sync (base-image copy-on-write seeding + SHA-256 verification). Running sandboxes pre-copy online, stop cleanly for final delta sync, and optionally start on the target (controlled by <code>start</code>, defaulting to current run state).</td>
               </tr>
               <tr>
                 <td>Persistent <code>/api/v1/ws</code> Sync</td>
@@ -704,17 +704,17 @@ curl -fsS -X PATCH http://127.0.0.1:18080/api/v1/workers/gpu-node-01 \
   -H "Content-Type: application/json" \
   -d '{"allocated_vcpus": 12, "allocated_mem_mb": 24576, "allocated_disk_mb": 153600}'
 
-# Migrate a sandbox (mode: "deferred" migrates paused/stopped now and running on stop/pause; "force" pauses, transfers, and resumes)
+# Migrate a sandbox's disk to another worker or pool (running sandboxes pre-copy online, stop for delta sync, and restart)
 curl -fsS -X POST http://127.0.0.1:18080/api/v1/vms/dev-api/migrate \
   -H "Authorization: Bearer $COMPUTE_API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"target_pool_id": "gpu-pool", "mode": "force"}'
+  -d '{"target_pool_id": "gpu-pool"}'
 
-# Evacuate sandboxes off a worker node using deferred mode (or cancel a pending VM migration)
+# Evacuate all sandboxes off a worker node and cordon it
 curl -fsS -X POST http://127.0.0.1:18080/api/v1/workers/worker-01/migrate \
   -H "Authorization: Bearer $COMPUTE_API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"mode": "deferred", "cordon_source": true}'</code></pre>
+  -d '{"cordon_source": true}'</code></pre>
         </div>
       </section>
 
@@ -975,9 +975,9 @@ compute unexpose web 8080</code></pre>
                 <td>Serialize running Firecracker vCPU/memory state to SSD or resume from saved state.</td>
               </tr>
               <tr>
-                <td><span class="method-badge method-post">POST</span> / <span class="method-badge method-delete">DELETE</span></td>
+                <td><span class="method-badge method-post">POST</span></td>
                 <td><code>/api/v1/vms/{id}/migrate</code></td>
-                <td>Migrate a sandbox to <code>target_worker_id</code> or <code>target_pool_id</code> with <code>mode: "deferred"</code> (default: immediate for paused/stopped, <code>202 Accepted</code> pending for running until stopped/paused) or <code>mode: "force"</code> (pre-copy, pause, delta + snapshot/memory transfer, resume); <code>DELETE</code> cancels a pending deferred migration.</td>
+                <td>Migrate a sandbox disk to <code>target_worker_id</code> or <code>target_pool_id</code> (running sandboxes pre-copy online, stop briefly for final delta sync, and start on target unless <code>start: false</code>).</td>
               </tr>
               <tr>
                 <td><span class="method-badge method-post">POST</span></td>
@@ -997,12 +997,12 @@ compute unexpose web 8080</code></pre>
               <tr>
                 <td><span class="method-badge method-post">POST</span></td>
                 <td><code>/api/v1/workers/{id}/migrate</code></td>
-                <td>Migrate all sandboxes off a worker node (optionally cordoning source with <code>cordon_source</code>) using <code>mode: "deferred"</code> or <code>mode: "force"</code>.</td>
+                <td>Migrate all sandbox disks off a worker node (optionally cordoning source with <code>cordon_source</code>).</td>
               </tr>
               <tr>
                 <td><span class="method-badge method-post">POST</span></td>
                 <td><code>/api/v1/pools/{id}/migrate</code></td>
-                <td>Migrate pool sandboxes (capacity-preflighted across target workers) and optionally workers (<code>migrate_workers</code>) using <code>mode: "deferred"</code> or <code>mode: "force"</code>.</td>
+                <td>Migrate pool sandboxes (capacity-preflighted across target workers) and optionally workers (<code>migrate_workers</code>).</td>
               </tr>
               <tr>
                 <td><span class="method-badge method-get">GET</span> / <span class="method-badge method-patch">PUT</span></td>

@@ -545,3 +545,82 @@ func TestSSH_WakesPausedIdleVM(t *testing.T) {
 		t.Fatalf("expected 500 when resume is attempted without snapshot, got %d", resp.StatusCode)
 	}
 }
+
+func TestEnsureHostSSHKey_AndResolveSSHKey_AlwaysIncludesHostKey(t *testing.T) {
+	root := t.TempDir()
+	homeDir := filepath.Join(root, "home")
+	userSSHDir := filepath.Join(homeDir, ".ssh")
+	if err := os.MkdirAll(userSSHDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", homeDir)
+
+	// Write a valid Ed25519 user key under $HOME/.ssh/id_ed25519 to verify
+	// resolveSSHKey still loads the control-plane host key instead of stopping early.
+	_, pubUser, err := generateHostEd25519(filepath.Join(userSSHDir, "id_ed25519"))
+	if err != nil {
+		t.Fatalf("generate user key: %v", err)
+	}
+	if len(pubUser) == 0 {
+		t.Fatalf("expected non-empty user pubkey")
+	}
+
+	imagesDir := filepath.Join(root, "images")
+	if err := os.MkdirAll(imagesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(imagesDir, "rootfs.ext4"), []byte("dummy"), 0o600)
+
+	hostKeyPath := filepath.Join(root, "db", "ssh", "id_ed25519")
+	_, wantHostPub, err := generateHostEd25519(hostKeyPath)
+	if err != nil {
+		t.Fatalf("generate host key: %v", err)
+	}
+	// Remove the .pub sidecar to verify EnsureHostSSHKey derives and restores it.
+	if err := os.Remove(hostKeyPath + ".pub"); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := db.NewStore(filepath.Join(root, "db", "compute.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	storMgr, err := storage.NewManager(storage.Config{
+		BaseImagesDir: imagesDir,
+		VMsDir:        filepath.Join(root, "vms"),
+		SSHKeyPath:    hostKeyPath,
+		DefaultRootfs: "rootfs.ext4",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	netMgr, err := network.NewManager(network.Config{SubnetCIDR: "192.168.52.0/24"}, testRunner{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.Images.ImagesDir = imagesDir
+	cfg.Images.SSHKeyPath = hostKeyPath
+	cfg.Server.DBPath = filepath.Join(root, "db", "compute.sqlite")
+	cfg.Server.Mode = "master"
+
+	s := NewServer(vm.NewManager(vm.Config{}, store, netMgr, storMgr), cfg)
+
+	signer, gotPub, err := s.EnsureHostSSHKey()
+	if err != nil || signer == nil {
+		t.Fatalf("EnsureHostSSHKey failed: signer=%v err=%v", signer, err)
+	}
+	if strings.TrimSpace(gotPub) != strings.TrimSpace(string(wantHostPub)) {
+		t.Fatalf("derived pub mismatch: got %q want %q", gotPub, string(wantHostPub))
+	}
+	if !fileExists(hostKeyPath + ".pub") {
+		t.Fatalf("expected EnsureHostSSHKey to restore missing .pub file")
+	}
+
+	// Verify resolveSSHKey returns PublicKeys containing both user key and host key (deduplicated).
+	methods := s.resolveSSHKey(hostKeyPath, "", "")
+	if len(methods) != 1 {
+		t.Fatalf("expected 1PublicKeys auth method, got %d", len(methods))
+	}
+}

@@ -645,42 +645,28 @@ func TestDialSSHWebSocket_ProxyRawMode(t *testing.T) {
 
 func TestDaemonClient_MigrationMethods(t *testing.T) {
 	mux := http.NewServeMux()
-	now := time.Now().UTC()
 
 	mux.HandleFunc("/api/v1/vms/vm-1/migrate", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		switch r.Method {
-		case http.MethodPost:
-			var req api.MigrateVMRequest
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				t.Fatalf("decode migrate VM req: %v", err)
-			}
-			if req.Mode == api.MigrationModeDeferred {
-				w.WriteHeader(http.StatusAccepted)
-				_ = json.NewEncoder(w).Encode(&db.VM{
-					ID:                          "vm-1",
-					Name:                        "vm-1",
-					Status:                      db.StatusRunning,
-					PendingMigrationWorkerID:    req.TargetWorkerID,
-					PendingMigrationRequestedAt: &now,
-				})
-				return
-			}
-			_ = json.NewEncoder(w).Encode(&db.VM{
-				ID:       "vm-1",
-				Name:     "vm-1",
-				Status:   db.StatusRunning,
-				WorkerID: req.TargetWorkerID,
-			})
-		case http.MethodDelete:
-			_ = json.NewEncoder(w).Encode(&db.VM{
-				ID:     "vm-1",
-				Name:   "vm-1",
-				Status: db.StatusRunning,
-			})
-		default:
+		if r.Method != http.MethodPost {
 			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
 		}
+		var req api.MigrateVMRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatalf("decode migrate VM req: %v", err)
+		}
+		status := db.StatusRunning
+		if req.Start != nil && !*req.Start {
+			status = db.StatusStopped
+		}
+		_ = json.NewEncoder(w).Encode(&db.VM{
+			ID:       "vm-1",
+			Name:     "vm-1",
+			Status:   status,
+			WorkerID: req.TargetWorkerID,
+			PoolID:   req.TargetPoolID,
+		})
 	})
 
 	mux.HandleFunc("/api/v1/workers/wrk-1/migrate", func(w http.ResponseWriter, r *http.Request) {
@@ -696,11 +682,8 @@ func TestDaemonClient_MigrationMethods(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(&api.WorkerMigrationResponse{
 			SourceWorkerID:    "wrk-1",
 			TargetPoolID:      req.TargetPoolID,
-			Mode:              string(req.Mode),
 			SandboxesMigrated: 2,
-			SandboxesDeferred: 1,
 			MigratedVMIDs:     []string{"vm-a", "vm-b"},
-			DeferredVMIDs:     []string{"vm-c"},
 		})
 	})
 
@@ -717,11 +700,8 @@ func TestDaemonClient_MigrationMethods(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(&api.PoolMigrationResponse{
 			SourcePoolID:      "default",
 			TargetPoolID:      req.TargetPoolID,
-			Mode:              string(req.Mode),
 			SandboxesMigrated: 1,
-			SandboxesDeferred: 1,
 			MigratedVMIDs:     []string{"vm-p"},
-			DeferredVMIDs:     []string{"vm-r"},
 		})
 	})
 
@@ -731,80 +711,47 @@ func TestDaemonClient_MigrationMethods(t *testing.T) {
 	client := NewDaemonClient(srv.URL)
 	ctx := context.Background()
 
-	deferredVM, err := client.MigrateVM(ctx, "vm-1", api.MigrateVMRequest{
+	migratedVM, err := client.MigrateVM(ctx, "vm-1", api.MigrateVMRequest{
 		TargetWorkerID: "nod-2",
-		Mode:           api.MigrationModeDeferred,
+		TargetPoolID:   "gpu-pool",
 	})
-	if err != nil {
-		t.Fatalf("MigrateVM deferred failed: %v", err)
-	}
-	if deferredVM.PendingMigrationRequestedAt == nil || deferredVM.PendingMigrationWorkerID != "nod-2" {
-		t.Fatalf("expected pending migration fields in 202 response, got %+v", deferredVM)
+	if err != nil || migratedVM.WorkerID != "nod-2" || migratedVM.Status != db.StatusRunning {
+		t.Fatalf("MigrateVM failed: vm=%+v err=%v", migratedVM, err)
 	}
 
-	cancelledVM, err := client.CancelVMMigration(ctx, "vm-1")
-	if err != nil {
-		t.Fatalf("CancelVMMigration failed: %v", err)
-	}
-	if cancelledVM.PendingMigrationRequestedAt != nil {
-		t.Fatalf("expected pending migration cleared after cancel, got %+v", cancelledVM)
-	}
-
-	forcedVM, err := client.MigrateVM(ctx, "vm-1", api.MigrateVMRequest{
+	startFalse := false
+	stoppedVM, err := client.MigrateVM(ctx, "vm-1", api.MigrateVMRequest{
 		TargetWorkerID: "nod-2",
-		Mode:           api.MigrationModeForce,
-		Force:          true,
+		Start:          &startFalse,
 	})
-	if err != nil || forcedVM.WorkerID != "nod-2" {
-		t.Fatalf("MigrateVM force failed: vm=%+v err=%v", forcedVM, err)
+	if err != nil || stoppedVM.WorkerID != "nod-2" || stoppedVM.Status != db.StatusStopped {
+		t.Fatalf("MigrateVM start=false failed: vm=%+v err=%v", stoppedVM, err)
 	}
 
 	workerResp, err := client.MigrateWorker(ctx, "wrk-1", api.MigrateWorkerRequest{
 		TargetPoolID: "gpu-pool",
-		Mode:         api.MigrationModeDeferred,
 		CordonSource: true,
 	})
-	if err != nil || workerResp.SandboxesMigrated != 2 || workerResp.SandboxesDeferred != 1 {
+	if err != nil || workerResp.SandboxesMigrated != 2 || len(workerResp.MigratedVMIDs) != 2 {
 		t.Fatalf("MigrateWorker mismatch: resp=%+v err=%v", workerResp, err)
 	}
 
 	poolResp, err := client.MigratePool(ctx, "default", api.MigratePoolRequest{
 		TargetPoolID:     "gpu-pool",
-		Mode:             api.MigrationModeDeferred,
 		MigrateSandboxes: true,
 	})
-	if err != nil || poolResp.SandboxesMigrated != 1 || poolResp.SandboxesDeferred != 1 {
+	if err != nil || poolResp.SandboxesMigrated != 1 || len(poolResp.MigratedVMIDs) != 1 {
 		t.Fatalf("MigratePool mismatch: resp=%+v err=%v", poolResp, err)
 	}
 }
 
 func TestCLI_MigrationFlagHelpers(t *testing.T) {
-	reordered := reorderFlagsFirst([]string{"sbx-alpha", "--worker", "nod-2", "--mode=force", "--force"}, map[string]bool{
+	reordered := reorderFlagsFirst([]string{"sbx-alpha", "--worker", "nod-2", "--start=false"}, map[string]bool{
 		"worker": true,
 		"pool":   true,
-		"mode":   true,
 	})
-	want := []string{"--worker", "nod-2", "--mode=force", "--force", "sbx-alpha"}
+	want := []string{"--worker", "nod-2", "--start=false", "sbx-alpha"}
 	if strings.Join(reordered, "|") != strings.Join(want, "|") {
 		t.Fatalf("reorderFlagsFirst = %v, want %v", reordered, want)
-	}
-
-	mode, force, err := resolveMigrationMode("", false)
-	if err != nil || mode != api.MigrationModeDeferred || force {
-		t.Fatalf("default mode mismatch: mode=%q force=%v err=%v", mode, force, err)
-	}
-	mode, force, err = resolveMigrationMode("force", false)
-	if err != nil || mode != api.MigrationModeForce || !force {
-		t.Fatalf("force mode mismatch: mode=%q force=%v err=%v", mode, force, err)
-	}
-	mode, force, err = resolveMigrationMode("", true)
-	if err != nil || mode != api.MigrationModeForce || !force {
-		t.Fatalf("--force flag mismatch: mode=%q force=%v err=%v", mode, force, err)
-	}
-	if _, _, err := resolveMigrationMode("deferred", true); err == nil {
-		t.Fatalf("expected conflict error when --force and --mode=deferred are combined")
-	}
-	if _, _, err := resolveMigrationMode("bogus", false); err == nil {
-		t.Fatalf("expected validation error for invalid mode")
 	}
 }

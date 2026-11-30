@@ -977,7 +977,7 @@ func handleSandboxSSH(ctx context.Context, client *DaemonClient, args []string) 
 		os.Exit(1)
 	}
 
-	if v.Status != "running" {
+	if v.Status != "running" && v.Status != db.StatusPaused {
 		fmt.Fprintf(os.Stderr, "Sandbox '%s' is not running (status: %s). Start it with: compute sandbox start %s\n", v.Name, v.Status, v.Name)
 		os.Exit(1)
 	}
@@ -1738,20 +1738,6 @@ func reorderFlagsFirst(args []string, valueFlags map[string]bool) []string {
 	return append(flags, positional...)
 }
 
-func resolveMigrationMode(modeStr string, forceFlag bool) (api.MigrationMode, bool, error) {
-	raw := strings.ToLower(strings.TrimSpace(modeStr))
-	if forceFlag && raw != "" && raw != string(api.MigrationModeForce) {
-		return "", false, fmt.Errorf("--force cannot be combined with --mode=%s", raw)
-	}
-	if forceFlag || raw == string(api.MigrationModeForce) {
-		return api.MigrationModeForce, true, nil
-	}
-	if raw == "" || raw == string(api.MigrationModeDeferred) {
-		return api.MigrationModeDeferred, false, nil
-	}
-	return "", false, fmt.Errorf("invalid migration mode %q (expected 'deferred' or 'force')", modeStr)
-}
-
 func resolveWorkerID(ctx context.Context, client *DaemonClient, ref string) string {
 	ref = strings.TrimSpace(ref)
 	if ref == "" {
@@ -1790,16 +1776,13 @@ func handleSandboxMigrateCommand(ctx context.Context, client *DaemonClient, args
 	fs := flag.NewFlagSet("sandbox migrate", flag.ExitOnError)
 	targetWorker := fs.String("worker", "", "Destination worker node ID or name")
 	targetPool := fs.String("pool", "", "Destination worker pool ID or name")
-	modeFlag := fs.String("mode", string(api.MigrationModeDeferred), "Migration mode: deferred (paused/stopped now, running on stop/pause) or force (pause running sandboxes, migrate, and resume)")
-	forceFlag := fs.Bool("force", false, "Shorthand for --mode=force")
-	cancelFlag := fs.Bool("cancel", false, "Cancel a scheduled pending migration on this sandbox")
+	startFlag := fs.Bool("start", false, "Start sandbox on target after migration (defaults to keeping current run state)")
 	_ = fs.Parse(reorderFlagsFirst(args, map[string]bool{
 		"worker": true,
 		"pool":   true,
-		"mode":   true,
 	}))
 	if fs.NArg() < 1 {
-		printCommandError("missing required sandbox name or ID.", "Usage: compute sandbox migrate <name|id> [--worker <id|name>] [--pool <id|name>] [--mode deferred|force] [--force] [--cancel]", "sandbox")
+		printCommandError("missing required sandbox name or ID.", "Usage: compute sandbox migrate <name|id> [--worker <id|name>] [--pool <id|name>] [--start=true|false]", "sandbox")
 	}
 
 	targetRef, err := resolveSandboxReference(ctx, client, fs.Arg(0))
@@ -1808,23 +1791,13 @@ func handleSandboxMigrateCommand(ctx context.Context, client *DaemonClient, args
 		os.Exit(1)
 	}
 
-	if *cancelFlag {
-		if strings.TrimSpace(*targetWorker) != "" || strings.TrimSpace(*targetPool) != "" || *forceFlag || strings.TrimSpace(*modeFlag) != string(api.MigrationModeDeferred) {
-			printCommandError("--cancel cannot be combined with target or mode flags.", "Usage: compute sandbox migrate <name|id> --cancel", "sandbox")
+	var startPtr *bool
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "start" {
+			val := *startFlag
+			startPtr = &val
 		}
-		updated, err := client.CancelVMMigration(ctx, targetRef.ID)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error cancelling pending migration for sandbox %s: %v\n", targetRef.ID, err)
-			os.Exit(1)
-		}
-		fmt.Printf("Sandbox %s (%s): pending migration cancelled\n", updated.Name, updated.ID)
-		return
-	}
-
-	mode, force, err := resolveMigrationMode(*modeFlag, *forceFlag)
-	if err != nil {
-		printCommandError(err.Error(), "Usage: compute sandbox migrate <name|id> [--worker <id|name>] [--pool <id|name>] [--mode deferred|force] [--force]", "sandbox")
-	}
+	})
 
 	migCtx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 	defer cancel()
@@ -1832,17 +1805,11 @@ func handleSandboxMigrateCommand(ctx context.Context, client *DaemonClient, args
 	migrated, err := client.MigrateVM(migCtx, targetRef.ID, api.MigrateVMRequest{
 		TargetWorkerID: resolveWorkerID(ctx, client, *targetWorker),
 		TargetPoolID:   resolvePoolID(ctx, client, *targetPool),
-		Mode:           mode,
-		Force:          force,
+		Start:          startPtr,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error migrating sandbox %s: %v\n", targetRef.ID, err)
 		os.Exit(1)
-	}
-	if migrated.PendingMigrationRequestedAt != nil {
-		fmt.Printf("Sandbox %s (%s): migration deferred while %s (scheduled for worker=%s pool=%s once paused or stopped)\n",
-			migrated.Name, migrated.ID, migrated.Status, migrated.PendingMigrationWorkerID, migrated.PendingMigrationPoolID)
-		return
 	}
 	fmt.Printf("Sandbox %s (%s): migrated to worker %s (pool=%s status=%s)\n",
 		migrated.Name, migrated.ID, migrated.WorkerID, migrated.PoolID, migrated.Status)
@@ -1852,21 +1819,13 @@ func handleWorkerMigrateCommand(ctx context.Context, client *DaemonClient, args 
 	fs := flag.NewFlagSet("worker migrate", flag.ExitOnError)
 	targetWorker := fs.String("target-worker", "", "Destination worker node ID or name")
 	targetPool := fs.String("target-pool", "", "Destination worker pool ID or name")
-	modeFlag := fs.String("mode", string(api.MigrationModeDeferred), "Migration mode: deferred or force")
-	forceFlag := fs.Bool("force", false, "Shorthand for --mode=force")
 	cordon := fs.Bool("cordon", true, "Cordon the source worker before migrating sandboxes")
 	_ = fs.Parse(reorderFlagsFirst(args, map[string]bool{
 		"target-worker": true,
 		"target-pool":   true,
-		"mode":          true,
 	}))
 	if fs.NArg() < 1 {
-		printCommandError("missing required worker ID or name.", "Usage: compute worker migrate <id|name> [--target-worker <id|name>] [--target-pool <id|name>] [--mode deferred|force] [--force] [--cordon=true|false]", "worker")
-	}
-
-	mode, force, err := resolveMigrationMode(*modeFlag, *forceFlag)
-	if err != nil {
-		printCommandError(err.Error(), "Usage: compute worker migrate <id|name> [--target-worker <id|name>] [--target-pool <id|name>] [--mode deferred|force] [--force] [--cordon=true|false]", "worker")
+		printCommandError("missing required worker ID or name.", "Usage: compute worker migrate <id|name> [--target-worker <id|name>] [--target-pool <id|name>] [--cordon=true|false]", "worker")
 	}
 
 	workerID := resolveWorkerID(ctx, client, fs.Arg(0))
@@ -1876,21 +1835,16 @@ func handleWorkerMigrateCommand(ctx context.Context, client *DaemonClient, args 
 	resp, err := client.MigrateWorker(migCtx, workerID, api.MigrateWorkerRequest{
 		TargetWorkerID: resolveWorkerID(ctx, client, *targetWorker),
 		TargetPoolID:   resolvePoolID(ctx, client, *targetPool),
-		Mode:           mode,
-		Force:          force,
 		CordonSource:   *cordon,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error migrating worker %s: %v\n", workerID, err)
 		os.Exit(1)
 	}
-	fmt.Printf("Worker %s migration (mode=%s cordoned=%v): migrated=%d deferred=%d failed=%d\n",
-		resp.SourceWorkerID, resp.Mode, *cordon, resp.SandboxesMigrated, resp.SandboxesDeferred, resp.SandboxesFailed)
+	fmt.Printf("Worker %s migration (cordoned=%v): migrated=%d failed=%d\n",
+		resp.SourceWorkerID, *cordon, resp.SandboxesMigrated, resp.SandboxesFailed)
 	if len(resp.MigratedVMIDs) > 0 {
 		fmt.Printf("  Migrated sandboxes: %s\n", strings.Join(resp.MigratedVMIDs, ", "))
-	}
-	if len(resp.DeferredVMIDs) > 0 {
-		fmt.Printf("  Deferred sandboxes: %s\n", strings.Join(resp.DeferredVMIDs, ", "))
 	}
 	for _, errMsg := range resp.Errors {
 		fmt.Fprintf(os.Stderr, "  Error: %s\n", errMsg)
@@ -1904,28 +1858,20 @@ func handlePoolMigrateCommand(ctx context.Context, client *DaemonClient, args []
 	fs := flag.NewFlagSet("pool migrate", flag.ExitOnError)
 	targetPool := fs.String("target-pool", "", "Destination worker pool ID or name")
 	targetWorker := fs.String("target-worker", "", "Specific destination worker node ID or name")
-	modeFlag := fs.String("mode", string(api.MigrationModeDeferred), "Migration mode: deferred or force")
-	forceFlag := fs.Bool("force", false, "Shorthand for --mode=force")
 	moveWorkers := fs.Bool("move-workers", false, "Also move non-controller worker nodes into destination pool")
 	_ = fs.Parse(reorderFlagsFirst(args, map[string]bool{
 		"target-pool":   true,
 		"target-worker": true,
-		"mode":          true,
 	}))
 	if fs.NArg() < 1 {
-		printCommandError("missing required source pool ID or name.", "Usage: compute pool migrate <id|name> [--target-pool <id|name>] [--target-worker <id|name>] [--mode deferred|force] [--force] [--move-workers]", "pool")
-	}
-
-	mode, force, err := resolveMigrationMode(*modeFlag, *forceFlag)
-	if err != nil {
-		printCommandError(err.Error(), "Usage: compute pool migrate <id|name> [--target-pool <id|name>] [--target-worker <id|name>] [--mode deferred|force] [--force] [--move-workers]", "pool")
+		printCommandError("missing required source pool ID or name.", "Usage: compute pool migrate <id|name> [--target-pool <id|name>] [--target-worker <id|name>] [--move-workers]", "pool")
 	}
 
 	poolID := resolvePoolID(ctx, client, fs.Arg(0))
 	destPoolID := resolvePoolID(ctx, client, *targetPool)
 	destWorkerID := resolveWorkerID(ctx, client, *targetWorker)
 	if destPoolID == "" && destWorkerID == "" {
-		printCommandError("specify --target-pool or --target-worker.", "Usage: compute pool migrate <id|name> [--target-pool <id|name>] [--target-worker <id|name>] [--mode deferred|force] [--force] [--move-workers]", "pool")
+		printCommandError("specify --target-pool or --target-worker.", "Usage: compute pool migrate <id|name> [--target-pool <id|name>] [--target-worker <id|name>] [--move-workers]", "pool")
 	}
 
 	migCtx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
@@ -1934,8 +1880,6 @@ func handlePoolMigrateCommand(ctx context.Context, client *DaemonClient, args []
 	resp, err := client.MigratePool(migCtx, poolID, api.MigratePoolRequest{
 		TargetPoolID:     destPoolID,
 		TargetWorkerID:   destWorkerID,
-		Mode:             mode,
-		Force:            force,
 		MigrateWorkers:   *moveWorkers,
 		MigrateSandboxes: true,
 	})
@@ -1943,13 +1887,10 @@ func handlePoolMigrateCommand(ctx context.Context, client *DaemonClient, args []
 		fmt.Fprintf(os.Stderr, "Error migrating pool %s: %v\n", poolID, err)
 		os.Exit(1)
 	}
-	fmt.Printf("Pool %s -> %s migration (mode=%s): sandboxes migrated=%d deferred=%d failed=%d, workers moved=%d failed=%d\n",
-		resp.SourcePoolID, resp.TargetPoolID, resp.Mode, resp.SandboxesMigrated, resp.SandboxesDeferred, resp.SandboxesFailed, resp.WorkersMoved, resp.WorkersFailed)
+	fmt.Printf("Pool %s -> %s migration: sandboxes migrated=%d failed=%d, workers moved=%d failed=%d\n",
+		resp.SourcePoolID, resp.TargetPoolID, resp.SandboxesMigrated, resp.SandboxesFailed, resp.WorkersMoved, resp.WorkersFailed)
 	if len(resp.MigratedVMIDs) > 0 {
 		fmt.Printf("  Migrated sandboxes: %s\n", strings.Join(resp.MigratedVMIDs, ", "))
-	}
-	if len(resp.DeferredVMIDs) > 0 {
-		fmt.Printf("  Deferred sandboxes: %s\n", strings.Join(resp.DeferredVMIDs, ", "))
 	}
 	for _, errMsg := range resp.Errors {
 		fmt.Fprintf(os.Stderr, "  Error: %s\n", errMsg)

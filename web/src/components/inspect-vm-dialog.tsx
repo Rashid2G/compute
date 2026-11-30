@@ -14,7 +14,6 @@ import {
 
 import { Button } from '@/components/ui/button';
 import { CopyButton } from '@/components/copy-button';
-import { MigrationModeSelector } from '@/components/migration-mode-selector';
 import { SandboxAccessCard } from '@/components/sandbox-access-card';
 import { StatusBadge } from '@/components/status-badge';
 import { openSSHTerminalWindow } from '@/lib/terminal';
@@ -37,7 +36,6 @@ import { toast } from 'sonner';
 import { api, errorMessage } from '@/lib/api';
 import { formatDateTime, formatMemory } from '@/lib/format';
 import type {
-  MigrationMode,
   NetworkInspectResult,
   PortForwardRecord,
   VM,
@@ -95,7 +93,7 @@ export function InspectVMDialog({
   const [migrateOpen, setMigrateOpen] = useState(false);
   const [targetWorkerId, setTargetWorkerId] = useState('');
   const [targetPoolId, setTargetPoolId] = useState('');
-  const [migrateMode, setMigrateMode] = useState<MigrationMode>('deferred');
+  const [startOnTarget, setStartOnTarget] = useState(false);
 
   const vmId = vm?.id ?? null;
 
@@ -108,7 +106,7 @@ export function InspectVMDialog({
     setMigrateOpen(false);
     setTargetWorkerId('');
     setTargetPoolId('');
-    setMigrateMode('deferred');
+    setStartOnTarget(vm?.status === 'running');
 
     api
       .inspectNetwork(vmId)
@@ -157,44 +155,18 @@ export function InspectVMDialog({
     const payload = {
       target_worker_id: targetWorkerId || undefined,
       target_pool_id: targetPoolId || undefined,
-      mode: migrateMode,
-      force: migrateMode === 'force',
+      start: startOnTarget,
     };
     onOpenChange(false);
     const toastID = toast.loading(`Migrating sandbox ${vmName}…`);
     void api
       .migrateVM(targetVM.id, payload)
-      .then((res) => {
-        if (res?.pending_migration_requested_at) {
-          toast.success(`Scheduled migration for ${vmName}`, {
-            id: toastID,
-            description: 'Will migrate automatically once stopped or paused.',
-          });
-        } else {
-          toast.success(`Migrated sandbox ${vmName}`, { id: toastID });
-        }
+      .then(() => {
+        toast.success(`Migrated sandbox ${vmName}`, { id: toastID });
         onUpdated?.();
       })
       .catch((err) => {
         toast.error(`Migration failed for ${vmName}`, {
-          id: toastID,
-          description: errorMessage(err),
-        });
-      });
-  }
-
-  function handleCancelPendingMigration() {
-    if (!vm) return;
-    const vmName = vm.name || vm.id;
-    const toastID = toast.loading(`Cancelling pending migration for ${vmName}…`);
-    void api
-      .cancelVMMigration(vm.id)
-      .then(() => {
-        toast.success(`Cancelled pending migration for ${vmName}`, { id: toastID });
-        onUpdated?.();
-      })
-      .catch((err) => {
-        toast.error(`Failed to cancel pending migration for ${vmName}`, {
           id: toastID,
           description: errorMessage(err),
         });
@@ -225,14 +197,6 @@ export function InspectVMDialog({
                   className="border border-warning/40 bg-warning/10 px-2 py-0.5 font-mono text-[10.5px] uppercase text-warning"
                 >
                   SSD Hibernated
-                </span>
-              )}
-              {vm.pending_migration_requested_at && (
-                <span
-                  title={`Pending migration${vm.pending_migration_worker_id ? ` -> ${vm.pending_migration_worker_id}` : ''}${vm.pending_migration_pool_id ? ` (pool:${vm.pending_migration_pool_id})` : ''}`}
-                  className="border border-warning/40 bg-warning/10 px-2 py-0.5 font-mono text-[10.5px] uppercase text-warning"
-                >
-                  Migration Pending
                 </span>
               )}
               <StatusBadge status={vm.status} />
@@ -321,30 +285,6 @@ export function InspectVMDialog({
                     </Button>
                   </div>
 
-                  {vm.pending_migration_requested_at && (
-                    <div className="flex flex-wrap items-center justify-between gap-2 border border-warning/40 bg-warning/10 px-3 py-2 text-xs">
-                      <div className="min-w-0">
-                        <div className="font-mono text-[10.5px] font-semibold uppercase text-warning">
-                          Migration Pending
-                        </div>
-                        <div className="text-[11px] text-muted-foreground">
-                          Will migrate automatically once paused or stopped
-                          {vm.pending_migration_worker_id ? ` → worker ${vm.pending_migration_worker_id}` : ''}
-                          {vm.pending_migration_pool_id ? ` (pool ${vm.pending_migration_pool_id})` : ''}.
-                        </div>
-                      </div>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        className="h-7 text-xs"
-                        onClick={handleCancelPendingMigration}
-                      >
-                        Cancel Pending Migration
-                      </Button>
-                    </div>
-                  )}
-
                   {migrateOpen && (
                     <form
                       onSubmit={handleMigrateSubmit}
@@ -395,17 +335,28 @@ export function InspectVMDialog({
                         </div>
                       </div>
 
-                      <MigrationModeSelector
-                        mode={migrateMode}
-                        onChange={setMigrateMode}
-                        isRunning={vm.status === 'running'}
-                      />
+                      <label className="flex items-start gap-2 rounded-md border border-border bg-secondary/20 px-3 py-2 text-xs cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={startOnTarget}
+                          onChange={(e) => setStartOnTarget(e.target.checked)}
+                          className="mt-0.5 h-3.5 w-3.5 rounded border-border accent-primary"
+                        />
+                        <span>
+                          <span className="font-medium text-foreground block">
+                            Start on target after migration
+                          </span>
+                          <span className="text-[11px] text-muted-foreground">
+                            {vm.status === 'running'
+                              ? 'Disk pre-copies online, stops briefly for final sync, and boots on the target when checked.'
+                              : 'Transfers the sandbox disk to the target node cleanly.'}
+                          </span>
+                        </span>
+                      </label>
 
                       <div className="flex justify-end">
                         <Button type="submit" size="sm" className="h-8 text-xs">
-                          {vm.status === 'running' && migrateMode === 'deferred'
-                            ? 'Schedule Migration'
-                            : 'Confirm Migration'}
+                          Confirm Migration
                         </Button>
                       </div>
                     </form>

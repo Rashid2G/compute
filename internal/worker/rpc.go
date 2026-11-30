@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"strconv"
 	"strings"
@@ -99,6 +100,10 @@ func (ct *clientTunnel) close() {
 func (c *Client) closeAllTunnels() {
 	c.tunMu.Lock()
 	defer c.tunMu.Unlock()
+	for id, cancel := range c.dialCancels {
+		cancel()
+		delete(c.dialCancels, id)
+	}
 	for id, ct := range c.tunnels {
 		ct.close()
 		delete(c.tunnels, id)
@@ -130,8 +135,31 @@ func (c *Client) handleTunnelOpen(ctx context.Context, open api.WorkerTunnelOpen
 	var conn net.Conn
 	err := validateTunnelTarget(open.TargetAddr)
 	if err == nil {
-		dialer := &net.Dialer{Timeout: 10 * time.Second}
-		conn, err = dialer.DialContext(ctx, "tcp", open.TargetAddr)
+		timeout := 10 * time.Second
+		if open.TimeoutMS > 0 {
+			d := time.Duration(open.TimeoutMS) * time.Millisecond
+			if d < 100*time.Millisecond {
+				d = 100 * time.Millisecond
+			} else if d > 30*time.Second {
+				d = 30 * time.Second
+			}
+			timeout = d
+		}
+		dialCtx, cancelDial := context.WithTimeout(ctx, timeout)
+		c.tunMu.Lock()
+		if c.dialCancels == nil {
+			c.dialCancels = make(map[string]context.CancelFunc)
+		}
+		c.dialCancels[open.TunnelID] = cancelDial
+		c.tunMu.Unlock()
+
+		dialer := &net.Dialer{Timeout: timeout}
+		conn, err = dialer.DialContext(dialCtx, "tcp", open.TargetAddr)
+
+		c.tunMu.Lock()
+		delete(c.dialCancels, open.TunnelID)
+		c.tunMu.Unlock()
+		cancelDial()
 	}
 	if err != nil {
 		_ = c.send(ctx, api.WorkerTunnelClose{
@@ -247,6 +275,10 @@ func (c *Client) handleTunnelData(frame api.WorkerTunnelData) {
 
 func (c *Client) handleTunnelClose(frame api.WorkerTunnelClose) {
 	c.tunMu.Lock()
+	if cancel := c.dialCancels[frame.TunnelID]; cancel != nil {
+		cancel()
+		delete(c.dialCancels, frame.TunnelID)
+	}
 	ct := c.tunnels[frame.TunnelID]
 	delete(c.tunnels, frame.TunnelID)
 	c.tunMu.Unlock()
@@ -374,6 +406,11 @@ func (c *Client) dispatchRPC(ctx context.Context, req api.WorkerRPCRequest) (int
 		if err := json.Unmarshal(req.Payload, &payload); err != nil {
 			return nil, fmt.Errorf("invalid vm.start payload: %w", err)
 		}
+		if len(payload.AuthorizedSSHKeys) > 0 {
+			if err := mgr.SyncOfflineSSHKeysIfExt4(ctx, payload.VMID, payload.AuthorizedSSHKeys); err != nil {
+				log.Printf("[worker] warning: pre-start SSH key sync for %s: %v", payload.VMID, err)
+			}
+		}
 		if err := mgr.RunVM(ctx, payload.VMID); err != nil {
 			return nil, err
 		}
@@ -488,6 +525,12 @@ func (c *Client) dispatchRPC(ctx context.Context, req api.WorkerRPCRequest) (int
 			return nil, fmt.Errorf("invalid vm.artifact_map payload: %w", err)
 		}
 		return mgr.ScanVMArtifactMap(ctx, payload.VMID, payload.Kind, payload.ChunkSize, payload.IncludeHashes)
+	case "vm.base_image_map":
+		var payload api.WorkerBaseImageMapRequest
+		if err := json.Unmarshal(req.Payload, &payload); err != nil {
+			return nil, fmt.Errorf("invalid vm.base_image_map payload: %w", err)
+		}
+		return mgr.ScanBaseImageMap(ctx, payload.Image, payload.ChunkSize, payload.IncludeHashes)
 
 	case "vm.export_disk":
 		var payload api.WorkerVMExportDiskRequest

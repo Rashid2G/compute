@@ -20,13 +20,11 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 
-import { MigrationModeSelector, type MigrationModeSummaryCounts } from '@/components/migration-mode-selector';
 import { api, errorMessage } from '@/lib/api';
 import { formatMemory, formatRelativeTime } from '@/lib/format';
 import type {
   ClusterSchedulingPolicy,
   DaemonConfig,
-  MigrationMode,
   StatsResult,
   VM,
   VolumeRecord,
@@ -97,18 +95,6 @@ function policyToDraftStrings(
   };
 }
 
-function summarizeMigrationVMs(list: VM[]): MigrationModeSummaryCounts {
-  let running = 0;
-  let paused = 0;
-  let stopped = 0;
-  for (const vm of list) {
-    if (vm.status === 'running') running++;
-    else if (vm.status === 'paused') paused++;
-    else stopped++;
-  }
-  return { running, paused, stopped };
-}
-
 export function WorkersPage({
   workers: propWorkers,
   pools: propPools,
@@ -163,13 +149,11 @@ export function WorkersPage({
   const [migrateDestPool, setMigrateDestPool] = useState('');
   const [migrateDestWorker, setMigrateDestWorker] = useState('');
   const [migrateWorkersFlag, setMigrateWorkersFlag] = useState(false);
-  const [migratePoolMode, setMigratePoolMode] = useState<MigrationMode>('deferred');
 
   // Worker Migration modal state
   const [migrateWorkerTarget, setMigrateWorkerTarget] = useState<WorkerNodeRecord | null>(null);
   const [migrateWorkerDestWorker, setMigrateWorkerDestWorker] = useState('');
   const [migrateWorkerDestPool, setMigrateWorkerDestPool] = useState('');
-  const [migrateWorkerMode, setMigrateWorkerMode] = useState<MigrationMode>('deferred');
   const [migrateWorkerCordon, setMigrateWorkerCordon] = useState(true);
 
   const applyServerPolicy = useCallback((next: ClusterSchedulingPolicy) => {
@@ -231,18 +215,6 @@ export function WorkersPage({
     }
     return map;
   }, [vms]);
-
-  const poolMigrationSummary = useMemo(() => {
-    if (!migratePoolTarget) return undefined;
-    return summarizeMigrationVMs(
-      vms.filter((vm) => (vm.pool_id || 'default') === migratePoolTarget.name),
-    );
-  }, [migratePoolTarget, vms]);
-
-  const workerMigrationSummary = useMemo(() => {
-    if (!migrateWorkerTarget) return undefined;
-    return summarizeMigrationVMs(sandboxesByWorker[migrateWorkerTarget.id] || []);
-  }, [migrateWorkerTarget, sandboxesByWorker]);
 
   const filteredWorkers = useMemo(() => {
     return workers.filter((w) => {
@@ -404,7 +376,6 @@ export function WorkersPage({
     setMigrateDestPool(otherPool?.name || '');
     setMigrateDestWorker('');
     setMigrateWorkersFlag(false);
-    setMigratePoolMode('deferred');
   }
 
   function handleMigratePoolSubmit(e: React.FormEvent) {
@@ -416,8 +387,6 @@ export function WorkersPage({
       target_worker_id: migrateDestWorker.trim() || undefined,
       migrate_workers: migrateWorkersFlag,
       migrate_sandboxes: true,
-      mode: migratePoolMode,
-      force: migratePoolMode === 'force',
     };
     setMigratePoolTarget(null);
 
@@ -425,10 +394,7 @@ export function WorkersPage({
     void api
       .migratePool(src.name || src.id, payload)
       .then(async (res) => {
-        const deferredPart = res.sandboxes_deferred
-          ? `, ${res.sandboxes_deferred} deferred`
-          : '';
-        const desc = `${res.workers_moved} worker(s) moved, ${res.sandboxes_migrated} sandbox(es) migrated${deferredPart}${
+        const desc = `${res.workers_moved} worker(s) moved, ${res.sandboxes_migrated} sandbox(es) migrated${
           res.errors && res.errors.length > 0 ? ` · errors: ${res.errors.join('; ')}` : ''
         }`;
         if (res.workers_failed > 0 || res.sandboxes_failed > 0) {
@@ -456,7 +422,6 @@ export function WorkersPage({
     setMigrateWorkerTarget(node);
     setMigrateWorkerDestWorker('');
     setMigrateWorkerDestPool('');
-    setMigrateWorkerMode('deferred');
     setMigrateWorkerCordon(true);
   }
 
@@ -467,8 +432,6 @@ export function WorkersPage({
     const payload = {
       target_worker_id: migrateWorkerDestWorker.trim() || undefined,
       target_pool_id: migrateWorkerDestPool.trim() || undefined,
-      mode: migrateWorkerMode,
-      force: migrateWorkerMode === 'force',
       cordon_source: migrateWorkerCordon,
     };
     setMigrateWorkerTarget(null);
@@ -477,10 +440,7 @@ export function WorkersPage({
     void api
       .migrateWorker(src.id, payload)
       .then(async (res) => {
-        const deferredPart = res.sandboxes_deferred
-          ? `, ${res.sandboxes_deferred} deferred`
-          : '';
-        const desc = `${res.sandboxes_migrated} sandbox(es) migrated${deferredPart}${
+        const desc = `${res.sandboxes_migrated} sandbox(es) migrated${
           res.errors && res.errors.length > 0 ? ` · errors: ${res.errors.join('; ')}` : ''
         }`;
         if (res.sandboxes_failed > 0) {
@@ -1244,14 +1204,6 @@ export function WorkersPage({
                                         className="border border-warning/40 bg-warning/10 px-1.5 py-0.5 text-[9.5px] uppercase text-warning"
                                       >
                                         SSD Hibernated
-                                      </span>
-                                    )}
-                                    {vm.pending_migration_requested_at && (
-                                      <span
-                                        title={`Pending migration${vm.pending_migration_worker_id ? ` -> ${vm.pending_migration_worker_id}` : ''}${vm.pending_migration_pool_id ? ` (pool:${vm.pending_migration_pool_id})` : ''}`}
-                                        className="border border-warning/40 bg-warning/10 px-1.5 py-0.5 text-[9.5px] uppercase text-warning"
-                                      >
-                                        Migration Pending
                                       </span>
                                     )}
                                     <span className="border border-border bg-muted/30 px-1.5 py-0.5 text-[10px] uppercase text-foreground">
@@ -2019,12 +1971,9 @@ export function WorkersPage({
                 </select>
               </div>
 
-              <MigrationModeSelector
-                mode={migratePoolMode}
-                onChange={setMigratePoolMode}
-                isBulk
-                summaryCounts={poolMigrationSummary}
-              />
+              <p className="text-[11px] text-muted-foreground">
+                Migrates sandbox disks in this pool onto the destination worker/pool.
+              </p>
 
               <div className="space-y-1.5 pt-1">
                 <label className="flex items-center gap-2 text-foreground">
@@ -2130,12 +2079,9 @@ export function WorkersPage({
                 </select>
               </div>
 
-              <MigrationModeSelector
-                mode={migrateWorkerMode}
-                onChange={setMigrateWorkerMode}
-                isBulk
-                summaryCounts={workerMigrationSummary}
-              />
+              <p className="text-[11px] text-muted-foreground">
+                Migrates all sandbox disks off this worker host cleanly.
+              </p>
 
               <label className="flex items-center gap-2 text-foreground pt-1">
                 <input

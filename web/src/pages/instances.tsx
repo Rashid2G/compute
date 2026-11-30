@@ -44,7 +44,6 @@ import { BulkDeleteVMDialog } from '@/components/bulk-delete-vm-dialog';
 import { CloneVMDialog } from '@/components/clone-vm-dialog';
 import { CopyButton } from '@/components/copy-button';
 import { CreateSnapshotDialog } from '@/components/create-snapshot-dialog';
-import { MigrationModeSelector } from '@/components/migration-mode-selector';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -61,7 +60,6 @@ import { primarySandboxAddress, sandboxAccess } from '@/lib/sandbox-access';
 import { openSSHTerminalWindow } from '@/lib/terminal';
 import type {
   AuditEventRecord,
-  MigrationMode,
   OperationRecord,
   PortForwardRecord,
   VM,
@@ -183,7 +181,7 @@ export function InstancesPage({
   const [migrateTarget, setMigrateTarget] = useState<VM | null>(null);
   const [migrateWorkerId, setMigrateWorkerId] = useState('');
   const [migratePoolId, setMigratePoolId] = useState('');
-  const [migrateMode, setMigrateMode] = useState<MigrationMode>('deferred');
+  const [migrateStart, setMigrateStart] = useState(false);
 
   // Detail cards state: Volumes & Port Forwards
   const [volumes, setVolumes] = useState<VolumeRecord[]>(propVolumes || []);
@@ -329,7 +327,7 @@ export function InstancesPage({
     setMigrateTarget(vm);
     setMigrateWorkerId('');
     setMigratePoolId(vm.pool_id || '');
-    setMigrateMode('deferred');
+    setMigrateStart(vm.status === 'running');
   }
 
   function handleMigrateSubmit(e: React.FormEvent) {
@@ -340,44 +338,19 @@ export function InstancesPage({
     const payload = {
       target_worker_id: migrateWorkerId || undefined,
       target_pool_id: migratePoolId || undefined,
-      mode: migrateMode,
-      force: migrateMode === 'force',
+      start: migrateStart,
     };
     setMigrateTarget(null);
 
     const toastID = toast.loading(`Migrating sandbox ${vmName}…`);
     void api
       .migrateVM(src.id, payload)
-      .then(async (res) => {
-        if (res?.pending_migration_requested_at) {
-          toast.success(`Scheduled migration for ${vmName}`, {
-            id: toastID,
-            description: 'Running sandbox stayed online; it will migrate automatically once stopped or paused.',
-          });
-        } else {
-          toast.success(`Migrated sandbox ${vmName}`, { id: toastID });
-        }
+      .then(async () => {
+        toast.success(`Migrated sandbox ${vmName}`, { id: toastID });
         await onRefresh?.();
       })
       .catch((err) => {
         toast.error(`Migration failed for ${vmName}`, {
-          id: toastID,
-          description: errorMessage(err),
-        });
-      });
-  }
-
-  function handleCancelPendingMigration(vm: VM) {
-    const vmName = vm.name || vm.id;
-    const toastID = toast.loading(`Cancelling pending migration for ${vmName}…`);
-    void api
-      .cancelVMMigration(vm.id)
-      .then(async () => {
-        toast.success(`Cancelled pending migration for ${vmName}`, { id: toastID });
-        await onRefresh?.();
-      })
-      .catch((err) => {
-        toast.error(`Failed to cancel pending migration for ${vmName}`, {
           id: toastID,
           description: errorMessage(err),
         });
@@ -1236,14 +1209,6 @@ export function InstancesPage({
                               SSD Hibernated
                             </span>
                           )}
-                          {vm.pending_migration_requested_at && (
-                            <span
-                              title={`Pending migration${vm.pending_migration_worker_id ? ` -> ${vm.pending_migration_worker_id}` : ''}${vm.pending_migration_pool_id ? ` (pool:${vm.pending_migration_pool_id})` : ''}`}
-                              className="inline-flex items-center border border-warning/40 bg-warning/10 px-1 py-0.5 font-mono text-[9px] uppercase text-warning"
-                            >
-                              Migration Pending
-                            </span>
-                          )}
                         </div>
                       </td>
 
@@ -1517,21 +1482,6 @@ export function InstancesPage({
                   className="inline-flex items-center border border-warning/40 bg-warning/10 px-1.5 py-0.5 font-mono text-[9.5px] uppercase text-warning"
                 >
                   SSD Hibernated
-                </span>
-              )}
-              {selectedVM.pending_migration_requested_at && (
-                <span className="inline-flex items-center gap-1.5 border border-warning/40 bg-warning/10 px-1.5 py-0.5 font-mono text-[9.5px] uppercase text-warning">
-                  <span>Migration Pending</span>
-                  {isAdmin && (
-                    <button
-                      type="button"
-                      aria-label="Cancel pending migration"
-                      onClick={() => handleCancelPendingMigration(selectedVM)}
-                      className="underline hover:text-foreground"
-                    >
-                      Cancel
-                    </button>
-                  )}
                 </span>
               )}
               {selectedVM.protected && (
@@ -2084,11 +2034,24 @@ export function InstancesPage({
                     ))}
                 </select>
               </div>
-              <MigrationModeSelector
-                mode={migrateMode}
-                onChange={setMigrateMode}
-                isRunning={migrateTarget.status === 'running'}
-              />
+              <label className="flex items-start gap-2 rounded-md border border-border bg-secondary/20 px-3 py-2 text-xs cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={migrateStart}
+                  onChange={(e) => setMigrateStart(e.target.checked)}
+                  className="mt-0.5 h-3.5 w-3.5 rounded border-border accent-primary"
+                />
+                <span>
+                  <span className="font-medium text-foreground block">
+                    Start on target after migration
+                  </span>
+                  <span className="text-[11px] text-muted-foreground">
+                    {migrateTarget.status === 'running'
+                      ? 'Pre-copies disk online, stops briefly for final delta sync, and starts on the target node when checked.'
+                      : 'Transfers the sandbox disk cleanly to the target node.'}
+                  </span>
+                </span>
+              </label>
             </div>
             <div className="flex justify-end gap-2 pt-2 border-t border-border">
               <button
@@ -2102,9 +2065,7 @@ export function InstancesPage({
                 type="submit"
                 className="h-8 bg-primary px-3.5 text-[12px] font-medium text-primary-foreground hover:bg-primary-hover"
               >
-                {migrateTarget.status === 'running' && migrateMode === 'deferred'
-                  ? 'Schedule Migration'
-                  : 'Migrate Sandbox'}
+                Migrate Sandbox
               </button>
             </div>
           </form>

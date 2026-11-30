@@ -180,11 +180,41 @@ func (m *Manager) SyncSSHKeysForOwner(ctx context.Context, ownerID string) (*SSH
 	return result, nil
 }
 
+// SyncOfflineSSHKeysIfExt4 writes explicitKeys (plus vm.SSHPublicKey) directly
+// into an offline ext2/3/4 sandbox rootfs image before boot or after migration.
+// Running, paused, or non-ext placeholder disks are skipped cleanly.
+func (m *Manager) SyncOfflineSSHKeysIfExt4(ctx context.Context, vmID string, explicitKeys []string) error {
+	vm, err := m.GetVM(ctx, vmID)
+	if err != nil || vm == nil || m.storMgr == nil {
+		return err
+	}
+	if vm.Status == db.StatusRunning || vm.Status == db.StatusPaused {
+		return nil
+	}
+	diskPath := strings.TrimSpace(vm.DiskPath)
+	if diskPath == "" || !hasExtFilesystem(diskPath) {
+		return nil
+	}
+	keys := make([]string, 0, len(explicitKeys)+1)
+	for _, k := range explicitKeys {
+		if trimmed := strings.TrimSpace(k); trimmed != "" {
+			keys = append(keys, trimmed)
+		}
+	}
+	if trimmed := strings.TrimSpace(vm.SSHPublicKey); trimmed != "" {
+		keys = append(keys, trimmed)
+	}
+	if m.storMgr.AuthorizedKeys(keys...) == "" {
+		return nil
+	}
+	return m.storMgr.ConfigureAuthorizedKeys(diskPath, keys...)
+}
+
 // maybeSyncSSHKeys reconciles managed keys in the background after a sandbox
 // starts or resumes. It retries briefly because guest sshd may still be
 // booting; failures are logged, never fatal to the sandbox lifecycle.
 func (m *Manager) maybeSyncSSHKeys(vm *db.VM) {
-	if vm == nil || m.store == nil || m.storMgr == nil {
+	if vm == nil || m.store == nil || m.storMgr == nil || m.cfg.ManagedByControlPlane {
 		return
 	}
 	m.mu.RLock()

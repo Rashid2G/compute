@@ -37,20 +37,21 @@ import (
 )
 
 type Config struct {
-	FirecrackerBinary   string
-	JailerBinary        string
-	JailerEnabled       bool
-	JailerBaseDir       string
-	JailerUID           int
-	JailerGID           int
-	JailerNetNS         string
-	JailerDevFallback   bool
-	JailerUseNamespaces bool
-	CgroupParent        string
-	CgroupEnforce       bool
-	CgroupDevOverride   bool
-	Defaults            config.DefaultsConfig
-	Resources           config.ResourceLimits
+	FirecrackerBinary     string
+	JailerBinary          string
+	JailerEnabled         bool
+	JailerBaseDir         string
+	JailerUID             int
+	JailerGID             int
+	JailerNetNS           string
+	JailerDevFallback     bool
+	JailerUseNamespaces   bool
+	CgroupParent          string
+	CgroupEnforce         bool
+	CgroupDevOverride     bool
+	ManagedByControlPlane bool
+	Defaults              config.DefaultsConfig
+	Resources             config.ResourceLimits
 }
 
 type Manager struct {
@@ -91,6 +92,9 @@ type Manager struct {
 	agentMu               sync.RWMutex
 	agentClients          map[string]*agent.Client
 	agentLive             map[string]bool
+	baseImgMapMu          sync.Mutex
+	baseImgMapKey         string
+	baseImgMap            *api.WorkerVMArtifactMapResponse
 }
 
 func NewManager(cfg Config, store *db.Store, netMgr *network.Manager, storMgr *storage.Manager) *Manager {
@@ -1384,7 +1388,14 @@ func sameAccountOwners(ownerA, ownerB string) bool {
 func (m *Manager) listVMsForIsolation(ctx context.Context) []*db.VM {
 	if m.store != nil {
 		if vms, err := m.store.ListVMs(ctx); err == nil {
-			return vms
+			out := make([]*db.VM, 0, len(vms))
+			for _, v := range vms {
+				if v == nil || IsRemoteVM(v) {
+					continue
+				}
+				out = append(out, v)
+			}
+			return out
 		}
 	}
 	m.mu.RLock()
@@ -1392,7 +1403,7 @@ func (m *Manager) listVMsForIsolation(ctx context.Context) []*db.VM {
 	seen := make(map[string]bool)
 	var out []*db.VM
 	for _, v := range m.vms {
-		if v == nil {
+		if v == nil || IsRemoteVM(v) {
 			continue
 		}
 		key := v.InternalID
@@ -1451,7 +1462,7 @@ func (m *Manager) buildIsolationConfigForVM(targetVM *db.VM, allVMs []*db.VM) ne
 }
 
 func (m *Manager) applyVMNetworkIsolation(ctx context.Context, targetVM *db.VM) {
-	if m.netMgr == nil || targetVM == nil || targetVM.TAPDevice == "" {
+	if m.netMgr == nil || targetVM == nil || targetVM.TAPDevice == "" || IsRemoteVM(targetVM) {
 		return
 	}
 	allVMs := m.listVMsForIsolation(ctx)
@@ -1465,7 +1476,7 @@ func (m *Manager) reconcileAccountNetworkIsolation(ctx context.Context, ownerID 
 	}
 	allVMs := m.listVMsForIsolation(ctx)
 	for _, v := range allVMs {
-		if v == nil || v.TAPDevice == "" || v.Status != db.StatusRunning {
+		if v == nil || v.TAPDevice == "" || v.Status != db.StatusRunning || IsRemoteVM(v) {
 			continue
 		}
 		if !sameAccountOwners(v.OwnerID, ownerID) {

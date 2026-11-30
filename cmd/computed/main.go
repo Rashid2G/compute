@@ -251,6 +251,7 @@ func main() {
 		storMgr, err := storage.NewManager(storage.Config{
 			BaseImagesDir:   globalCfg.Images.ImagesDir,
 			VMsDir:          globalCfg.Images.VMsDir,
+			SSHKeyPath:      globalCfg.Images.SSHKeyPath,
 			AvailableImages: imageProfiles,
 		})
 		if err != nil {
@@ -309,9 +310,6 @@ func main() {
 		server.ReconcileRunningVMState(pfCtx)
 	}
 	pfCancel()
-
-	// Monitor pending deferred sandbox migrations (executes automatically once running VMs pause or stop).
-	server.StartPendingMigrationMonitor(context.Background(), 5*time.Second)
 
 	// Built-in DNS responder: gives every sandbox a routable
 	// <sandbox>.<username>.<base-domain> name. SSH carries no hostname, so the

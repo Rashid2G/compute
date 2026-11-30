@@ -26,11 +26,13 @@ type Client struct {
 	VMManager  *vm.Manager
 	mu         sync.Mutex
 	conn       *websocket.Conn
+	streamCtx  context.Context
 	workerID   string
 	seq        int64
 
-	tunMu   sync.Mutex
-	tunnels map[string]*clientTunnel
+	tunMu       sync.Mutex
+	tunnels     map[string]*clientTunnel
+	dialCancels map[string]context.CancelFunc
 
 	cancelMu sync.Mutex
 	cancels  map[string]context.CancelFunc
@@ -68,17 +70,29 @@ func (c *Client) getVMManager() *vm.Manager {
 }
 
 func (c *Client) send(ctx context.Context, v interface{}) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.conn == nil {
 		return fmt.Errorf("worker connection not active")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	c.seq++
 	b, e := json.Marshal(v)
 	if e != nil {
 		return e
 	}
-	return c.conn.Write(ctx, websocket.MessageText, b)
+	baseCtx := c.streamCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	writeCtx, cancel := context.WithTimeout(baseCtx, 30*time.Second)
+	defer cancel()
+	return c.conn.Write(writeCtx, websocket.MessageText, b)
 }
 
 func (c *Client) buildCapabilities() map[string]interface{} {
@@ -215,6 +229,7 @@ func (c *Client) runOnce(ctx context.Context) error {
 		c.mu.Lock()
 		if c.conn == conn {
 			c.conn = nil
+			c.streamCtx = nil
 		}
 		c.mu.Unlock()
 		c.closeAllTunnels()
@@ -256,6 +271,9 @@ func (c *Client) runOnce(ctx context.Context) error {
 	log.Printf("[worker] enrolled id=%s pool=%s", ack.WorkerID, ack.PoolID)
 
 	connCtx, cancelConn := context.WithCancel(ctx)
+	c.mu.Lock()
+	c.streamCtx = connCtx
+	c.mu.Unlock()
 	defer cancelConn()
 	heartbeatDone := make(chan struct{})
 	go func() {

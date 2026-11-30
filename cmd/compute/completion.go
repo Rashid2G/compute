@@ -135,7 +135,7 @@ _compute_completion() {
                         ;;
                     migrate)
                         local vms=$("$completion_command" __complete vms 2>/dev/null)
-                        COMPREPLY=( $(compgen -W "$vms --worker --pool --mode --force --cancel --help" -- "$cur") )
+                        COMPREPLY=( $(compgen -W "$vms --worker --pool --start --help" -- "$cur") )
                         ;;
                     network-isolation)
                         if [[ $cword -eq 3 ]]; then
@@ -256,7 +256,7 @@ _compute_completion() {
                         ;;
                     migrate)
                         local workers=$("$completion_command" __complete workers 2>/dev/null)
-                        COMPREPLY=( $(compgen -W "$workers --target-worker --target-pool --mode --force --cordon --help" -- "$cur") )
+                        COMPREPLY=( $(compgen -W "$workers --target-worker --target-pool --cordon --help" -- "$cur") )
                         ;;
                     list|ls)
                         COMPREPLY=( $(compgen -W "--help" -- "$cur") )
@@ -278,7 +278,7 @@ _compute_completion() {
                         ;;
                     migrate)
                         local pools=$("$completion_command" __complete pools 2>/dev/null)
-                        COMPREPLY=( $(compgen -W "$pools --target-pool --target-worker --mode --force --move-workers --help" -- "$cur") )
+                        COMPREPLY=( $(compgen -W "$pools --target-pool --target-worker --move-workers --help" -- "$cur") )
                         ;;
                     list|ls|create)
                         COMPREPLY=( $(compgen -W "--help" -- "$cur") )
