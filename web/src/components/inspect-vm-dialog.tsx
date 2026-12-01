@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   ArrowRightLeft,
   CheckCircle2,
@@ -35,6 +35,7 @@ import {
 import { toast } from 'sonner';
 import { api, errorMessage } from '@/lib/api';
 import { formatDateTime, formatMemory } from '@/lib/format';
+import { dedupeWorkerPools } from '@/lib/utils';
 import type {
   NetworkInspectResult,
   PortForwardRecord,
@@ -96,6 +97,7 @@ export function InspectVMDialog({
   const [startOnTarget, setStartOnTarget] = useState(false);
 
   const vmId = vm?.id ?? null;
+  const uniquePools = useMemo(() => dedupeWorkerPools(pools), [pools]);
 
   useEffect(() => {
     if (!open || !vmId) return;
@@ -324,8 +326,8 @@ export function InspectVMDialog({
                           >
                             <option value="">Keep current / match worker</option>
                             <option value="default">default</option>
-                            {pools
-                              .filter((p) => p.name !== 'default')
+                            {uniquePools
+                              .filter((p) => p.name.toLowerCase() !== 'default')
                               .map((p) => (
                                 <option key={p.id || p.name} value={p.name}>
                                   {p.name}

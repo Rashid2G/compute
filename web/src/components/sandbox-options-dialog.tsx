@@ -58,7 +58,7 @@ import type {
   WorkerNodeRecord,
   WorkerPoolRecord,
 } from '@/lib/types';
-import { cn } from '@/lib/utils';
+import { cn, dedupeWorkerPools } from '@/lib/utils';
 
 const DEFAULT_DISK_MB = 20480;
 
@@ -145,6 +145,7 @@ export function SandboxOptionsDialog({
   const [isTogglingSSHPassword, setIsTogglingSSHPassword] = useState(false);
 
   // Pool assignment (editable on the go)
+  const uniquePools = useMemo(() => dedupeWorkerPools(pools), [pools]);
   const [assignedPoolId, setAssignedPoolId] = useState(vm?.pool_id || 'default');
   const [isSavingPool, setIsSavingPool] = useState(false);
 
@@ -1667,11 +1668,13 @@ export function SandboxOptionsDialog({
                       className="h-8 flex-1 border border-border bg-background px-2.5 font-mono text-xs text-foreground focus:border-primary focus:outline-none"
                     >
                       <option value="default">default (Default Pool)</option>
-                      {pools.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.name} ({p.id})
-                        </option>
-                      ))}
+                      {uniquePools
+                        .filter((p) => p.id !== 'default' && p.name.toLowerCase() !== 'default')
+                        .map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.name} ({p.id})
+                          </option>
+                        ))}
                     </select>
                     <Button
                       type="button"
@@ -1727,7 +1730,7 @@ export function SandboxOptionsDialog({
                           className="h-8 w-full border border-border bg-background px-2 font-mono text-xs text-foreground"
                         >
                           <option value="">Keep current pool</option>
-                          {pools.map((p) => (
+                          {uniquePools.map((p) => (
                             <option key={p.id} value={p.id}>
                               {p.name} ({p.id})
                             </option>

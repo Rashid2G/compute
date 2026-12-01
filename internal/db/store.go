@@ -184,6 +184,8 @@ func (s *Store) WithTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
 
 // SaveWorkerPool persists a pool.
 func (s *Store) SaveWorkerPool(ctx context.Context, p *WorkerPool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	now := time.Now().UTC()
 	if p.ID == "" {
 		p.ID = uuid.NewString()
@@ -194,6 +196,126 @@ func (s *Store) SaveWorkerPool(ctx context.Context, p *WorkerPool) error {
 	p.UpdatedAt = now
 	_, e := s.db.ExecContext(ctx, `INSERT INTO worker_pools (id,name,labels_json,policy_json,created_at,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,labels_json=excluded.labels_json,policy_json=excluded.policy_json,updated_at=excluded.updated_at`, p.ID, p.Name, p.LabelsJSON, p.PolicyJSON, p.CreatedAt, p.UpdatedAt)
 	return e
+}
+
+// EnsureDefaultWorkerPool guarantees a single canonical "default" pool row
+// exists and consolidates legacy migration seed "pool_default" (and any
+// duplicate "default"-named rows) into it without violating foreign keys.
+func (s *Store) EnsureDefaultWorkerPool(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, labels_json, policy_json, created_at
+		FROM worker_pools
+		WHERE id IN ('default', 'pool_default') OR LOWER(TRIM(name)) = 'default'
+	`)
+	if err != nil {
+		return err
+	}
+
+	labelsJSON := `{"tier":"kvm-baremetal","region":"local"}`
+	policyJSON := `{}`
+	now := time.Now().UTC()
+	var createdAt time.Time
+	hasCanonicalLabels := false
+	hasCanonicalPolicy := false
+	dupSet := map[string]struct{}{
+		"pool_default": {},
+	}
+
+	for rows.Next() {
+		var id, labels, policy string
+		var rawCreated any
+		if scanErr := rows.Scan(&id, &labels, &policy, &rawCreated); scanErr != nil {
+			_ = rows.Close()
+			return scanErr
+		}
+		parsedCreated := parseDBTime(rawCreated)
+		if id == "default" {
+			if strings.TrimSpace(labels) != "" {
+				labelsJSON = labels
+				hasCanonicalLabels = true
+			}
+			if strings.TrimSpace(policy) != "" {
+				policyJSON = policy
+				hasCanonicalPolicy = true
+			}
+			if !parsedCreated.IsZero() {
+				createdAt = parsedCreated
+			}
+			continue
+		}
+		dupSet[id] = struct{}{}
+		if !hasCanonicalLabels && strings.TrimSpace(labels) != "" && strings.TrimSpace(labels) != "{}" {
+			labelsJSON = labels
+		}
+		if !hasCanonicalPolicy && strings.TrimSpace(policy) != "" && strings.TrimSpace(policy) != "{}" {
+			policyJSON = policy
+		}
+		if createdAt.IsZero() && !parsedCreated.IsZero() {
+			createdAt = parsedCreated
+		}
+	}
+	if rowsErr := rows.Err(); rowsErr != nil {
+		_ = rows.Close()
+		return rowsErr
+	}
+	_ = rows.Close()
+
+	if createdAt.IsZero() {
+		createdAt = now
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO worker_pools (id, name, labels_json, policy_json, created_at, updated_at)
+		VALUES ('default', 'default', ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			name = 'default',
+			labels_json = excluded.labels_json,
+			policy_json = excluded.policy_json,
+			updated_at = excluded.updated_at
+	`, labelsJSON, policyJSON, createdAt, now); err != nil {
+		return err
+	}
+
+	repointQueries := []string{
+		`UPDATE nodes SET pool_id = 'default' WHERE pool_id = ?`,
+		`UPDATE worker_nodes SET pool_id = 'default' WHERE pool_id = ?`,
+		`UPDATE vms SET pool_id = 'default' WHERE pool_id = ?`,
+		`UPDATE vms SET pending_migration_pool_id = 'default' WHERE pending_migration_pool_id = ?`,
+		`UPDATE worker_tokens SET pool_id = 'default' WHERE pool_id = ?`,
+		`UPDATE jobs SET pool_id = 'default' WHERE pool_id = ?`,
+	}
+	for dupID := range dupSet {
+		if dupID == "" || dupID == "default" {
+			continue
+		}
+		for _, q := range repointQueries {
+			if _, err := tx.ExecContext(ctx, q, dupID); err != nil {
+				msg := strings.ToLower(err.Error())
+				if strings.Contains(msg, "no such table") || strings.Contains(msg, "no such column") {
+					continue
+				}
+				return err
+			}
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM worker_pools
+		WHERE id != 'default' AND (id = 'pool_default' OR LOWER(TRIM(name)) = 'default')
+	`); err != nil {
+		return err
+	}
+
+	return tx.Commit()
 }
 func (s *Store) ListWorkerPools(ctx context.Context) ([]*WorkerPool, error) {
 	rows, e := s.reader().QueryContext(ctx, `SELECT id,name,labels_json,policy_json,created_at,updated_at FROM worker_pools ORDER BY name`)
@@ -1862,13 +1984,19 @@ func (s *Store) DeleteSSHKey(ctx context.Context, idOrName string) error {
 	return err
 }
 
-// GetWorkerPool retrieves a pool by ID or name
+// GetWorkerPool retrieves a pool by ID or case-insensitive name.
 func (s *Store) GetWorkerPool(ctx context.Context, id string) (*WorkerPool, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	p := new(WorkerPool)
 	var rawCreated, rawUpdated any
-	err := s.reader().QueryRowContext(ctx, `SELECT id, name, labels_json, policy_json, created_at, updated_at FROM worker_pools WHERE id = ? OR name = ?`, id, id).Scan(
+	err := s.reader().QueryRowContext(ctx, `
+		SELECT id, name, labels_json, policy_json, created_at, updated_at
+		FROM worker_pools
+		WHERE id = ? OR LOWER(TRIM(name)) = LOWER(TRIM(?))
+		ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END
+		LIMIT 1
+	`, id, id, id).Scan(
 		&p.ID, &p.Name, &p.LabelsJSON, &p.PolicyJSON, &rawCreated, &rawUpdated,
 	)
 	if err == sql.ErrNoRows {

@@ -32,7 +32,7 @@ import type {
   WorkerPoolRecord,
   WorkerTokenRecord,
 } from '@/lib/types';
-import { cn } from '@/lib/utils';
+import { cn, dedupeWorkerPools } from '@/lib/utils';
 
 interface WorkersPageProps {
   workers?: WorkerNodeRecord[];
@@ -109,7 +109,7 @@ export function WorkersPage({
   onRefresh,
 }: WorkersPageProps) {
   const [workers, setWorkers] = useState<WorkerNodeRecord[]>(propWorkers || []);
-  const [pools, setPools] = useState<WorkerPoolRecord[]>(propPools || []);
+  const [pools, setPools] = useState<WorkerPoolRecord[]>(() => dedupeWorkerPools(propPools));
   const [tokens, setTokens] = useState<WorkerTokenRecord[]>(propTokens || []);
   const [policy, setPolicy] = useState<ClusterSchedulingPolicy>(
     propPolicy ?? DEFAULT_POLICY,
@@ -172,7 +172,7 @@ export function WorkersPage({
         isAdmin ? api.getSchedulingPolicy() : Promise.resolve(null),
       ]);
       if (wRes.status === 'fulfilled') setWorkers(wRes.value || []);
-      if (pRes.status === 'fulfilled') setPools(pRes.value || []);
+      if (pRes.status === 'fulfilled') setPools(dedupeWorkerPools(pRes.value));
       if (tRes.status === 'fulfilled') setTokens(tRes.value || []);
       if (polRes.status === 'fulfilled' && polRes.value && !policyDirtyRef.current) {
         applyServerPolicy(polRes.value);
@@ -187,7 +187,7 @@ export function WorkersPage({
   }, [propWorkers]);
 
   useEffect(() => {
-    if (propPools) setPools(propPools);
+    if (propPools) setPools(dedupeWorkerPools(propPools));
   }, [propPools]);
 
   useEffect(() => {

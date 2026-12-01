@@ -212,22 +212,10 @@ func NewServerWithDeps(st *db.Store, vmMgr *vm.Manager, cfg config.GlobalConfig)
 
 		initCtx := context.Background()
 
-		// 1. Ensure "default" WorkerPool exists in SQLite
-		pools, _ := st.ListWorkerPools(initCtx)
-		hasDefaultPool := false
-		for _, p := range pools {
-			if p.ID == "default" {
-				hasDefaultPool = true
-				break
-			}
-		}
-		if !hasDefaultPool {
-			_ = st.SaveWorkerPool(initCtx, &db.WorkerPool{
-				ID:         "default",
-				Name:       "default",
-				LabelsJSON: `{"tier":"kvm-baremetal","region":"local"}`,
-				PolicyJSON: `{}`,
-			})
+		// 1. Ensure a single canonical "default" WorkerPool exists in SQLite
+		// (consolidating legacy migration seed "pool_default" -> "default").
+		if err := st.EnsureDefaultWorkerPool(initCtx); err != nil {
+			log.Printf("[computed] warning: failed to ensure default worker pool: %v", err)
 		}
 
 		// 2. Register/update local host node in worker_nodes only when running a local Firecracker runtime.
@@ -5002,6 +4990,9 @@ func (s *Server) handleWorkerConnect(w http.ResponseWriter, r *http.Request) {
 	} else if strings.TrimSpace(hello.PoolID) != "" {
 		poolID = strings.TrimSpace(hello.PoolID)
 	}
+	if strings.EqualFold(poolID, "default") || poolID == "pool_default" {
+		poolID = "default"
+	}
 	if st != nil {
 		if existingPool, err := st.GetWorkerPool(ctx, poolID); err == nil && existingPool == nil {
 			_ = st.SaveWorkerPool(ctx, &db.WorkerPool{
@@ -5873,9 +5864,23 @@ func (s *Server) handlePools(w http.ResponseWriter, r *http.Request) {
 			httpError(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		name := strings.TrimSpace(req.Name)
+		if name == "" {
+			httpError(w, "pool name is required", http.StatusBadRequest)
+			return
+		}
+		existing, err := st.GetWorkerPool(r.Context(), name)
+		if err != nil {
+			httpError(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if existing != nil {
+			httpError(w, fmt.Sprintf("pool %q already exists", name), http.StatusConflict)
+			return
+		}
 		pool := &db.WorkerPool{
 			ID:         uuid.NewString(),
-			Name:       req.Name,
+			Name:       name,
 			LabelsJSON: "{}",
 			PolicyJSON: "{}",
 			CreatedAt:  time.Now().UTC(),
@@ -5934,6 +5939,10 @@ func (s *Server) handlePoolActions(w http.ResponseWriter, r *http.Request) {
 		}
 		json.NewEncoder(w).Encode(pool)
 	case http.MethodDelete:
+		if strings.EqualFold(strings.TrimSpace(id), "default") || strings.TrimSpace(id) == "pool_default" {
+			httpError(w, "cannot delete the default pool", http.StatusBadRequest)
+			return
+		}
 		if err := st.DeleteWorkerPool(r.Context(), id); err != nil {
 			httpError(w, err.Error(), http.StatusInternalServerError)
 			return
