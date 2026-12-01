@@ -235,18 +235,27 @@ func (c *Client) runOnce(ctx context.Context) error {
 		c.closeAllTunnels()
 		_ = conn.Close(websocket.StatusNormalClosure, "")
 	}()
-	workerMsgID := c.Config.Name
+	workerID := strings.TrimSpace(c.Config.WorkerID)
+	workerMsgID := workerID
+	if workerMsgID == "" {
+		workerMsgID = c.Config.Name
+	}
 	if workerMsgID == "" {
 		workerMsgID = "hello"
 	}
 	hello := api.WorkerHello{
-		WorkerMessage: api.WorkerMessage{Version: 1, Type: "worker.hello", ID: workerMsgID},
-		Token:         c.Config.Token,
-		Name:          c.Config.Name,
-		PoolID:        c.Config.PoolID,
-		Architecture:  runtimeArch(),
-		AgentVersion:  version.Version,
-		Capabilities:  c.buildCapabilities(),
+		WorkerMessage: api.WorkerMessage{
+			Version:  1,
+			Type:     "worker.hello",
+			ID:       workerMsgID,
+			WorkerID: workerID,
+		},
+		Token:        c.Config.Token,
+		Name:         c.Config.Name,
+		PoolID:       c.Config.PoolID,
+		Architecture: runtimeArch(),
+		AgentVersion: version.Version,
+		Capabilities: c.buildCapabilities(),
 	}
 	if e = c.send(ctx, hello); e != nil {
 		return e

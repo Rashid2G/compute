@@ -171,6 +171,9 @@ func applySSHAccess(fs imageFS, access SSHAccess, users []string, keysContent st
 	if err := fs.WriteFile(sshAccessDropInPath, []byte(dropInSSHDConfig(passwordEnabled)), 0644, 0, 0); err != nil {
 		return fmt.Errorf("write sshd drop-in: %w", err)
 	}
+	if err := reconcileGuestInitSSHD(fs); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -202,7 +205,10 @@ func (m *Manager) ConfigureAuthorizedKeys(diskPath string, pubKeys ...string) er
 			if err := applyAuthorizedKeys(fs, defaultSSHUsers, keysContent); err != nil {
 				return err
 			}
-			return reconcileShadowAccounts(fs, defaultSSHUsers)
+			if err := reconcileShadowAccounts(fs, defaultSSHUsers); err != nil {
+				return err
+			}
+			return reconcileGuestInitSSHD(fs)
 		})
 	}
 	attempts = append(attempts, func() error {
@@ -213,6 +219,10 @@ func (m *Manager) ConfigureAuthorizedKeys(diskPath string, pubKeys ...string) er
 			return err
 		}
 		if err := reconcileShadowAccounts(fs, defaultSSHUsers); err != nil {
+			fs.discardBatch()
+			return err
+		}
+		if err := reconcileGuestInitSSHD(fs); err != nil {
 			fs.discardBatch()
 			return err
 		}
@@ -366,6 +376,66 @@ func reconcileShadowAccounts(fs imageFS, users []string) error {
 		if err := fs.WriteFile("/etc/shadow", updated, 0600, 0, 0); err != nil {
 			return fmt.Errorf("write /etc/shadow: %w", err)
 		}
+	}
+	return nil
+}
+
+// patchGuestInitSSHD repairs legacy /sbin/init scripts that create /run/sshd
+// before mounting tmpfs on /run, which otherwise wipes /run/sshd and causes
+// sshd to exit on boot with "Missing privilege separation directory: /run/sshd".
+func patchGuestInitSSHD(content []byte) ([]byte, bool) {
+	if !strings.HasPrefix(string(content), "#!") {
+		return content, false
+	}
+	lines := strings.Split(string(content), "\n")
+	mountIdx := -1
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if !strings.Contains(trimmed, "mount") || !strings.Contains(trimmed, "tmpfs") {
+			continue
+		}
+		for _, field := range strings.Fields(trimmed) {
+			if strings.TrimRight(field, ";") == "/run" {
+				mountIdx = i
+				break
+			}
+		}
+		if mountIdx >= 0 {
+			break
+		}
+	}
+	if mountIdx < 0 {
+		return content, false
+	}
+	for _, after := range lines[mountIdx+1:] {
+		if strings.Contains(after, "/run/sshd") {
+			return content, false
+		}
+	}
+
+	out := make([]string, 0, len(lines)+1)
+	out = append(out, lines[:mountIdx+1]...)
+	out = append(out, "mkdir -p /run/sshd && chmod 0755 /run/sshd")
+	out = append(out, lines[mountIdx+1:]...)
+	return []byte(strings.Join(out, "\n")), true
+}
+
+// reconcileGuestInitSSHD ensures legacy /sbin/init scripts recreate /run/sshd
+// after mounting tmpfs on /run. Missing /sbin/init is ignored cleanly.
+func reconcileGuestInitSSHD(fs imageFS) error {
+	raw, err := fs.ReadFile("/sbin/init")
+	if err != nil {
+		return nil
+	}
+	patched, changed := patchGuestInitSSHD(raw)
+	if !changed {
+		return nil
+	}
+	if err := fs.WriteFile("/sbin/init", patched, 0755, 0, 0); err != nil {
+		return fmt.Errorf("write /sbin/init: %w", err)
 	}
 	return nil
 }

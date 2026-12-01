@@ -513,8 +513,14 @@ func NewServerWithDeps(st *db.Store, vmMgr *vm.Manager, cfg config.GlobalConfig)
 			return s.canAccessOwner(req, ownerID)
 		},
 		DialTarget: func(ctx context.Context, target *network.TargetInfo, networkName, addr string) (net.Conn, error) {
-			if target != nil && target.WorkerID != "" && target.WorkerID != "nod_host_local" && s.workers != nil {
+			if target != nil && target.WorkerID != "" && target.WorkerID != "nod_host_local" {
+				if s.workers == nil {
+					return nil, fmt.Errorf("worker registry not available")
+				}
 				return s.workers.OpenTunnel(ctx, target.WorkerID, addr)
+			}
+			if s.cfg.IsMasterOnly() {
+				return nil, fmt.Errorf("ingress target has no assigned remote worker and daemon is running in master-only mode")
 			}
 			dialer := &net.Dialer{Timeout: 10 * time.Second}
 			return dialer.DialContext(ctx, networkName, addr)
@@ -1352,6 +1358,24 @@ func (s *Server) handleNetworkInspect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if vm.IsRemoteVM(v) || !s.hasLocalRuntime() {
+		reachable := false
+		connStatus := "Not reachable (VM is not running)"
+		if v.Status == db.StatusRunning {
+			if v.IPAddress == "dhcp" || v.IPAddress == "" {
+				connStatus = "Dynamic IP awaiting DHCP lease confirmation"
+			} else {
+				probeCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+				conn, probeErr := s.dialVMAddress(probeCtx, v, "tcp", resolveVMSSHAddr(v, "22"))
+				cancel()
+				if probeErr == nil {
+					_ = conn.Close()
+					reachable = true
+					connStatus = "Reachable via daemon tunnel (SSH port 22 OPEN)"
+				} else {
+					connStatus = fmt.Sprintf("Unreachable (SSH port 22 closed or unresponsive: %v)", probeErr)
+				}
+			}
+		}
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"vm_id":             v.ID,
 			"name":              v.Name,
@@ -1363,6 +1387,8 @@ func (s *Server) handleNetworkInspect(w http.ResponseWriter, r *http.Request) {
 			"public_ip":         v.PublicIP,
 			"public_ip_enabled": v.PublicIPEnabled,
 			"network_isolation": v.NetworkIsolation,
+			"reachable":         reachable,
+			"connectivity":      connStatus,
 		})
 		return
 	}
@@ -4099,6 +4125,19 @@ func (s *Server) resolveSSHKey(keyPath, pubKey, keyName string) []ssh.AuthMethod
 	return []ssh.AuthMethod{ssh.PublicKeys(signers...)}
 }
 
+func resolveVMSSHAddr(v *db.VM, defaultPort string) string {
+	if defaultPort == "" {
+		defaultPort = "22"
+	}
+	if v == nil {
+		return ""
+	}
+	if host, port, err := net.SplitHostPort(v.IPAddress); err == nil && host != "" && port != "" {
+		return net.JoinHostPort(host, port)
+	}
+	return net.JoinHostPort(v.IPAddress, defaultPort)
+}
+
 func (s *Server) handleSSHDirect(w http.ResponseWriter, r *http.Request) {
 	vmID := strings.TrimPrefix(r.URL.Path, "/api/v1/ssh/")
 	vmID = strings.Trim(vmID, "/")
@@ -4212,7 +4251,7 @@ func (s *Server) handleVMSSH(w http.ResponseWriter, r *http.Request, vmID string
 		s.broadcastClusterUpdate()
 	}
 
-	if v.Status != "running" {
+	if !v.Status.IsActiveRunning() {
 		if isWS {
 			opts, ok := s.checkWebSocketOrigin(w, r)
 			if !ok {
@@ -4255,10 +4294,7 @@ func (s *Server) handleVMSSH(w http.ResponseWriter, r *http.Request, vmID string
 	if p := r.URL.Query().Get("port"); p != "" {
 		sshPort = p
 	}
-	targetAddr := net.JoinHostPort(v.IPAddress, sshPort)
-	if host, port, err := net.SplitHostPort(v.IPAddress); err == nil {
-		targetAddr = net.JoinHostPort(host, port)
-	}
+	targetAddr := resolveVMSSHAddr(v, sshPort)
 
 	isRawStream := r.URL.Query().Get("stream") == "raw" || r.URL.Query().Get("mode") == "stdio"
 	s.touchVMActivity(r.Context(), v.ID)
@@ -4281,14 +4317,13 @@ func (s *Server) handleVMSSH(w http.ResponseWriter, r *http.Request, vmID string
 		s.recordEvent("ssh.tunnel_attempt", getActor(r), vmID, "connected", 0, map[string]interface{}{
 			"mode":        "raw_stream",
 			"target":      v.ID,
+			"worker_id":   v.WorkerID,
 			"user":        user,
 			"remote_addr": r.RemoteAddr,
 			"timestamp":   time.Now().UTC().Format(time.RFC3339),
 		})
 
-		dialCtx, dialCancel := context.WithTimeout(ctx, 10*time.Second)
-		tcpConn, err := s.dialVMAddress(dialCtx, v, "tcp", targetAddr)
-		dialCancel()
+		tcpConn, err := s.dialVMSSHWithRetry(ctx, v, targetAddr, sshDialRetryBudget)
 		if err != nil {
 			errMsg := fmt.Sprintf("\r\n\x1b[31;1m[Compute SSH Error]\x1b[0m Connection to %s failed: %v\r\n", targetAddr, err)
 			_ = wsConn.Write(ctx, websocket.MessageBinary, []byte(errMsg))
@@ -4362,6 +4397,7 @@ func (s *Server) handleVMSSH(w http.ResponseWriter, r *http.Request, vmID string
 	s.recordEvent("ssh.tunnel_attempt", getActor(r), vmID, "connected", 0, map[string]interface{}{
 		"mode":        "interactive",
 		"target":      v.ID,
+		"worker_id":   v.WorkerID,
 		"user":        user,
 		"remote_addr": r.RemoteAddr,
 		"timestamp":   time.Now().UTC().Format(time.RFC3339),
@@ -4423,9 +4459,7 @@ func (s *Server) handleVMSSH(w http.ResponseWriter, r *http.Request, vmID string
 	}
 
 	dest := targetAddr
-	dialCtx, dialCancel := context.WithTimeout(ctx, 10*time.Second)
-	rawConn, err := s.dialVMAddress(dialCtx, v, "tcp", dest)
-	dialCancel()
+	rawConn, err := s.dialVMSSHWithRetry(ctx, v, dest, sshDialRetryBudget)
 	var sshClient *ssh.Client
 	if err == nil {
 		ncc, chans, reqs, ccErr := ssh.NewClientConn(rawConn, dest, sshConfig)
@@ -4723,7 +4757,7 @@ func (s *Server) handleVMTerminal(w http.ResponseWriter, r *http.Request, vmID s
 		}
 
 		// Refresh VM state before proceeding to SSH
-		if refreshed, gErr := s.getVMRecord(ctx, v.ID); gErr == nil && refreshed != nil {
+		if refreshed, gErr := s.getVMRecord(ctx, vmIdentifier(v)); gErr == nil && refreshed != nil {
 			v = refreshed
 		}
 	}
@@ -4757,12 +4791,14 @@ func (s *Server) handleVMTerminal(w http.ResponseWriter, r *http.Request, vmID s
 		Timeout:         10 * time.Second,
 	}
 
-	dest := net.JoinHostPort(v.IPAddress, "22")
-	_ = safeWrite(websocket.MessageText, []byte(fmt.Sprintf("\x1b[36m[Compute]\x1b[0m Establishing SSH terminal session to %s@%s...\r\n", user, dest)))
+	dest := resolveVMSSHAddr(v, "22")
+	if vm.IsRemoteVM(v) {
+		_ = safeWrite(websocket.MessageText, []byte(fmt.Sprintf("\x1b[36m[Compute]\x1b[0m Establishing SSH terminal session to %s@%s via daemon tunnel (worker %s)...\r\n", user, dest, v.WorkerID)))
+	} else {
+		_ = safeWrite(websocket.MessageText, []byte(fmt.Sprintf("\x1b[36m[Compute]\x1b[0m Establishing SSH terminal session to %s@%s via daemon...\r\n", user, dest)))
+	}
 
-	dialCtx, dialCancel := context.WithTimeout(ctx, 10*time.Second)
-	rawConn, err := s.dialVMAddress(dialCtx, v, "tcp", dest)
-	dialCancel()
+	rawConn, err := s.dialVMSSHWithRetry(ctx, v, dest, sshDialRetryBudget)
 	var sshClient *ssh.Client
 	if err == nil {
 		ncc, chans, reqs, ccErr := ssh.NewClientConn(rawConn, dest, sshConfig)

@@ -977,12 +977,15 @@ func handleSandboxSSH(ctx context.Context, client *DaemonClient, args []string) 
 		os.Exit(1)
 	}
 
-	if v.Status != "running" && v.Status != db.StatusPaused {
+	if !v.Status.IsActiveRunning() && v.Status != db.StatusPaused {
 		fmt.Fprintf(os.Stderr, "Sandbox '%s' is not running (status: %s). Start it with: compute sandbox start %s\n", v.Name, v.Status, v.Name)
 		os.Exit(1)
 	}
 
-	canonicalID := v.ID
+	canonicalID := v.InternalID
+	if canonicalID == "" {
+		canonicalID = v.ID
+	}
 
 	if proxyMode {
 		query := url.Values{}
@@ -990,6 +993,11 @@ func handleSandboxSSH(ctx context.Context, client *DaemonClient, args []string) 
 		query.Set("mode", "stdio")
 		if user != "" {
 			query.Set("user", user)
+		}
+		if len(command) > 0 {
+			if p, convErr := strconv.Atoi(strings.TrimSpace(command[0])); convErr == nil && p > 0 && p <= 65535 {
+				query.Set("port", strconv.Itoa(p))
+			}
 		}
 
 		wsCtx, wsCancel := context.WithCancel(context.Background())

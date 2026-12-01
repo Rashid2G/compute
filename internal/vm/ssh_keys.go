@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Rashid2G/compute/internal/agent"
 	"github.com/Rashid2G/compute/internal/db"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -288,6 +289,52 @@ done
 	}
 	if res.ExitCode != 0 {
 		return fmt.Errorf("write authorized_keys: %s", strings.TrimSpace(res.Stderr))
+	}
+	return nil
+}
+
+// EnsureGuestSSHD repairs /run/sshd, generates missing host keys, and starts
+// sshd inside a running microVM via the vsock compute-agent (never over SSH).
+func (m *Manager) EnsureGuestSSHD(ctx context.Context, vmID string) error {
+	vm, err := m.GetVM(ctx, vmID)
+	if err != nil {
+		return err
+	}
+	if vm == nil {
+		return fmt.Errorf("vm %s not found", vmID)
+	}
+	if !vm.Status.IsActiveRunning() {
+		return fmt.Errorf("vm %s is not running (status: %s)", vm.ID, vm.Status)
+	}
+	client, ok := m.tryAgent(ctx, vm)
+	if !ok {
+		return fmt.Errorf("compute-agent unavailable over vsock for vm %s", vm.ID)
+	}
+
+	const script = `mkdir -p /run/sshd
+chmod 0755 /run/sshd
+if ! ls /etc/ssh/ssh_host_*_key >/dev/null 2>&1; then
+  ssh-keygen -A </dev/null >/dev/null 2>&1 || true
+fi
+if [ -x /usr/sbin/sshd ]; then
+  if ! (command -v pgrep >/dev/null 2>&1 && pgrep -x sshd >/dev/null 2>&1); then
+    /usr/sbin/sshd </dev/null >/dev/null 2>&1 || true
+  fi
+fi`
+
+	execCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	res, err := client.Exec(execCtx, agent.Request{
+		Command:    script,
+		User:       "root",
+		TimeoutSec: 5,
+	})
+	if err != nil {
+		m.invalidateAgentOnDialErr(vm, err)
+		return err
+	}
+	if res != nil && res.ExitCode != 0 {
+		return fmt.Errorf("ensure guest sshd: %s", strings.TrimSpace(res.Stderr))
 	}
 	return nil
 }

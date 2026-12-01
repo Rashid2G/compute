@@ -1,8 +1,10 @@
 package worker
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Rashid2G/compute/internal/agent"
 	"github.com/Rashid2G/compute/internal/config"
 	"github.com/Rashid2G/compute/internal/db"
 	"github.com/Rashid2G/compute/internal/network"
@@ -483,5 +486,180 @@ func TestLoadConfig_CgroupParentEnv(t *testing.T) {
 	}
 	if cfg.CgroupParent != "/sys/fs/cgroup/custom-worker" {
 		t.Fatalf("CgroupParent = %q, want /sys/fs/cgroup/custom-worker", cfg.CgroupParent)
+	}
+}
+
+func TestWorkerHello_IncludesConfiguredWorkerID(t *testing.T) {
+	gotHello := make(chan api.WorkerHello, 1)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		defer conn.Close(websocket.StatusNormalClosure, "")
+		_, b, err := conn.Read(r.Context())
+		if err != nil {
+			return
+		}
+		var hello api.WorkerHello
+		if err := json.Unmarshal(b, &hello); err == nil {
+			select {
+			case gotHello <- hello:
+			default:
+			}
+		}
+		ack, _ := json.Marshal(api.WorkerHelloAck{
+			WorkerMessage: api.WorkerMessage{Version: 1, Type: "worker.hello_ack", WorkerID: "wrk-pinned-1"},
+			Accepted:      true,
+			WorkerID:      "wrk-pinned-1",
+			PoolID:        "default",
+		})
+		_ = conn.Write(r.Context(), websocket.MessageText, ack)
+		<-r.Context().Done()
+	})
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	client := &Client{
+		Config: Config{
+			ControlPlaneURL: srv.URL,
+			WorkerID:        "wrk-pinned-1",
+			Name:            "worker-pinned",
+			PoolID:          "default",
+			Token:           "tok-pinned",
+		},
+	}
+	go func() { _ = client.Run(ctx) }()
+
+	select {
+	case h := <-gotHello:
+		if h.WorkerID != "wrk-pinned-1" {
+			t.Fatalf("expected WorkerHello.WorkerID=wrk-pinned-1, got %q", h.WorkerID)
+		}
+		if h.ID != "wrk-pinned-1" {
+			t.Fatalf("expected WorkerHello.ID=wrk-pinned-1, got %q", h.ID)
+		}
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for WorkerHello")
+	}
+}
+
+func TestWorkerRPC_EnsureSSHD(t *testing.T) {
+	root := t.TempDir()
+	store, err := db.NewStore(filepath.Join(root, "worker.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	imagesDir := filepath.Join(root, "images")
+	if err := os.MkdirAll(imagesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(imagesDir, "ubuntu-24.04.ext4"), []byte("dummy rootfs"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	storMgr, err := storage.NewManager(storage.Config{
+		BaseImagesDir: imagesDir,
+		VMsDir:        filepath.Join(root, "vms"),
+		DefaultRootfs: "ubuntu-24.04.ext4",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	netMgr, err := network.NewManager(network.Config{SubnetCIDR: "10.92.0.0/24"}, noopNetRunner{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vmMgr := vm.NewManager(vm.Config{
+		Resources: config.ResourceLimits{
+			MaxTotalVCPUs:      4,
+			MaxTotalMemoryMB:   2048,
+			MaxTotalDiskMB:     20480,
+			MinFreeDiskSpaceMB: 0,
+		},
+	}, store, netMgr, storMgr)
+
+	v := &db.VM{
+		ID:         "rpc-sshd-vm",
+		InternalID: "ins_rpc_sshd",
+		OwnerID:    "default",
+		Name:       "rpc-sshd-vm",
+		Status:     db.StatusRunning,
+		IPAddress:  "172.16.0.44",
+		CreatedAt:  time.Now().UTC(),
+		UpdatedAt:  time.Now().UTC(),
+	}
+	if err := store.SaveVM(context.Background(), v); err != nil {
+		t.Fatal(err)
+	}
+
+	sockDir, err := os.MkdirTemp("/tmp", "wrk-ensure-sshd-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "vsock.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	called := make(chan agent.Request, 1)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				rd := bufio.NewReader(conn)
+				if _, err := rd.ReadString('\n'); err != nil {
+					return
+				}
+				_, _ = conn.Write([]byte("OK 10000\n"))
+				raw, err := rd.ReadBytes('\n')
+				if err != nil {
+					return
+				}
+				var req agent.Request
+				if err := json.Unmarshal(raw, &req); err != nil {
+					return
+				}
+				select {
+				case called <- req:
+				default:
+				}
+				resp, _ := json.Marshal(agent.Response{Status: agent.StatusOK, ExitCode: 0})
+				_, _ = conn.Write(append(resp, '\n'))
+			}(c)
+		}
+	}()
+	vmMgr.SetAgentClient(v.ID, agent.NewClient(sockPath, agent.DefaultVsockPort))
+
+	client := &Client{VMManager: vmMgr}
+	payload, _ := json.Marshal(api.WorkerVMIDRequest{VMID: v.InternalID})
+	res, err := client.dispatchRPC(context.Background(), api.WorkerRPCRequest{
+		Method:  "vm.ensure_sshd",
+		Payload: payload,
+	})
+	if err != nil {
+		t.Fatalf("vm.ensure_sshd rpc failed: %v", err)
+	}
+	resMap, ok := res.(map[string]interface{})
+	if !ok || resMap["status"] != "ensured" {
+		t.Fatalf("unexpected vm.ensure_sshd result: %#v", res)
+	}
+	select {
+	case req := <-called:
+		if !strings.Contains(req.Command, "/usr/sbin/sshd") {
+			t.Fatalf("expected sshd start command, got %q", req.Command)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for vsock EnsureGuestSSHD call")
 	}
 }

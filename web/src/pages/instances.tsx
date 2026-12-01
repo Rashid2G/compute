@@ -1076,7 +1076,7 @@ export function InstancesPage({
                   const isChecked = selectedIds.includes(vm.id);
                   const isSelected = selectedVM?.id === vm.id;
                   const access = sandboxAccess(vm);
-                  const addressLabel = access.urlHost || access.sshHost || '—';
+                  const addressLabel = access.urlHost || access.ssh || access.sshHost || '—';
                   const addressHint = access.urlResolvable
                     ? access.urlNote
                     : access.sshNote || access.urlNote;
@@ -1140,7 +1140,7 @@ export function InstancesPage({
                           {primaryAddress ? (
                             <CopyButton
                               value={primaryAddress}
-                              label={access.url ? 'Copy URL' : 'Copy SSH name'}
+                              label={access.url ? 'Copy URL' : 'Copy SSH command'}
                               className="h-4 w-4"
                             />
                           ) : null}

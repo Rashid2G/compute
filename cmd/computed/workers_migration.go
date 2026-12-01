@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/Rashid2G/compute/internal/db"
@@ -308,15 +309,161 @@ func (s *Server) syncRemoteVMSSHKeys(ctx context.Context, v *db.VM) error {
 	}, nil)
 }
 
+var (
+	sshDialRetryBudget    = 15 * time.Second
+	sshDialAttemptTimeout = 4 * time.Second
+	sshDialRetryInterval  = 350 * time.Millisecond
+)
+
 func (s *Server) dialVMAddress(ctx context.Context, v *db.VM, networkName, addr string) (net.Conn, error) {
 	if vm.IsRemoteVM(v) {
 		if s.workers == nil {
 			return nil, fmt.Errorf("worker registry not available")
 		}
-		return s.workers.OpenTunnel(ctx, v.WorkerID, addr)
+		conn, err := s.workers.OpenTunnel(ctx, v.WorkerID, addr)
+		if err != nil {
+			return nil, fmt.Errorf("worker %s tunnel to %s: %w", v.WorkerID, addr, err)
+		}
+		return conn, nil
+	}
+	if s.cfg.IsMasterOnly() {
+		vmID := ""
+		if v != nil {
+			vmID = v.ID
+		}
+		return nil, fmt.Errorf("sandbox %s has no assigned remote worker and daemon is running in master-only mode", vmID)
 	}
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
 	return dialer.DialContext(ctx, networkName, addr)
+}
+
+func isTransientSSHDialError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, permanent := range []string{
+		"not connected",
+		"disconnected",
+		"worker registry not available",
+		"master-only mode",
+		"disallowed tunnel target",
+		"invalid tunnel",
+		"not found",
+	} {
+		if strings.Contains(msg, permanent) {
+			return false
+		}
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	for _, transient := range []string{
+		"connection refused",
+		"no route to host",
+		"host is unreachable",
+		"network is unreachable",
+		"i/o timeout",
+		"connection reset by peer",
+		"deadline exceeded",
+	} {
+		if strings.Contains(msg, transient) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) ensureVMSSHD(ctx context.Context, v *db.VM) error {
+	if v == nil {
+		return nil
+	}
+	ensureCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	if vm.IsRemoteVM(v) {
+		if s.workers == nil {
+			return fmt.Errorf("worker registry not available")
+		}
+		return s.workers.CallRPC(ensureCtx, v.WorkerID, "vm.ensure_sshd", api.WorkerVMIDRequest{
+			VMID: s.remoteVMTargetID(v),
+		}, nil)
+	}
+	if s.hasLocalRuntime() {
+		return s.vmMgr.EnsureGuestSSHD(ensureCtx, vmIdentifier(v))
+	}
+	return nil
+}
+
+// dialVMSSHWithRetry dials guest SSH through either the remote worker tunnel
+// or the local runtime, retrying transient boot-window failures and best-effort
+// triggering vsock guest sshd repair on ECONNREFUSED.
+func (s *Server) dialVMSSHWithRetry(ctx context.Context, v *db.VM, addr string, totalTimeout time.Duration) (net.Conn, error) {
+	if totalTimeout <= 0 {
+		totalTimeout = sshDialRetryBudget
+	}
+	deadline := time.Now().Add(totalTimeout)
+	var lastErr error
+	ensureDone := false
+	var nextEnsureAt time.Time
+
+	for {
+		if ctx.Err() != nil {
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, ctx.Err()
+		}
+		rem := time.Until(deadline)
+		if rem <= 0 && lastErr != nil {
+			break
+		}
+		attemptTO := sshDialAttemptTimeout
+		if rem > 0 && rem < attemptTO {
+			attemptTO = rem
+		}
+		if attemptTO <= 0 {
+			attemptTO = 500 * time.Millisecond
+		}
+
+		attemptCtx, cancel := context.WithTimeout(ctx, attemptTO)
+		conn, err := s.dialVMAddress(attemptCtx, v, "tcp", addr)
+		cancel()
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+
+		if ctx.Err() != nil || !isTransientSSHDialError(err) {
+			return nil, lastErr
+		}
+		if !ensureDone && strings.Contains(strings.ToLower(err.Error()), "connection refused") && (nextEnsureAt.IsZero() || time.Now().After(nextEnsureAt)) {
+			if ensureErr := s.ensureVMSSHD(ctx, v); ensureErr == nil {
+				ensureDone = true
+				continue
+			} else if strings.Contains(strings.ToLower(ensureErr.Error()), "unsupported rpc method") {
+				ensureDone = true
+			} else {
+				nextEnsureAt = time.Now().Add(1500 * time.Millisecond)
+			}
+		}
+
+		rem = time.Until(deadline)
+		if rem <= 0 {
+			break
+		}
+		wait := sshDialRetryInterval
+		if rem < wait {
+			wait = rem
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, lastErr
+		case <-timer.C:
+		}
+	}
+	return nil, lastErr
 }
 
 // handleWorkerUpdate handles PATCH/PUT /api/v1/workers/:id.

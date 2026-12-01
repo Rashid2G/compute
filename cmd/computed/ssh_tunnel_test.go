@@ -1,8 +1,13 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -15,11 +20,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Rashid2G/compute/internal/agent"
 	"github.com/Rashid2G/compute/internal/config"
 	"github.com/Rashid2G/compute/internal/db"
 	"github.com/Rashid2G/compute/internal/network"
 	"github.com/Rashid2G/compute/internal/storage"
 	"github.com/Rashid2G/compute/internal/vm"
+	"github.com/Rashid2G/compute/pkg/api"
 	"github.com/coder/websocket"
 	"golang.org/x/crypto/ssh"
 )
@@ -622,5 +629,340 @@ func TestEnsureHostSSHKey_AndResolveSSHKey_AlwaysIncludesHostKey(t *testing.T) {
 	methods := s.resolveSSHKey(hostKeyPath, "", "")
 	if len(methods) != 1 {
 		t.Fatalf("expected 1PublicKeys auth method, got %d", len(methods))
+	}
+}
+
+func startMockGuestSSHServer(t *testing.T, addr string, authorizedPub ssh.PublicKey) {
+	t.Helper()
+	_, hostPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate mock ssh host key: %v", err)
+	}
+	hostSigner, err := ssh.NewSignerFromKey(hostPriv)
+	if err != nil {
+		t.Fatalf("signer from host key: %v", err)
+	}
+	cfg := &ssh.ServerConfig{
+		PublicKeyCallback: func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+			if authorizedPub == nil || bytes.Equal(key.Marshal(), authorizedPub.Marshal()) {
+				return &ssh.Permissions{}, nil
+			}
+			return nil, errors.New("unauthorized key")
+		},
+	}
+	cfg.AddHostKey(hostSigner)
+
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatalf("listen mock guest ssh server %s: %v", addr, err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		for {
+			conn, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_, chans, reqs, hErr := ssh.NewServerConn(c, cfg)
+				if hErr != nil {
+					return
+				}
+				go ssh.DiscardRequests(reqs)
+				for newCh := range chans {
+					if newCh.ChannelType() != "session" {
+						_ = newCh.Reject(ssh.UnknownChannelType, "unsupported channel")
+						continue
+					}
+					ch, sReqs, rErr := newCh.Accept()
+					if rErr != nil {
+						return
+					}
+					go func(ch ssh.Channel, sReqs <-chan *ssh.Request) {
+						defer ch.Close()
+						for req := range sReqs {
+							switch req.Type {
+							case "pty-req":
+								if req.WantReply {
+									_ = req.Reply(true, nil)
+								}
+							case "shell":
+								if req.WantReply {
+									_ = req.Reply(true, nil)
+								}
+								_, _ = ch.Write([]byte("mock-guest-shell-ready\r\n"))
+							default:
+								if req.WantReply {
+									_ = req.Reply(false, nil)
+								}
+							}
+						}
+					}(ch, sReqs)
+				}
+			}(conn)
+		}
+	}()
+}
+
+func TestSSH_RemoteWorker_TerminalAndInteractive_RetriesUntilSSHDReady(t *testing.T) {
+	origBudget := sshDialRetryBudget
+	origAttempt := sshDialAttemptTimeout
+	origInterval := sshDialRetryInterval
+	sshDialRetryBudget = 5 * time.Second
+	sshDialAttemptTimeout = 1 * time.Second
+	sshDialRetryInterval = 40 * time.Millisecond
+	t.Cleanup(func() {
+		sshDialRetryBudget = origBudget
+		sshDialAttemptTimeout = origAttempt
+		sshDialRetryInterval = origInterval
+	})
+
+	h := newMasterHarness(t)
+	hostSigner, _, err := h.srv.EnsureHostSSHKey()
+	if err != nil {
+		t.Fatalf("EnsureHostSSHKey: %v", err)
+	}
+
+	tokResp, tokBody := doJSONRequest(t, http.MethodPost, h.ts.URL+"/api/v1/worker-tokens", api.WorkerTokenCreateRequest{
+		Name:   "worker-ssh-1",
+		PoolID: "default",
+	})
+	if tokResp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/v1/worker-tokens failed: %d %s", tokResp.StatusCode, string(tokBody))
+	}
+	var tok api.WorkerTokenResponse
+	if err := json.Unmarshal(tokBody, &tok); err != nil {
+		t.Fatal(err)
+	}
+
+	wRoot := t.TempDir()
+	wMgr, wStore := newM2VMManager(t, wRoot, config.ResourceLimits{
+		MaxTotalVCPUs:      4,
+		MaxTotalMemoryMB:   2048,
+		MaxTotalDiskMB:     10000,
+		MinFreeDiskSpaceMB: 0,
+	}, "192.168.72.0/24")
+	t.Cleanup(func() { _ = wStore.Close() })
+	wMgr.SetProcessChecker(func(int) bool { return true })
+
+	_, wCancel, workerID := connectMasterTestWorker(t, h, "worker-ssh-1", "default", tok.Token, wMgr, t.TempDir())
+	defer wCancel()
+
+	// Reserve a port and close it immediately so initial worker tunnel dials fail with ECONNREFUSED.
+	probeLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tcpAddr := probeLn.Addr().String()
+	_ = probeLn.Close()
+
+	// Mock vsock compute-agent that heals and starts our mock SSH server when vm.ensure_sshd arrives.
+	sockDir, err := os.MkdirTemp("/tmp", "cp-ensure-sshd-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "vsock.sock")
+	vsockLn, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = vsockLn.Close() })
+
+	var healOnce sync.Once
+	healedCh := make(chan struct{}, 1)
+	go func() {
+		for {
+			c, aErr := vsockLn.Accept()
+			if aErr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				rd := bufio.NewReader(conn)
+				if _, rErr := rd.ReadString('\n'); rErr != nil {
+					return
+				}
+				_, _ = conn.Write([]byte("OK 10000\n"))
+				raw, rErr := rd.ReadBytes('\n')
+				if rErr != nil {
+					return
+				}
+				var req agent.Request
+				if err := json.Unmarshal(raw, &req); err != nil {
+					return
+				}
+				if req.Action == agent.ActionExec && strings.Contains(req.Command, "/usr/sbin/sshd") {
+					healOnce.Do(func() {
+						startMockGuestSSHServer(t, tcpAddr, hostSigner.PublicKey())
+						close(healedCh)
+					})
+				}
+				resp, _ := json.Marshal(agent.Response{Status: agent.StatusOK, ExitCode: 0})
+				_, _ = conn.Write(append(resp, '\n'))
+			}(c)
+		}
+	}()
+
+	now := time.Now().UTC()
+	workerVM := &db.VM{
+		ID:         "w-vm-ssh-1",
+		InternalID: "ins_remote_ssh_1",
+		OwnerID:    "default",
+		Name:       "remote-ssh-vm",
+		Status:     db.StatusRunningStartupScript,
+		IPAddress:  tcpAddr,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}
+	if err := wStore.SaveVM(context.Background(), workerVM); err != nil {
+		t.Fatal(err)
+	}
+	wMgr.SetAgentClient(workerVM.ID, agent.NewClient(sockPath, agent.DefaultVsockPort))
+
+	masterVM := &db.VM{
+		ID:         "cp-vm-ssh-1",
+		InternalID: workerVM.InternalID,
+		OwnerID:    "default",
+		Name:       "remote-ssh-vm",
+		WorkerID:   workerID,
+		PoolID:     "default",
+		Status:     db.StatusRunningStartupScript,
+		IPAddress:  tcpAddr,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}
+	if err := h.store.SaveVM(context.Background(), masterVM); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Interactive Web terminal must survive initial ECONNREFUSED via vm.ensure_sshd self-heal and connect through the worker tunnel.
+	t.Run("terminal_self_heal_and_connect", func(t *testing.T) {
+		wsURL := "ws" + strings.TrimPrefix(h.ts.URL, "http") + "/api/v1/vms/" + masterVM.ID + "/terminal"
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		wsConn, _, dErr := websocket.Dial(ctx, wsURL, nil)
+		if dErr != nil {
+			t.Fatalf("dial terminal ws: %v", dErr)
+		}
+		defer wsConn.Close(websocket.StatusNormalClosure, "done")
+
+		var combined strings.Builder
+		sawBanner := false
+		sawShell := false
+		for !(sawBanner && sawShell) {
+			_, data, rErr := wsConn.Read(ctx)
+			if rErr != nil {
+				t.Fatalf("read terminal ws failed (got %q): %v", combined.String(), rErr)
+			}
+			combined.Write(data)
+			txt := combined.String()
+			if strings.Contains(txt, "via daemon tunnel (worker "+workerID+")") {
+				sawBanner = true
+			}
+			if strings.Contains(txt, "mock-guest-shell-ready") {
+				sawShell = true
+			}
+		}
+		select {
+		case <-healedCh:
+		default:
+			t.Fatalf("expected vm.ensure_sshd RPC over worker vsock to heal sshd")
+		}
+	})
+
+	// 2. ProxyCommand raw stream also accepts StatusRunningStartupScript and retries past initial ECONNREFUSED.
+	t.Run("raw_proxy_retries_transient_econnrefused", func(t *testing.T) {
+		rawLn, lErr := net.Listen("tcp", "127.0.0.1:0")
+		if lErr != nil {
+			t.Fatal(lErr)
+		}
+		rawAddr := rawLn.Addr().String()
+		_ = rawLn.Close()
+
+		rawVM := &db.VM{
+			ID:         "cp-vm-raw-retry",
+			InternalID: "ins_remote_raw_retry",
+			OwnerID:    "default",
+			Name:       "remote-raw-retry",
+			WorkerID:   workerID,
+			PoolID:     "default",
+			Status:     db.StatusRunningStartupScript,
+			IPAddress:  rawAddr,
+			CreatedAt:  time.Now().UTC(),
+			UpdatedAt:  time.Now().UTC(),
+		}
+		if err := h.store.SaveVM(context.Background(), rawVM); err != nil {
+			t.Fatal(err)
+		}
+
+		// Start raw TCP SSH banner listener after 120ms so initial attempt hits ECONNREFUSED.
+		go func() {
+			time.Sleep(120 * time.Millisecond)
+			ln, bErr := net.Listen("tcp", rawAddr)
+			if bErr != nil {
+				return
+			}
+			t.Cleanup(func() { _ = ln.Close() })
+			c, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			defer c.Close()
+			_, _ = c.Write([]byte("SSH-2.0-DelayedRemoteMock\r\n"))
+		}()
+
+		wsURL := "ws" + strings.TrimPrefix(h.ts.URL, "http") + "/api/v1/vms/" + rawVM.ID + "/ssh?stream=raw&mode=stdio"
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		wsConn, _, dErr := websocket.Dial(ctx, wsURL, nil)
+		if dErr != nil {
+			t.Fatalf("dial raw ssh ws: %v", dErr)
+		}
+		defer wsConn.Close(websocket.StatusNormalClosure, "done")
+
+		_, data, rErr := wsConn.Read(ctx)
+		if rErr != nil {
+			t.Fatalf("read raw ssh ws: %v", rErr)
+		}
+		if !strings.Contains(string(data), "SSH-2.0-DelayedRemoteMock") {
+			t.Fatalf("expected SSH banner over retried worker tunnel, got %q", string(data))
+		}
+	})
+}
+
+func TestDialVMAddress_MasterOnlyRejectsLocalFallback(t *testing.T) {
+	h := newMasterHarness(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	_, err := h.srv.dialVMAddress(ctx, &db.VM{ID: "local-orphaned", IPAddress: "127.0.0.1"}, "tcp", "127.0.0.1:22")
+	if err == nil || !strings.Contains(err.Error(), "master-only mode") {
+		t.Fatalf("expected master-only mode error, got %v", err)
+	}
+	if isTransientSSHDialError(err) {
+		t.Fatalf("expected master-only error not to be retried as transient")
+	}
+}
+
+func TestDialVMSSHWithRetry_FailsFastWhenWorkerOffline(t *testing.T) {
+	h := newMasterHarness(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	_, err := h.srv.dialVMSSHWithRetry(ctx, &db.VM{
+		ID:        "offline-remote",
+		WorkerID:  "wrk-missing",
+		IPAddress: "172.16.0.3",
+	}, "172.16.0.3:22", 10*time.Second)
+	elapsed := time.Since(start)
+	if err == nil || !strings.Contains(err.Error(), "is not connected") {
+		t.Fatalf("expected not connected error, got %v", err)
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("expected offline worker error to fail fast without waiting for retry budget, took %v", elapsed)
 	}
 }

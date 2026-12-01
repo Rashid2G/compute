@@ -1235,15 +1235,15 @@ export function SandboxOptionsDialog({
                     <div className="border border-border bg-background p-2.5 flex items-center justify-between">
                       <div className="min-w-0">
                         <div className="text-[10px] uppercase font-mono text-muted-foreground">
-                          SSH Command
+                          SSH Command (Daemon)
                         </div>
                         <div className="font-mono text-[11px] text-foreground truncate">
-                          {access.ssh || (vm.ip_address ? `ssh compute@${vm.ip_address}` : '—')}
+                          {access.ssh || '—'}
                         </div>
                       </div>
-                      {(access.ssh || vm.ip_address) && (
+                      {access.ssh && (
                         <CopyButton
-                          value={access.ssh || `ssh compute@${vm.ip_address}`}
+                          value={access.ssh}
                           label="Copy SSH"
                         />
                       )}

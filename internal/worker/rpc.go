@@ -519,6 +519,16 @@ func (c *Client) dispatchRPC(ctx context.Context, req api.WorkerRPCRequest) (int
 		}
 		return map[string]interface{}{"status": "synced", "vm_id": payload.VMID}, nil
 
+	case "vm.ensure_sshd":
+		var payload api.WorkerVMIDRequest
+		if err := json.Unmarshal(req.Payload, &payload); err != nil {
+			return nil, fmt.Errorf("invalid vm.ensure_sshd payload: %w", err)
+		}
+		if err := mgr.EnsureGuestSSHD(ctx, payload.VMID); err != nil {
+			return nil, err
+		}
+		return map[string]interface{}{"status": "ensured", "vm_id": payload.VMID}, nil
+
 	case "vm.artifact_map":
 		var payload api.WorkerVMArtifactMapRequest
 		if err := json.Unmarshal(req.Payload, &payload); err != nil {

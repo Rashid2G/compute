@@ -1,7 +1,10 @@
 package vm
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -9,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Rashid2G/compute/internal/agent"
 	"github.com/Rashid2G/compute/internal/db"
 )
 
@@ -263,5 +267,89 @@ func TestSyncOfflineSSHKeysIfExt4_Behavior(t *testing.T) {
 	}
 	if strings.Contains(keys, "RUNKEY") || strings.Contains(keys, "PAUSEKEY") {
 		t.Fatalf("running/paused sync calls should not have modified ext4 disk, got:\n%s", keys)
+	}
+}
+
+func TestEnsureGuestSSHD_ViaVsockAgent(t *testing.T) {
+	m, store, _, _ := testManager(t)
+	ctx := context.Background()
+
+	dir, err := os.MkdirTemp("/tmp", "ensure-sshd-vsock-*")
+	if err != nil {
+		t.Fatalf("mkdtemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	sockPath := filepath.Join(dir, "vsock.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	reqCh := make(chan agent.Request, 1)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				rd := bufio.NewReader(conn)
+				line, err := rd.ReadString('\n')
+				if err != nil || !strings.HasPrefix(line, "CONNECT ") {
+					return
+				}
+				_, _ = conn.Write([]byte("OK 10000\n"))
+				payload, err := rd.ReadBytes('\n')
+				if err != nil {
+					return
+				}
+				var req agent.Request
+				if err := json.Unmarshal(payload, &req); err != nil {
+					return
+				}
+				select {
+				case reqCh <- req:
+				default:
+				}
+				respBytes, _ := json.Marshal(agent.Response{
+					Status:   agent.StatusOK,
+					ExitCode: 0,
+				})
+				_, _ = conn.Write(append(respBytes, '\n'))
+			}(c)
+		}
+	}()
+
+	vm := &db.VM{
+		ID:         "vm-ensure-sshd",
+		InternalID: "ins_ensure_sshd",
+		OwnerID:    "default",
+		Status:     db.StatusRunning,
+		IPAddress:  "172.16.0.9",
+		CreatedAt:  time.Now().UTC(),
+		UpdatedAt:  time.Now().UTC(),
+	}
+	if err := store.SaveVM(ctx, vm); err != nil {
+		t.Fatalf("SaveVM: %v", err)
+	}
+	m.SetAgentClient(vm.ID, agent.NewClient(sockPath, agent.DefaultVsockPort))
+
+	if err := m.EnsureGuestSSHD(ctx, vm.InternalID); err != nil {
+		t.Fatalf("EnsureGuestSSHD failed: %v", err)
+	}
+
+	select {
+	case req := <-reqCh:
+		if req.Action != agent.ActionExec || req.User != "root" {
+			t.Fatalf("unexpected agent request: %+v", req)
+		}
+		if !strings.Contains(req.Command, "/run/sshd") || !strings.Contains(req.Command, "/usr/sbin/sshd </dev/null >/dev/null 2>&1") {
+			t.Fatalf("unexpected EnsureGuestSSHD script:\n%s", req.Command)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for vsock agent exec request")
 	}
 }
