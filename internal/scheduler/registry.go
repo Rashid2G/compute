@@ -122,10 +122,13 @@ type Worker struct {
 	ConnectedAt    time.Time
 	conn           *websocket.Conn
 	writeMu        sync.Mutex
+	statusOpMu     sync.Mutex
 	heartbeatSeen  atomic.Bool
 
 	rpcMu      sync.Mutex
 	closed     bool
+	closedFlag atomic.Bool
+	streamCtx  context.Context
 	pendingRPC map[string]chan rpcResult
 
 	tunMu   sync.Mutex
@@ -171,7 +174,18 @@ func (w *Worker) SetStatus(status string) {
 	w.stateMu.Unlock()
 }
 
+// WithStatusLock serializes worker status transitions against concurrent heartbeats and disconnects.
+func (w *Worker) WithStatusLock(fn func()) {
+	if w == nil || fn == nil {
+		return
+	}
+	w.statusOpMu.Lock()
+	defer w.statusOpMu.Unlock()
+	fn()
+}
+
 func (w *Worker) closeAll(err error) {
+	w.closedFlag.Store(true)
 	w.rpcMu.Lock()
 	w.closed = true
 	for reqID, ch := range w.pendingRPC {
@@ -209,6 +223,7 @@ func (r *WorkerRegistry) Register(w *Worker) error {
 		w.pendingRPC = make(map[string]chan rpcResult)
 	}
 	w.closed = false
+	w.closedFlag.Store(false)
 	w.rpcMu.Unlock()
 
 	w.tunMu.Lock()
@@ -260,9 +275,15 @@ func (r *WorkerRegistry) List() []*Worker {
 
 // Send marshals a protocol message and writes it on the worker's active stream.
 func (r *WorkerRegistry) Send(ctx context.Context, workerID string, message any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	w, ok := r.Get(workerID)
 	if !ok {
 		return errors.New("worker is not connected")
+	}
+	if w.closedFlag.Load() {
+		return errors.New("worker stream closed")
 	}
 	b, err := json.Marshal(message)
 	if err != nil {
@@ -270,7 +291,19 @@ func (r *WorkerRegistry) Send(ctx context.Context, workerID string, message any)
 	}
 	w.writeMu.Lock()
 	defer w.writeMu.Unlock()
-	return w.conn.Write(ctx, websocket.MessageText, b)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if w.closedFlag.Load() {
+		return errors.New("worker stream closed")
+	}
+	baseCtx := w.streamCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	writeCtx, cancel := context.WithTimeout(baseCtx, 30*time.Second)
+	defer cancel()
+	return w.conn.Write(writeCtx, websocket.MessageText, b)
 }
 
 // CallRPC sends an RPC request to a connected worker and waits for its response or context cancellation.
@@ -431,6 +464,18 @@ func (r *WorkerRegistry) OpenTunnel(ctx context.Context, workerID, targetAddr st
 		w.tunMu.Unlock()
 	}
 
+	dialTimeoutMS := 10000
+	if dl, ok := ctx.Deadline(); ok {
+		if rem := int(time.Until(dl).Milliseconds()); rem > 0 {
+			if rem < 100 {
+				rem = 100
+			} else if rem > 30000 {
+				rem = 30000
+			}
+			dialTimeoutMS = rem
+		}
+	}
+
 	openMsg := api.WorkerTunnelOpen{
 		WorkerMessage: api.WorkerMessage{
 			Version:  1,
@@ -440,6 +485,7 @@ func (r *WorkerRegistry) OpenTunnel(ctx context.Context, workerID, targetAddr st
 		},
 		TunnelID:   tunnelID,
 		TargetAddr: targetAddr,
+		TimeoutMS:  dialTimeoutMS,
 	}
 	if err := r.Send(ctx, workerID, openMsg); err != nil {
 		removeTunnel()
@@ -601,6 +647,10 @@ func (r *WorkerRegistry) HandleTunnelFrame(workerID string, msgType string, raw 
 
 // ServeStream processes worker messages after hello has authenticated and registered the connection.
 func (r *WorkerRegistry) ServeStream(ctx context.Context, w *Worker, handle func(context.Context, *Worker, api.WorkerMessage, json.RawMessage) error) error {
+	if w != nil {
+		w.streamCtx = ctx
+		defer w.closedFlag.Store(true)
+	}
 	if err := r.Register(w); err != nil {
 		return err
 	}

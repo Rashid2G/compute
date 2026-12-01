@@ -184,6 +184,8 @@ func (s *Store) WithTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
 
 // SaveWorkerPool persists a pool.
 func (s *Store) SaveWorkerPool(ctx context.Context, p *WorkerPool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	now := time.Now().UTC()
 	if p.ID == "" {
 		p.ID = uuid.NewString()
@@ -194,6 +196,126 @@ func (s *Store) SaveWorkerPool(ctx context.Context, p *WorkerPool) error {
 	p.UpdatedAt = now
 	_, e := s.db.ExecContext(ctx, `INSERT INTO worker_pools (id,name,labels_json,policy_json,created_at,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,labels_json=excluded.labels_json,policy_json=excluded.policy_json,updated_at=excluded.updated_at`, p.ID, p.Name, p.LabelsJSON, p.PolicyJSON, p.CreatedAt, p.UpdatedAt)
 	return e
+}
+
+// EnsureDefaultWorkerPool guarantees a single canonical "default" pool row
+// exists and consolidates legacy migration seed "pool_default" (and any
+// duplicate "default"-named rows) into it without violating foreign keys.
+func (s *Store) EnsureDefaultWorkerPool(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, labels_json, policy_json, created_at
+		FROM worker_pools
+		WHERE id IN ('default', 'pool_default') OR LOWER(TRIM(name)) = 'default'
+	`)
+	if err != nil {
+		return err
+	}
+
+	labelsJSON := `{"tier":"kvm-baremetal","region":"local"}`
+	policyJSON := `{}`
+	now := time.Now().UTC()
+	var createdAt time.Time
+	hasCanonicalLabels := false
+	hasCanonicalPolicy := false
+	dupSet := map[string]struct{}{
+		"pool_default": {},
+	}
+
+	for rows.Next() {
+		var id, labels, policy string
+		var rawCreated any
+		if scanErr := rows.Scan(&id, &labels, &policy, &rawCreated); scanErr != nil {
+			_ = rows.Close()
+			return scanErr
+		}
+		parsedCreated := parseDBTime(rawCreated)
+		if id == "default" {
+			if strings.TrimSpace(labels) != "" {
+				labelsJSON = labels
+				hasCanonicalLabels = true
+			}
+			if strings.TrimSpace(policy) != "" {
+				policyJSON = policy
+				hasCanonicalPolicy = true
+			}
+			if !parsedCreated.IsZero() {
+				createdAt = parsedCreated
+			}
+			continue
+		}
+		dupSet[id] = struct{}{}
+		if !hasCanonicalLabels && strings.TrimSpace(labels) != "" && strings.TrimSpace(labels) != "{}" {
+			labelsJSON = labels
+		}
+		if !hasCanonicalPolicy && strings.TrimSpace(policy) != "" && strings.TrimSpace(policy) != "{}" {
+			policyJSON = policy
+		}
+		if createdAt.IsZero() && !parsedCreated.IsZero() {
+			createdAt = parsedCreated
+		}
+	}
+	if rowsErr := rows.Err(); rowsErr != nil {
+		_ = rows.Close()
+		return rowsErr
+	}
+	_ = rows.Close()
+
+	if createdAt.IsZero() {
+		createdAt = now
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO worker_pools (id, name, labels_json, policy_json, created_at, updated_at)
+		VALUES ('default', 'default', ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			name = 'default',
+			labels_json = excluded.labels_json,
+			policy_json = excluded.policy_json,
+			updated_at = excluded.updated_at
+	`, labelsJSON, policyJSON, createdAt, now); err != nil {
+		return err
+	}
+
+	repointQueries := []string{
+		`UPDATE nodes SET pool_id = 'default' WHERE pool_id = ?`,
+		`UPDATE worker_nodes SET pool_id = 'default' WHERE pool_id = ?`,
+		`UPDATE vms SET pool_id = 'default' WHERE pool_id = ?`,
+		`UPDATE vms SET pending_migration_pool_id = 'default' WHERE pending_migration_pool_id = ?`,
+		`UPDATE worker_tokens SET pool_id = 'default' WHERE pool_id = ?`,
+		`UPDATE jobs SET pool_id = 'default' WHERE pool_id = ?`,
+	}
+	for dupID := range dupSet {
+		if dupID == "" || dupID == "default" {
+			continue
+		}
+		for _, q := range repointQueries {
+			if _, err := tx.ExecContext(ctx, q, dupID); err != nil {
+				msg := strings.ToLower(err.Error())
+				if strings.Contains(msg, "no such table") || strings.Contains(msg, "no such column") {
+					continue
+				}
+				return err
+			}
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM worker_pools
+		WHERE id != 'default' AND (id = 'pool_default' OR LOWER(TRIM(name)) = 'default')
+	`); err != nil {
+		return err
+	}
+
+	return tx.Commit()
 }
 func (s *Store) ListWorkerPools(ctx context.Context) ([]*WorkerPool, error) {
 	rows, e := s.reader().QueryContext(ctx, `SELECT id,name,labels_json,policy_json,created_at,updated_at FROM worker_pools ORDER BY name`)
@@ -486,6 +608,9 @@ func (s *Store) initSchema() error {
 		last_activity_at TIMESTAMP,
 		auto_hibernated INTEGER NOT NULL DEFAULT 0,
 		hibernate_reason TEXT NOT NULL DEFAULT '',
+		pending_migration_worker_id TEXT NOT NULL DEFAULT '',
+		pending_migration_pool_id TEXT NOT NULL DEFAULT '',
+		pending_migration_requested_at TIMESTAMP,
 		created_at TIMESTAMP NOT NULL,
 		updated_at TIMESTAMP NOT NULL
 	);
@@ -735,6 +860,9 @@ func (s *Store) initSchema() error {
 	_, _ = s.db.Exec("ALTER TABLE vms ADD COLUMN auto_hibernated INTEGER NOT NULL DEFAULT 0")
 	_, _ = s.db.Exec("ALTER TABLE vms ADD COLUMN hibernate_reason TEXT NOT NULL DEFAULT ''")
 	_, _ = s.db.Exec("ALTER TABLE vms ADD COLUMN startup_script TEXT NOT NULL DEFAULT ''")
+	_, _ = s.db.Exec("ALTER TABLE vms ADD COLUMN pending_migration_worker_id TEXT NOT NULL DEFAULT ''")
+	_, _ = s.db.Exec("ALTER TABLE vms ADD COLUMN pending_migration_pool_id TEXT NOT NULL DEFAULT ''")
+	_, _ = s.db.Exec("ALTER TABLE vms ADD COLUMN pending_migration_requested_at TIMESTAMP")
 	_, _ = s.db.Exec("ALTER TABLE worker_nodes ADD COLUMN allocated_vcpus INTEGER NOT NULL DEFAULT 0")
 	_, _ = s.db.Exec("ALTER TABLE worker_nodes ADD COLUMN allocated_mem_mb INTEGER NOT NULL DEFAULT 0")
 	_, _ = s.db.Exec("ALTER TABLE worker_nodes ADD COLUMN allocated_disk_mb INTEGER NOT NULL DEFAULT 0")
@@ -1025,7 +1153,9 @@ func (s *Store) saveVMWithExecutor(ctx context.Context, exec execContext, vm *VM
 		rootfs_path = ?,
 		kernel_path = ?, disk_path = ?, snapshot_path = ?, mem_file_path = ?,
 		ssh_key_path = ?, ssh_key_name = ?, ssh_public_key = ?, ssh_password_enabled = ?, pid = ?, socket_path = ?, protected = ?, description = ?, startup_script = ?,
-		pool_id = ?, worker_id = ?, last_activity_at = ?, auto_hibernated = ?, hibernate_reason = ?, owner_id = ?, updated_at = ?
+		pool_id = ?, worker_id = ?, last_activity_at = ?, auto_hibernated = ?, hibernate_reason = ?,
+		pending_migration_worker_id = ?, pending_migration_pool_id = ?, pending_migration_requested_at = ?,
+		owner_id = ?, updated_at = ?
 	WHERE internal_id = ? OR (owner_id = ? AND (id = ? OR name = ?));
 	`
 	res, err := exec.ExecContext(ctx, updateQuery,
@@ -1035,7 +1165,9 @@ func (s *Store) saveVMWithExecutor(ctx context.Context, exec execContext, vm *VM
 		vm.RootfsPath,
 		vm.KernelPath, vm.DiskPath, vm.SnapshotPath, vm.MemFilePath,
 		vm.SSHKeyPath, vm.SSHKeyName, vm.SSHPublicKey, boolInt(vm.SSHPasswordEnabled), vm.PID, vm.SocketPath, boolInt(vm.Protected), vm.Description, vm.StartupScript,
-		vm.PoolID, vm.WorkerID, vm.LastActivityAt, boolInt(vm.AutoHibernated), vm.HibernateReason, vm.OwnerID, vm.UpdatedAt,
+		vm.PoolID, vm.WorkerID, vm.LastActivityAt, boolInt(vm.AutoHibernated), vm.HibernateReason,
+		vm.PendingMigrationWorkerID, vm.PendingMigrationPoolID, vm.PendingMigrationRequestedAt,
+		vm.OwnerID, vm.UpdatedAt,
 		vm.InternalID, vm.OwnerID, vm.ID, vm.Name,
 	)
 	if err != nil {
@@ -1053,8 +1185,9 @@ func (s *Store) saveVMWithExecutor(ctx context.Context, exec execContext, vm *VM
 		tailscale_enabled, tailnet_ip, tailnet_dns, tailscale_device_id,
 		rootfs_path, kernel_path,
 		disk_path, snapshot_path, mem_file_path, ssh_key_path, ssh_key_name, ssh_public_key, ssh_password_enabled,
-		pid, socket_path, protected, description, startup_script, pool_id, worker_id, last_activity_at, auto_hibernated, hibernate_reason, created_at, updated_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+		pid, socket_path, protected, description, startup_script, pool_id, worker_id, last_activity_at, auto_hibernated, hibernate_reason,
+		pending_migration_worker_id, pending_migration_pool_id, pending_migration_requested_at, created_at, updated_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 	`
 	_, err = exec.ExecContext(ctx, insertQuery,
 		vm.ID, vm.InternalID, vm.OwnerID, vm.Name, string(vm.Status), boolInt(vm.DesiredRunning), vm.VCPUs, vm.MemoryMB, vm.DiskMB,
@@ -1063,7 +1196,8 @@ func (s *Store) saveVMWithExecutor(ctx context.Context, exec execContext, vm *VM
 		vm.RootfsPath,
 		vm.KernelPath, vm.DiskPath, vm.SnapshotPath, vm.MemFilePath,
 		vm.SSHKeyPath, vm.SSHKeyName, vm.SSHPublicKey, boolInt(vm.SSHPasswordEnabled), vm.PID, vm.SocketPath, boolInt(vm.Protected), vm.Description, vm.StartupScript,
-		vm.PoolID, vm.WorkerID, vm.LastActivityAt, boolInt(vm.AutoHibernated), vm.HibernateReason, vm.CreatedAt, vm.UpdatedAt,
+		vm.PoolID, vm.WorkerID, vm.LastActivityAt, boolInt(vm.AutoHibernated), vm.HibernateReason,
+		vm.PendingMigrationWorkerID, vm.PendingMigrationPoolID, vm.PendingMigrationRequestedAt, vm.CreatedAt, vm.UpdatedAt,
 	)
 	return err
 }
@@ -1093,7 +1227,8 @@ func (s *Store) GetVMByOwner(ctx context.Context, ownerID, idOrName string) (*VM
 	query := `
 	SELECT id, internal_id, owner_id, name, status, desired_running, vcpus, memory_mb, disk_mb, ip_address, public_ip, public_ip_enabled, network_isolation, mac_address, tap_device, tailscale_enabled, tailnet_ip, tailnet_dns, tailscale_device_id,
 	       rootfs_path, kernel_path, disk_path, snapshot_path, mem_file_path, ssh_key_path, ssh_key_name, ssh_public_key, ssh_password_enabled,
-	       pid, socket_path, protected, description, startup_script, pool_id, worker_id, last_activity_at, auto_hibernated, hibernate_reason, created_at, updated_at
+	       pid, socket_path, protected, description, startup_script, pool_id, worker_id, last_activity_at, auto_hibernated, hibernate_reason,
+	       pending_migration_worker_id, pending_migration_pool_id, pending_migration_requested_at, created_at, updated_at
 	FROM vms
 	WHERE (internal_id = ? OR id = ? OR name = ? OR ip_address = ? OR public_ip = ?)
 	  AND (? = '' OR owner_id = ? OR owner_id = '')
@@ -1125,7 +1260,8 @@ func (s *Store) GetVMByOwner(ctx context.Context, ownerID, idOrName string) (*VM
 		&tsEnabledInt, &vm.TailnetIP, &vm.TailnetDNS, &vm.TailscaleDeviceID, &vm.RootfsPath,
 		&vm.KernelPath, &vm.DiskPath, &vm.SnapshotPath, &vm.MemFilePath,
 		&vm.SSHKeyPath, &vm.SSHKeyName, &vm.SSHPublicKey, &sshPasswordEnabledInt, &vm.PID, &vm.SocketPath, &protectedInt, &vm.Description, &vm.StartupScript,
-		&vm.PoolID, &vm.WorkerID, &vm.LastActivityAt, &autoHibernatedInt, &vm.HibernateReason, &vm.CreatedAt, &vm.UpdatedAt,
+		&vm.PoolID, &vm.WorkerID, &vm.LastActivityAt, &autoHibernatedInt, &vm.HibernateReason,
+		&vm.PendingMigrationWorkerID, &vm.PendingMigrationPoolID, &vm.PendingMigrationRequestedAt, &vm.CreatedAt, &vm.UpdatedAt,
 	)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -1164,7 +1300,8 @@ func (s *Store) ListVMsByOwner(ctx context.Context, ownerID string) ([]*VM, erro
 	query := `
 	SELECT id, internal_id, owner_id, name, status, desired_running, vcpus, memory_mb, disk_mb, ip_address, public_ip, public_ip_enabled, network_isolation, mac_address, tap_device, tailscale_enabled, tailnet_ip, tailnet_dns, tailscale_device_id,
 	       rootfs_path, kernel_path, disk_path, snapshot_path, mem_file_path, ssh_key_path, ssh_key_name, ssh_public_key, ssh_password_enabled,
-	       pid, socket_path, protected, description, startup_script, pool_id, worker_id, last_activity_at, auto_hibernated, hibernate_reason, created_at, updated_at
+	       pid, socket_path, protected, description, startup_script, pool_id, worker_id, last_activity_at, auto_hibernated, hibernate_reason,
+	       pending_migration_worker_id, pending_migration_pool_id, pending_migration_requested_at, created_at, updated_at
 	FROM vms
 	WHERE (? = '' OR owner_id = ?)
 	ORDER BY created_at DESC;
@@ -1192,7 +1329,8 @@ func (s *Store) ListVMsByOwner(ctx context.Context, ownerID string) ([]*VM, erro
 			&tsEnabledInt, &vm.TailnetIP, &vm.TailnetDNS, &vm.TailscaleDeviceID, &vm.RootfsPath,
 			&vm.KernelPath, &vm.DiskPath, &vm.SnapshotPath, &vm.MemFilePath,
 			&vm.SSHKeyPath, &vm.SSHKeyName, &vm.SSHPublicKey, &sshPasswordEnabledInt, &vm.PID, &vm.SocketPath, &protectedInt, &vm.Description, &vm.StartupScript,
-			&vm.PoolID, &vm.WorkerID, &vm.LastActivityAt, &autoHibernatedInt, &vm.HibernateReason, &vm.CreatedAt, &vm.UpdatedAt,
+			&vm.PoolID, &vm.WorkerID, &vm.LastActivityAt, &autoHibernatedInt, &vm.HibernateReason,
+			&vm.PendingMigrationWorkerID, &vm.PendingMigrationPoolID, &vm.PendingMigrationRequestedAt, &vm.CreatedAt, &vm.UpdatedAt,
 		)
 		if err != nil {
 			return nil, err
@@ -1846,13 +1984,19 @@ func (s *Store) DeleteSSHKey(ctx context.Context, idOrName string) error {
 	return err
 }
 
-// GetWorkerPool retrieves a pool by ID or name
+// GetWorkerPool retrieves a pool by ID or case-insensitive name.
 func (s *Store) GetWorkerPool(ctx context.Context, id string) (*WorkerPool, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	p := new(WorkerPool)
 	var rawCreated, rawUpdated any
-	err := s.reader().QueryRowContext(ctx, `SELECT id, name, labels_json, policy_json, created_at, updated_at FROM worker_pools WHERE id = ? OR name = ?`, id, id).Scan(
+	err := s.reader().QueryRowContext(ctx, `
+		SELECT id, name, labels_json, policy_json, created_at, updated_at
+		FROM worker_pools
+		WHERE id = ? OR LOWER(TRIM(name)) = LOWER(TRIM(?))
+		ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END
+		LIMIT 1
+	`, id, id, id).Scan(
 		&p.ID, &p.Name, &p.LabelsJSON, &p.PolicyJSON, &rawCreated, &rawUpdated,
 	)
 	if err == sql.ErrNoRows {

@@ -46,6 +46,7 @@ import (
 )
 
 type Server struct {
+	store         *db.Store
 	vmMgr         *vm.Manager
 	cfg           config.GlobalConfig
 	mux           *http.ServeMux
@@ -96,6 +97,7 @@ type Server struct {
 	tasks             map[string]*taskRecord
 	taskOrder         []string
 	feedbackTrackers  sync.Map // vmID -> *vmFeedbackTracker
+	migratingVMs      sync.Map // vmKey -> *vmMigrationState
 
 	rateLimiter          *RateLimiter
 	webhookStatsMu       sync.Mutex
@@ -163,104 +165,120 @@ func detectFirecrackerVersion(bin string) string {
 	return ""
 }
 
+// NewMasterServer creates a control-plane-only Server backed solely by store and enrolled workers.
+func NewMasterServer(store *db.Store, cfg config.GlobalConfig) *Server {
+	cfg.Server.Mode = config.ModeMaster
+	return NewServerWithDeps(store, nil, cfg)
+}
+
+// NewServer creates an all-in-one Server backed by a local VM manager (and optional nil store).
 func NewServer(vmMgr *vm.Manager, cfg config.GlobalConfig) *Server {
-	if vmMgr != nil && vmMgr.GetImageBuilder() != nil {
+	var st *db.Store
+	if vmMgr != nil {
+		st = vmMgr.GetStore()
+	}
+	return NewServerWithDeps(st, vmMgr, cfg)
+}
+
+func NewServerWithDeps(st *db.Store, vmMgr *vm.Manager, cfg config.GlobalConfig) *Server {
+	if st == nil && vmMgr != nil {
+		st = vmMgr.GetStore()
+	}
+	localRuntime := vmMgr != nil && !cfg.IsMasterOnly()
+	if localRuntime && vmMgr.GetImageBuilder() != nil {
 		if vmMgr.GetImageBuilder().GetVMRunner() == nil {
 			vmMgr.GetImageBuilder().SetVMRunner(vmMgr.AsImageVMRunner())
 		}
 	}
 	workers := scheduler.NewWorkerRegistry()
-	fcVersion := detectFirecrackerVersion(cfg.Server.FirecrackerBin)
+	var fcVersion string
+	if localRuntime {
+		fcVersion = detectFirecrackerVersion(cfg.Server.FirecrackerBin)
+	}
 	var sched *scheduler.Scheduler
 	var jobRunner *jobs.Runner
-	if vmMgr != nil && vmMgr.GetStore() != nil {
-		sched = scheduler.NewScheduler(workers, vmMgr.GetStore())
-		if cfg.Jobs.LocalExecution {
+	if st != nil {
+		sched = scheduler.NewScheduler(workers, st)
+		if localRuntime && cfg.Jobs.LocalExecution {
 			jobRunner = jobs.NewRunner(vmMgr, cfg.Jobs.MaxConcurrent, time.Duration(cfg.Jobs.BootTimeoutSeconds)*time.Second)
 			sched.SetLocalExecutor(jobRunner)
-			if n, err := vmMgr.GetStore().FailStaleJobs(context.Background()); err == nil && n > 0 {
+			if n, err := st.FailStaleJobs(context.Background()); err == nil && n > 0 {
 				log.Printf("[computed] marked %d interrupted job(s) as failed", n)
 			}
+		} else if n, err := st.FailStaleJobs(context.Background()); err == nil && n > 0 {
+			log.Printf("[computed] marked %d interrupted job(s) as failed", n)
 		}
 		sched.Start(context.Background())
 
-		st := vmMgr.GetStore()
 		initCtx := context.Background()
 
-		// 1. Ensure "default" WorkerPool exists in SQLite
-		pools, _ := st.ListWorkerPools(initCtx)
-		hasDefaultPool := false
-		for _, p := range pools {
-			if p.ID == "default" {
-				hasDefaultPool = true
-				break
-			}
-		}
-		if !hasDefaultPool {
-			_ = st.SaveWorkerPool(initCtx, &db.WorkerPool{
-				ID:         "default",
-				Name:       "default",
-				LabelsJSON: `{"tier":"kvm-baremetal","region":"local"}`,
-				PolicyJSON: `{}`,
-			})
+		// 1. Ensure a single canonical "default" WorkerPool exists in SQLite
+		// (consolidating legacy migration seed "pool_default" -> "default").
+		if err := st.EnsureDefaultWorkerPool(initCtx); err != nil {
+			log.Printf("[computed] warning: failed to ensure default worker pool: %v", err)
 		}
 
-		// 2. Register/update local host node in worker_nodes
+		// 2. Register/update local host node in worker_nodes only when running a local Firecracker runtime.
 		now := time.Now().UTC()
 		hostname, err := os.Hostname()
 		if err != nil || hostname == "" {
 			hostname = "localhost"
 		}
-		status := "ready"
-		var existingLocal *db.WorkerNode
-		if existing, err := st.GetWorkerNode(initCtx, "nod_host_local"); err == nil && existing != nil {
-			existingLocal = existing
-			if existing.Status == "cordoned" || existing.Status == "draining" {
-				status = existing.Status
+		if localRuntime {
+			status := "ready"
+			var existingLocal *db.WorkerNode
+			if existing, err := st.GetWorkerNode(initCtx, "nod_host_local"); err == nil && existing != nil {
+				existingLocal = existing
+				if existing.Status == "cordoned" || existing.Status == "draining" {
+					status = existing.Status
+				}
 			}
-		}
-		underlayIP := "10.200.0.1"
-		if cfg.Network.BridgeIP != "" {
-			underlayIP = strings.Split(cfg.Network.BridgeIP, "/")[0]
-		}
-		physVCPUs, physMemMB, physDiskMB := getHostResources(0, 0, 0)
-		hostVCPUs, hostMemMB, hostDiskMB := getHostResources(cfg.Resources.MaxTotalVCPUs, cfg.Resources.MaxTotalMemoryMB, int(cfg.Resources.MaxTotalDiskMB))
-		allocVCPUs, allocMemMB, allocDiskMB := int(cfg.Resources.MaxTotalVCPUs), int(cfg.Resources.MaxTotalMemoryMB), int(cfg.Resources.MaxTotalDiskMB)
-		if existingLocal != nil {
-			if allocVCPUs == 0 && existingLocal.AllocatedVCPUs > 0 {
-				allocVCPUs = existingLocal.AllocatedVCPUs
+			underlayIP := "10.200.0.1"
+			if cfg.Network.BridgeIP != "" {
+				underlayIP = strings.Split(cfg.Network.BridgeIP, "/")[0]
 			}
-			if allocMemMB == 0 && existingLocal.AllocatedMemMB > 0 {
-				allocMemMB = existingLocal.AllocatedMemMB
+			physVCPUs, physMemMB, physDiskMB := getHostResources(0, 0, 0)
+			hostVCPUs, hostMemMB, hostDiskMB := getHostResources(cfg.Resources.MaxTotalVCPUs, cfg.Resources.MaxTotalMemoryMB, int(cfg.Resources.MaxTotalDiskMB))
+			allocVCPUs, allocMemMB, allocDiskMB := int(cfg.Resources.MaxTotalVCPUs), int(cfg.Resources.MaxTotalMemoryMB), int(cfg.Resources.MaxTotalDiskMB)
+			if existingLocal != nil {
+				if allocVCPUs == 0 && existingLocal.AllocatedVCPUs > 0 {
+					allocVCPUs = existingLocal.AllocatedVCPUs
+				}
+				if allocMemMB == 0 && existingLocal.AllocatedMemMB > 0 {
+					allocMemMB = existingLocal.AllocatedMemMB
+				}
+				if allocDiskMB == 0 && existingLocal.AllocatedDiskMB > 0 {
+					allocDiskMB = existingLocal.AllocatedDiskMB
+				}
 			}
-			if allocDiskMB == 0 && existingLocal.AllocatedDiskMB > 0 {
-				allocDiskMB = existingLocal.AllocatedDiskMB
+			localNode := &db.WorkerNode{
+				ID:               "nod_host_local",
+				Name:             hostname,
+				PoolID:           "default",
+				Role:             "control-plane+worker",
+				Status:           status,
+				UnderlayIP:       underlayIP,
+				Arch:             runtime.GOARCH,
+				TotalVCPUs:       hostVCPUs,
+				TotalMemMB:       hostMemMB,
+				TotalDiskMB:      hostDiskMB,
+				AllocatedVCPUs:   allocVCPUs,
+				AllocatedMemMB:   allocMemMB,
+				AllocatedDiskMB:  allocDiskMB,
+				PhysicalVCPUs:    physVCPUs,
+				PhysicalMemMB:    physMemMB,
+				PhysicalDiskMB:   physDiskMB,
+				LabelsJSON:       `{"kvm":"true","nvme":"true","role":"primary"}`,
+				CapabilitiesJSON: `{"firecracker":true,"snapshots":true,"ebpf":true}`,
+				AgentVersion:     version.Version,
+				FCVersion:        fcVersion,
+				LastHeartbeat:    &now,
 			}
+			_ = st.SaveWorkerNode(initCtx, localNode)
+		} else if existing, err := st.GetWorkerNode(initCtx, "nod_host_local"); err == nil && existing != nil && existing.Status != "offline" {
+			existing.Status = "offline"
+			_ = st.SaveWorkerNode(initCtx, existing)
 		}
-		localNode := &db.WorkerNode{
-			ID:               "nod_host_local",
-			Name:             hostname,
-			PoolID:           "default",
-			Role:             "control-plane+worker",
-			Status:           status,
-			UnderlayIP:       underlayIP,
-			Arch:             runtime.GOARCH,
-			TotalVCPUs:       hostVCPUs,
-			TotalMemMB:       hostMemMB,
-			TotalDiskMB:      hostDiskMB,
-			AllocatedVCPUs:   allocVCPUs,
-			AllocatedMemMB:   allocMemMB,
-			AllocatedDiskMB:  allocDiskMB,
-			PhysicalVCPUs:    physVCPUs,
-			PhysicalMemMB:    physMemMB,
-			PhysicalDiskMB:   physDiskMB,
-			LabelsJSON:       `{"kvm":"true","nvme":"true","role":"primary"}`,
-			CapabilitiesJSON: `{"firecracker":true,"snapshots":true,"ebpf":true}`,
-			AgentVersion:     version.Version,
-			FCVersion:        fcVersion,
-			LastHeartbeat:    &now,
-		}
-		_ = st.SaveWorkerNode(initCtx, localNode)
 
 		// 3. Seed initial system.daemon.started audit event if audit_events is empty
 		if evts, err := st.ListAuditEvents(initCtx, 1); err == nil && len(evts) == 0 {
@@ -272,7 +290,7 @@ func NewServer(vmMgr *vm.Manager, cfg config.GlobalConfig) *Server {
 				Target:     hostname,
 				Status:     "delivered",
 				DurationMs: 12,
-				Payload:    fmt.Sprintf(`{"version":"%s","arch":"%s"}`, version.Version, runtime.GOARCH),
+				Payload:    fmt.Sprintf(`{"version":"%s","mode":"%s","arch":"%s"}`, version.Version, cfg.EffectiveMode(), runtime.GOARCH),
 			})
 		}
 
@@ -313,14 +331,14 @@ func NewServer(vmMgr *vm.Manager, cfg config.GlobalConfig) *Server {
 	var metaStore *store.Store
 
 	if cfg.Server.AuthEnabled || cfg.Server.AuthDBPath != "" {
-		var st *store.Store
+		var authStore *store.Store
 		var masterDir string
 		if cfg.Server.AuthDBPath != "" && cfg.Server.AuthDBPath != cfg.Server.DBPath {
 			masterDir = filepath.Dir(cfg.Server.AuthDBPath)
 			_ = os.MkdirAll(masterDir, 0700)
-			st, _ = store.Open(cfg.Server.AuthDBPath)
-		} else if vmMgr != nil && vmMgr.GetStore() != nil && vmMgr.GetStore().UnifiedStore() != nil {
-			st = vmMgr.GetStore().UnifiedStore()
+			authStore, _ = store.Open(cfg.Server.AuthDBPath)
+		} else if st != nil && st.UnifiedStore() != nil {
+			authStore = st.UnifiedStore()
 			masterDir = filepath.Dir(cfg.Server.DBPath)
 			if masterDir == "" || masterDir == "." {
 				masterDir = "/var/lib/compute/master"
@@ -332,21 +350,21 @@ func NewServer(vmMgr *vm.Manager, cfg config.GlobalConfig) *Server {
 			}
 			authDB := filepath.Join(masterDir, "auth.db")
 			_ = os.MkdirAll(masterDir, 0700)
-			st, _ = store.Open(authDB)
+			authStore, _ = store.Open(authDB)
 		}
 
-		if st != nil {
+		if authStore != nil {
 			var mk *pki.MasterKey
 			var err error
-			if vmMgr != nil && vmMgr.GetStore() != nil && st == vmMgr.GetStore().UnifiedStore() && vmMgr.GetStore().MasterKey() != nil {
-				mk = vmMgr.GetStore().MasterKey()
+			if st != nil && authStore == st.UnifiedStore() && st.MasterKey() != nil {
+				mk = st.MasterKey()
 			} else {
 				masterKeyPath := filepath.Join(masterDir, "master.key")
 				mk, err = pki.LoadOrCreateMasterKey(masterKeyPath)
 			}
 			if err == nil {
-				metaStore = st
-				queries := storeDB.New(st.Writer())
+				metaStore = authStore
+				queries := storeDB.New(authStore.Writer())
 				adminSecret := cfg.Server.AdminSecret
 				if adminSecret == "" {
 					adminSecret = os.Getenv("COMPUTE_ADMIN_SECRET")
@@ -419,6 +437,7 @@ func NewServer(vmMgr *vm.Manager, cfg config.GlobalConfig) *Server {
 	}
 
 	s := &Server{
+		store:       st,
 		vmMgr:       vmMgr,
 		cfg:         cfg,
 		mux:         http.NewServeMux(),
@@ -482,8 +501,14 @@ func NewServer(vmMgr *vm.Manager, cfg config.GlobalConfig) *Server {
 			return s.canAccessOwner(req, ownerID)
 		},
 		DialTarget: func(ctx context.Context, target *network.TargetInfo, networkName, addr string) (net.Conn, error) {
-			if target != nil && target.WorkerID != "" && target.WorkerID != "nod_host_local" && s.workers != nil {
+			if target != nil && target.WorkerID != "" && target.WorkerID != "nod_host_local" {
+				if s.workers == nil {
+					return nil, fmt.Errorf("worker registry not available")
+				}
 				return s.workers.OpenTunnel(ctx, target.WorkerID, addr)
+			}
+			if s.cfg.IsMasterOnly() {
+				return nil, fmt.Errorf("ingress target has no assigned remote worker and daemon is running in master-only mode")
 			}
 			dialer := &net.Dialer{Timeout: 10 * time.Second}
 			return dialer.DialContext(ctx, networkName, addr)
@@ -511,10 +536,11 @@ func (s *Server) persistAuditEvent(auditEvt *db.AuditEvent) error {
 	if auditEvt == nil {
 		return errors.New("audit event is required")
 	}
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil {
+	st := s.getStore()
+	if st == nil {
 		return errors.New("audit store unavailable")
 	}
-	return s.vmMgr.GetStore().SaveAuditEvent(context.Background(), auditEvt)
+	return st.SaveAuditEvent(context.Background(), auditEvt)
 }
 
 // publishAuditEvent fans a persisted audit event out to live subscribers and
@@ -644,10 +670,11 @@ func portForwardTargetsVM(pf *db.PortForward, v *db.VM) bool {
 
 // mountAttachedVolumes mounts data volumes inside the guest after boot.
 func (s *Server) mountAttachedVolumes(ctx context.Context, v *db.VM) {
-	if s.vmMgr == nil || v == nil {
+	st := s.getStore()
+	if st == nil || v == nil {
 		return
 	}
-	vols, err := s.vmMgr.GetStore().ListVolumes(ctx)
+	vols, err := st.ListVolumes(ctx)
 	if err != nil {
 		return
 	}
@@ -666,7 +693,7 @@ func (s *Server) mountAttachedVolumes(ctx context.Context, v *db.VM) {
 		}
 		index++
 		cmd := fmt.Sprintf("sudo mkdir -p %s && (mountpoint -q %s || sudo mount %s %s) && sudo chown 1000:1000 %s", mountPoint, mountPoint, device, mountPoint, mountPoint)
-		res, err := s.vmMgr.ExecVM(ctx, v.ID, vm.ExecRequest{Command: cmd, Timeout: 30})
+		res, err := s.execOnVM(ctx, v, vm.ExecRequest{Command: cmd, Timeout: 30}, nil)
 		if err != nil || res.ExitCode != 0 {
 			detail := ""
 			if res != nil {
@@ -677,7 +704,7 @@ func (s *Server) mountAttachedVolumes(ctx context.Context, v *db.VM) {
 		}
 		if vol.MountPoint != mountPoint {
 			vol.MountPoint = mountPoint
-			_ = s.vmMgr.GetStore().SaveVolume(ctx, vol)
+			_ = st.SaveVolume(ctx, vol)
 		}
 	}
 }
@@ -686,10 +713,10 @@ func (s *Server) mountAttachedVolumes(ctx context.Context, v *db.VM) {
 // starts (or after a daemon restart). HostPort holds the dedicated port-mode
 // listener port; it is not a host DNAT port.
 func (s *Server) applyPortForwardsForVM(ctx context.Context, v *db.VM) {
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil || v == nil {
+	st := s.getStore()
+	if st == nil || v == nil {
 		return
 	}
-	st := s.vmMgr.GetStore()
 	pfs, err := st.ListPortForwards(ctx)
 	if err != nil {
 		log.Printf("[computed] serve reconcile: list failed: %v", err)
@@ -721,10 +748,10 @@ func (s *Server) applyPortForwardsForVM(ctx context.Context, v *db.VM) {
 // is true the stored forwarding definitions are deleted too (sandbox deletion);
 // otherwise they are kept as "pending" so a later start can re-install them.
 func (s *Server) removePortForwardsForVM(ctx context.Context, v *db.VM, deleteRecords bool) {
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil || v == nil {
+	st := s.getStore()
+	if st == nil || v == nil {
 		return
 	}
-	st := s.vmMgr.GetStore()
 	pfs, err := st.ListPortForwards(ctx)
 	if err != nil {
 		return
@@ -751,10 +778,10 @@ func (s *Server) removePortForwardsForVM(ctx context.Context, v *db.VM, deleteRe
 // and environment secrets) to sandboxes that are already running, including
 // sandboxes restored automatically after a daemon or host restart.
 func (s *Server) ReconcileRunningVMState(ctx context.Context) {
-	if s.vmMgr == nil {
+	if s.getStore() == nil {
 		return
 	}
-	vms, err := s.vmMgr.ListVMs(ctx)
+	vms, err := s.listVMRecords(ctx)
 	if err != nil {
 		return
 	}
@@ -770,10 +797,11 @@ func (s *Server) ReconcileRunningVMState(ctx context.Context) {
 // ReconcilePortForwards re-installs stored host forwarding rules at startup so
 // rules survive daemon restarts and host reboots.
 func (s *Server) ReconcilePortForwards(ctx context.Context) {
-	if s.vmMgr == nil {
+	st := s.getStore()
+	if st == nil {
 		return
 	}
-	vms, err := s.vmMgr.ListVMs(ctx)
+	vms, err := s.listVMRecords(ctx)
 	if err != nil {
 		return
 	}
@@ -784,13 +812,13 @@ func (s *Server) ReconcilePortForwards(ctx context.Context) {
 	}
 
 	// Keep the UI honest: forwards whose sandbox is not running are pending.
-	if pfs, err := s.vmMgr.GetStore().ListPortForwards(ctx); err == nil {
+	if pfs, err := st.ListPortForwards(ctx); err == nil {
 		for _, pf := range pfs {
-			v, _ := s.vmMgr.GetStore().GetVMByOwner(ctx, pf.OwnerID, pf.VMID)
+			v, _ := st.GetVMByOwner(ctx, pf.OwnerID, pf.VMID)
 			if v == nil || v.Status != db.StatusRunning {
 				if pf.Status != "pending" {
 					pf.Status = "pending"
-					_ = s.vmMgr.GetStore().SavePortForward(ctx, pf)
+					_ = st.SavePortForward(ctx, pf)
 				}
 			}
 		}
@@ -945,15 +973,10 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 
 // ResolveTarget resolves target microVM details for the unified ingress reverse proxy.
 func (s *Server) ResolveTarget(ctx context.Context, idOrName string) (*network.TargetInfo, error) {
-	if s.vmMgr == nil {
-		return nil, fmt.Errorf("vm manager not available")
+	if s.getStore() == nil {
+		return nil, fmt.Errorf("store not available")
 	}
-	v, err := s.vmMgr.GetVM(ctx, idOrName)
-	if err != nil || v == nil {
-		if s.vmMgr.GetStore() != nil {
-			v, err = s.vmMgr.GetStore().GetVM(ctx, idOrName)
-		}
-	}
+	v, err := s.getVMRecord(ctx, idOrName)
 	if err != nil || v == nil {
 		return nil, fmt.Errorf("sandbox %q not found", idOrName)
 	}
@@ -972,8 +995,8 @@ func (s *Server) ResolveTarget(ctx context.Context, idOrName string) (*network.T
 // ownerLabel is the username DNS label; the resolved VM must belong to that
 // user (or their personal organization), keeping tenant isolation intact.
 func (s *Server) ResolveTargetForOwner(ctx context.Context, idOrName, ownerLabel string) (*network.TargetInfo, error) {
-	if s.vmMgr == nil {
-		return nil, fmt.Errorf("vm manager not available")
+	if s.getStore() == nil {
+		return nil, fmt.Errorf("store not available")
 	}
 	if strings.TrimSpace(idOrName) == "" || strings.TrimSpace(ownerLabel) == "" {
 		return nil, fmt.Errorf("sandbox %q not found", idOrName)
@@ -1012,8 +1035,8 @@ func (s *Server) ResolveTargetForOwner(ctx context.Context, idOrName, ownerLabel
 
 // IsPortPublic checks whether a given guest port on a VM is configured for public exposure.
 func (s *Server) IsPortPublic(ctx context.Context, idOrName string, port int) bool {
-	if s.vmMgr != nil && s.vmMgr.GetStore() != nil {
-		if s.vmMgr.GetStore().IsPortForwardPublic(ctx, idOrName, port) {
+	if st := s.getStore(); st != nil {
+		if st.IsPortForwardPublic(ctx, idOrName, port) {
 			return true
 		}
 	}
@@ -1023,8 +1046,8 @@ func (s *Server) IsPortPublic(ctx context.Context, idOrName string, port int) bo
 // IsPortPublicForOwner checks whether a given guest port on a VM owned by ownerID
 // is configured for public exposure.
 func (s *Server) IsPortPublicForOwner(ctx context.Context, ownerID, idOrName string, port int) bool {
-	if s.vmMgr != nil && s.vmMgr.GetStore() != nil {
-		if s.vmMgr.GetStore().IsPortForwardPublicForOwner(ctx, ownerID, idOrName, port) {
+	if st := s.getStore(); st != nil {
+		if st.IsPortForwardPublicForOwner(ctx, ownerID, idOrName, port) {
 			return true
 		}
 	}
@@ -1077,13 +1100,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]string{
 		"status":  "ok",
+		"mode":    s.cfg.EffectiveMode(),
 		"version": version.Version,
 		"name":    "Compute Daemon",
 	})
 }
 
 // handleReady is the readiness probe: it verifies that the host can actually
-// run sandboxes (KVM, firecracker, images, SSH key, database, cgroups, bridge)
+// run sandboxes (or in master mode that the control-plane database is healthy)
 // and returns 503 with remediation when a critical component is missing.
 func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -1092,6 +1116,36 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	report := doctor.Run(s.cfg)
+	if s.cfg.IsMasterOnly() && s.workers != nil {
+		readyWorkers := 0
+		connectedWorkers := 0
+		for _, wrk := range s.workers.List() {
+			if wrk == nil {
+				continue
+			}
+			connectedWorkers++
+			_, status, _, _, _ := wrk.SnapshotState()
+			if status == "ready" {
+				readyWorkers++
+			}
+		}
+		if readyWorkers > 0 {
+			report.Checks = append(report.Checks, doctor.Check{
+				Name:     "workers",
+				OK:       true,
+				Severity: doctor.Info,
+				Detail:   fmt.Sprintf("%d ready worker node(s) connected (%d total)", readyWorkers, connectedWorkers),
+			})
+		} else {
+			report.Checks = append(report.Checks, doctor.Check{
+				Name:        "workers",
+				OK:          false,
+				Severity:    doctor.Warning,
+				Detail:      "no ready worker nodes connected",
+				Remediation: "Create an enrollment token (`compute worker token create`) and start `compute-worker` on at least one KVM host.",
+			})
+		}
+	}
 	w.Header().Set("Content-Type", "application/json")
 	if !report.OK {
 		w.WriteHeader(http.StatusServiceUnavailable)
@@ -1108,9 +1162,11 @@ func (s *Server) handleVersion(w http.ResponseWriter, r *http.Request) {
 	// absolute preview links even when they reach the daemon over loopback.
 	info := struct {
 		version.Info
+		Mode      string `json:"mode,omitempty"`
 		PublicURL string `json:"public_url,omitempty"`
 	}{
 		Info:      version.Get("computed", "Compute Daemon"),
+		Mode:      s.cfg.EffectiveMode(),
 		PublicURL: s.cfg.Server.NormalizedPublicURL(),
 	}
 	_ = json.NewEncoder(w).Encode(info)
@@ -1150,7 +1206,7 @@ func (s *Server) handleQueue(w http.ResponseWriter, r *http.Request) {
 		httpError(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	rawQueue, err := s.vmMgr.GetQueue(r.Context())
+	rawQueue, err := s.getQueueItems(r.Context())
 	if err != nil {
 		httpError(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -1178,17 +1234,17 @@ func (s *Server) handleQueue(w http.ResponseWriter, r *http.Request) {
 		"running_vms":         stats.RunningVMs,
 		"running_vcpus":       stats.RunningVCPUs,
 		"running_mem_mb":      stats.RunningMemoryMB,
-		"resource_limits":     s.vmMgr.GetResourceLimits(),
+		"resource_limits":     s.resourceLimits(),
 	})
 }
 
 func (s *Server) nonJobStats(ctx context.Context, r *http.Request) *vm.StatsResult {
-	stats, err := s.vmMgr.GetStats(ctx)
+	stats, err := s.getStatsResult(ctx)
 	if err != nil || stats == nil {
 		stats = &vm.StatsResult{}
 	}
 	if vms, vErr := s.listAccessibleVMs(ctx, r); vErr == nil {
-		sub := snapshotStats(vms, s.vmMgr.GetResourceLimits())
+		sub := snapshotStats(vms, s.resourceLimits())
 		stats.TotalVMs = sub.TotalVMs
 		stats.RunningVMs = sub.RunningVMs
 		stats.StoppedVMs = sub.StoppedVMs
@@ -1208,7 +1264,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		httpError(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if _, err := s.vmMgr.GetStats(r.Context()); err != nil {
+	if _, err := s.getStatsResult(r.Context()); err != nil {
 		httpError(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -1220,7 +1276,7 @@ func (s *Server) handleNetworkInfo(w http.ResponseWriter, r *http.Request) {
 		httpError(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	info, err := s.vmMgr.GetNetworkInfo(r.Context())
+	info, err := s.getNetworkInfo(r.Context())
 	if err != nil {
 		httpError(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -1245,7 +1301,12 @@ func (s *Server) handleNetworkAllocations(w http.ResponseWriter, r *http.Request
 		httpError(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	rawAllocs, err := s.vmMgr.GetStore().GetNetworkAllocations(r.Context())
+	st := s.getStore()
+	if st == nil {
+		httpError(w, "store not available", http.StatusInternalServerError)
+		return
+	}
+	rawAllocs, err := st.GetNetworkAllocations(r.Context())
 	if err != nil {
 		httpError(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -1284,6 +1345,41 @@ func (s *Server) handleNetworkInspect(w http.ResponseWriter, r *http.Request) {
 		httpError(w, "vm not found", http.StatusNotFound)
 		return
 	}
+	if vm.IsRemoteVM(v) || !s.hasLocalRuntime() {
+		reachable := false
+		connStatus := "Not reachable (VM is not running)"
+		if v.Status == db.StatusRunning {
+			if v.IPAddress == "dhcp" || v.IPAddress == "" {
+				connStatus = "Dynamic IP awaiting DHCP lease confirmation"
+			} else {
+				probeCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+				conn, probeErr := s.dialVMAddress(probeCtx, v, "tcp", resolveVMSSHAddr(v, "22"))
+				cancel()
+				if probeErr == nil {
+					_ = conn.Close()
+					reachable = true
+					connStatus = "Reachable via daemon tunnel (SSH port 22 OPEN)"
+				} else {
+					connStatus = fmt.Sprintf("Unreachable (SSH port 22 closed or unresponsive: %v)", probeErr)
+				}
+			}
+		}
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"vm_id":             v.ID,
+			"name":              v.Name,
+			"worker_id":         v.WorkerID,
+			"status":            v.Status,
+			"ip_address":        v.IPAddress,
+			"mac_address":       v.MACAddress,
+			"tap_device":        v.TAPDevice,
+			"public_ip":         v.PublicIP,
+			"public_ip_enabled": v.PublicIPEnabled,
+			"network_isolation": v.NetworkIsolation,
+			"reachable":         reachable,
+			"connectivity":      connStatus,
+		})
+		return
+	}
 	// Inspect by unique internal ID and verify the resolved VM's owner so a
 	// duplicate name can never expose another tenant's network metadata.
 	res, err := s.vmMgr.InspectNetworkForOwner(r.Context(), vmIdentifier(v), v.OwnerID)
@@ -1301,10 +1397,15 @@ func (s *Server) waitGuestSSH(ctx context.Context, v *db.VM, timeout time.Durati
 		return
 	}
 	addr := net.JoinHostPort(v.IPAddress, "22")
+	dialTimeout := 500 * time.Millisecond
+	if vm.IsRemoteVM(v) {
+		dialTimeout = 2 * time.Second
+	}
 	deadline := time.Now().Add(timeout)
-	dialer := &net.Dialer{Timeout: 500 * time.Millisecond}
 	for time.Now().Before(deadline) {
-		conn, err := dialer.DialContext(ctx, "tcp", addr)
+		dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
+		conn, err := s.dialVMAddress(dialCtx, v, "tcp", addr)
+		cancel()
 		if err == nil {
 			_ = conn.Close()
 			return
@@ -1318,10 +1419,10 @@ func (s *Server) waitGuestSSH(ctx context.Context, v *db.VM, timeout time.Durati
 }
 
 func (s *Server) needsPostBootSSHSetup(ctx context.Context, v *db.VM) bool {
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil || v == nil {
+	st := s.getStore()
+	if st == nil || v == nil {
 		return false
 	}
-	st := s.vmMgr.GetStore()
 	if envs, err := st.ListEnvironmentsByOwner(ctx, v.OwnerID); err == nil && len(envs) > 0 {
 		for _, env := range envs {
 			if (env.SecretsEnabled && strings.TrimSpace(env.Secrets) != "") ||
@@ -1387,10 +1488,10 @@ func (s *Server) runPostBootScripts(ctx context.Context, v *db.VM, startupScript
 		defer tracker.finish()
 
 		checkVMActive := func() (*db.VM, bool) {
-			if s.vmMgr == nil {
+			if s.getStore() == nil {
 				return nil, true
 			}
-			cur, err := s.vmMgr.GetVM(bgCtx, vmCopy.ID)
+			cur, err := s.getVMRecord(bgCtx, vmCopy.ID)
 			if err != nil || cur == nil {
 				tracker.emit([]byte("\r\n\x1b[33m[Compute Notice]\x1b[0m Sandbox was deleted; terminating post-boot script execution.\r\n"))
 				return nil, false
@@ -1416,9 +1517,7 @@ func (s *Server) runPostBootScripts(ctx context.Context, v *db.VM, startupScript
 				return
 			}
 			cur.Status = db.StatusRunningStartupScript
-			if s.vmMgr != nil {
-				_ = s.vmMgr.SaveVMRecord(bgCtx, cur)
-			}
+			_ = s.saveVMRecord(bgCtx, cur)
 			s.broadcastClusterUpdate()
 
 			tracker.emit([]byte(fmt.Sprintf("\r\n\x1b[36;1m[Compute Startup]\x1b[0m Executing startup script (%d bytes) in /bin/bash...\r\n", len(startupScript))))
@@ -1517,9 +1616,7 @@ func (s *Server) runPostBootScripts(ctx context.Context, v *db.VM, startupScript
 				return
 			}
 			cur.Status = db.StatusRunningBuildScript
-			if s.vmMgr != nil {
-				_ = s.vmMgr.SaveVMRecord(bgCtx, cur)
-			}
+			_ = s.saveVMRecord(bgCtx, cur)
 			s.broadcastClusterUpdate()
 
 			tracker.emit([]byte(fmt.Sprintf("\r\n\x1b[36;1m[Compute Build]\x1b[0m Executing build script: %s\r\n", buildCommand)))
@@ -1614,9 +1711,7 @@ func (s *Server) runPostBootScripts(ctx context.Context, v *db.VM, startupScript
 			return
 		}
 		cur.Status = db.StatusRunning
-		if s.vmMgr != nil {
-			_ = s.vmMgr.SaveVMRecord(bgCtx, cur)
-		}
+		_ = s.saveVMRecord(bgCtx, cur)
 		tracker.emit([]byte("\r\n\x1b[32;1m[Compute Ready]\x1b[0m All scripts finished. Opening interactive SSH terminal...\r\n\r\n"))
 		s.broadcastClusterUpdate()
 
@@ -1647,6 +1742,10 @@ func (s *Server) handleNetworkPrune(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAdminAccess(w, r) {
 		return
 	}
+	if !s.hasLocalRuntime() {
+		httpError(w, s.errLocalRuntimeUnavailable().Error(), http.StatusNotImplemented)
+		return
+	}
 	pruned, err := s.vmMgr.ReconcileAndPrune(r.Context())
 	if err != nil {
 		httpError(w, err.Error(), http.StatusInternalServerError)
@@ -1667,7 +1766,7 @@ func (s *Server) handleNetworkConfig(w http.ResponseWriter, r *http.Request) {
 		httpError(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	cfg := s.vmMgr.GetNetworkManager().GetConfig()
+	cfg := s.networkConfig()
 	json.NewEncoder(w).Encode(cfg)
 }
 
@@ -1795,6 +1894,9 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 		case http.MethodGet:
 			s.encodeVM(w, v)
 		case http.MethodDelete:
+			if s.rejectIfVMMigrating(w, r, &v) {
+				return
+			}
 			if v.Protected {
 				httpError(w, fmt.Sprintf("item %s is protected against deletion", displayName), http.StatusBadRequest)
 				return
@@ -1816,21 +1918,12 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 			delErr, disconnected := runDetachedErr(r, func(bgCtx context.Context) error {
 				s.startOperation(bgCtx, op)
 				s.removePortForwardsForVM(bgCtx, v, true)
+				exec, execErr := s.executorForVM(v)
 				var err error
-				if vm.IsRemoteVM(v) {
-					if s.workers != nil {
-						err = s.workers.CallRPC(bgCtx, v.WorkerID, "vm.delete", api.WorkerVMIDRequest{VMID: s.remoteVMTargetID(v)}, nil)
-						if err != nil && strings.Contains(strings.ToLower(err.Error()), "not found") {
-							err = nil
-						}
-					}
-					if err == nil {
-						err = s.vmMgr.DeleteVMRecord(bgCtx, vmID)
-					}
-				} else if isAdmin {
-					err = s.vmMgr.DeleteVM(bgCtx, vmID)
+				if execErr != nil {
+					err = execErr
 				} else {
-					err = s.vmMgr.DeleteVMForOwner(bgCtx, v.OwnerID, vmID)
+					err = exec.DeleteVM(bgCtx, isAdmin, false, v)
 				}
 				if err == nil {
 					s.recordEvent("sandbox.deleted", actor, requestedID, "delivered", 40, map[string]string{"id": requestedID})
@@ -1847,12 +1940,15 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 					httpError(w, fmt.Sprintf("item %s is protected against deletion", displayName), http.StatusBadRequest)
 					return
 				}
-				httpError(w, delErr.Error(), http.StatusInternalServerError)
+				writeDetachedError(w, r, delErr)
 				return
 			}
 			json.NewEncoder(w).Encode(map[string]string{"status": "deleted", "id": requestedID})
 
 		case http.MethodPatch, http.MethodPut:
+			if s.rejectIfVMMigrating(w, r, &v) {
+				return
+			}
 			var req vm.UpdateVMConfigRequest
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				httpError(w, "invalid request payload: "+err.Error(), http.StatusBadRequest)
@@ -1860,7 +1956,7 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 			}
 			actor := getActor(r)
 			updated, err, disconnected := runDetached(r, func(bgCtx context.Context) (*db.VM, error) {
-				u, uErr := s.vmMgr.UpdateVMConfig(bgCtx, vmID, req)
+				u, uErr := s.updateVMConfig(bgCtx, v, req)
 				if uErr == nil {
 					s.recordEvent("sandbox.config_updated", actor, vmID, "delivered", 20, req)
 					s.broadcastClusterUpdate()
@@ -1911,15 +2007,16 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 		s.handleServeToken(w, r, v)
 		return
 	}
+	if action == "migrate" {
+		s.handleVMMigrate(w, r, v)
+		return
+	}
 	if r.Method != http.MethodPost {
 		httpError(w, "action requires POST", http.StatusMethodNotAllowed)
 		return
 	}
 
 	switch action {
-	case "migrate":
-		s.handleVMMigrate(w, r, v)
-
 	case "clone":
 		var req vm.CreateRequest
 		if r.Body != nil {
@@ -1982,6 +2079,9 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 		s.encodeVM(w, cloned)
 
 	case "run", "start":
+		if s.rejectIfVMMigrating(w, r, &v) {
+			return
+		}
 		_, isAdmin := s.currentOwnerID(r)
 		actor := getActor(r)
 		op, opErr := s.createOperation(ctx, operationSpec{
@@ -2001,25 +2101,20 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 				s.finishOperation(bgCtx, op, nil, qErr)
 				return nil, &httpStatusError{code: http.StatusTooManyRequests, err: qErr}
 			}
-			out := v
-			if vm.IsRemoteVM(out) {
-				updated, uErr := s.callRemoteVMLifecycle(bgCtx, out, "vm.start")
-				if uErr != nil {
-					s.finishOperation(bgCtx, op, nil, uErr)
-					return nil, uErr
-				}
-				out = updated
-			} else {
-				if rErr := s.vmMgr.RunVM(bgCtx, vmID); rErr != nil {
-					s.finishOperation(bgCtx, op, nil, rErr)
-					return nil, rErr
-				}
-				out, _ = s.vmMgr.GetVM(bgCtx, vmID)
-				if out != nil && out.Status == db.StatusRunning {
-					s.schedulePostBootSetup(bgCtx, out)
-					if strings.TrimSpace(out.StartupScript) != "" {
-						s.schedulePostBootStartupScript(bgCtx, out, out.StartupScript, "")
-					}
+			exec, execErr := s.executorForVM(v)
+			if execErr != nil {
+				s.finishOperation(bgCtx, op, nil, execErr)
+				return nil, execErr
+			}
+			out, uErr := exec.StartVM(bgCtx, v)
+			if uErr != nil {
+				s.finishOperation(bgCtx, op, nil, uErr)
+				return nil, uErr
+			}
+			if out != nil && out.Status == db.StatusRunning {
+				s.schedulePostBootSetup(bgCtx, out)
+				if strings.TrimSpace(out.StartupScript) != "" {
+					s.schedulePostBootStartupScript(bgCtx, out, out.StartupScript, "")
 				}
 			}
 			s.recordEvent("sandbox.started", actor, vmID, "delivered", 35, nil)
@@ -2038,6 +2133,9 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 		s.encodeVM(w, startedVM)
 
 	case "restart":
+		if s.rejectIfVMMigrating(w, r, &v) {
+			return
+		}
 		_, isAdmin := s.currentOwnerID(r)
 		actor := getActor(r)
 		op, opErr := s.createOperation(ctx, operationSpec{
@@ -2071,6 +2169,9 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 		s.encodeVM(w, restartedVM)
 
 	case "save-state", "snapshot":
+		if s.rejectIfVMMigrating(w, r, &v) {
+			return
+		}
 		actor := getActor(r)
 		op, opErr := s.createOperation(ctx, operationSpec{
 			OwnerID:    v.OwnerID,
@@ -2085,20 +2186,15 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 		}
 		savedVM, err, disconnected := runDetached(r, func(bgCtx context.Context) (*db.VM, error) {
 			s.startOperation(bgCtx, op)
-			out := v
-			if vm.IsRemoteVM(out) {
-				updated, uErr := s.callRemoteVMLifecycle(bgCtx, out, "vm.save_state")
-				if uErr != nil {
-					s.finishOperation(bgCtx, op, nil, uErr)
-					return nil, uErr
-				}
-				out = updated
-			} else {
-				if sErr := s.vmMgr.SaveState(bgCtx, vmID); sErr != nil {
-					s.finishOperation(bgCtx, op, nil, sErr)
-					return nil, sErr
-				}
-				out, _ = s.vmMgr.GetVM(bgCtx, vmID)
+			exec, execErr := s.executorForVM(v)
+			if execErr != nil {
+				s.finishOperation(bgCtx, op, nil, execErr)
+				return nil, execErr
+			}
+			out, sErr := exec.SaveState(bgCtx, v)
+			if sErr != nil {
+				s.finishOperation(bgCtx, op, nil, sErr)
+				return nil, sErr
 			}
 			s.recordEvent("snapshot.created", actor, vmID, "delivered", 50, nil)
 			s.broadcastClusterUpdate()
@@ -2116,6 +2212,9 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 		s.encodeVM(w, savedVM)
 
 	case "resume":
+		if s.rejectIfVMMigrating(w, r, &v) {
+			return
+		}
 		_, isAdmin := s.currentOwnerID(r)
 		actor := getActor(r)
 		op, opErr := s.createOperation(ctx, operationSpec{
@@ -2135,23 +2234,18 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 				s.finishOperation(bgCtx, op, nil, qErr)
 				return nil, &httpStatusError{code: http.StatusTooManyRequests, err: qErr}
 			}
-			out := v
-			if vm.IsRemoteVM(out) {
-				updated, uErr := s.callRemoteVMLifecycle(bgCtx, out, "vm.resume")
-				if uErr != nil {
-					s.finishOperation(bgCtx, op, nil, uErr)
-					return nil, uErr
-				}
-				out = updated
-			} else {
-				if rErr := s.vmMgr.ResumeVM(bgCtx, vmID); rErr != nil {
-					s.finishOperation(bgCtx, op, nil, rErr)
-					return nil, rErr
-				}
-				out, _ = s.vmMgr.GetVM(bgCtx, vmID)
-				if out != nil && out.Status == db.StatusRunning {
-					s.schedulePostBootSetup(bgCtx, out)
-				}
+			exec, execErr := s.executorForVM(v)
+			if execErr != nil {
+				s.finishOperation(bgCtx, op, nil, execErr)
+				return nil, execErr
+			}
+			out, uErr := exec.ResumeVM(bgCtx, v)
+			if uErr != nil {
+				s.finishOperation(bgCtx, op, nil, uErr)
+				return nil, uErr
+			}
+			if out != nil && out.Status == db.StatusRunning {
+				s.schedulePostBootSetup(bgCtx, out)
 			}
 			s.recordEvent("sandbox.resumed", actor, vmID, "delivered", 25, nil)
 			s.broadcastClusterUpdate()
@@ -2169,6 +2263,9 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 		s.encodeVM(w, resumedVM)
 
 	case "stop":
+		if s.rejectIfVMMigrating(w, r, &v) {
+			return
+		}
 		_, isAdmin := s.currentOwnerID(r)
 		actor := getActor(r)
 		op, opErr := s.createOperation(ctx, operationSpec{
@@ -2184,31 +2281,18 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 		}
 		stoppedVM, err, disconnected := runDetached(r, func(bgCtx context.Context) (*db.VM, error) {
 			s.startOperation(bgCtx, op)
-			out := v
-			if vm.IsRemoteVM(out) {
-				updated, uErr := s.callRemoteVMLifecycle(bgCtx, out, "vm.stop")
-				if uErr != nil {
-					s.finishOperation(bgCtx, op, nil, uErr)
-					return nil, uErr
-				}
-				out = updated
-				if out != nil {
-					s.removePortForwardsForVM(bgCtx, out, false)
-				}
-			} else {
-				if isAdmin {
-					if sErr := s.vmMgr.StopVM(bgCtx, vmID); sErr != nil {
-						s.finishOperation(bgCtx, op, nil, sErr)
-						return nil, sErr
-					}
-				} else if sErr := s.vmMgr.StopVMForOwner(bgCtx, out.OwnerID, vmID); sErr != nil {
-					s.finishOperation(bgCtx, op, nil, sErr)
-					return nil, sErr
-				}
-				out, _ = s.vmMgr.GetVM(bgCtx, vmID)
-				if out != nil {
-					s.removePortForwardsForVM(bgCtx, out, false)
-				}
+			exec, execErr := s.executorForVM(v)
+			if execErr != nil {
+				s.finishOperation(bgCtx, op, nil, execErr)
+				return nil, execErr
+			}
+			out, sErr := exec.StopVM(bgCtx, isAdmin, v)
+			if sErr != nil {
+				s.finishOperation(bgCtx, op, nil, sErr)
+				return nil, sErr
+			}
+			if out != nil {
+				s.removePortForwardsForVM(bgCtx, out, false)
 			}
 			s.recordEvent("sandbox.stopped", actor, vmID, "delivered", 30, nil)
 			s.broadcastClusterUpdate()
@@ -2231,21 +2315,9 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 			httpError(w, "invalid request payload: "+err.Error(), http.StatusBadRequest)
 			return
 		}
-		var res *vm.ExecResponse
-		if vm.IsRemoteVM(v) {
-			var remoteRes vm.ExecResponse
-			err = s.workers.CallRPC(ctx, v.WorkerID, "vm.exec", api.WorkerVMExecRequest{
-				VMID:           s.remoteVMTargetID(v),
-				Command:        req.Command,
-				User:           req.User,
-				TimeoutSeconds: req.Timeout,
-			}, &remoteRes)
-			res = &remoteRes
-		} else {
-			res, err = s.vmMgr.ExecVM(ctx, vmID, req)
-		}
+		res, err := s.execOnVM(ctx, v, req, nil)
 		if err != nil {
-			httpError(w, err.Error(), http.StatusInternalServerError)
+			writeDetachedError(w, r, err)
 			return
 		}
 		s.recordEvent("sandbox.command_executed", getActor(r), vmID, "delivered", 45, map[string]interface{}{"command": req.Command, "exit_code": res.ExitCode})
@@ -2257,8 +2329,14 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 			httpError(w, "invalid request payload: "+err.Error(), http.StatusBadRequest)
 			return
 		}
-		if v, err := s.vmMgr.GetVM(ctx, vmID); err != nil || v == nil {
+		if cur, err := s.getVMRecord(ctx, vmID); err != nil || cur == nil {
 			httpError(w, "vm not found", http.StatusNotFound)
+			return
+		} else {
+			v = cur
+		}
+		if !vm.IsRemoteVM(v) && !s.hasLocalRuntime() {
+			httpError(w, s.errLocalRuntimeUnavailable().Error(), http.StatusNotImplemented)
 			return
 		}
 		flusher, ok := w.(http.Flusher)
@@ -2311,7 +2389,7 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 			req.PublicIPEnabled = &b
 		}
 		updated, err, disconnected := runDetached(r, func(bgCtx context.Context) (*db.VM, error) {
-			u, uErr := s.vmMgr.UpdateVMConfig(bgCtx, vmID, req)
+			u, uErr := s.updateVMConfig(bgCtx, v, req)
 			if uErr == nil {
 				s.broadcastClusterUpdate()
 			}
@@ -2360,7 +2438,7 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 		}
 		actor := getActor(r)
 		updated, err, disconnected := runDetached(r, func(bgCtx context.Context) (*db.VM, error) {
-			u, uErr := s.vmMgr.UpdateVMConfig(bgCtx, vmID, req)
+			u, uErr := s.updateVMConfig(bgCtx, v, req)
 			if uErr == nil {
 				s.recordEvent("sandbox.network_isolation_updated", actor, vmID, "delivered", 20, map[string]string{"network_isolation": u.NetworkIsolation})
 				s.broadcastClusterUpdate()
@@ -2390,7 +2468,7 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 		}
 		actor := getActor(r)
 		updated, err, disconnected := runDetached(r, func(bgCtx context.Context) (*db.VM, error) {
-			u, uErr := s.vmMgr.UpdateVMConfig(bgCtx, vmID, req)
+			u, uErr := s.updateVMConfig(bgCtx, v, req)
 			if uErr == nil {
 				s.recordEvent("sandbox.config_updated", actor, vmID, "delivered", 20, req)
 				s.broadcastClusterUpdate()
@@ -2414,7 +2492,7 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 		actor := getActor(r)
 		updated, err, disconnected := runDetached(r, func(bgCtx context.Context) (*db.VM, error) {
 			t := true
-			u, uErr := s.vmMgr.UpdateVMConfig(bgCtx, vmID, vm.UpdateVMConfigRequest{Protected: &t})
+			u, uErr := s.updateVMConfig(bgCtx, v, vm.UpdateVMConfigRequest{Protected: &t})
 			if uErr == nil {
 				s.recordEvent("sandbox.protected", actor, vmID, "delivered", 20, map[string]bool{"protected": true})
 				s.broadcastClusterUpdate()
@@ -2434,7 +2512,7 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 		actor := getActor(r)
 		updated, err, disconnected := runDetached(r, func(bgCtx context.Context) (*db.VM, error) {
 			f := false
-			u, uErr := s.vmMgr.UpdateVMConfig(bgCtx, vmID, vm.UpdateVMConfigRequest{Protected: &f})
+			u, uErr := s.updateVMConfig(bgCtx, v, vm.UpdateVMConfigRequest{Protected: &f})
 			if uErr == nil {
 				s.recordEvent("sandbox.unprotected", actor, vmID, "delivered", 20, map[string]bool{"protected": false})
 				s.broadcastClusterUpdate()
@@ -2452,10 +2530,11 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 
 	case "reconcile-ssh", "reconcile":
 		syncErr, disconnected := runDetachedErr(r, func(bgCtx context.Context) error {
-			if vm.IsRemoteVM(v) {
-				return s.syncRemoteVMSSHKeys(bgCtx, v)
+			exec, err := s.executorForVM(v)
+			if err != nil {
+				return err
 			}
-			return s.vmMgr.SyncSSHKeysForVM(bgCtx, v.ID)
+			return exec.SyncSSHKeys(bgCtx, v)
 		})
 		if disconnected {
 			return
@@ -2525,10 +2604,10 @@ type ImageListItem struct {
 }
 
 func (s *Server) listImageItems(ctx context.Context, isAdmin bool, canAccess func(ownerID string) bool) ([]ImageListItem, error) {
-	if s.vmMgr == nil {
+	if s.getStore() == nil {
 		return []ImageListItem{}, nil
 	}
-	customImgs, err := s.vmMgr.ListImages(ctx)
+	customImgs, err := s.listImageRecords(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -2584,6 +2663,10 @@ func (s *Server) handleImages(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(result)
 
 	case http.MethodPost:
+		if !s.hasLocalRuntime() {
+			httpError(w, s.errLocalRuntimeUnavailable().Error(), http.StatusNotImplemented)
+			return
+		}
 		var req vm.BuildImageRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			httpError(w, "invalid request payload: "+err.Error(), http.StatusBadRequest)
@@ -2669,7 +2752,13 @@ func (s *Server) handleImageActions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if img == nil {
-			defaultRootfs := s.vmMgr.GetStorageManager().GetConfig().DefaultRootfs
+			defaultRootfs := s.cfg.Images.DefaultRootfs
+			if s.hasLocalRuntime() && s.vmMgr.GetStorageManager() != nil {
+				defaultRootfs = s.vmMgr.GetStorageManager().GetConfig().DefaultRootfs
+			}
+			if defaultRootfs == "" {
+				defaultRootfs = config.DefaultRootfsName
+			}
 			cleanBaseName := strings.TrimSuffix(defaultRootfs, ".ext4")
 			if strings.EqualFold(nameOrID, cleanBaseName) ||
 				strings.EqualFold(nameOrID, "ubuntu-24") ||
@@ -2702,6 +2791,10 @@ func (s *Server) handleImageActions(w http.ResponseWriter, r *http.Request) {
 		}{CustomImage: img, Kind: "custom"})
 
 	case http.MethodDelete:
+		if !s.hasLocalRuntime() {
+			httpError(w, s.errLocalRuntimeUnavailable().Error(), http.StatusNotImplemented)
+			return
+		}
 		img, err := s.resolveAccessibleImage(ctx, r, nameOrID)
 		if err != nil {
 			httpError(w, err.Error(), http.StatusInternalServerError)
@@ -2730,7 +2823,7 @@ func (s *Server) handleTemplates(w http.ResponseWriter, r *http.Request) {
 	_, isAdmin := s.currentOwnerID(r)
 	switch r.Method {
 	case http.MethodGet:
-		tpls, err := s.vmMgr.ListTemplates(ctx)
+		tpls, err := s.listTemplateRecords(ctx)
 		if err != nil {
 			httpError(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -2750,6 +2843,10 @@ func (s *Server) handleTemplates(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(tpls)
 
 	case http.MethodPost:
+		if !s.hasLocalRuntime() {
+			httpError(w, s.errLocalRuntimeUnavailable().Error(), http.StatusNotImplemented)
+			return
+		}
 		var req vm.CreateTemplateRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			httpError(w, "invalid request payload: "+err.Error(), http.StatusBadRequest)
@@ -2851,6 +2948,10 @@ func (s *Server) handleTemplateActions(w http.ResponseWriter, r *http.Request) {
 				httpError(w, "template not found", http.StatusNotFound)
 				return
 			}
+			if !s.hasLocalRuntime() {
+				httpError(w, s.errLocalRuntimeUnavailable().Error(), http.StatusNotImplemented)
+				return
+			}
 			// Delete by the unique identifier so a same-named template owned by
 			// another tenant is never removed.
 			if err := s.vmMgr.DeleteTemplate(ctx, templateIdentifier(tpl)); err != nil {
@@ -2870,6 +2971,10 @@ func (s *Server) handleTemplateActions(w http.ResponseWriter, r *http.Request) {
 	if action == "launch" {
 		if r.Method != http.MethodPost {
 			httpError(w, "launch requires POST", http.StatusMethodNotAllowed)
+			return
+		}
+		if !s.hasLocalRuntime() {
+			httpError(w, s.errLocalRuntimeUnavailable().Error(), http.StatusNotImplemented)
 			return
 		}
 		tpl, err := s.resolveAccessibleTemplate(ctx, r, nameOrID)
@@ -3023,10 +3128,7 @@ func (s *Server) getClusterSnapshot(ctx context.Context, authCtx *auth.AuthConte
 	isAdmin := !s.authEnabled() || isAdminAuthContext(authCtx)
 	scoped := s.authEnabled() && !isAdmin
 
-	var st *db.Store
-	if s.vmMgr != nil {
-		st = s.vmMgr.GetStore()
-	}
+	st := s.getStore()
 
 	var ownerIDList []string
 	owners := make(map[string]bool)
@@ -3041,16 +3143,16 @@ func (s *Server) getClusterSnapshot(ctx context.Context, authCtx *auth.AuthConte
 
 	var stats *vm.StatsResult
 	var vms []*db.VM
-	if s.vmMgr != nil {
+	if st != nil {
 		if scoped {
 			if len(ownerIDList) > 0 {
 				vms = filterNonJobVMs(s.listVMsForOwners(ctx, ownerIDList))
 			}
-			stats = snapshotStats(vms, s.vmMgr.GetResourceLimits())
+			stats = snapshotStats(vms, s.resourceLimits())
 		} else {
-			rawVMs, _ := s.vmMgr.ListVMs(ctx)
+			rawVMs, _ := s.listVMRecords(ctx)
 			vms = filterNonJobVMs(rawVMs)
-			stats = snapshotStats(vms, s.vmMgr.GetResourceLimits())
+			stats = snapshotStats(vms, s.resourceLimits())
 		}
 	}
 	if vms == nil {
@@ -3071,18 +3173,14 @@ func (s *Server) getClusterSnapshot(ctx context.Context, authCtx *auth.AuthConte
 		}
 	}
 
-	var netCfg network.Config
-	if s.vmMgr != nil && s.vmMgr.GetNetworkManager() != nil {
-		netCfg = s.vmMgr.GetNetworkManager().GetConfig()
-	}
+	netCfg := s.networkConfig()
 
 	cfg := s.safeConfig(!scoped)
 
-	var limits config.ResourceLimits
+	limits := s.resourceLimits()
 	queue := make([]*vm.QueueItem, 0)
-	if s.vmMgr != nil {
-		limits = s.vmMgr.GetResourceLimits()
-		rawQueue, _ := s.vmMgr.GetQueue(ctx)
+	if st != nil {
+		rawQueue, _ := s.getQueueItems(ctx)
 		for _, q := range rawQueue {
 			if isJobQueueItem(q) {
 				continue
@@ -3120,8 +3218,8 @@ func (s *Server) getClusterSnapshot(ctx context.Context, authCtx *auth.AuthConte
 	var vols []*db.Volume
 	var eventsList []*db.AuditEvent
 
-	if s.vmMgr != nil {
-		rawTemplates, _ := s.vmMgr.ListTemplates(ctx)
+	if st != nil {
+		rawTemplates, _ := s.listTemplateRecords(ctx)
 		templatesList = make([]*db.Template, 0, len(rawTemplates))
 		for _, tpl := range rawTemplates {
 			if tpl == nil {
@@ -3495,22 +3593,25 @@ type UpdateKeyRequest struct {
 // fails the key operation: per-sandbox failures are reported in the response
 // payload and logged.
 func (s *Server) syncAccountSSHKeys(ctx context.Context, key *db.SSHKey) *vm.SSHKeySyncResult {
-	if key == nil || s.vmMgr == nil {
+	if key == nil || s.getStore() == nil {
 		return nil
 	}
-	result, err := s.vmMgr.SyncSSHKeysForOwner(ctx, key.OwnerID)
-	if err != nil {
-		log.Printf("[ssh-keys] reconcile owner %s: %v", key.OwnerID, err)
-		result = &vm.SSHKeySyncResult{Failed: []vm.SSHKeySyncFailure{{Error: err.Error()}}}
+	result := &vm.SSHKeySyncResult{}
+	if s.hasLocalRuntime() {
+		localRes, err := s.vmMgr.SyncSSHKeysForOwner(ctx, key.OwnerID)
+		if err != nil {
+			log.Printf("[ssh-keys] reconcile owner %s: %v", key.OwnerID, err)
+			result.Failed = append(result.Failed, vm.SSHKeySyncFailure{Error: err.Error()})
+		} else if localRes != nil {
+			result.Applied = append(result.Applied, localRes.Applied...)
+			result.Failed = append(result.Failed, localRes.Failed...)
+		}
 	}
 	if remoteRes := s.syncRemoteSSHKeysForOwner(ctx, key.OwnerID); remoteRes != nil {
-		if result == nil {
-			result = &vm.SSHKeySyncResult{}
-		}
 		result.Applied = append(result.Applied, remoteRes.Applied...)
 		result.Failed = append(result.Failed, remoteRes.Failed...)
 	}
-	if result != nil && len(result.Failed) > 0 {
+	if len(result.Failed) > 0 {
 		log.Printf("[ssh-keys] reconcile owner %s: %d applied, %d failed", key.OwnerID, len(result.Applied), len(result.Failed))
 	}
 	return result
@@ -3527,11 +3628,11 @@ func (s *Server) handleKeys(w http.ResponseWriter, r *http.Request) {
 		var keys []*db.SSHKey
 		var err error
 		if isAdmin {
-			keys, err = s.vmMgr.GetStore().ListSSHKeys(r.Context(), "")
+			keys, err = s.getStore().ListSSHKeys(r.Context(), "")
 		} else {
 			seen := make(map[string]bool)
 			for _, oid := range s.ownerIDsFor(r) {
-				owned, listErr := s.vmMgr.GetStore().ListSSHKeys(r.Context(), oid)
+				owned, listErr := s.getStore().ListSSHKeys(r.Context(), oid)
 				if listErr != nil {
 					err = listErr
 					break
@@ -3582,7 +3683,7 @@ func (s *Server) handleKeys(w http.ResponseWriter, r *http.Request) {
 		// new sandboxes embed it without any extra configuration.
 		isDefault := req.IsDefault
 		if !isDefault {
-			existing, err := s.vmMgr.GetStore().ListSSHKeys(r.Context(), ownerID)
+			existing, err := s.getStore().ListSSHKeys(r.Context(), ownerID)
 			if err != nil {
 				http.Error(w, fmt.Sprintf(`{"error":"failed to list keys: %v"}`, err), http.StatusInternalServerError)
 				return
@@ -3601,12 +3702,12 @@ func (s *Server) handleKeys(w http.ResponseWriter, r *http.Request) {
 			CreatedAt:    time.Now().UTC(),
 		}
 
-		if err := s.vmMgr.GetStore().SaveSSHKey(r.Context(), key); err != nil {
+		if err := s.getStore().SaveSSHKey(r.Context(), key); err != nil {
 			http.Error(w, fmt.Sprintf(`{"error":"failed to save key: %v"}`, err), http.StatusInternalServerError)
 			return
 		}
 		if key.IsDefault {
-			if err := s.vmMgr.GetStore().SetDefaultSSHKey(r.Context(), key.OwnerID, key.ID); err != nil {
+			if err := s.getStore().SetDefaultSSHKey(r.Context(), key.OwnerID, key.ID); err != nil {
 				http.Error(w, fmt.Sprintf(`{"error":"failed to set default key: %v"}`, err), http.StatusInternalServerError)
 				return
 			}
@@ -3651,15 +3752,19 @@ func (s *Server) handleKeyActions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		ownerID, _, _ := s.callerIdentity(r)
-		res, err := s.vmMgr.SyncSSHKeysForOwner(r.Context(), ownerID)
-		if err != nil {
-			http.Error(w, fmt.Sprintf(`{"error":"reconciliation failed: %v"}`, err), http.StatusInternalServerError)
-			return
+		res := &vm.SSHKeySyncResult{}
+		if s.hasLocalRuntime() {
+			localRes, err := s.vmMgr.SyncSSHKeysForOwner(r.Context(), ownerID)
+			if err != nil {
+				http.Error(w, fmt.Sprintf(`{"error":"reconciliation failed: %v"}`, err), http.StatusInternalServerError)
+				return
+			}
+			if localRes != nil {
+				res.Applied = append(res.Applied, localRes.Applied...)
+				res.Failed = append(res.Failed, localRes.Failed...)
+			}
 		}
 		if remoteRes := s.syncRemoteSSHKeysForOwner(r.Context(), ownerID); remoteRes != nil {
-			if res == nil {
-				res = &vm.SSHKeySyncResult{}
-			}
 			res.Applied = append(res.Applied, remoteRes.Applied...)
 			res.Failed = append(res.Failed, remoteRes.Failed...)
 		}
@@ -3687,7 +3792,7 @@ func (s *Server) handleKeyActions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		key.AllSandboxes = true
-		if err := s.vmMgr.GetStore().SaveSSHKey(r.Context(), key); err != nil {
+		if err := s.getStore().SaveSSHKey(r.Context(), key); err != nil {
 			http.Error(w, fmt.Sprintf(`{"error":"failed to save key: %v"}`, err), http.StatusInternalServerError)
 			return
 		}
@@ -3742,14 +3847,14 @@ func (s *Server) handleKeyActions(w http.ResponseWriter, r *http.Request) {
 		if req.IsDefault != nil {
 			key.IsDefault = *req.IsDefault
 		}
-		if err := s.vmMgr.GetStore().SaveSSHKey(r.Context(), key); err != nil {
+		if err := s.getStore().SaveSSHKey(r.Context(), key); err != nil {
 			http.Error(w, fmt.Sprintf(`{"error":"failed to save key: %v"}`, err), http.StatusInternalServerError)
 			return
 		}
 		if req.IsDefault != nil && *req.IsDefault {
 			// Clear the flag from the owner's other keys; SaveSSHKey above
 			// already persisted is_default for this row.
-			if err := s.vmMgr.GetStore().SetDefaultSSHKey(r.Context(), key.OwnerID, key.ID); err != nil {
+			if err := s.getStore().SetDefaultSSHKey(r.Context(), key.OwnerID, key.ID); err != nil {
 				http.Error(w, fmt.Sprintf(`{"error":"failed to set default key: %v"}`, err), http.StatusInternalServerError)
 				return
 			}
@@ -3758,16 +3863,18 @@ func (s *Server) handleKeyActions(w http.ResponseWriter, r *http.Request) {
 		// Keep existing sandboxes in sync: update per-sandbox references when the
 		// key material changed, then reconcile the owner's managed key set.
 		if keyChanged && !key.AllSandboxes {
-			if affected, err := s.vmMgr.ReplaceSandboxSSHKey(r.Context(), key.OwnerID, oldKey, key.PublicKey); err != nil {
+			if affected, err := s.replaceSandboxSSHKey(r.Context(), key.OwnerID, oldKey, key.PublicKey); err != nil {
 				log.Printf("[ssh-keys] update sandbox references for %s: %v", key.ID, err)
 			} else {
 				for _, vmID := range affected {
-					if v, _ := s.vmMgr.GetStore().GetVM(r.Context(), vmID); vm.IsRemoteVM(v) {
+					if v, _ := s.getStore().GetVM(r.Context(), vmID); vm.IsRemoteVM(v) {
 						if err := s.syncRemoteVMSSHKeys(r.Context(), v); err != nil {
 							log.Printf("[ssh-keys] remote sync %s after key update: %v", vmID, err)
 						}
-					} else if err := s.vmMgr.SyncSSHKeysForVM(r.Context(), vmID); err != nil {
-						log.Printf("[ssh-keys] sync %s after key update: %v", vmID, err)
+					} else if s.hasLocalRuntime() {
+						if err := s.vmMgr.SyncSSHKeysForVM(r.Context(), vmID); err != nil {
+							log.Printf("[ssh-keys] sync %s after key update: %v", vmID, err)
+						}
 					}
 				}
 			}
@@ -3781,7 +3888,7 @@ func (s *Server) handleKeyActions(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(key)
 
 	case http.MethodDelete:
-		if err := s.vmMgr.GetStore().DeleteSSHKey(r.Context(), key.ID); err != nil {
+		if err := s.getStore().DeleteSSHKey(r.Context(), key.ID); err != nil {
 			http.Error(w, fmt.Sprintf(`{"error":"failed to delete key: %v"}`, err), http.StatusInternalServerError)
 			return
 		}
@@ -3798,14 +3905,32 @@ func (s *Server) handleKeyActions(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// authorizedKeyFromSigner returns the authorized_keys line for signer, reading
+// privPath+".pub" when available and otherwise deriving it from the private
+// signer (and best-effort persisting the .pub sidecar).
+func authorizedKeyFromSigner(privPath string, signer ssh.Signer) string {
+	if pubData, err := os.ReadFile(privPath + ".pub"); err == nil {
+		if trimmed := strings.TrimSpace(string(pubData)); trimmed != "" {
+			return string(pubData)
+		}
+	}
+	if signer == nil {
+		return ""
+	}
+	pubLine := string(ssh.MarshalAuthorizedKey(signer.PublicKey()))
+	if privPath != "" && pubLine != "" {
+		_ = os.WriteFile(privPath+".pub", []byte(pubLine), 0644)
+	}
+	return pubLine
+}
+
 // EnsureHostSSHKey auto-generates or loads the master host Ed25519 SSH key.
 func (s *Server) EnsureHostSSHKey() (ssh.Signer, string, error) {
 	explicitPath := strings.TrimSpace(s.cfg.Images.SSHKeyPath)
 	if explicitPath != "" && explicitPath != "/var/lib/compute/images/ssh/id_ed25519" {
 		if data, err := os.ReadFile(explicitPath); err == nil {
 			if signer, err := ssh.ParsePrivateKey(data); err == nil {
-				pubData, _ := os.ReadFile(explicitPath + ".pub")
-				return signer, string(pubData), nil
+				return signer, authorizedKeyFromSigner(explicitPath, signer), nil
 			}
 		} else if os.IsNotExist(err) {
 			if signer, pubBytes, genErr := generateHostEd25519(explicitPath); genErr == nil {
@@ -3815,6 +3940,19 @@ func (s *Server) EnsureHostSSHKey() (ssh.Signer, string, error) {
 	}
 
 	var candidates []string
+	if s.cfg.IsMasterOnly() && s.cfg.Server.DBPath != "" {
+		masterKeyPath := filepath.Join(filepath.Dir(s.cfg.Server.DBPath), "ssh", "id_ed25519")
+		if data, err := os.ReadFile(masterKeyPath); err == nil {
+			if signer, err := ssh.ParsePrivateKey(data); err == nil {
+				return signer, authorizedKeyFromSigner(masterKeyPath, signer), nil
+			}
+		} else if os.IsNotExist(err) {
+			if signer, pubBytes, genErr := generateHostEd25519(masterKeyPath); genErr == nil {
+				return signer, string(pubBytes), nil
+			}
+		}
+		candidates = append(candidates, masterKeyPath)
+	}
 	if s.cfg.Images.SSHKeyPath != "" {
 		candidates = append(candidates, s.cfg.Images.SSHKeyPath)
 	}
@@ -3822,7 +3960,7 @@ func (s *Server) EnsureHostSSHKey() (ssh.Signer, string, error) {
 		candidates = append(candidates, filepath.Join(s.cfg.Images.ImagesDir, "ssh", "id_ed25519"))
 	}
 	candidates = append(candidates, "/var/lib/compute/images/ssh/id_ed25519")
-	if s.cfg.Server.DBPath != "" {
+	if !s.cfg.IsMasterOnly() && s.cfg.Server.DBPath != "" {
 		candidates = append(candidates, filepath.Join(filepath.Dir(s.cfg.Server.DBPath), "ssh", "id_ed25519"))
 	}
 	if home, err := os.UserHomeDir(); err == nil {
@@ -3837,8 +3975,7 @@ func (s *Server) EnsureHostSSHKey() (ssh.Signer, string, error) {
 		if data, err := os.ReadFile(cand); err == nil {
 			signer, err := ssh.ParsePrivateKey(data)
 			if err == nil {
-				pubData, _ := os.ReadFile(cand + ".pub")
-				return signer, string(pubData), nil
+				return signer, authorizedKeyFromSigner(cand, signer), nil
 			}
 		}
 	}
@@ -3898,16 +4035,61 @@ func generateHostEd25519(privPath string) (ssh.Signer, []byte, error) {
 }
 
 func (s *Server) resolveSSHKey(keyPath, pubKey, keyName string) []ssh.AuthMethod {
-	var methods []ssh.AuthMethod
+	var signers []ssh.Signer
+	seenFP := make(map[string]bool)
+	addSigner := func(signer ssh.Signer) {
+		if signer == nil {
+			return
+		}
+		fp := ssh.FingerprintSHA256(signer.PublicKey())
+		if seenFP[fp] {
+			return
+		}
+		seenFP[fp] = true
+		signers = append(signers, signer)
+	}
+
+	seenPath := make(map[string]bool)
+	addPath := func(cand string) {
+		if cand == "" || seenPath[cand] {
+			return
+		}
+		seenPath[cand] = true
+		data, err := os.ReadFile(cand)
+		if err != nil {
+			return
+		}
+		signer, err := ssh.ParsePrivateKey(data)
+		if err != nil {
+			return
+		}
+		addSigner(signer)
+	}
+
+	// Prioritize explicit keyPath first, then always include the control-plane
+	// host key before falling back to generic host/user keys.
+	if keyPath != "" {
+		addPath(keyPath)
+	}
+	if signer, _, err := s.EnsureHostSSHKey(); err == nil && signer != nil {
+		addSigner(signer)
+	}
 
 	candidates := []string{}
-	if keyPath != "" {
-		candidates = append(candidates, keyPath)
+	if s.cfg.IsMasterOnly() && s.cfg.Server.DBPath != "" {
+		candidates = append(candidates, filepath.Join(filepath.Dir(s.cfg.Server.DBPath), "ssh", "id_ed25519"))
 	}
 	if s.cfg.Images.SSHKeyPath != "" {
 		candidates = append(candidates, s.cfg.Images.SSHKeyPath)
 	}
+	if s.cfg.Images.ImagesDir != "" {
+		candidates = append(candidates, filepath.Join(s.cfg.Images.ImagesDir, "ssh", "id_ed25519"))
+	}
 	candidates = append(candidates, "/var/lib/compute/images/ssh/id_ed25519")
+	if !s.cfg.IsMasterOnly() && s.cfg.Server.DBPath != "" {
+		candidates = append(candidates, filepath.Join(filepath.Dir(s.cfg.Server.DBPath), "ssh", "id_ed25519"))
+	}
+	candidates = append(candidates, filepath.Join(os.TempDir(), "compute-ssh", "id_ed25519"))
 
 	if home, err := os.UserHomeDir(); err == nil {
 		sshDir := filepath.Join(home, ".ssh")
@@ -3921,43 +4103,27 @@ func (s *Server) resolveSSHKey(keyPath, pubKey, keyName string) []ssh.AuthMethod
 		}
 	}
 
-	seen := make(map[string]bool)
-	var signers []ssh.Signer
 	for _, cand := range candidates {
-		if cand == "" || seen[cand] {
-			continue
-		}
-		seen[cand] = true
-		data, err := os.ReadFile(cand)
-		if err != nil {
-			continue
-		}
-		signer, err := ssh.ParsePrivateKey(data)
-		if err != nil {
-			continue
-		}
-		signers = append(signers, signer)
+		addPath(cand)
 	}
 
-	// Auto-provision master host Ed25519 private key if none exists on host
-	// or if an explicit SSHKeyPath is configured and does not exist yet.
-	needHostKey := len(signers) == 0
-	if !needHostKey && s.cfg.Images.SSHKeyPath != "" {
-		if _, err := os.Stat(s.cfg.Images.SSHKeyPath); os.IsNotExist(err) {
-			needHostKey = true
-		}
+	if len(signers) == 0 {
+		return nil
 	}
-	if needHostKey {
-		if signer, _, err := s.EnsureHostSSHKey(); err == nil && signer != nil {
-			signers = append([]ssh.Signer{signer}, signers...)
-		}
-	}
+	return []ssh.AuthMethod{ssh.PublicKeys(signers...)}
+}
 
-	if len(signers) > 0 {
-		methods = append(methods, ssh.PublicKeys(signers...))
+func resolveVMSSHAddr(v *db.VM, defaultPort string) string {
+	if defaultPort == "" {
+		defaultPort = "22"
 	}
-
-	return methods
+	if v == nil {
+		return ""
+	}
+	if host, port, err := net.SplitHostPort(v.IPAddress); err == nil && host != "" && port != "" {
+		return net.JoinHostPort(host, port)
+	}
+	return net.JoinHostPort(v.IPAddress, defaultPort)
 }
 
 func (s *Server) handleSSHDirect(w http.ResponseWriter, r *http.Request) {
@@ -4026,7 +4192,54 @@ func (s *Server) handleVMSSH(w http.ResponseWriter, r *http.Request, vmID string
 		return
 	}
 
-	if v.Status != "running" {
+	if v.Status == db.StatusPaused {
+		exec, execErr := s.executorForVM(v)
+		if execErr != nil {
+			if isWS {
+				opts, ok := s.checkWebSocketOrigin(w, r)
+				if !ok {
+					return
+				}
+				if conn, wsErr := websocket.Accept(w, r, opts); wsErr == nil {
+					msg := fmt.Sprintf("\r\n\x1b[31;1m[Compute Error]\x1b[0m Failed to wake paused VM '%s': %v\r\n", v.Name, execErr)
+					_ = conn.Write(r.Context(), websocket.MessageText, []byte(msg))
+					_ = conn.Close(websocket.StatusInternalError, "resume failed")
+				}
+			} else {
+				httpError(w, fmt.Sprintf("failed to wake paused vm %s: %v", vmID, execErr), http.StatusInternalServerError)
+			}
+			return
+		}
+		out, uErr := exec.ResumeVM(r.Context(), v)
+		if uErr != nil {
+			if isWS {
+				opts, ok := s.checkWebSocketOrigin(w, r)
+				if !ok {
+					return
+				}
+				if conn, wsErr := websocket.Accept(w, r, opts); wsErr == nil {
+					msg := fmt.Sprintf("\r\n\x1b[31;1m[Compute Error]\x1b[0m Failed to wake paused VM '%s': %v\r\n", v.Name, uErr)
+					_ = conn.Write(r.Context(), websocket.MessageText, []byte(msg))
+					_ = conn.Close(websocket.StatusInternalError, "resume failed")
+				}
+			} else {
+				httpError(w, fmt.Sprintf("failed to wake paused vm %s: %v", vmID, uErr), http.StatusInternalServerError)
+			}
+			return
+		}
+		if out != nil {
+			v = out
+			if v.Status == db.StatusRunning {
+				s.schedulePostBootSetup(r.Context(), v)
+			}
+		}
+		s.recordEvent("sandbox.resumed", getActor(r), vmID, "delivered", 25, map[string]interface{}{
+			"reason": "ssh_wake",
+		})
+		s.broadcastClusterUpdate()
+	}
+
+	if !v.Status.IsActiveRunning() {
 		if isWS {
 			opts, ok := s.checkWebSocketOrigin(w, r)
 			if !ok {
@@ -4069,15 +4282,10 @@ func (s *Server) handleVMSSH(w http.ResponseWriter, r *http.Request, vmID string
 	if p := r.URL.Query().Get("port"); p != "" {
 		sshPort = p
 	}
-	targetAddr := net.JoinHostPort(v.IPAddress, sshPort)
-	if host, port, err := net.SplitHostPort(v.IPAddress); err == nil {
-		targetAddr = net.JoinHostPort(host, port)
-	}
+	targetAddr := resolveVMSSHAddr(v, sshPort)
 
 	isRawStream := r.URL.Query().Get("stream") == "raw" || r.URL.Query().Get("mode") == "stdio"
-	if s.vmMgr != nil {
-		s.vmMgr.TouchVMActivity(r.Context(), v.ID)
-	}
+	s.touchVMActivity(r.Context(), v.ID)
 
 	// 2. Raw Stream / ProxyCommand Mode: Full-duplex WebSocket <-> TCP bridging
 	if isRawStream {
@@ -4097,14 +4305,13 @@ func (s *Server) handleVMSSH(w http.ResponseWriter, r *http.Request, vmID string
 		s.recordEvent("ssh.tunnel_attempt", getActor(r), vmID, "connected", 0, map[string]interface{}{
 			"mode":        "raw_stream",
 			"target":      v.ID,
+			"worker_id":   v.WorkerID,
 			"user":        user,
 			"remote_addr": r.RemoteAddr,
 			"timestamp":   time.Now().UTC().Format(time.RFC3339),
 		})
 
-		dialCtx, dialCancel := context.WithTimeout(ctx, 10*time.Second)
-		tcpConn, err := s.dialVMAddress(dialCtx, v, "tcp", targetAddr)
-		dialCancel()
+		tcpConn, err := s.dialVMSSHWithRetry(ctx, v, targetAddr, sshDialRetryBudget)
 		if err != nil {
 			errMsg := fmt.Sprintf("\r\n\x1b[31;1m[Compute SSH Error]\x1b[0m Connection to %s failed: %v\r\n", targetAddr, err)
 			_ = wsConn.Write(ctx, websocket.MessageBinary, []byte(errMsg))
@@ -4178,6 +4385,7 @@ func (s *Server) handleVMSSH(w http.ResponseWriter, r *http.Request, vmID string
 	s.recordEvent("ssh.tunnel_attempt", getActor(r), vmID, "connected", 0, map[string]interface{}{
 		"mode":        "interactive",
 		"target":      v.ID,
+		"worker_id":   v.WorkerID,
 		"user":        user,
 		"remote_addr": r.RemoteAddr,
 		"timestamp":   time.Now().UTC().Format(time.RFC3339),
@@ -4239,9 +4447,7 @@ func (s *Server) handleVMSSH(w http.ResponseWriter, r *http.Request, vmID string
 	}
 
 	dest := targetAddr
-	dialCtx, dialCancel := context.WithTimeout(ctx, 10*time.Second)
-	rawConn, err := s.dialVMAddress(dialCtx, v, "tcp", dest)
-	dialCancel()
+	rawConn, err := s.dialVMSSHWithRetry(ctx, v, dest, sshDialRetryBudget)
 	var sshClient *ssh.Client
 	if err == nil {
 		ncc, chans, reqs, ccErr := ssh.NewClientConn(rawConn, dest, sshConfig)
@@ -4402,6 +4608,43 @@ func (s *Server) handleVMTerminal(w http.ResponseWriter, r *http.Request, vmID s
 		return
 	}
 
+	if v.Status == db.StatusPaused {
+		writeTerminalErr := func(wsMsg, httpMsg string) {
+			if conn, wsErr := websocket.Accept(w, r, opts); wsErr == nil {
+				_ = conn.Write(r.Context(), websocket.MessageText, []byte(wsMsg))
+				_ = conn.Close(websocket.StatusInternalError, "resume failed")
+			} else {
+				httpError(w, httpMsg, http.StatusInternalServerError)
+			}
+		}
+		exec, execErr := s.executorForVM(v)
+		if execErr != nil {
+			writeTerminalErr(
+				fmt.Sprintf("\r\n\x1b[31;1m[Compute Error]\x1b[0m Failed to wake paused VM '%s': %v\r\n", v.Name, execErr),
+				fmt.Sprintf("failed to wake paused vm %s: %v", vmID, execErr),
+			)
+			return
+		}
+		out, uErr := exec.ResumeVM(r.Context(), v)
+		if uErr != nil {
+			writeTerminalErr(
+				fmt.Sprintf("\r\n\x1b[31;1m[Compute Error]\x1b[0m Failed to wake paused VM '%s': %v\r\n", v.Name, uErr),
+				fmt.Sprintf("failed to wake paused vm %s: %v", vmID, uErr),
+			)
+			return
+		}
+		if out != nil {
+			v = out
+			if v.Status == db.StatusRunning {
+				s.schedulePostBootSetup(r.Context(), v)
+			}
+		}
+		s.recordEvent("sandbox.resumed", getActor(r), vmID, "delivered", 25, map[string]interface{}{
+			"reason": "terminal_wake",
+		})
+		s.broadcastClusterUpdate()
+	}
+
 	if !v.Status.IsActiveRunning() {
 		if conn, wsErr := websocket.Accept(w, r, opts); wsErr == nil {
 			msg := fmt.Sprintf("\r\n\x1b[33;1m[Compute Notice]\x1b[0m VM '%s' is currently %s.\r\nPlease start the instance to open an SSH terminal session.\r\n", v.Name, v.Status)
@@ -4421,9 +4664,7 @@ func (s *Server) handleVMTerminal(w http.ResponseWriter, r *http.Request, vmID s
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	if s.vmMgr != nil {
-		s.vmMgr.TouchVMActivity(ctx, v.ID)
-	}
+	s.touchVMActivity(ctx, v.ID)
 
 	var writeMu sync.Mutex
 	safeWrite := func(typ websocket.MessageType, data []byte) error {
@@ -4504,10 +4745,8 @@ func (s *Server) handleVMTerminal(w http.ResponseWriter, r *http.Request, vmID s
 		}
 
 		// Refresh VM state before proceeding to SSH
-		if s.vmMgr != nil {
-			if refreshed, gErr := s.vmMgr.GetVM(ctx, v.ID); gErr == nil && refreshed != nil {
-				v = refreshed
-			}
+		if refreshed, gErr := s.getVMRecord(ctx, vmIdentifier(v)); gErr == nil && refreshed != nil {
+			v = refreshed
 		}
 	}
 
@@ -4540,12 +4779,14 @@ func (s *Server) handleVMTerminal(w http.ResponseWriter, r *http.Request, vmID s
 		Timeout:         10 * time.Second,
 	}
 
-	dest := net.JoinHostPort(v.IPAddress, "22")
-	_ = safeWrite(websocket.MessageText, []byte(fmt.Sprintf("\x1b[36m[Compute]\x1b[0m Establishing SSH terminal session to %s@%s...\r\n", user, dest)))
+	dest := resolveVMSSHAddr(v, "22")
+	if vm.IsRemoteVM(v) {
+		_ = safeWrite(websocket.MessageText, []byte(fmt.Sprintf("\x1b[36m[Compute]\x1b[0m Establishing SSH terminal session to %s@%s via daemon tunnel (worker %s)...\r\n", user, dest, v.WorkerID)))
+	} else {
+		_ = safeWrite(websocket.MessageText, []byte(fmt.Sprintf("\x1b[36m[Compute]\x1b[0m Establishing SSH terminal session to %s@%s via daemon...\r\n", user, dest)))
+	}
 
-	dialCtx, dialCancel := context.WithTimeout(ctx, 10*time.Second)
-	rawConn, err := s.dialVMAddress(dialCtx, v, "tcp", dest)
-	dialCancel()
+	rawConn, err := s.dialVMSSHWithRetry(ctx, v, dest, sshDialRetryBudget)
 	var sshClient *ssh.Client
 	if err == nil {
 		ncc, chans, reqs, ccErr := ssh.NewClientConn(rawConn, dest, sshConfig)
@@ -4692,12 +4933,13 @@ func (s *Server) handleWorkerConnect(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		if s.vmMgr == nil || s.vmMgr.GetStore() == nil {
+		st := s.getStore()
+		if st == nil {
 			http.Error(w, "unauthorized: store unavailable", http.StatusUnauthorized)
 			return
 		}
 
-		if err := s.vmMgr.GetStore().AuthorizeWorkerToken(r.Context(), workerToken, r.Header.Get("X-Worker-Name")); err != nil {
+		if err := st.AuthorizeWorkerToken(r.Context(), workerToken, r.Header.Get("X-Worker-Name")); err != nil {
 			http.Error(w, "unauthorized: "+err.Error(), http.StatusUnauthorized)
 			return
 		}
@@ -4731,10 +4973,7 @@ func (s *Server) handleWorkerConnect(w http.ResponseWriter, r *http.Request) {
 		tokenToConsume = workerToken
 	}
 
-	var st *db.Store
-	if s.vmMgr != nil {
-		st = s.vmMgr.GetStore()
-	}
+	st := s.getStore()
 
 	var tokenRecord *db.WorkerToken
 	if tokenToConsume != "" && st != nil {
@@ -4750,6 +4989,9 @@ func (s *Server) handleWorkerConnect(w http.ResponseWriter, r *http.Request) {
 		poolID = strings.TrimSpace(tokenRecord.PoolID)
 	} else if strings.TrimSpace(hello.PoolID) != "" {
 		poolID = strings.TrimSpace(hello.PoolID)
+	}
+	if strings.EqualFold(poolID, "default") || poolID == "pool_default" {
+		poolID = "default"
 	}
 	if st != nil {
 		if existingPool, err := st.GetWorkerPool(ctx, poolID); err == nil && existingPool == nil {
@@ -4844,6 +5086,13 @@ func (s *Server) handleWorkerConnect(w http.ResponseWriter, r *http.Request) {
 			allocDiskMB = physDiskMB
 		}
 
+		workerFCVersion := s.fcVersion
+		if hello.Capabilities != nil {
+			if rawFC, ok := hello.Capabilities["firecracker_version"].(string); ok && strings.TrimSpace(rawFC) != "" {
+				workerFCVersion = strings.TrimSpace(rawFC)
+			}
+		}
+
 		node := &db.WorkerNode{
 			ID:               workerID,
 			Name:             workerName,
@@ -4861,7 +5110,7 @@ func (s *Server) handleWorkerConnect(w http.ResponseWriter, r *http.Request) {
 			PhysicalMemMB:    physMemMB,
 			PhysicalDiskMB:   physDiskMB,
 			AgentVersion:     hello.AgentVersion,
-			FCVersion:        s.fcVersion,
+			FCVersion:        workerFCVersion,
 			UnderlayIP:       workerUnderlayIP(hello.Capabilities),
 			CapabilitiesJSON: string(capJSON),
 			LastHeartbeat:    &now,
@@ -4890,11 +5139,27 @@ func (s *Server) handleWorkerConnect(w http.ResponseWriter, r *http.Request) {
 	}
 
 	workerObj := scheduler.NewWorker(workerID, poolID, hello.Capabilities, conn)
+	if st != nil {
+		if persisted, err := st.GetWorkerNode(ctx, workerID); err == nil && persisted != nil && persisted.Status != "" && persisted.Status != "offline" {
+			workerObj.SetStatus(persisted.Status)
+		}
+	}
 	if err := s.workers.Register(workerObj); err != nil {
 		return
 	}
+	defer func() {
+		workerObj.WithStatusLock(func() {
+			if st != nil {
+				if cur, connected := s.workers.Get(workerID); !connected || cur == workerObj {
+					if existing, err := st.GetWorkerNode(context.Background(), workerID); err == nil && existing != nil && existing.Status != "cordoned" {
+						_ = st.UpdateWorkerNodeStatus(context.Background(), workerID, "offline")
+					}
+				}
+			}
+		})
+		s.broadcastClusterUpdate()
+	}()
 	s.broadcastClusterUpdate()
-	defer s.broadcastClusterUpdate()
 	log.Printf("[computed] worker enrolled id=%s pool=%s arch=%s vcpus=%d mem=%dMB disk=%dMB",
 		workerID,
 		poolID,
@@ -4903,6 +5168,7 @@ func (s *Server) handleWorkerConnect(w http.ResponseWriter, r *http.Request) {
 		capabilityInt(hello.Capabilities, "memory_mb"),
 		capabilityInt(hello.Capabilities, "disk_mb"),
 	)
+	go s.reconcileWorkerState(context.Background(), workerID)
 	if s.scheduler != nil {
 		go func() {
 			_, _ = s.scheduler.ScheduleNext(context.Background())
@@ -4923,12 +5189,12 @@ func (s *Server) handleWorkerTokens(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAdminAccess(w, r) {
 		return
 	}
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil {
+	st := s.getStore()
+	if st == nil {
 		httpError(w, "store not available", http.StatusInternalServerError)
 		return
 	}
 	ctx := r.Context()
-	st := s.vmMgr.GetStore()
 
 	// Check for DELETE /api/v1/worker-tokens/:id
 	path := strings.TrimPrefix(r.URL.Path, "/api/v1/worker-tokens")
@@ -5010,8 +5276,8 @@ func (s *Server) handleWorkerTokens(w http.ResponseWriter, r *http.Request) {
 		}
 
 		s.recordEvent("worker_token.created", getActor(r), name, "delivered", 15, map[string]interface{}{
-			"pool_id": poolID,
-			"token":   tokenStr,
+			"pool_id":      poolID,
+			"token_prefix": tokenStr[:8],
 		})
 
 		w.WriteHeader(http.StatusCreated)
@@ -5068,7 +5334,7 @@ func capabilityInt(m map[string]interface{}, keys ...string) int {
 
 func (s *Server) enrichWorkerNodes(nodes []*db.WorkerNode) {
 	var fallbackVCPUs, fallbackMemMB, fallbackDiskMB int
-	if s.vmMgr != nil {
+	if s.hasLocalRuntime() {
 		limits := s.vmMgr.GetResourceLimits()
 		fallbackVCPUs, fallbackMemMB, fallbackDiskMB = getHostResources(limits.MaxTotalVCPUs, limits.MaxTotalMemoryMB, int(limits.MaxTotalDiskMB))
 	}
@@ -5079,15 +5345,14 @@ func (s *Server) enrichWorkerNodes(nodes []*db.WorkerNode) {
 	var allImgs []*db.CustomImage
 	hasLocal := false
 	for _, n := range nodes {
-		if n != nil && n.ID == "nod_host_local" {
+		if n != nil && n.ID == "nod_host_local" && s.hasLocalRuntime() {
 			hasLocal = true
 			break
 		}
 	}
 	ctx := context.Background()
-	var st *db.Store
-	if s.vmMgr != nil && s.vmMgr.GetStore() != nil {
-		st = s.vmMgr.GetStore()
+	st := s.getStore()
+	if st != nil {
 		allVMs, _ = st.ListVMs(ctx)
 		if hasLocal {
 			allVols, _ = st.ListVolumes(ctx)
@@ -5261,36 +5526,40 @@ func (s *Server) handleWorkers(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAdminAccess(w, r) {
 		return
 	}
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil {
+	st := s.getStore()
+	if st == nil {
 		json.NewEncoder(w).Encode([]*db.WorkerNode{})
 		return
 	}
 	ctx := r.Context()
-	st := s.vmMgr.GetStore()
 
-	// Refresh nod_host_local heartbeat & limits live from host
-	if localNode, err := st.GetWorkerNode(ctx, "nod_host_local"); err == nil && localNode != nil {
-		now := time.Now().UTC()
-		localNode.LastHeartbeat = &now
-		limits := s.vmMgr.GetResourceLimits()
-		physVCPUs, physMemMB, physDiskMB := getHostResources(0, 0, 0)
-		vcpus, memMB, diskMB := getHostResources(limits.MaxTotalVCPUs, limits.MaxTotalMemoryMB, int(limits.MaxTotalDiskMB))
-		localNode.TotalVCPUs = vcpus
-		localNode.TotalMemMB = memMB
-		localNode.TotalDiskMB = diskMB
-		localNode.PhysicalVCPUs = physVCPUs
-		localNode.PhysicalMemMB = physMemMB
-		localNode.PhysicalDiskMB = physDiskMB
-		if limits.MaxTotalVCPUs > 0 {
-			localNode.AllocatedVCPUs = limits.MaxTotalVCPUs
+	// Refresh nod_host_local heartbeat & limits live from host when local runtime is active
+	if s.hasLocalRuntime() {
+		if localNode, err := st.GetWorkerNode(ctx, "nod_host_local"); err == nil && localNode != nil {
+			now := time.Now().UTC()
+			localNode.LastHeartbeat = &now
+			limits := s.vmMgr.GetResourceLimits()
+			physVCPUs, physMemMB, physDiskMB := getHostResources(0, 0, 0)
+			vcpus, memMB, diskMB := getHostResources(limits.MaxTotalVCPUs, limits.MaxTotalMemoryMB, int(limits.MaxTotalDiskMB))
+			localNode.TotalVCPUs = vcpus
+			localNode.TotalMemMB = memMB
+			localNode.TotalDiskMB = diskMB
+			localNode.PhysicalVCPUs = physVCPUs
+			localNode.PhysicalMemMB = physMemMB
+			localNode.PhysicalDiskMB = physDiskMB
+			if limits.MaxTotalVCPUs > 0 {
+				localNode.AllocatedVCPUs = limits.MaxTotalVCPUs
+			}
+			if limits.MaxTotalMemoryMB > 0 {
+				localNode.AllocatedMemMB = limits.MaxTotalMemoryMB
+			}
+			if limits.MaxTotalDiskMB > 0 {
+				localNode.AllocatedDiskMB = int(limits.MaxTotalDiskMB)
+			}
+			if err := st.SaveWorkerNode(ctx, localNode); err != nil {
+				log.Printf("[workers] warning saving local node: %v", err)
+			}
 		}
-		if limits.MaxTotalMemoryMB > 0 {
-			localNode.AllocatedMemMB = limits.MaxTotalMemoryMB
-		}
-		if limits.MaxTotalDiskMB > 0 {
-			localNode.AllocatedDiskMB = int(limits.MaxTotalDiskMB)
-		}
-		_ = st.SaveWorkerNode(ctx, localNode)
 	}
 
 	nodes, err := st.ListWorkerNodes(ctx)
@@ -5324,12 +5593,12 @@ func (s *Server) handleWorkerActions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil {
+	st := s.getStore()
+	if st == nil {
 		httpError(w, "store not available", http.StatusInternalServerError)
 		return
 	}
 	ctx := r.Context()
-	st := s.vmMgr.GetStore()
 
 	// Support POST /api/v1/workers/reconcile
 	if path == "reconcile" {
@@ -5344,12 +5613,39 @@ func (s *Server) handleWorkerActions(w http.ResponseWriter, r *http.Request) {
 		}
 		now := time.Now().UTC()
 		for _, n := range nodes {
-			n.LastHeartbeat = &now
-			if n.Status != "cordoned" {
-				n.Status = "ready"
+			if n == nil {
+				continue
 			}
-			_ = st.SaveWorkerNode(ctx, n)
+			if n.ID == "nod_host_local" {
+				if s.hasLocalRuntime() {
+					n.LastHeartbeat = &now
+					if n.Status != "cordoned" {
+						n.Status = "ready"
+					}
+				} else {
+					n.Status = "offline"
+				}
+				_ = st.SaveWorkerNode(ctx, n)
+				continue
+			}
+			if s.workers != nil {
+				if rw, connected := s.workers.Get(n.ID); connected && rw != nil {
+					_, liveStatus, _, _, _ := rw.SnapshotState()
+					n.LastHeartbeat = &now
+					if liveStatus != "" && n.Status != "cordoned" && n.Status != "draining" {
+						n.Status = liveStatus
+					}
+					_ = st.SaveWorkerNode(ctx, n)
+					s.reconcileWorkerState(ctx, n.ID)
+					continue
+				}
+			}
+			if n.Status != "cordoned" {
+				n.Status = "offline"
+				_ = st.SaveWorkerNode(ctx, n)
+			}
 		}
+		s.broadcastClusterUpdate()
 		s.recordEvent("worker.reconciled_all", getActor(r), "all", "delivered", 20, map[string]interface{}{"count": len(nodes)})
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"status": "reconciled",
@@ -5397,24 +5693,103 @@ func (s *Server) handleWorkerActions(w http.ResponseWriter, r *http.Request) {
 	}
 	switch action {
 	case "cordon":
-		if err := st.UpdateWorkerNodeStatus(ctx, id, "cordoned"); err != nil {
-			httpError(w, err.Error(), http.StatusInternalServerError)
+		var rw *scheduler.Worker
+		if s.workers != nil {
+			rw, _ = s.workers.Get(id)
+		}
+		var saveErr error
+		apply := func() {
+			saveErr = st.UpdateWorkerNodeStatus(ctx, id, "cordoned")
+			if saveErr == nil && rw != nil {
+				rw.SetStatus("cordoned")
+			}
+		}
+		if rw != nil {
+			rw.WithStatusLock(apply)
+		} else {
+			apply()
+		}
+		if saveErr != nil {
+			httpError(w, saveErr.Error(), http.StatusInternalServerError)
 			return
 		}
+		s.broadcastClusterUpdate()
 		s.recordEvent("worker.cordon", getActor(r), id, "delivered", 15, nil)
 		json.NewEncoder(w).Encode(map[string]string{"status": "cordoned"})
 	case "uncordon":
-		if err := st.UpdateWorkerNodeStatus(ctx, id, "ready"); err != nil {
-			httpError(w, err.Error(), http.StatusInternalServerError)
+		newStatus := "offline"
+		var rw *scheduler.Worker
+		if s.workers != nil {
+			rw, _ = s.workers.Get(id)
+		}
+		var saveErr error
+		apply := func() {
+			if id == "nod_host_local" && s.hasLocalRuntime() {
+				newStatus = "ready"
+			} else if rw != nil {
+				newStatus = "ready"
+				rw.SetStatus("ready")
+			}
+			saveErr = st.UpdateWorkerNodeStatus(ctx, id, newStatus)
+		}
+		if rw != nil {
+			rw.WithStatusLock(apply)
+		} else {
+			apply()
+		}
+		if saveErr != nil {
+			httpError(w, saveErr.Error(), http.StatusInternalServerError)
 			return
 		}
+		if rw != nil && newStatus == "ready" {
+			_ = s.workers.Send(ctx, id, api.WorkerMessage{
+				Version:  1,
+				Type:     "worker.undrain",
+				ID:       uuid.NewString(),
+				WorkerID: id,
+			})
+		}
+		if newStatus == "ready" && s.scheduler != nil {
+			go func() {
+				_, _ = s.scheduler.ScheduleNext(context.Background())
+			}()
+		}
+		s.broadcastClusterUpdate()
 		s.recordEvent("worker.uncordon", getActor(r), id, "delivered", 15, nil)
-		json.NewEncoder(w).Encode(map[string]string{"status": "ready"})
+		json.NewEncoder(w).Encode(map[string]string{"status": newStatus})
 	case "drain":
-		if err := st.UpdateWorkerNodeStatus(ctx, id, "draining"); err != nil {
-			httpError(w, err.Error(), http.StatusInternalServerError)
+		var rw *scheduler.Worker
+		if s.workers != nil {
+			rw, _ = s.workers.Get(id)
+		}
+		var saveErr error
+		apply := func() {
+			saveErr = st.UpdateWorkerNodeStatus(ctx, id, "draining")
+			if saveErr == nil && rw != nil {
+				rw.SetStatus("draining")
+			}
+		}
+		if rw != nil {
+			rw.WithStatusLock(apply)
+		} else {
+			apply()
+		}
+		if saveErr != nil {
+			httpError(w, saveErr.Error(), http.StatusInternalServerError)
 			return
 		}
+		if rw != nil {
+			_ = s.workers.Send(ctx, id, api.WorkerDrain{
+				WorkerMessage: api.WorkerMessage{
+					Version:  1,
+					Type:     "worker.drain",
+					ID:       uuid.NewString(),
+					WorkerID: id,
+				},
+				Reason: "drain requested via control plane API",
+			})
+		}
+		s.broadcastClusterUpdate()
 		s.recordEvent("worker.drain", getActor(r), id, "delivered", 15, nil)
 		json.NewEncoder(w).Encode(map[string]string{"status": "draining"})
 	case "reconcile":
@@ -5424,14 +5799,40 @@ func (s *Server) handleWorkerActions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		now := time.Now().UTC()
-		node.LastHeartbeat = &now
-		node.Status = "ready"
+		if id == "nod_host_local" {
+			if s.hasLocalRuntime() {
+				node.LastHeartbeat = &now
+				if node.Status != "cordoned" {
+					node.Status = "ready"
+				}
+			} else {
+				node.Status = "offline"
+			}
+		} else if s.workers != nil {
+			if rw, connected := s.workers.Get(id); connected && rw != nil {
+				_, liveStatus, _, _, _ := rw.SnapshotState()
+				node.LastHeartbeat = &now
+				if liveStatus != "" && node.Status != "cordoned" && node.Status != "draining" {
+					node.Status = liveStatus
+				} else if node.Status != "cordoned" && node.Status != "draining" {
+					node.Status = "ready"
+				}
+				s.reconcileWorkerState(ctx, id)
+			} else if node.Status != "cordoned" {
+				node.Status = "offline"
+			}
+		} else if node.Status != "cordoned" {
+			node.Status = "offline"
+		}
 		if err := st.SaveWorkerNode(ctx, node); err != nil {
 			httpError(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		s.broadcastClusterUpdate()
 		s.recordEvent("worker.reconcile", getActor(r), id, "delivered", 15, nil)
-		json.NewEncoder(w).Encode(map[string]string{"status": "ready"})
+		json.NewEncoder(w).Encode(map[string]string{"status": node.Status})
+	case "migrate":
+		s.handleWorkerMigrate(w, r, id)
 	default:
 		httpError(w, "unknown action", http.StatusNotFound)
 	}
@@ -5441,13 +5842,14 @@ func (s *Server) handlePools(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAdminAccess(w, r) {
 		return
 	}
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil {
+	st := s.getStore()
+	if st == nil {
 		httpError(w, "store not available", http.StatusInternalServerError)
 		return
 	}
 	switch r.Method {
 	case http.MethodGet:
-		pools, err := s.vmMgr.GetStore().ListWorkerPools(r.Context())
+		pools, err := st.ListWorkerPools(r.Context())
 		if err != nil {
 			httpError(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -5462,15 +5864,29 @@ func (s *Server) handlePools(w http.ResponseWriter, r *http.Request) {
 			httpError(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		name := strings.TrimSpace(req.Name)
+		if name == "" {
+			httpError(w, "pool name is required", http.StatusBadRequest)
+			return
+		}
+		existing, err := st.GetWorkerPool(r.Context(), name)
+		if err != nil {
+			httpError(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if existing != nil {
+			httpError(w, fmt.Sprintf("pool %q already exists", name), http.StatusConflict)
+			return
+		}
 		pool := &db.WorkerPool{
 			ID:         uuid.NewString(),
-			Name:       req.Name,
+			Name:       name,
 			LabelsJSON: "{}",
 			PolicyJSON: "{}",
 			CreatedAt:  time.Now().UTC(),
 			UpdatedAt:  time.Now().UTC(),
 		}
-		if err := s.vmMgr.GetStore().SaveWorkerPool(r.Context(), pool); err != nil {
+		if err := st.SaveWorkerPool(r.Context(), pool); err != nil {
 			httpError(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
@@ -5493,7 +5909,8 @@ func (s *Server) handlePoolActions(w http.ResponseWriter, r *http.Request) {
 	}
 	parts := strings.Split(rest, "/")
 	id := parts[0]
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil {
+	st := s.getStore()
+	if st == nil {
 		httpError(w, "store not available", http.StatusInternalServerError)
 		return
 	}
@@ -5511,7 +5928,7 @@ func (s *Server) handlePoolActions(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodGet:
-		pool, err := s.vmMgr.GetStore().GetWorkerPool(r.Context(), id)
+		pool, err := st.GetWorkerPool(r.Context(), id)
 		if err != nil {
 			httpError(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -5522,7 +5939,11 @@ func (s *Server) handlePoolActions(w http.ResponseWriter, r *http.Request) {
 		}
 		json.NewEncoder(w).Encode(pool)
 	case http.MethodDelete:
-		if err := s.vmMgr.GetStore().DeleteWorkerPool(r.Context(), id); err != nil {
+		if strings.EqualFold(strings.TrimSpace(id), "default") || strings.TrimSpace(id) == "pool_default" {
+			httpError(w, "cannot delete the default pool", http.StatusBadRequest)
+			return
+		}
+		if err := st.DeleteWorkerPool(r.Context(), id); err != nil {
 			httpError(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
@@ -5534,7 +5955,8 @@ func (s *Server) handlePoolActions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request) {
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil {
+	st := s.getStore()
+	if st == nil {
 		httpError(w, "store not available", http.StatusInternalServerError)
 		return
 	}
@@ -5581,7 +6003,7 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			}
-			if queuedJobs, err := s.vmMgr.GetStore().ListQueuedJobs(ctx); err == nil {
+			if queuedJobs, err := st.ListQueuedJobs(ctx); err == nil {
 				for _, qj := range queuedJobs {
 					if qj.OwnerID == ownerID && (qj.Type == "image-build" || qj.Type == "image.build") {
 						var qspec api.JobSpec
@@ -5619,7 +6041,7 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request) {
 		// can never attach another tenant's RepoID and extract their GITHUB_TOKEN.
 		repoID := strings.TrimSpace(req.RepoID)
 		if repoID != "" {
-			conn, connErr := s.vmMgr.GetStore().GetGitHubConnection(ctx, repoID)
+			conn, connErr := st.GetGitHubConnection(ctx, repoID)
 			if connErr != nil {
 				httpError(w, connErr.Error(), http.StatusInternalServerError)
 				return
@@ -5656,11 +6078,11 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request) {
 				}
 				if tpl != nil {
 					req.Spec.ImageID = templateIdentifier(tpl)
-				} else if !s.vmMgr.IsPlatformBaseImage(req.Spec.ImageID) {
-					if globalImg, _ := s.vmMgr.GetImage(ctx, req.Spec.ImageID); globalImg != nil {
+				} else if !s.isPlatformBaseImage(req.Spec.ImageID) {
+					if globalImg, _ := s.getImageRecord(ctx, req.Spec.ImageID); globalImg != nil {
 						httpError(w, "image not found", http.StatusNotFound)
 						return
-					} else if globalTpl, _ := s.vmMgr.GetTemplate(ctx, req.Spec.ImageID); globalTpl != nil {
+					} else if globalTpl, _ := s.getTemplateRecord(ctx, req.Spec.ImageID); globalTpl != nil {
 						httpError(w, "image not found", http.StatusNotFound)
 						return
 					}
@@ -5754,7 +6176,7 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request) {
 		if job.Type == "" {
 			job.Type = "command"
 		}
-		if err := s.vmMgr.GetStore().SaveJob(r.Context(), job); err != nil {
+		if err := st.SaveJob(r.Context(), job); err != nil {
 			httpError(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
@@ -5791,12 +6213,13 @@ func (s *Server) handleJobActions(w http.ResponseWriter, r *http.Request) {
 		httpError(w, "job id required", http.StatusBadRequest)
 		return
 	}
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil {
+	st := s.getStore()
+	if st == nil {
 		httpError(w, "store not available", http.StatusInternalServerError)
 		return
 	}
 
-	job, err := s.vmMgr.GetStore().GetJob(r.Context(), id)
+	job, err := st.GetJob(r.Context(), id)
 	if err != nil {
 		httpError(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -5827,10 +6250,23 @@ func (s *Server) handleJobActions(w http.ResponseWriter, r *http.Request) {
 			httpError(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		_ = s.vmMgr.GetStore().UpdateJobState(r.Context(), id, "canceled", "")
+		_ = st.UpdateJobState(r.Context(), id, "canceled", "")
 		if s.jobRunner != nil {
 			s.jobRunner.Cancel(id)
 		}
+		if job.WorkerID != "" && job.WorkerID != "nod_host_local" && s.workers != nil {
+			_ = s.workers.Send(r.Context(), job.WorkerID, api.WorkerCancel{
+				WorkerMessage: api.WorkerMessage{
+					Version:  1,
+					Type:     "worker.cancel",
+					ID:       uuid.NewString(),
+					WorkerID: job.WorkerID,
+					JobID:    job.ID,
+				},
+				Reason: "canceled via API",
+			})
+		}
+		s.broadcastClusterUpdate()
 		s.recordEvent("ci.job.cancelled", getActor(r), id, "delivered", 15, nil)
 		json.NewEncoder(w).Encode(map[string]string{"status": "canceled"})
 	case "logs":
@@ -5838,7 +6274,7 @@ func (s *Server) handleJobActions(w http.ResponseWriter, r *http.Request) {
 			httpError(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		logs, err := s.vmMgr.GetStore().GetJobLogs(r.Context(), id)
+		logs, err := st.GetJobLogs(r.Context(), id)
 		if err != nil {
 			httpError(w, err.Error(), http.StatusInternalServerError)
 			return

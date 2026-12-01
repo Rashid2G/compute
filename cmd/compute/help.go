@@ -17,6 +17,7 @@ Usage:
   compute sandbox start|stop|save-state|resume|delete <name|id|pattern>...
   compute sandbox protect|unprotect <name|id>
   compute sandbox network-isolation <name|id> <account|isolated>
+  compute sandbox migrate <name|id> [--worker <id|name>] [--pool <id|name>] [--start=true|false]
   compute sandbox info <name|id|hostname>
   compute sandbox url [flags] <name|id|hostname>
   compute sandbox expose [flags] <name|id> <guest-port>
@@ -39,6 +40,7 @@ Commands:
   protect                  Enable deletion protection on a sandbox.
   unprotect                Disable deletion protection on a sandbox.
   network-isolation        Switch sandbox network access between 'account' (all account sandboxes) and 'isolated' (own sandbox only).
+  migrate                  Migrate a sandbox's disk to another worker/pool (running sandboxes pre-copy online, stop cleanly for final sync, and start on target; override with --start=true|false).
   images                   Discover available base and custom rootfs images.
   templates                Discover available reusable sandbox templates.
   file                     Interact with sandbox filesystem (read, write, list, mkdir, remove).
@@ -214,7 +216,9 @@ Usage:
   compute worker token create [--pool <pool>] [--name <worker-name>]
   compute worker info <id>
   compute worker cordon <id>
+  compute worker uncordon <id>
   compute worker drain <id>
+  compute worker migrate <id|name> [--target-worker <id|name>] [--target-pool <id|name>] [--cordon=true|false]
   compute worker delete <id>
 
 Commands:
@@ -225,7 +229,9 @@ Commands:
                            --name pins the token to one worker name.
   info                     Display detailed worker specifications and capabilities.
   cordon                   Mark a worker as unschedulable.
+  uncordon                 Restore a cordoned worker to ready/schedulable state.
   drain                    Evict running jobs and cordon worker.
+  migrate                  Migrate all sandboxes off a worker (disk sync across nodes, --cordon=true|false).
   delete, rm               Remove a worker from the cluster.`,
 
 	"pool": `Manage worker pools.
@@ -233,11 +239,13 @@ Commands:
 Usage:
   compute pool list
   compute pool create <name>
+  compute pool migrate <id|name> [--target-pool <id|name>] [--target-worker <id|name>] [--move-workers]
   compute pool delete <id>
 
 Commands:
   list, ls                 List all worker pools.
   create                   Create a new worker pool.
+  migrate                  Migrate a pool's sandboxes (and optionally workers via --move-workers) to a destination worker/pool.
   delete, rm               Delete an existing worker pool.`,
 
 	"exec": `Execute commands inside a sandbox with live streaming output.

@@ -12,6 +12,7 @@ import (
 func clearEnv(t *testing.T) {
 	t.Helper()
 	for _, key := range []string{
+		"COMPUTE_MODE",
 		"COMPUTE_LISTEN", "COMPUTE_BIND_ADDRESS", "COMPUTE_API_PORT",
 		"COMPUTE_DB_PATH", "COMPUTE_FIRECRACKER_BIN", "COMPUTE_AUTH_ENABLED",
 		"COMPUTE_SIGNUP_ENABLED", "COMPUTE_ADMIN_SECRET", "COMPUTE_ADMIN_USERNAME",
@@ -236,5 +237,31 @@ func TestEgressFirewallEnvOverridesAndValidation(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "COMPUTE_NETWORK_EGRESS_DENY_CIDRS") {
 		t.Fatalf("expected error naming COMPUTE_NETWORK_EGRESS_DENY_CIDRS, got: %v", err)
+	}
+}
+
+func TestModeEnvOverride(t *testing.T) {
+	clearEnv(t)
+	cfg := DefaultConfig()
+	t.Setenv("COMPUTE_MODE", "master")
+	if err := ApplyEnvOverrides(&cfg); err != nil {
+		t.Fatalf("ApplyEnvOverrides(master): %v", err)
+	}
+	if cfg.Server.Mode != ModeMaster || !cfg.IsMasterOnly() {
+		t.Fatalf("expected master mode, got %q", cfg.Server.Mode)
+	}
+
+	t.Setenv("COMPUTE_MODE", "control-plane")
+	if err := ApplyEnvOverrides(&cfg); err != nil {
+		t.Fatalf("ApplyEnvOverrides(control-plane): %v", err)
+	}
+	if cfg.Server.Mode != ModeMaster {
+		t.Fatalf("expected normalized master mode, got %q", cfg.Server.Mode)
+	}
+
+	t.Setenv("COMPUTE_MODE", "bad-mode")
+	err := ApplyEnvOverrides(&cfg)
+	if err == nil || !strings.Contains(err.Error(), "COMPUTE_MODE") {
+		t.Fatalf("expected error naming COMPUTE_MODE, got %v", err)
 	}
 }

@@ -75,12 +75,12 @@ func rootVolumeIDFor(v *db.VM) string {
 }
 
 func (s *Server) handleVolumes(w http.ResponseWriter, r *http.Request) {
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil {
+	if s.getStore() == nil {
 		httpError(w, "store not available", http.StatusInternalServerError)
 		return
 	}
 	ctx := r.Context()
-	st := s.vmMgr.GetStore()
+	st := s.getStore()
 
 	switch r.Method {
 	case http.MethodGet:
@@ -162,6 +162,10 @@ func (s *Server) handleVolumes(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(filteredVols)
 
 	case http.MethodPost:
+		if !s.hasLocalRuntime() {
+			httpError(w, s.errLocalRuntimeUnavailable().Error(), http.StatusNotImplemented)
+			return
+		}
 		var req struct {
 			Name       string `json:"name"`
 			Pool       string `json:"pool"`
@@ -313,12 +317,12 @@ func (s *Server) handleVolumes(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleVolumeActions(w http.ResponseWriter, r *http.Request) {
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil {
+	if s.getStore() == nil {
 		httpError(w, "store not available", http.StatusInternalServerError)
 		return
 	}
 	ctx := r.Context()
-	st := s.vmMgr.GetStore()
+	st := s.getStore()
 
 	path := strings.TrimPrefix(r.URL.Path, "/api/v1/volumes/")
 	parts := strings.Split(strings.Trim(path, "/"), "/")
@@ -343,6 +347,10 @@ func (s *Server) handleVolumeActions(w http.ResponseWriter, r *http.Request) {
 			json.NewEncoder(w).Encode(vol)
 
 		case http.MethodDelete:
+			if !s.hasLocalRuntime() {
+				httpError(w, s.errLocalRuntimeUnavailable().Error(), http.StatusNotImplemented)
+				return
+			}
 			vol, err := s.resolveAccessibleVolume(ctx, r, id)
 			if err != nil {
 				httpError(w, err.Error(), http.StatusInternalServerError)
@@ -448,6 +456,10 @@ func (s *Server) handleVolumeActions(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(vol)
 
 	case "expand":
+		if !s.hasLocalRuntime() {
+			httpError(w, s.errLocalRuntimeUnavailable().Error(), http.StatusNotImplemented)
+			return
+		}
 		var req struct {
 			AddGB int `json:"add_gb"`
 		}
@@ -513,6 +525,10 @@ func (s *Server) handleVolumeActions(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(vol)
 
 	case "snapshot":
+		if !s.hasLocalRuntime() {
+			httpError(w, s.errLocalRuntimeUnavailable().Error(), http.StatusNotImplemented)
+			return
+		}
 		if vol.AttachedVM != "" {
 			if vm, _ := st.GetVMByOwner(ctx, vol.OwnerID, vol.AttachedVM); vm != nil && (vm.Status == db.StatusRunning || vm.Status == db.StatusPaused) {
 				httpError(w, "stop the sandbox before snapshotting this volume", http.StatusConflict)
@@ -584,12 +600,12 @@ func (s *Server) handleWebhooks(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAdminAccess(w, r) {
 		return
 	}
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil {
+	if s.getStore() == nil {
 		httpError(w, "store not available", http.StatusInternalServerError)
 		return
 	}
 	ctx := r.Context()
-	st := s.vmMgr.GetStore()
+	st := s.getStore()
 
 	switch r.Method {
 	case http.MethodGet:
@@ -661,12 +677,12 @@ func (s *Server) handleWebhookActions(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAdminAccess(w, r) {
 		return
 	}
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil {
+	if s.getStore() == nil {
 		httpError(w, "store not available", http.StatusInternalServerError)
 		return
 	}
 	ctx := r.Context()
-	st := s.vmMgr.GetStore()
+	st := s.getStore()
 
 	path := strings.TrimPrefix(r.URL.Path, "/api/v1/webhooks/")
 	parts := strings.Split(strings.Trim(path, "/"), "/")
@@ -781,12 +797,12 @@ func (s *Server) handleOTel(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAdminAccess(w, r) {
 		return
 	}
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil {
+	if s.getStore() == nil {
 		httpError(w, "store not available", http.StatusInternalServerError)
 		return
 	}
 	ctx := r.Context()
-	st := s.vmMgr.GetStore()
+	st := s.getStore()
 
 	switch r.Method {
 	case http.MethodGet:
@@ -826,12 +842,12 @@ func (s *Server) handleOTelTest(w http.ResponseWriter, r *http.Request) {
 		httpError(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil {
+	if s.getStore() == nil {
 		httpError(w, "store not available", http.StatusInternalServerError)
 		return
 	}
 	ctx := r.Context()
-	st := s.vmMgr.GetStore()
+	st := s.getStore()
 
 	cfg, err := st.GetOTelConfig(ctx)
 	if err != nil || cfg == nil {
@@ -913,12 +929,12 @@ func (s *Server) handleOTelTest(w http.ResponseWriter, r *http.Request) {
 // ===== Events & SSE Stream API =====
 
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil {
+	if s.getStore() == nil {
 		httpError(w, "store not available", http.StatusInternalServerError)
 		return
 	}
 	ctx := r.Context()
-	st := s.vmMgr.GetStore()
+	st := s.getStore()
 
 	switch r.Method {
 	case http.MethodGet:
@@ -1020,12 +1036,12 @@ func (s *Server) handleEventsStream(w http.ResponseWriter, r *http.Request) {
 // ===== Access API Keys API =====
 
 func (s *Server) handleAccessAPIKeys(w http.ResponseWriter, r *http.Request) {
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil {
+	if s.getStore() == nil {
 		httpError(w, "store not available", http.StatusInternalServerError)
 		return
 	}
 	ctx := r.Context()
-	st := s.vmMgr.GetStore()
+	st := s.getStore()
 
 	switch r.Method {
 	case http.MethodGet:
@@ -1106,12 +1122,12 @@ func (s *Server) handleAccessAPIKeys(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAccessAPIKeyActions(w http.ResponseWriter, r *http.Request) {
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil {
+	if s.getStore() == nil {
 		httpError(w, "store not available", http.StatusInternalServerError)
 		return
 	}
 	ctx := r.Context()
-	st := s.vmMgr.GetStore()
+	st := s.getStore()
 
 	id := r.URL.Path
 	switch {
@@ -1171,7 +1187,7 @@ func (s *Server) handleAccessAPIKeyActions(w http.ResponseWriter, r *http.Reques
 // ===== Environments API =====
 
 func (s *Server) handleEnvironments(w http.ResponseWriter, r *http.Request) {
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil {
+	if s.getStore() == nil {
 		httpError(w, "store not available", http.StatusInternalServerError)
 		return
 	}
@@ -1181,7 +1197,7 @@ func (s *Server) handleEnvironments(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	st := s.vmMgr.GetStore()
+	st := s.getStore()
 
 	switch r.Method {
 	case http.MethodGet:
@@ -1254,7 +1270,7 @@ func (s *Server) handleEnvironments(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleEnvironmentActions(w http.ResponseWriter, r *http.Request) {
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil {
+	if s.getStore() == nil {
 		httpError(w, "store not available", http.StatusInternalServerError)
 		return
 	}
@@ -1264,7 +1280,7 @@ func (s *Server) handleEnvironmentActions(w http.ResponseWriter, r *http.Request
 		return
 	}
 	ctx := r.Context()
-	st := s.vmMgr.GetStore()
+	st := s.getStore()
 
 	name := strings.TrimPrefix(r.URL.Path, "/api/v1/environments/")
 	name = strings.TrimSpace(name)
@@ -1353,12 +1369,12 @@ func (s *Server) handleEnvironmentActions(w http.ResponseWriter, r *http.Request
 // ===== Network Port Forwards API =====
 
 func (s *Server) handlePortForwards(w http.ResponseWriter, r *http.Request) {
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil {
+	if s.getStore() == nil {
 		httpError(w, "store not available", http.StatusInternalServerError)
 		return
 	}
 	ctx := r.Context()
-	st := s.vmMgr.GetStore()
+	st := s.getStore()
 
 	switch r.Method {
 	case http.MethodGet:
@@ -1558,12 +1574,12 @@ func (s *Server) handlePortForwards(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePortForwardActions(w http.ResponseWriter, r *http.Request) {
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil {
+	if s.getStore() == nil {
 		httpError(w, "store not available", http.StatusInternalServerError)
 		return
 	}
 	ctx := r.Context()
-	st := s.vmMgr.GetStore()
+	st := s.getStore()
 
 	id := strings.TrimPrefix(r.URL.Path, "/api/v1/network/port-forwards/")
 	id = strings.TrimSpace(id)
@@ -1646,12 +1662,12 @@ func (s *Server) handlePortForwardActions(w http.ResponseWriter, r *http.Request
 //   - DELETE /api/v1/sandboxes/<id>/ports/<port>   -> unexpose a guest port
 //   - POST   /api/v1/sandboxes/<id>/unexpose       -> unexpose a guest port
 func (s *Server) handleVMPorts(w http.ResponseWriter, r *http.Request, v *db.VM, action string, subParts []string) {
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil || v == nil {
+	if s.getStore() == nil || v == nil {
 		httpError(w, "store not available", http.StatusInternalServerError)
 		return
 	}
 	ctx := r.Context()
-	st := s.vmMgr.GetStore()
+	st := s.getStore()
 
 	// Unexpose via POST /api/v1/sandboxes/<id>/unexpose or DELETE /api/v1/sandboxes/<id>/ports/<port>
 	if action == "unexpose" || r.Method == http.MethodDelete {

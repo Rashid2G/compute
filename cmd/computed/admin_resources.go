@@ -710,13 +710,13 @@ func (s *Server) computeAdminResources(ctx context.Context) adminResourcesRespon
 	var limits config.ResourceLimits
 
 	countedJobVMs := make(map[string]bool)
-	if s.vmMgr != nil {
-		limits = s.vmMgr.GetResourceLimits()
-		defaultDiskMB := s.vmMgr.GetDefaults().DiskSizeMB
+	if st := s.getStore(); st != nil {
+		limits = s.resourceLimits()
+		defaultDiskMB := s.defaultsConfig().DiskSizeMB
 		if defaultDiskMB <= 0 {
 			defaultDiskMB = 20480
 		}
-		if vms, err := s.vmMgr.ListVMs(ctx); err == nil {
+		if vms, err := s.listVMRecords(ctx); err == nil {
 			for _, v := range vms {
 				if v == nil {
 					continue
@@ -745,74 +745,72 @@ func (s *Server) computeAdminResources(ctx context.Context) adminResourcesRespon
 				}
 			}
 		}
-		if st := s.vmMgr.GetStore(); st != nil {
-			if jobs, err := st.ListJobs(ctx, ""); err == nil {
-				for _, j := range jobs {
-					if j == nil {
-						continue
+		if jobs, err := st.ListJobs(ctx, ""); err == nil {
+			for _, j := range jobs {
+				if j == nil {
+					continue
+				}
+				jobAlloc.Total++
+				stateLower := strings.ToLower(j.State)
+				switch stateLower {
+				case "queued", "assigned":
+					jobAlloc.Queued++
+				case "running":
+					jobAlloc.Running++
+				case "succeeded":
+					jobAlloc.Succeeded++
+				case "failed", "canceled", "lost":
+					jobAlloc.Failed++
+				}
+				if (stateLower == "running" || stateLower == "assigned") && (j.VMID == "" || !countedJobVMs[j.VMID]) {
+					var spec struct {
+						VCPUs    int `json:"vcpus"`
+						MemoryMB int `json:"memory_mb"`
+						DiskMB   int `json:"disk_mb"`
 					}
-					jobAlloc.Total++
-					stateLower := strings.ToLower(j.State)
-					switch stateLower {
-					case "queued", "assigned":
-						jobAlloc.Queued++
-					case "running":
-						jobAlloc.Running++
-					case "succeeded":
-						jobAlloc.Succeeded++
-					case "failed", "canceled", "lost":
-						jobAlloc.Failed++
+					_ = json.Unmarshal([]byte(j.SpecJSON), &spec)
+					vcpus := spec.VCPUs
+					if vcpus <= 0 {
+						vcpus = 2
 					}
-					if (stateLower == "running" || stateLower == "assigned") && (j.VMID == "" || !countedJobVMs[j.VMID]) {
-						var spec struct {
-							VCPUs    int `json:"vcpus"`
-							MemoryMB int `json:"memory_mb"`
-							DiskMB   int `json:"disk_mb"`
-						}
-						_ = json.Unmarshal([]byte(j.SpecJSON), &spec)
-						vcpus := spec.VCPUs
-						if vcpus <= 0 {
-							vcpus = 2
-						}
-						memMB := spec.MemoryMB
-						if memMB <= 0 {
-							memMB = 2048
-						}
-						diskMB := spec.DiskMB
-						if diskMB <= 0 {
-							diskMB = defaultDiskMB
-						}
-						jobAlloc.VCPUsAllocated += vcpus
-						jobAlloc.MemoryMBAllocated += memMB
-						jobAlloc.DiskMBAllocated += diskMB
+					memMB := spec.MemoryMB
+					if memMB <= 0 {
+						memMB = 2048
 					}
+					diskMB := spec.DiskMB
+					if diskMB <= 0 {
+						diskMB = defaultDiskMB
+					}
+					jobAlloc.VCPUsAllocated += vcpus
+					jobAlloc.MemoryMBAllocated += memMB
+					jobAlloc.DiskMBAllocated += diskMB
 				}
 			}
-			if vols, err := st.ListVolumes(ctx); err == nil {
-				for _, vol := range filterNonJobVolumes(vols) {
-					if vol == nil || strings.HasPrefix(vol.ID, "vol_root_") {
-						continue
-					}
-					volAlloc.Total++
-					if strings.EqualFold(vol.Status, "attached") || vol.AttachedVM != "" {
-						volAlloc.Attached++
-					} else {
-						volAlloc.Available++
-					}
-					volAlloc.DiskMBAllocated += vol.SizeGB * 1024
+		}
+		if vols, err := st.ListVolumes(ctx); err == nil {
+			for _, vol := range filterNonJobVolumes(vols) {
+				if vol == nil || strings.HasPrefix(vol.ID, "vol_root_") {
+					continue
 				}
+				volAlloc.Total++
+				if strings.EqualFold(vol.Status, "attached") || vol.AttachedVM != "" {
+					volAlloc.Attached++
+				} else {
+					volAlloc.Available++
+				}
+				volAlloc.DiskMBAllocated += vol.SizeGB * 1024
 			}
-			if nodes, err := st.ListWorkerNodes(ctx); err == nil {
-				for _, n := range nodes {
-					if n == nil {
-						continue
-					}
-					workerAlloc.Total++
-					if strings.EqualFold(n.Status, "ready") {
-						workerAlloc.Ready++
-					} else {
-						workerAlloc.Offline++
-					}
+		}
+		if nodes, err := st.ListWorkerNodes(ctx); err == nil {
+			for _, n := range nodes {
+				if n == nil {
+					continue
+				}
+				workerAlloc.Total++
+				if strings.EqualFold(n.Status, "ready") {
+					workerAlloc.Ready++
+				} else {
+					workerAlloc.Offline++
 				}
 			}
 		}

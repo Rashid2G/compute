@@ -13,7 +13,7 @@ import type {
   WorkerNodeRecord,
   WorkerPoolRecord,
 } from '@/lib/types';
-import { cn } from '@/lib/utils';
+import { cn, dedupeWorkerPools } from '@/lib/utils';
 
 interface CreateVMDialogProps {
   open: boolean;
@@ -130,7 +130,7 @@ export function CreateVMDialog({
     [propWorkers, fetchedWorkers],
   );
   const pools = useMemo(
-    () => (propPools && propPools.length > 0 ? propPools : fetchedPools),
+    () => dedupeWorkerPools(propPools && propPools.length > 0 ? propPools : fetchedPools),
     [propPools, fetchedPools],
   );
   const stats = propStats ?? fetchedStats;

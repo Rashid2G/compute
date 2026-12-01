@@ -1353,3 +1353,64 @@ func TestStore_StartupScript(t *testing.T) {
 		t.Fatalf("StartupScript mismatch after update:\ngot:  %q\nwant: %q", gotUpdated.StartupScript, updatedScript)
 	}
 }
+
+func TestStore_PendingMigrationPersistence(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "pending-mig.db")
+	store, err := NewStore(dbPath)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	reqAt := time.Now().UTC().Truncate(time.Second)
+	vm := &VM{
+		ID:                          "vm-pend-1",
+		Name:                        "vm-pend-1",
+		Status:                      StatusRunning,
+		VCPUs:                       1,
+		MemoryMB:                    256,
+		WorkerID:                    "nod-src",
+		PoolID:                      "default",
+		PendingMigrationWorkerID:    "nod-dst",
+		PendingMigrationPoolID:      "gpu-pool",
+		PendingMigrationRequestedAt: &reqAt,
+		CreatedAt:                   reqAt,
+		UpdatedAt:                   reqAt,
+	}
+	if !vm.HasPendingMigration() {
+		t.Fatalf("expected HasPendingMigration() true when fields set")
+	}
+	if err := store.SaveVM(ctx, vm); err != nil {
+		t.Fatalf("SaveVM: %v", err)
+	}
+
+	got, err := store.GetVM(ctx, vm.ID)
+	if err != nil || got == nil {
+		t.Fatalf("GetVM: %v (got=%v)", err, got)
+	}
+	if !got.HasPendingMigration() || got.PendingMigrationWorkerID != "nod-dst" || got.PendingMigrationPoolID != "gpu-pool" || got.PendingMigrationRequestedAt == nil {
+		t.Fatalf("pending migration fields mismatch after GetVM: %+v", got)
+	}
+
+	list, err := store.ListVMs(ctx)
+	if err != nil || len(list) != 1 || !list[0].HasPendingMigration() {
+		t.Fatalf("ListVMs did not preserve pending migration fields: %+v err=%v", list, err)
+	}
+
+	got.ClearPendingMigration()
+	if got.HasPendingMigration() {
+		t.Fatalf("expected HasPendingMigration() false after ClearPendingMigration()")
+	}
+	if err := store.SaveVM(ctx, got); err != nil {
+		t.Fatalf("SaveVM clear: %v", err)
+	}
+
+	cleared, err := store.GetVM(ctx, vm.ID)
+	if err != nil || cleared == nil {
+		t.Fatalf("GetVM after clear: %v", err)
+	}
+	if cleared.HasPendingMigration() || cleared.PendingMigrationWorkerID != "" || cleared.PendingMigrationPoolID != "" || cleared.PendingMigrationRequestedAt != nil {
+		t.Fatalf("expected cleared pending migration fields, got %+v", cleared)
+	}
+}

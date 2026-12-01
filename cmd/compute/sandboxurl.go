@@ -15,6 +15,7 @@ import (
 
 // SSH host kinds returned in SandboxAccess.SSHHostKind.
 const (
+	SSHHostDaemon   = "daemon"
 	SSHHostHostname = "hostname"
 	SSHHostIP       = "ip_address"
 	SSHHostPublicIP = "public_ip"
@@ -39,6 +40,7 @@ type SandboxAccess struct {
 	Zone     string `json:"zone,omitempty"`
 
 	SSH           string `json:"ssh,omitempty"`
+	ProxySSH      string `json:"proxy_ssh,omitempty"`
 	SSHHost       string `json:"ssh_host,omitempty"`
 	SSHHostKind   string `json:"ssh_host_kind"`
 	SSHResolvable bool   `json:"ssh_resolvable"`
@@ -86,30 +88,28 @@ func sandboxAccessForVM(v *db.VM, sshUser string, port int) SandboxAccess {
 
 	sandboxLabel, tenant, zone, hostnameOK := splitSandboxHostname(acc.Hostname)
 	acc.Zone = zone
-	zoneDelegated := hostnameOK && zone != ""
 
-	// SSH target selection.
-	switch {
-	case acc.Hostname != "":
-		acc.SSHHost = acc.Hostname
-		acc.SSHHostKind = SSHHostHostname
-		acc.SSHResolvable = zoneDelegated
-		acc.SSHNote = fmt.Sprintf("%s requires %s to be delegated to this daemon's DNS responder.", acc.Hostname, acc.Zone)
-	case strings.TrimSpace(v.PublicIP) != "":
-		acc.SSHHost = strings.TrimSpace(v.PublicIP)
-		acc.SSHHostKind = SSHHostPublicIP
+	// SSH target selection: all SSH requests route through the Compute daemon
+	// (which relays locally or across the worker WebSocket tunnel) rather than
+	// dialing private worker guest IPs directly.
+	if acc.Sandbox != "" {
+		acc.SSHHost = acc.Sandbox
+		acc.SSHHostKind = SSHHostDaemon
 		acc.SSHResolvable = true
-		acc.SSHNote = "No DNS name yet; using the public IP."
-	case strings.TrimSpace(v.IPAddress) != "":
-		acc.SSHHost = strings.TrimSpace(v.IPAddress)
-		acc.SSHHostKind = SSHHostIP
-		acc.SSHResolvable = true
-		acc.SSHNote = "No DNS name yet; using the sandbox guest IP."
-	default:
-		acc.SSHNote = "No address is assigned to this sandbox yet."
-	}
-	if acc.SSHHost != "" {
-		acc.SSH = fmt.Sprintf("ssh %s@%s", sshUser, acc.SSHHost)
+		if sshUser == "compute" {
+			acc.SSH = "compute ssh " + acc.Sandbox
+		} else {
+			acc.SSH = fmt.Sprintf("compute ssh %s@%s", sshUser, acc.Sandbox)
+		}
+		acc.CLISSH = acc.SSH
+		acc.ProxySSH = fmt.Sprintf("ssh -o ProxyCommand=\"compute ssh --proxy %%h\" %s@%s", sshUser, acc.Sandbox)
+		if workerID := strings.TrimSpace(v.WorkerID); workerID != "" && workerID != "nod_host_local" {
+			acc.SSHNote = fmt.Sprintf("Routed through the Compute daemon to worker %s.", workerID)
+		} else {
+			acc.SSHNote = "Routed through the Compute daemon."
+		}
+	} else {
+		acc.SSHNote = "Sandbox identifier is unavailable."
 	}
 
 	// HTTP URL selection.
@@ -147,17 +147,19 @@ func sandboxAccessForVM(v *db.VM, sshUser string, port int) SandboxAccess {
 	}
 
 	if acc.Sandbox != "" {
-		acc.CLISSH = "compute ssh " + acc.Sandbox
 		acc.CLIURL = "compute url " + acc.Sandbox
 	}
 	return acc
 }
 
 // Primary returns the best single value for compact lists: the HTTP URL when
-// one resolves, otherwise the SSH name, otherwise nothing.
+// one resolves, otherwise the daemon-routed SSH command or target.
 func (a SandboxAccess) Primary() string {
 	if a.URL != "" {
 		return a.URL
+	}
+	if a.SSH != "" {
+		return a.SSH
 	}
 	return a.SSHHost
 }
@@ -174,6 +176,9 @@ func sandboxAccessLines(a SandboxAccess) []string {
 	}
 	if a.SSHNote != "" {
 		lines = append(lines, fmt.Sprintf("  %-14s %s", "SSH note:", a.SSHNote))
+	}
+	if a.ProxySSH != "" {
+		lines = append(lines, line("OpenSSH", a.ProxySSH))
 	}
 	lines = append(lines, line("URL", valueOrDash(a.URL)))
 	if a.URLNote != "" {

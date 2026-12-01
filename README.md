@@ -85,11 +85,21 @@ Run `make vet`, `make test`, and `make test-web` to verify local builds (see `ma
 
 ## Multi-Node Workers (Zero Inbound Ports)
 
+Deploy an unprivileged `compute-master` control plane (`docker-compose.master.yml`) and add KVM worker nodes (`docker-compose.worker.yml`) without Kubernetes or external databases:
+
 ```bash
-# On control plane: create enrollment token & run worker on remote KVM host
+# 1. On control-plane host (no KVM needed):
+make up-master
+
+# 2. Mint an enrollment token:
 compute worker token create --name worker-1 --pool gpu-pool
-compute-worker run --control-plane http://<host>:18080 --token <token> --name worker-1 --pool gpu-pool
+
+# 3. On each KVM worker host:
+./scripts/install.sh --worker
+COMPUTE_CONTROL_PLANE=https://<master-host>:18080 COMPUTE_WORKER_TOKEN=<token> COMPUTE_WORKER_NAME=worker-1 COMPUTE_POOL_ID=gpu-pool docker compose -f docker-compose.worker.yml up -d
 ```
+
+See [docs/multi-node.md](docs/multi-node.md) and [docs/architecture.md](docs/architecture.md).
 
 ---
 
@@ -109,8 +119,10 @@ For comprehensive details and production checklists, see [SECURITY.md](SECURITY.
 
 ## Documentation
 
+- **Architecture & Engineering Decisions**: [docs/architecture.md](docs/architecture.md)
+- **Multi-Node Master + Worker Guide**: [docs/multi-node.md](docs/multi-node.md)
 - **Operator Manual & API Site**: [docs/index.html](docs/index.html)
-- **Host Installation & Multi-Node Guide**: [docs/install.md](docs/install.md)
+- **Host Installation & Upgrade Guide**: [docs/install.md](docs/install.md)
 - **Configuration Reference**: [docs/configuration.md](docs/configuration.md)
 - **DNS & SSH Routing**: [docs/dns-ssh.md](docs/dns-ssh.md) · [docs/domain-options.md](docs/domain-options.md)
 - **Security & Contributing**: [SECURITY.md](SECURITY.md) · [CONTRIBUTING.md](CONTRIBUTING.md)

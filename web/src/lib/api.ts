@@ -27,6 +27,7 @@ import type {
   LaunchTemplateRequest,
   MigratePoolRequest,
   MigrateVMRequest,
+  MigrateWorkerRequest,
   NetworkAllocation,
   NetworkConfig,
   NetworkInspectResult,
@@ -34,6 +35,7 @@ import type {
   OTelConfigRecord,
   OperationRecord,
   PoolMigrationResponse,
+  WorkerMigrationResponse,
   PortForwardRecord,
   PrepareImageRequest,
   ProcessInfo,
@@ -760,6 +762,16 @@ export const api = {
   drainWorker(id: string): Promise<{ status: string }> {
     return request<{ status: string }>(`/workers/${encodeURIComponent(id)}/drain`, {
       method: 'POST',
+    });
+  },
+
+  migrateWorker(
+    id: string,
+    payload: MigrateWorkerRequest,
+  ): Promise<WorkerMigrationResponse> {
+    return request<WorkerMigrationResponse>(`/workers/${encodeURIComponent(id)}/migrate`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
     });
   },
 

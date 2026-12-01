@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"strconv"
 	"strings"
@@ -99,18 +100,67 @@ func (ct *clientTunnel) close() {
 func (c *Client) closeAllTunnels() {
 	c.tunMu.Lock()
 	defer c.tunMu.Unlock()
+	for id, cancel := range c.dialCancels {
+		cancel()
+		delete(c.dialCancels, id)
+	}
 	for id, ct := range c.tunnels {
 		ct.close()
 		delete(c.tunnels, id)
 	}
 }
 
+func validateTunnelTarget(targetAddr string) error {
+	host, portStr, err := net.SplitHostPort(strings.TrimSpace(targetAddr))
+	if err != nil {
+		return fmt.Errorf("invalid tunnel target %q: %w", targetAddr, err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("invalid tunnel port %q", portStr)
+	}
+	ip := net.ParseIP(strings.TrimSpace(host))
+	if ip != nil {
+		if ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
+			return fmt.Errorf("disallowed tunnel target IP %s", ip.String())
+		}
+	}
+	return nil
+}
+
 func (c *Client) handleTunnelOpen(ctx context.Context, open api.WorkerTunnelOpen) {
 	if open.TunnelID == "" || open.TargetAddr == "" {
 		return
 	}
-	dialer := &net.Dialer{Timeout: 10 * time.Second}
-	conn, err := dialer.DialContext(ctx, "tcp", open.TargetAddr)
+	var conn net.Conn
+	err := validateTunnelTarget(open.TargetAddr)
+	if err == nil {
+		timeout := 10 * time.Second
+		if open.TimeoutMS > 0 {
+			d := time.Duration(open.TimeoutMS) * time.Millisecond
+			if d < 100*time.Millisecond {
+				d = 100 * time.Millisecond
+			} else if d > 30*time.Second {
+				d = 30 * time.Second
+			}
+			timeout = d
+		}
+		dialCtx, cancelDial := context.WithTimeout(ctx, timeout)
+		c.tunMu.Lock()
+		if c.dialCancels == nil {
+			c.dialCancels = make(map[string]context.CancelFunc)
+		}
+		c.dialCancels[open.TunnelID] = cancelDial
+		c.tunMu.Unlock()
+
+		dialer := &net.Dialer{Timeout: timeout}
+		conn, err = dialer.DialContext(dialCtx, "tcp", open.TargetAddr)
+
+		c.tunMu.Lock()
+		delete(c.dialCancels, open.TunnelID)
+		c.tunMu.Unlock()
+		cancelDial()
+	}
 	if err != nil {
 		_ = c.send(ctx, api.WorkerTunnelClose{
 			WorkerMessage: api.WorkerMessage{
@@ -225,6 +275,10 @@ func (c *Client) handleTunnelData(frame api.WorkerTunnelData) {
 
 func (c *Client) handleTunnelClose(frame api.WorkerTunnelClose) {
 	c.tunMu.Lock()
+	if cancel := c.dialCancels[frame.TunnelID]; cancel != nil {
+		cancel()
+		delete(c.dialCancels, frame.TunnelID)
+	}
 	ct := c.tunnels[frame.TunnelID]
 	delete(c.tunnels, frame.TunnelID)
 	c.tunMu.Unlock()
@@ -271,43 +325,22 @@ func (c *Client) dispatchRPC(ctx context.Context, req api.WorkerRPCRequest) (int
 	}
 
 	switch req.Method {
+	case "vm.list":
+		vms, err := mgr.ListVMs(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if vms == nil {
+			vms = []*db.VM{}
+		}
+		return vms, nil
+
 	case "vm.create":
 		var payload api.WorkerVMCreateRequest
 		if err := json.Unmarshal(req.Payload, &payload); err != nil {
 			return nil, fmt.Errorf("invalid vm.create payload: %w", err)
 		}
-		createReq := vm.CreateRequest{
-			Name:              payload.Name,
-			OwnerID:           payload.OwnerID,
-			Tier:              payload.Tier,
-			VCPUs:             payload.VCPUs,
-			MemoryMB:          payload.MemoryMB,
-			DiskMB:            payload.DiskMB,
-			DiskGB:            payload.DiskGB,
-			Description:       payload.Description,
-			AutoStart:         payload.AutoStart,
-			Image:             payload.Image,
-			Template:          payload.Template,
-			IPAddress:         payload.IPAddress,
-			MACAddress:        payload.MACAddress,
-			PublicIP:          payload.PublicIP,
-			PublicIPEnabled:   payload.PublicIPEnabled,
-			DedicatedIP:       payload.DedicatedIP,
-			NetworkIsolation:  payload.NetworkIsolation,
-			Isolated:          payload.Isolated,
-			NetworkIsolated:   payload.NetworkIsolated,
-			DHCP:              payload.DHCP,
-			SSHPublicKey:      payload.SSHPublicKey,
-			AuthorizedSSHKeys: payload.AuthorizedSSHKeys,
-			SSHPassword:       payload.SSHPassword,
-			Protected:         payload.Protected,
-			StartupScript:     payload.StartupScript,
-			Command:           payload.Command,
-			BuildCommand:      payload.BuildCommand,
-			ExecUser:          payload.ExecUser,
-			PoolID:            payload.PoolID,
-			// On the worker itself, leave WorkerID local ("nod_host_local").
-		}
+		createReq := vmCreateRequestFromWorkerPayload(payload)
 		created, err := mgr.CreateVM(ctx, createReq)
 		if err != nil {
 			return nil, err
@@ -323,10 +356,60 @@ func (c *Client) dispatchRPC(ctx context.Context, req api.WorkerRPCRequest) (int
 		}
 		return created, nil
 
+	case "vm.clone":
+		var payload api.WorkerVMCloneRequest
+		if err := json.Unmarshal(req.Payload, &payload); err != nil {
+			return nil, fmt.Errorf("invalid vm.clone payload: %w", err)
+		}
+		if strings.TrimSpace(payload.SourceVMID) == "" {
+			return nil, fmt.Errorf("source_vm_id is required")
+		}
+		cloneReq := vmCreateRequestFromWorkerPayload(payload.Create)
+		cloned, err := mgr.CloneVM(ctx, payload.SourceVMID, cloneReq)
+		if err != nil {
+			return nil, err
+		}
+		if payload.Create.AutoStart {
+			if runErr := mgr.RunVM(ctx, cloned.ID); runErr != nil {
+				_ = mgr.DeleteVM(context.Background(), cloned.ID)
+				return nil, runErr
+			}
+			if updated, gerr := mgr.GetVM(ctx, cloned.ID); gerr == nil && updated != nil {
+				cloned = updated
+			}
+		}
+		return cloned, nil
+
+	case "vm.update_config":
+		var payload api.WorkerVMUpdateConfigRequest
+		if err := json.Unmarshal(req.Payload, &payload); err != nil {
+			return nil, fmt.Errorf("invalid vm.update_config payload: %w", err)
+		}
+		if strings.TrimSpace(payload.VMID) == "" {
+			return nil, fmt.Errorf("vm_id is required")
+		}
+		updReq := vm.UpdateVMConfigRequest{
+			PublicIP:           payload.PublicIP,
+			PublicIPEnabled:    payload.PublicIPEnabled,
+			DedicatedIP:        payload.DedicatedIP,
+			Protected:          payload.Protected,
+			NetworkIsolation:   payload.NetworkIsolation,
+			Isolated:           payload.Isolated,
+			Description:        payload.Description,
+			SSHPasswordEnabled: payload.SSHPasswordEnabled,
+			PoolID:             payload.PoolID,
+		}
+		return mgr.UpdateVMConfig(ctx, payload.VMID, updReq)
+
 	case "vm.start":
 		var payload api.WorkerVMIDRequest
 		if err := json.Unmarshal(req.Payload, &payload); err != nil {
 			return nil, fmt.Errorf("invalid vm.start payload: %w", err)
+		}
+		if len(payload.AuthorizedSSHKeys) > 0 {
+			if err := mgr.SyncOfflineSSHKeysIfExt4(ctx, payload.VMID, payload.AuthorizedSSHKeys); err != nil {
+				log.Printf("[worker] warning: pre-start SSH key sync for %s: %v", payload.VMID, err)
+			}
 		}
 		if err := mgr.RunVM(ctx, payload.VMID); err != nil {
 			return nil, err
@@ -348,8 +431,14 @@ func (c *Client) dispatchRPC(ctx context.Context, req api.WorkerRPCRequest) (int
 		if err := json.Unmarshal(req.Payload, &payload); err != nil {
 			return nil, fmt.Errorf("invalid vm.delete payload: %w", err)
 		}
-		if err := mgr.DeleteVM(ctx, payload.VMID); err != nil {
-			return nil, err
+		if payload.Force {
+			if err := mgr.ForceDeleteVM(ctx, payload.VMID); err != nil {
+				return nil, err
+			}
+		} else {
+			if err := mgr.DeleteVM(ctx, payload.VMID); err != nil {
+				return nil, err
+			}
 		}
 		return map[string]interface{}{"deleted": true, "vm_id": payload.VMID}, nil
 
@@ -430,6 +519,29 @@ func (c *Client) dispatchRPC(ctx context.Context, req api.WorkerRPCRequest) (int
 		}
 		return map[string]interface{}{"status": "synced", "vm_id": payload.VMID}, nil
 
+	case "vm.ensure_sshd":
+		var payload api.WorkerVMIDRequest
+		if err := json.Unmarshal(req.Payload, &payload); err != nil {
+			return nil, fmt.Errorf("invalid vm.ensure_sshd payload: %w", err)
+		}
+		if err := mgr.EnsureGuestSSHD(ctx, payload.VMID); err != nil {
+			return nil, err
+		}
+		return map[string]interface{}{"status": "ensured", "vm_id": payload.VMID}, nil
+
+	case "vm.artifact_map":
+		var payload api.WorkerVMArtifactMapRequest
+		if err := json.Unmarshal(req.Payload, &payload); err != nil {
+			return nil, fmt.Errorf("invalid vm.artifact_map payload: %w", err)
+		}
+		return mgr.ScanVMArtifactMap(ctx, payload.VMID, payload.Kind, payload.ChunkSize, payload.IncludeHashes)
+	case "vm.base_image_map":
+		var payload api.WorkerBaseImageMapRequest
+		if err := json.Unmarshal(req.Payload, &payload); err != nil {
+			return nil, fmt.Errorf("invalid vm.base_image_map payload: %w", err)
+		}
+		return mgr.ScanBaseImageMap(ctx, payload.Image, payload.ChunkSize, payload.IncludeHashes)
+
 	case "vm.export_disk":
 		var payload api.WorkerVMExportDiskRequest
 		if err := json.Unmarshal(req.Payload, &payload); err != nil {
@@ -446,6 +558,41 @@ func (c *Client) dispatchRPC(ctx context.Context, req api.WorkerRPCRequest) (int
 
 	default:
 		return nil, fmt.Errorf("unsupported rpc method %q", req.Method)
+	}
+}
+
+func vmCreateRequestFromWorkerPayload(payload api.WorkerVMCreateRequest) vm.CreateRequest {
+	return vm.CreateRequest{
+		Name:              payload.Name,
+		OwnerID:           payload.OwnerID,
+		Tier:              payload.Tier,
+		VCPUs:             payload.VCPUs,
+		MemoryMB:          payload.MemoryMB,
+		DiskMB:            payload.DiskMB,
+		DiskGB:            payload.DiskGB,
+		Description:       payload.Description,
+		AutoStart:         payload.AutoStart,
+		Image:             payload.Image,
+		Template:          payload.Template,
+		IPAddress:         payload.IPAddress,
+		MACAddress:        payload.MACAddress,
+		PublicIP:          payload.PublicIP,
+		PublicIPEnabled:   payload.PublicIPEnabled,
+		DedicatedIP:       payload.DedicatedIP,
+		NetworkIsolation:  payload.NetworkIsolation,
+		Isolated:          payload.Isolated,
+		NetworkIsolated:   payload.NetworkIsolated,
+		DHCP:              payload.DHCP,
+		SSHPublicKey:      payload.SSHPublicKey,
+		AuthorizedSSHKeys: payload.AuthorizedSSHKeys,
+		SSHPassword:       payload.SSHPassword,
+		Protected:         payload.Protected,
+		StartupScript:     payload.StartupScript,
+		Command:           payload.Command,
+		BuildCommand:      payload.BuildCommand,
+		ExecUser:          payload.ExecUser,
+		PoolID:            payload.PoolID,
+		// On the worker itself, leave WorkerID local ("nod_host_local").
 	}
 }
 

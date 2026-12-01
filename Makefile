@@ -1,4 +1,4 @@
-.PHONY: help all build build-ui dev-ui dev run test test-web test-coverage test-features vet docker-build setup up down clean clean-hard clean-hard-all preflight host-prepare setup-host build-images validate-compose benchmark bench install systemd release-tarballs
+.PHONY: help all build build-ui dev-ui dev run test test-web test-coverage test-features vet docker-build docker-build-master docker-build-worker setup up down up-master down-master up-worker down-worker clean clean-hard clean-hard-all preflight host-prepare setup-host build-images validate-compose benchmark bench install systemd release-tarballs
 
 VERSION ?= 0.1.0
 RELEASE_NAME ?= Compute
@@ -61,6 +61,12 @@ vet: ## Run go vet across all packages
 docker-build: ## Build Docker Compose images for daemon and worker
 	docker compose build
 
+docker-build-master: ## Build the unprivileged master control-plane Docker image
+	docker compose -f docker-compose.master.yml build
+
+docker-build-worker: ## Build the standalone compute-worker Docker image
+	docker compose -f docker-compose.worker.yml build
+
 setup: ## Prepare host and build Firecracker kernel, Ubuntu 24.04 rootfs, and SSH key
 	./scripts/install.sh
 
@@ -77,6 +83,32 @@ up: ## Start Compute stack via Docker Compose (bootstraps host/images if missing
 
 down: ## Stop Compute Docker Compose stack
 	docker compose --profile gui --profile worker down
+
+up-master: ## Start unprivileged control-plane master via docker-compose.master.yml
+	@set -e; \
+	if [ -f .env ]; then set -a; . ./.env; set +a; fi; \
+	master_dir="$${COMPUTE_MASTER_DATA_DIR:-./data/master}"; \
+	mkdir -p "$$master_dir/data/ssh"; \
+	docker compose -f docker-compose.master.yml up -d
+
+down-master: ## Stop unprivileged master control-plane stack
+	docker compose -f docker-compose.master.yml down
+
+up-worker: ## Start standalone KVM compute-worker via docker-compose.worker.yml (bootstraps host/images if missing)
+	@set -e; \
+	if [ -f .env ]; then set -a; . ./.env; set +a; fi; \
+	img_dir="$${COMPUTE_IMAGES_DIR:-$${COMPUTE_HOST_DATA_DIR:+$$COMPUTE_HOST_DATA_DIR/images}}"; \
+	img_dir="$${img_dir:-$(IMAGES_DIR)}"; \
+	worker_dir="$${COMPUTE_WORKER_DATA_DIR:-./data/worker}"; \
+	mkdir -p "$$worker_dir"; \
+	if [ ! -f "$$img_dir/vmlinux" ] || [ ! -f "$$img_dir/ubuntu-24.04.ext4" ] || [ ! -f "$$img_dir/ssh/id_ed25519" ]; then \
+		echo "==> Base images or internal SSH key missing in $$img_dir; running ./scripts/install.sh --worker..."; \
+		./scripts/install.sh --worker; \
+	fi
+	docker compose -f docker-compose.worker.yml up -d
+
+down-worker: ## Stop standalone compute-worker stack
+	docker compose -f docker-compose.worker.yml down
 
 clean: ## Remove build artifacts and temporary coverage/benchmark outputs
 	rm -rf bin/ dist/ coverage.out benchmark-results.json

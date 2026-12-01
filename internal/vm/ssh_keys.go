@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Rashid2G/compute/internal/agent"
 	"github.com/Rashid2G/compute/internal/db"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -180,11 +181,41 @@ func (m *Manager) SyncSSHKeysForOwner(ctx context.Context, ownerID string) (*SSH
 	return result, nil
 }
 
+// SyncOfflineSSHKeysIfExt4 writes explicitKeys (plus vm.SSHPublicKey) directly
+// into an offline ext2/3/4 sandbox rootfs image before boot or after migration.
+// Running, paused, or non-ext placeholder disks are skipped cleanly.
+func (m *Manager) SyncOfflineSSHKeysIfExt4(ctx context.Context, vmID string, explicitKeys []string) error {
+	vm, err := m.GetVM(ctx, vmID)
+	if err != nil || vm == nil || m.storMgr == nil {
+		return err
+	}
+	if vm.Status == db.StatusRunning || vm.Status == db.StatusPaused {
+		return nil
+	}
+	diskPath := strings.TrimSpace(vm.DiskPath)
+	if diskPath == "" || !hasExtFilesystem(diskPath) {
+		return nil
+	}
+	keys := make([]string, 0, len(explicitKeys)+1)
+	for _, k := range explicitKeys {
+		if trimmed := strings.TrimSpace(k); trimmed != "" {
+			keys = append(keys, trimmed)
+		}
+	}
+	if trimmed := strings.TrimSpace(vm.SSHPublicKey); trimmed != "" {
+		keys = append(keys, trimmed)
+	}
+	if m.storMgr.AuthorizedKeys(keys...) == "" {
+		return nil
+	}
+	return m.storMgr.ConfigureAuthorizedKeys(diskPath, keys...)
+}
+
 // maybeSyncSSHKeys reconciles managed keys in the background after a sandbox
 // starts or resumes. It retries briefly because guest sshd may still be
 // booting; failures are logged, never fatal to the sandbox lifecycle.
 func (m *Manager) maybeSyncSSHKeys(vm *db.VM) {
-	if vm == nil || m.store == nil || m.storMgr == nil {
+	if vm == nil || m.store == nil || m.storMgr == nil || m.cfg.ManagedByControlPlane {
 		return
 	}
 	m.mu.RLock()
@@ -258,6 +289,52 @@ done
 	}
 	if res.ExitCode != 0 {
 		return fmt.Errorf("write authorized_keys: %s", strings.TrimSpace(res.Stderr))
+	}
+	return nil
+}
+
+// EnsureGuestSSHD repairs /run/sshd, generates missing host keys, and starts
+// sshd inside a running microVM via the vsock compute-agent (never over SSH).
+func (m *Manager) EnsureGuestSSHD(ctx context.Context, vmID string) error {
+	vm, err := m.GetVM(ctx, vmID)
+	if err != nil {
+		return err
+	}
+	if vm == nil {
+		return fmt.Errorf("vm %s not found", vmID)
+	}
+	if !vm.Status.IsActiveRunning() {
+		return fmt.Errorf("vm %s is not running (status: %s)", vm.ID, vm.Status)
+	}
+	client, ok := m.tryAgent(ctx, vm)
+	if !ok {
+		return fmt.Errorf("compute-agent unavailable over vsock for vm %s", vm.ID)
+	}
+
+	const script = `mkdir -p /run/sshd
+chmod 0755 /run/sshd
+if ! ls /etc/ssh/ssh_host_*_key >/dev/null 2>&1; then
+  ssh-keygen -A </dev/null >/dev/null 2>&1 || true
+fi
+if [ -x /usr/sbin/sshd ]; then
+  if ! (command -v pgrep >/dev/null 2>&1 && pgrep -x sshd >/dev/null 2>&1); then
+    /usr/sbin/sshd </dev/null >/dev/null 2>&1 || true
+  fi
+fi`
+
+	execCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	res, err := client.Exec(execCtx, agent.Request{
+		Command:    script,
+		User:       "root",
+		TimeoutSec: 5,
+	})
+	if err != nil {
+		m.invalidateAgentOnDialErr(vm, err)
+		return err
+	}
+	if res != nil && res.ExitCode != 0 {
+		return fmt.Errorf("ensure guest sshd: %s", strings.TrimSpace(res.Stderr))
 	}
 	return nil
 }

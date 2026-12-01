@@ -23,9 +23,10 @@ import (
 // receive local paths.
 func (s *Server) safeConfig(isAdmin bool) config.GlobalConfig {
 	cfg := s.cfg
-	cfg.Resources = s.vmMgr.GetResourceLimits()
-	cfg.Network = s.vmMgr.GetNetworkManager().GetConfig()
-	cfg.Defaults = s.vmMgr.GetDefaults()
+	cfg.Resources = s.resourceLimits()
+	cfg.Network = s.networkConfig()
+	cfg.Defaults = s.defaultsConfig()
+	cfg.Server.Mode = s.cfg.EffectiveMode()
 	cfg.Server.AdminSecret = ""
 	cfg.Server.AdminPassword = ""
 	if !isAdmin {
@@ -167,11 +168,12 @@ func (s *Server) accessibleOwnerSet(r *http.Request) map[string]bool {
 // auth-disabled deployments) keep the global lookup. This prevents duplicate
 // names from resolving to another tenant's VM.
 func (s *Server) resolveAccessibleVM(ctx context.Context, r *http.Request, idOrName string) (*db.VM, error) {
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil {
+	store := s.getStore()
+	if store == nil {
 		return nil, nil
 	}
 	if _, isAdmin := s.currentOwnerID(r); isAdmin || !s.authEnabled() {
-		v, err := s.vmMgr.GetVM(ctx, idOrName)
+		v, err := s.getVMRecord(ctx, idOrName)
 		if err != nil || isJobVM(v) {
 			return nil, err
 		}
@@ -181,7 +183,7 @@ func (s *Server) resolveAccessibleVM(ctx context.Context, r *http.Request, idOrN
 		if ownerID == "" {
 			continue
 		}
-		v, err := s.vmMgr.GetStore().GetVMByOwner(ctx, ownerID, idOrName)
+		v, err := store.GetVMByOwner(ctx, ownerID, idOrName)
 		if err != nil {
 			return nil, err
 		}
@@ -197,11 +199,12 @@ func (s *Server) resolveAccessibleVM(ctx context.Context, r *http.Request, idOrN
 // are allowed, so an owner-scoped lookup is required. Administrators (and
 // legacy auth-disabled deployments) keep the global lookup.
 func (s *Server) resolveAccessibleVolume(ctx context.Context, r *http.Request, idOrName string) (*db.Volume, error) {
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil {
+	store := s.getStore()
+	if store == nil {
 		return nil, nil
 	}
 	if _, isAdmin := s.currentOwnerID(r); isAdmin || !s.authEnabled() {
-		vol, err := s.vmMgr.GetStore().GetVolume(ctx, idOrName)
+		vol, err := store.GetVolume(ctx, idOrName)
 		if err != nil || isJobVolume(vol) {
 			return nil, err
 		}
@@ -211,7 +214,7 @@ func (s *Server) resolveAccessibleVolume(ctx context.Context, r *http.Request, i
 		if ownerID == "" {
 			continue
 		}
-		vol, err := s.vmMgr.GetStore().GetVolumeByOwner(ctx, ownerID, idOrName)
+		vol, err := store.GetVolumeByOwner(ctx, ownerID, idOrName)
 		if err != nil {
 			return nil, err
 		}
@@ -225,17 +228,18 @@ func (s *Server) resolveAccessibleVolume(ctx context.Context, r *http.Request, i
 // resolveAccessibleSSHKey resolves an SSH key by ID or name within the caller's
 // owner scope so duplicate key names across tenants never collide.
 func (s *Server) resolveAccessibleSSHKey(ctx context.Context, r *http.Request, idOrName string) (*db.SSHKey, error) {
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil {
+	store := s.getStore()
+	if store == nil {
 		return nil, nil
 	}
 	if _, isAdmin := s.currentOwnerID(r); isAdmin || !s.authEnabled() {
-		return s.vmMgr.GetStore().GetSSHKey(ctx, idOrName)
+		return store.GetSSHKey(ctx, idOrName)
 	}
 	for _, ownerID := range s.ownerIDsFor(r) {
 		if ownerID == "" {
 			continue
 		}
-		key, err := s.vmMgr.GetStore().GetSSHKeyByOwner(ctx, ownerID, idOrName)
+		key, err := store.GetSSHKeyByOwner(ctx, ownerID, idOrName)
 		if err != nil {
 			return nil, err
 		}
@@ -261,17 +265,18 @@ func vmIdentifier(v *db.VM) string {
 // resolveAccessibleImage resolves a custom image name/ID while respecting
 // tenant ownership. Duplicate image names across tenants are allowed.
 func (s *Server) resolveAccessibleImage(ctx context.Context, r *http.Request, name string) (*db.CustomImage, error) {
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil {
+	store := s.getStore()
+	if store == nil {
 		return nil, nil
 	}
 	if _, isAdmin := s.currentOwnerID(r); isAdmin || !s.authEnabled() {
-		return s.vmMgr.GetImage(ctx, name)
+		return s.getImageRecord(ctx, name)
 	}
 	for _, ownerID := range s.ownerIDsFor(r) {
 		if ownerID == "" {
 			continue
 		}
-		img, err := s.vmMgr.GetStore().GetImageByOwner(ctx, ownerID, name)
+		img, err := store.GetImageByOwner(ctx, ownerID, name)
 		if err != nil {
 			return nil, err
 		}
@@ -286,17 +291,18 @@ func (s *Server) resolveAccessibleImage(ctx context.Context, r *http.Request, na
 // resolveAccessibleTemplate resolves a template name/ID while respecting tenant
 // ownership. Duplicate template names across tenants are allowed.
 func (s *Server) resolveAccessibleTemplate(ctx context.Context, r *http.Request, name string) (*db.Template, error) {
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil {
+	store := s.getStore()
+	if store == nil {
 		return nil, nil
 	}
 	if _, isAdmin := s.currentOwnerID(r); isAdmin || !s.authEnabled() {
-		return s.vmMgr.GetTemplate(ctx, name)
+		return s.getTemplateRecord(ctx, name)
 	}
 	for _, ownerID := range s.ownerIDsFor(r) {
 		if ownerID == "" {
 			continue
 		}
-		tpl, err := s.vmMgr.GetStore().GetTemplateByOwner(ctx, ownerID, name)
+		tpl, err := store.GetTemplateByOwner(ctx, ownerID, name)
 		if err != nil {
 			return nil, err
 		}
@@ -367,7 +373,10 @@ func (s *Server) authenticateRequestIfNeeded(r *http.Request) (*http.Request, *a
 
 // listVMsForOwners lists every VM owned by any of ownerIDs, de-duplicated.
 func (s *Server) listVMsForOwners(ctx context.Context, ownerIDs []string) []*db.VM {
-	store := s.vmMgr.GetStore()
+	store := s.getStore()
+	if store == nil {
+		return nil
+	}
 	seen := make(map[string]bool)
 	var out []*db.VM
 	for _, oid := range ownerIDs {
@@ -391,7 +400,10 @@ func (s *Server) listVMsForOwners(ctx context.Context, ownerIDs []string) []*db.
 
 // listVolumesForOwners lists every volume owned by any of ownerIDs, de-duplicated.
 func (s *Server) listVolumesForOwners(ctx context.Context, ownerIDs []string) []*db.Volume {
-	store := s.vmMgr.GetStore()
+	store := s.getStore()
+	if store == nil {
+		return nil
+	}
 	seen := make(map[string]bool)
 	var out []*db.Volume
 	for _, oid := range ownerIDs {
@@ -415,7 +427,10 @@ func (s *Server) listVolumesForOwners(ctx context.Context, ownerIDs []string) []
 
 // listJobsForOwners lists every job owned by any of ownerIDs, de-duplicated.
 func (s *Server) listJobsForOwners(ctx context.Context, ownerIDs []string) []*db.Job {
-	store := s.vmMgr.GetStore()
+	store := s.getStore()
+	if store == nil {
+		return nil
+	}
 	seen := make(map[string]bool)
 	var out []*db.Job
 	for _, oid := range ownerIDs {
@@ -479,7 +494,7 @@ func filterNonJobVolumes(vols []*db.Volume) []*db.Volume {
 func (s *Server) listAccessibleVMs(ctx context.Context, r *http.Request) ([]*db.VM, error) {
 	_, isAdmin := s.currentOwnerID(r)
 	if isAdmin {
-		vms, err := s.vmMgr.ListVMs(ctx)
+		vms, err := s.listVMRecords(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -494,7 +509,10 @@ func (s *Server) listAccessibleVMs(ctx context.Context, r *http.Request) ([]*db.
 // listAccessibleVolumes lists every non-job volume the caller can see.
 func (s *Server) listAccessibleVolumes(ctx context.Context, r *http.Request) ([]*db.Volume, error) {
 	_, isAdmin := s.currentOwnerID(r)
-	store := s.vmMgr.GetStore()
+	store := s.getStore()
+	if store == nil {
+		return []*db.Volume{}, nil
+	}
 	if isAdmin {
 		vols, err := store.ListVolumes(ctx)
 		if err != nil {
@@ -508,7 +526,10 @@ func (s *Server) listAccessibleVolumes(ctx context.Context, r *http.Request) ([]
 // listAccessibleJobs lists every job the caller can see.
 func (s *Server) listAccessibleJobs(ctx context.Context, r *http.Request) ([]*db.Job, error) {
 	_, isAdmin := s.currentOwnerID(r)
-	store := s.vmMgr.GetStore()
+	store := s.getStore()
+	if store == nil {
+		return []*db.Job{}, nil
+	}
 	if isAdmin {
 		return store.ListJobs(ctx, "")
 	}
@@ -518,10 +539,10 @@ func (s *Server) listAccessibleJobs(ctx context.Context, r *http.Request) ([]*db
 // ownerUsage computes live resource usage from the control-plane store.
 func (s *Server) ownerUsage(ctx context.Context, ownerID string) (*storeDB.QuotaUsage, error) {
 	usage := &storeDB.QuotaUsage{}
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil {
+	store := s.getStore()
+	if store == nil {
 		return usage, nil
 	}
-	store := s.vmMgr.GetStore()
 
 	vols, err := store.ListVolumesByOwner(ctx, ownerID)
 	if err != nil {
@@ -544,7 +565,7 @@ func (s *Server) ownerUsage(ctx context.Context, ownerID string) (*storeDB.Quota
 		return nil, err
 	}
 	defaultDiskMB := 0
-	if defaults := s.vmMgr.GetDefaults(); defaults.DiskSizeMB > 0 {
+	if defaults := s.defaultsConfig(); defaults.DiskSizeMB > 0 {
 		defaultDiskMB = defaults.DiskSizeMB
 	}
 	if defaultDiskMB <= 0 {
@@ -587,19 +608,19 @@ func (s *Server) ownerUsage(ctx context.Context, ownerID string) (*storeDB.Quota
 // can run before a VM is created. Templates (whether named through the template
 // field or resolved from the image field) contribute their resource specs.
 func (s *Server) estimateRequestResources(ctx context.Context, req vm.CreateRequest) (vcpus, memoryMB, diskMB int) {
-	defaults := s.vmMgr.GetDefaults()
+	defaults := s.defaultsConfig()
 	vcpus = req.VCPUs
 	memoryMB = req.MemoryMB
 	diskMB = req.DiskMB
 
 	var tpl *db.Template
 	if req.Template != "" {
-		tpl, _ = s.vmMgr.GetTemplate(ctx, req.Template)
+		tpl, _ = s.getTemplateRecord(ctx, req.Template)
 	} else if req.Image != "" {
 		// Only consult templates when the name is not a custom image, matching
 		// the manager's resolution order.
-		if img, err := s.vmMgr.GetImage(ctx, req.Image); err != nil || img == nil {
-			tpl, _ = s.vmMgr.GetTemplate(ctx, req.Image)
+		if img, err := s.getImageRecord(ctx, req.Image); err != nil || img == nil {
+			tpl, _ = s.getTemplateRecord(ctx, req.Image)
 		}
 	}
 	if tpl != nil {
@@ -670,10 +691,11 @@ func (s *Server) configureAuthIntegrations() {
 // authenticateAccessAPIKey verifies scoped keys stored in access_api_keys and
 // maps them back to the issuing user.
 func (s *Server) authenticateAccessAPIKey(ctx context.Context, token, clientIP string) (*auth.AuthContext, error) {
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil || s.metaStore == nil {
+	st := s.getStore()
+	if st == nil || s.metaStore == nil {
 		return nil, fmt.Errorf("scoped key store unavailable")
 	}
-	key, err := s.vmMgr.GetStore().GetAccessAPIKeyByToken(ctx, token)
+	key, err := st.GetAccessAPIKeyByToken(ctx, token)
 	if err != nil {
 		return nil, err
 	}
@@ -1149,7 +1171,7 @@ func (s *Server) enforceRunQuotaWithAdmin(ctx context.Context, isAdmin bool, v *
 		return fmt.Errorf("quota check failed: quota limits unavailable")
 	}
 
-	running, err := s.vmMgr.GetStore().ListVMsByOwner(ctx, v.OwnerID)
+	running, err := s.getStore().ListVMsByOwner(ctx, v.OwnerID)
 	if err != nil {
 		return fmt.Errorf("quota check failed: %w", err)
 	}

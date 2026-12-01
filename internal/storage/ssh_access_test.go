@@ -167,6 +167,77 @@ func TestConfigureSSHAccessDebugfs(t *testing.T) {
 	}
 }
 
+func TestPatchGuestInitSSHD(t *testing.T) {
+	legacyInit := strings.Join([]string{
+		"#!/bin/bash",
+		"export PATH=/usr/sbin:/sbin:/bin",
+		"mkdir -p /dev/pts /dev/shm /run /run/sshd /run/lock",
+		"mount -t tmpfs tmpfs /dev/shm 2>/dev/null || true",
+		"mount -t tmpfs tmpfs /run 2>/dev/null || true",
+		"/usr/sbin/sshd",
+		"",
+	}, "\n")
+
+	patched, changed := patchGuestInitSSHD([]byte(legacyInit))
+	if !changed {
+		t.Fatalf("expected legacy init to be patched")
+	}
+	patchedStr := string(patched)
+	mountIdx := strings.Index(patchedStr, "mount -t tmpfs tmpfs /run")
+	fixIdx := strings.Index(patchedStr, "mkdir -p /run/sshd && chmod 0755 /run/sshd")
+	if mountIdx < 0 || fixIdx <= mountIdx {
+		t.Fatalf("expected /run/sshd creation after tmpfs /run mount, got:\n%s", patchedStr)
+	}
+
+	// Idempotent on second pass.
+	second, changed2 := patchGuestInitSSHD(patched)
+	if changed2 || string(second) != patchedStr {
+		t.Fatalf("expected patchGuestInitSSHD to be idempotent, changed=%v", changed2)
+	}
+
+	// Non-script binaries must not be modified.
+	bin := []byte("\x7fELF\x02\x01\x01\x00mount -t tmpfs tmpfs /run\n")
+	if out, changedBin := patchGuestInitSSHD(bin); changedBin || !bytes.Equal(out, bin) {
+		t.Fatalf("expected binary /sbin/init not to be modified")
+	}
+}
+
+func TestConfigureSSHAccessPatchesLegacyInitDebugfs(t *testing.T) {
+	for _, tool := range []string{"truncate", "mkfs.ext4", "debugfs"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s not available: %v", tool, err)
+		}
+	}
+
+	dir := t.TempDir()
+	disk := filepath.Join(dir, "rootfs.ext4")
+	if out, err := exec.Command("truncate", "-s", "32M", disk).CombinedOutput(); err != nil {
+		t.Fatalf("truncate: %v: %s", err, out)
+	}
+	if out, err := exec.Command("mkfs.ext4", "-F", "-q", disk).CombinedOutput(); err != nil {
+		t.Fatalf("mkfs.ext4: %v: %s", err, out)
+	}
+
+	writeGuestFile(t, disk, "/etc/shadow", "root:$2a$10$existing:19000:0:99999:7:::\ncompute:$2a$10$existing:19000:0:99999:7:::\n")
+	writeGuestFile(t, disk, "/etc/ssh/sshd_config", "PasswordAuthentication no\n")
+	writeGuestFile(t, disk, "/sbin/init", "#!/bin/bash\nmkdir -p /run /run/sshd\nmount -t tmpfs tmpfs /run 2>/dev/null || true\n/usr/sbin/sshd\n")
+
+	m, err := NewManager(Config{BaseImagesDir: dir, VMsDir: filepath.Join(dir, "vms"), TemplatesDir: filepath.Join(dir, "templates"), SSHKeyPath: filepath.Join(dir, "missing-key")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.ConfigureAuthorizedKeys(disk, "ssh-ed25519 KEY1 user@example"); err != nil {
+		t.Fatalf("ConfigureAuthorizedKeys: %v", err)
+	}
+
+	gotInit := readGuestFile(t, disk, "/sbin/init")
+	mountIdx := strings.Index(gotInit, "mount -t tmpfs tmpfs /run")
+	fixIdx := strings.Index(gotInit, "mkdir -p /run/sshd")
+	if mountIdx < 0 || fixIdx <= mountIdx {
+		t.Fatalf("expected /sbin/init to be patched after tmpfs /run mount, got:\n%s", gotInit)
+	}
+}
+
 func TestConfigureAuthorizedKeysPreservesPasswordPolicy(t *testing.T) {
 	for _, tool := range []string{"truncate", "mkfs.ext4", "debugfs"} {
 		if _, err := exec.LookPath(tool); err != nil {

@@ -267,10 +267,12 @@ func (s *Server) validateCreateItem(ctx context.Context, r *http.Request, ownerI
 	}
 
 	if req.SSHPublicKey == "" && req.SSHKeyID == "" && !req.SSHNoDefaultKey && req.OwnerID == ownerID {
-		if def, err := s.vmMgr.GetStore().GetDefaultSSHKey(ctx, ownerID); err != nil {
-			log.Printf("[ssh-keys] default key lookup for %s: %v", ownerID, err)
-		} else if def != nil {
-			req.SSHKeyID = def.ID
+		if st := s.getStore(); st != nil {
+			if def, err := st.GetDefaultSSHKey(ctx, ownerID); err != nil {
+				log.Printf("[ssh-keys] default key lookup for %s: %v", ownerID, err)
+			} else if def != nil {
+				req.SSHKeyID = def.ID
+			}
 		}
 	}
 
@@ -305,11 +307,11 @@ func (s *Server) validateCreateItem(ctx context.Context, r *http.Request, ownerI
 			}
 			if tpl != nil {
 				req.Image = templateIdentifier(tpl)
-			} else if !s.vmMgr.IsPlatformBaseImage(req.Image) {
-				if globalImg, _ := s.vmMgr.GetImage(ctx, req.Image); globalImg != nil {
+			} else if !s.isPlatformBaseImage(req.Image) {
+				if globalImg, _ := s.getImageRecord(ctx, req.Image); globalImg != nil {
 					return &httpStatusError{code: http.StatusNotFound, err: errors.New("image not found")}
 				}
-				if globalTpl, _ := s.vmMgr.GetTemplate(ctx, req.Image); globalTpl != nil {
+				if globalTpl, _ := s.getTemplateRecord(ctx, req.Image); globalTpl != nil {
 					return &httpStatusError{code: http.StatusNotFound, err: errors.New("image not found")}
 				}
 			}
@@ -326,7 +328,7 @@ func (s *Server) reserveNodePlacement(ctx context.Context, req vm.CreateRequest,
 	defer s.createPlaceMu.Unlock()
 
 	var selectedNode *db.WorkerNode
-	if s.vmMgr != nil && s.vmMgr.GetStore() != nil {
+	if s.getStore() != nil {
 		workers, localNode, policy, pErr := s.buildPlacementNodes(ctx)
 		if pErr == nil && (len(workers) > 0 || localNode != nil) {
 			applyInFlight := func(n *db.WorkerNode) {
@@ -447,7 +449,7 @@ func (s *Server) executeCreateVM(ctx context.Context, isAdmin bool, req vm.Creat
 	var created *db.VM
 	if selectedNode != nil && selectedNode.ID != "nod_host_local" {
 		created, err = s.dispatchRemoteVMCreate(ctx, req, selectedNode)
-	} else {
+	} else if s.hasLocalRuntime() {
 		if selectedNode != nil {
 			req.WorkerID = selectedNode.ID
 			if req.PoolID == "" && selectedNode.PoolID != "" {
@@ -455,6 +457,11 @@ func (s *Server) executeCreateVM(ctx context.Context, isAdmin bool, req vm.Creat
 			}
 		}
 		created, err = s.vmMgr.CreateVM(ctx, req)
+	} else {
+		return nil, &httpStatusError{
+			code: http.StatusServiceUnavailable,
+			err:  errors.New("no ready worker nodes connected; enroll a worker with `compute worker token create`"),
+		}
 	}
 
 	if err != nil {
@@ -479,14 +486,14 @@ func (s *Server) executeCreateVM(ctx context.Context, isAdmin bool, req vm.Creat
 	}
 
 	// Auto-start runs outside createPlaceMu while the node placement reservation
-	// remains held until RunVM updates the VM status in SQLite.
+	// remains held until the node starts the VM and updates status in SQLite.
 	var startErr error
 	if created != nil && req.AutoStart {
 		if qErr := s.enforceRunQuotaWithAdmin(ctx, isAdmin, created); qErr != nil {
 			startErr = qErr
-		} else if runErr := s.vmMgr.RunVM(ctx, created.ID); runErr != nil {
+		} else if started, runErr := s.startVM(ctx, created); runErr != nil {
 			startErr = runErr
-		} else if started, gErr := s.vmMgr.GetVM(ctx, created.ID); gErr == nil && started != nil {
+		} else if started != nil {
 			created = started
 			if created.Status == db.StatusRunning {
 				s.schedulePostBootSetup(ctx, created)
@@ -494,7 +501,7 @@ func (s *Server) executeCreateVM(ctx context.Context, isAdmin bool, req vm.Creat
 				buildCommand := strings.TrimSpace(req.Command)
 				if startupScript != "" || buildCommand != "" {
 					s.runPostBootScripts(ctx, created, startupScript, buildCommand, req.ExecUser)
-					if refreshed, gErr := s.vmMgr.GetVM(ctx, created.ID); gErr == nil && refreshed != nil {
+					if refreshed, gErr := s.getVMRecord(ctx, created.ID); gErr == nil && refreshed != nil {
 						created = refreshed
 					}
 				}
@@ -536,26 +543,38 @@ func (s *Server) executeCloneVM(ctx context.Context, isAdmin bool, sourceVMID st
 		}
 	}
 	placeReq := req
-	if placeReq.WorkerID == "" && s.vmMgr != nil {
-		if src, gErr := s.vmMgr.GetVM(ctx, sourceVMID); gErr == nil && src != nil {
+	var src *db.VM
+	if gErr := func() error {
+		var err error
+		src, err = s.getVMRecord(ctx, sourceVMID)
+		return err
+	}(); gErr == nil && src != nil {
+		if placeReq.WorkerID == "" {
 			if src.WorkerID != "" {
 				placeReq.WorkerID = src.WorkerID
 			} else {
 				placeReq.WorkerID = "nod_host_local"
 			}
-			if placeReq.PoolID == "" {
-				placeReq.PoolID = src.PoolID
-			}
-			if req.VCPUs <= 0 && src.VCPUs > 0 {
-				vcpus = src.VCPUs
-			}
-			if req.MemoryMB <= 0 && src.MemoryMB > 0 {
-				memoryMB = src.MemoryMB
-			}
-			if req.DiskMB <= 0 && req.DiskGB <= 0 && src.DiskMB > 0 {
-				diskMB = src.DiskMB
-			}
 		}
+		if placeReq.PoolID == "" {
+			placeReq.PoolID = src.PoolID
+		}
+		if req.VCPUs <= 0 && src.VCPUs > 0 {
+			vcpus = src.VCPUs
+		}
+		if req.MemoryMB <= 0 && src.MemoryMB > 0 {
+			memoryMB = src.MemoryMB
+		}
+		if req.DiskMB <= 0 && req.DiskGB <= 0 && src.DiskMB > 0 {
+			diskMB = src.DiskMB
+		}
+	}
+	if src == nil {
+		return nil, &httpStatusError{code: http.StatusNotFound, err: errors.New("clone source not found")}
+	}
+	exec, execErr := s.executorForVM(src)
+	if execErr != nil {
+		return nil, execErr
 	}
 	_, releasePlacement, pErr := s.reserveNodePlacement(ctx, placeReq, vcpus, memoryMB, diskMB)
 	if pErr != nil {
@@ -563,7 +582,7 @@ func (s *Server) executeCloneVM(ctx context.Context, isAdmin bool, sourceVMID st
 	}
 	defer releasePlacement()
 
-	cloned, err := s.vmMgr.CloneVM(ctx, sourceVMID, req)
+	cloned, err := exec.CloneVM(ctx, src, req)
 	if err != nil {
 		var qErr *db.ErrQuotaExceeded
 		if errors.As(err, &qErr) {
@@ -585,9 +604,9 @@ func (s *Server) executeCloneVM(ctx context.Context, isAdmin bool, sourceVMID st
 	if req.AutoStart {
 		if qErr := s.enforceRunQuotaWithAdmin(ctx, isAdmin, cloned); qErr != nil {
 			startErr = qErr
-		} else if runErr := s.vmMgr.RunVM(ctx, cloned.ID); runErr != nil {
+		} else if started, runErr := s.startVM(ctx, cloned); runErr != nil {
 			startErr = runErr
-		} else if started, getErr := s.vmMgr.GetVM(ctx, cloned.ID); getErr == nil && started != nil {
+		} else if started != nil {
 			cloned = started
 			if cloned.Status == db.StatusRunning {
 				s.schedulePostBootSetup(ctx, cloned)
@@ -615,46 +634,27 @@ func (s *Server) restartSingleVM(ctx context.Context, isAdmin bool, v *db.VM, wa
 	if v == nil {
 		return nil, fmt.Errorf("vm not found")
 	}
-	vmKey := vmIdentifier(v)
+	exec, err := s.executorForVM(v)
+	if err != nil {
+		return nil, err
+	}
 	if v.Status == db.StatusRunning || v.Status == db.StatusPaused {
-		if vm.IsRemoteVM(v) {
-			updated, err := s.callRemoteVMLifecycle(ctx, v, "vm.stop")
-			if err != nil {
-				return nil, err
-			}
-			if updated != nil {
-				v = updated
-			}
-			s.removePortForwardsForVM(ctx, v, false)
-		} else {
-			if isAdmin {
-				if err := s.vmMgr.StopVM(ctx, vmKey); err != nil {
-					return nil, err
-				}
-			} else if err := s.vmMgr.StopVMForOwner(ctx, v.OwnerID, vmKey); err != nil {
-				return nil, err
-			}
-			s.removePortForwardsForVM(ctx, v, false)
-			if refreshed, gErr := s.vmMgr.GetVM(ctx, vmKey); gErr == nil && refreshed != nil {
-				v = refreshed
-			}
+		updated, err := exec.StopVM(ctx, isAdmin, v)
+		if err != nil {
+			return nil, err
 		}
+		if updated != nil {
+			v = updated
+		}
+		s.removePortForwardsForVM(ctx, v, false)
 	}
 	if err := s.enforceRunQuotaWithAdmin(ctx, isAdmin, v); err != nil {
 		return nil, &httpStatusError{code: http.StatusTooManyRequests, err: err}
 	}
-	if vm.IsRemoteVM(v) {
-		updated, err := s.callRemoteVMLifecycle(ctx, v, "vm.start")
-		if err != nil {
-			return nil, err
-		}
-		s.broadcastClusterUpdate()
-		return updated, nil
-	}
-	if err := s.vmMgr.RunVM(ctx, vmKey); err != nil {
+	v, err = exec.StartVM(ctx, v)
+	if err != nil {
 		return nil, err
 	}
-	v, _ = s.vmMgr.GetVM(ctx, vmKey)
 	if v != nil && v.Status == db.StatusRunning {
 		_ = waitSSH
 		s.schedulePostBootSetup(ctx, v)

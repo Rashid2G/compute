@@ -188,6 +188,7 @@ type WorkerTunnelOpen struct {
 	WorkerMessage
 	TunnelID   string `json:"tunnel_id"`
 	TargetAddr string `json:"target_addr"`
+	TimeoutMS  int    `json:"timeout_ms,omitempty"`
 }
 
 // WorkerTunnelData carries base64-encoded TCP stream bytes over the worker WebSocket.
@@ -241,7 +242,9 @@ type WorkerVMCreateRequest struct {
 
 // WorkerVMIDRequest identifies a sandbox for lifecycle RPCs.
 type WorkerVMIDRequest struct {
-	VMID string `json:"vm_id"`
+	VMID              string   `json:"vm_id"`
+	Force             bool     `json:"force,omitempty"`
+	AuthorizedSSHKeys []string `json:"authorized_ssh_keys,omitempty"`
 }
 
 // WorkerVMExecRequest executes a command inside a sandbox on a worker.
@@ -279,6 +282,28 @@ type WorkerVMSSHSyncRequest struct {
 	PublicKeys []string `json:"public_keys"`
 }
 
+// WorkerVMArtifactMapRequest asks a worker to scan an artifact for sparse non-zero chunks and optional hashes.
+type WorkerVMArtifactMapRequest struct {
+	VMID          string `json:"vm_id"`
+	Kind          string `json:"kind,omitempty"`
+	ChunkSize     int    `json:"chunk_size,omitempty"`
+	IncludeHashes bool   `json:"include_hashes,omitempty"`
+}
+
+// MigrationChunkSpec describes a single non-zero chunk extent inside a VM artifact.
+type MigrationChunkSpec struct {
+	Offset int64  `json:"offset"`
+	Length int    `json:"length"`
+	SHA256 string `json:"sha256,omitempty"`
+}
+
+// WorkerVMArtifactMapResponse describes the non-zero chunks and size of a VM artifact.
+type WorkerVMArtifactMapResponse struct {
+	TotalSize int64                `json:"total_size"`
+	ChunkSize int                  `json:"chunk_size"`
+	Chunks    []MigrationChunkSpec `json:"chunks"`
+}
+
 // WorkerVMExportDiskRequest requests a gzipped chunk of a VM disk or snapshot file.
 type WorkerVMExportDiskRequest struct {
 	VMID   string `json:"vm_id"`
@@ -295,16 +320,52 @@ type WorkerVMExportDiskResponse struct {
 	Data      string `json:"data"`
 	EOF       bool   `json:"eof"`
 	Gzipped   bool   `json:"gzipped"`
+	SHA256    string `json:"sha256,omitempty"`
 }
 
-// WorkerVMImportDiskRequest streams a disk/snapshot chunk to a target worker and optionally registers the VM.
+// WorkerBaseImageMapRequest asks a node to scan a base rootfs image for sparse non-zero chunks and hashes.
+type WorkerBaseImageMapRequest struct {
+	Image         string `json:"image,omitempty"`
+	ChunkSize     int    `json:"chunk_size,omitempty"`
+	IncludeHashes bool   `json:"include_hashes,omitempty"`
+}
+
+// WorkerVMImportDiskRequest streams a disk chunk to a target worker and optionally registers the VM.
 type WorkerVMImportDiskRequest struct {
-	VMID      string          `json:"vm_id"`
-	Kind      string          `json:"kind,omitempty"` // "disk" (default), "snapshot", "mem"
-	Offset    int64           `json:"offset"`
-	TotalSize int64           `json:"total_size"`
-	Data      string          `json:"data"`
-	Gzipped   bool            `json:"gzipped"`
-	Finalize  bool            `json:"finalize,omitempty"`
-	VM        json.RawMessage `json:"vm,omitempty"`
+	VMID              string          `json:"vm_id"`
+	Kind              string          `json:"kind,omitempty"` // "disk" (default)
+	Offset            int64           `json:"offset"`
+	TotalSize         int64           `json:"total_size"`
+	Data              string          `json:"data"`
+	Gzipped           bool            `json:"gzipped"`
+	SHA256            string          `json:"sha256,omitempty"`
+	Init              bool            `json:"init,omitempty"`
+	SeedBaseImage     bool            `json:"seed_base_image,omitempty"`
+	NoTruncate        bool            `json:"no_truncate,omitempty"`
+	Resize            bool            `json:"resize,omitempty"`
+	WriteZero         bool            `json:"write_zero,omitempty"`
+	RawLength         int             `json:"raw_length,omitempty"`
+	Finalize          bool            `json:"finalize,omitempty"`
+	VM                json.RawMessage `json:"vm,omitempty"`
+	AuthorizedSSHKeys []string        `json:"authorized_ssh_keys,omitempty"`
+}
+
+// WorkerVMCloneRequest clones an existing sandbox on a worker node.
+type WorkerVMCloneRequest struct {
+	SourceVMID string                `json:"source_vm_id"`
+	Create     WorkerVMCreateRequest `json:"create"`
+}
+
+// WorkerVMUpdateConfigRequest updates mutable sandbox configuration on a worker.
+type WorkerVMUpdateConfigRequest struct {
+	VMID               string  `json:"vm_id"`
+	PublicIP           *bool   `json:"public_ip,omitempty"`
+	PublicIPEnabled    *bool   `json:"public_ip_enabled,omitempty"`
+	DedicatedIP        *bool   `json:"dedicated_ip,omitempty"`
+	Protected          *bool   `json:"protected,omitempty"`
+	NetworkIsolation   *string `json:"network_isolation,omitempty"`
+	Isolated           *bool   `json:"isolated,omitempty"`
+	Description        *string `json:"description,omitempty"`
+	SSHPasswordEnabled *bool   `json:"ssh_password_enabled,omitempty"`
+	PoolID             *string `json:"pool_id,omitempty"`
 }

@@ -702,11 +702,11 @@ func (s *Server) handleUserActions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// Revoke any scoped access API keys in the control-plane store created by this user.
-		if s.vmMgr != nil && s.vmMgr.GetStore() != nil {
-			if keys, err := s.vmMgr.GetStore().ListAccessAPIKeysByCreator(r.Context(), user.Username); err == nil {
+		if st := s.getStore(); st != nil {
+			if keys, err := st.ListAccessAPIKeysByCreator(r.Context(), user.Username); err == nil {
 				for _, k := range keys {
 					if k != nil && k.ID != "" {
-						_ = s.vmMgr.GetStore().DeleteAccessAPIKey(r.Context(), k.ID)
+						_ = st.DeleteAccessAPIKey(r.Context(), k.ID)
 					}
 				}
 			}

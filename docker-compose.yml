@@ -45,6 +45,7 @@ services:
     ulimits:
       nofile: 65536
     environment:
+      COMPUTE_MODE: ${COMPUTE_MODE:-}
       COMPUTE_DATA_DIR: ${COMPUTE_DATA_DIR:-/var/lib/compute}
       COMPUTE_DB_PATH: ${COMPUTE_DB_PATH:-}
       COMPUTE_LISTEN: ${COMPUTE_LISTEN:-}
@@ -153,8 +154,8 @@ services:
       - http://127.0.0.1:${COMPUTE_API_PORT:-18080}
     command: []
 
-  # Optional multi-host worker. Experimental: keep this out of the default
-  # single-host install; the control plane runs local VMs by default.
+  # Optional multi-host worker. Use docker-compose.worker.yml on separate KVM
+  # hosts or `--profile worker` alongside a local control plane.
   compute-worker:
     <<: *worker-image
     profiles: ["worker"]
@@ -166,18 +167,21 @@ services:
     logging: *default-logging
     ulimits:
       nofile: 65536
-    depends_on:
-      computed:
-        condition: service_healthy
     environment:
+      COMPUTE_HOST_NETWORK: "1"
       COMPUTE_CONTROL_PLANE: ${COMPUTE_CONTROL_PLANE:-http://127.0.0.1:${COMPUTE_API_PORT:-18080}}
       COMPUTE_WORKER_ID: ${COMPUTE_WORKER_ID:-}
       COMPUTE_WORKER_TOKEN: ${COMPUTE_WORKER_TOKEN:-}
       COMPUTE_WORKER_NAME: ${COMPUTE_WORKER_NAME:-docker-worker}
       COMPUTE_POOL_ID: ${COMPUTE_POOL_ID:-default}
       COMPUTE_WORKER_STATE_DIR: ${COMPUTE_WORKER_STATE_DIR:-/var/lib/compute-worker}
+      COMPUTE_WORKER_HEALTH_LISTEN: ${COMPUTE_WORKER_HEALTH_LISTEN:-127.0.0.1:${COMPUTE_WORKER_HEALTH_PORT:-18081}}
+      COMPUTE_WORKER_AUTO_INIT_IMAGES: ${COMPUTE_WORKER_AUTO_INIT_IMAGES:-false}
       COMPUTE_FIRECRACKER_BIN: ${COMPUTE_FIRECRACKER_BIN:-}
       COMPUTE_CGROUP_ENFORCE: ${COMPUTE_CGROUP_ENFORCE:-}
+      COMPUTE_JAILER_ENABLED: ${COMPUTE_JAILER_ENABLED:-}
+      COMPUTE_JAILER_BIN: ${COMPUTE_JAILER_BIN:-}
+      COMPUTE_JAILER_DIR: ${COMPUTE_JAILER_DIR:-}
       COMPUTE_IMAGES_DIR: ${COMPUTE_IMAGES_DIR:-/var/lib/compute/images}
       COMPUTE_VMS_DIR: ${COMPUTE_VMS_DIR:-/var/lib/compute-worker/vms}
       COMPUTE_SSH_KEY_PATH: ${COMPUTE_SSH_KEY_PATH:-/var/lib/compute/images/ssh/id_ed25519}
@@ -194,6 +198,7 @@ services:
       COMPUTE_NETWORK_EGRESS_ALLOW_CIDRS: ${COMPUTE_NETWORK_EGRESS_ALLOW_CIDRS:-}
       COMPUTE_WORKER_BOOT_TIMEOUT_SECONDS: ${COMPUTE_WORKER_BOOT_TIMEOUT_SECONDS:-}
       COMPUTE_WORKER_ALLOW_LOCAL_EXEC: ${COMPUTE_WORKER_ALLOW_LOCAL_EXEC:-}
+      COMPUTE_ALLOW_UNREADY_STARTUP: ${COMPUTE_ALLOW_UNREADY_STARTUP:-}
     command: ["run"]
     volumes:
       - worker-data:/var/lib/compute-worker
@@ -203,11 +208,11 @@ services:
     devices:
       - /dev/kvm:/dev/kvm
     healthcheck:
-      test: ["CMD-SHELL", "pgrep -f /usr/local/bin/compute-worker >/dev/null"]
-      interval: 30s
+      test: ["CMD-SHELL", "curl -fsS \"http://127.0.0.1:${COMPUTE_WORKER_HEALTH_PORT:-18081}/healthz\""]
+      interval: 15s
       timeout: 5s
-      retries: 3
-      start_period: 10s
+      retries: 4
+      start_period: 15s
 
   # Local development helper: builds the daemon image with the working tree and
   # prints its version. The default install builds/uses the pinned image via

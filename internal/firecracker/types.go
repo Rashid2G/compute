@@ -45,12 +45,25 @@ type SnapshotCreateParams struct {
 	MemFilePath  string `json:"mem_file_path"`
 }
 
+// NetworkOverride remaps a snapshot network interface to a new host TAP device on restore.
+type NetworkOverride struct {
+	IfaceID     string `json:"iface_id"`
+	HostDevName string `json:"host_dev_name"`
+}
+
+// VsockOverride remaps the snapshot virtio-vsock host UDS path on restore.
+type VsockOverride struct {
+	UdsPath string `json:"uds_path"`
+}
+
 // SnapshotLoadParams parameters for loading a snapshot
 type SnapshotLoadParams struct {
-	SnapshotPath        string `json:"snapshot_path"`
-	MemFilePath         string `json:"mem_file_path"`
-	EnableDiffSnapshots bool   `json:"enable_diff_snapshots,omitempty"`
-	ResumeVM            bool   `json:"resume_vm"`
+	SnapshotPath        string            `json:"snapshot_path"`
+	MemFilePath         string            `json:"mem_file_path"`
+	EnableDiffSnapshots bool              `json:"enable_diff_snapshots,omitempty"`
+	ResumeVM            bool              `json:"resume_vm"`
+	NetworkOverrides    []NetworkOverride `json:"network_overrides,omitempty"`
+	VsockOverride       *VsockOverride    `json:"vsock_override,omitempty"`
 }
 
 // VsockConfig defines virtio-vsock device configuration for Firecracker API

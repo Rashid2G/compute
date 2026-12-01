@@ -204,10 +204,10 @@ func (s *Server) releaseServe(pf *db.PortForward) {
 // ===== Resolvers =====
 
 func (s *Server) ResolveServeSlug(ctx context.Context, slug string) (*network.TargetInfo, *network.Exposure, error) {
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil {
+	if s.getStore() == nil {
 		return nil, nil, fmt.Errorf("store not available")
 	}
-	pf, err := s.vmMgr.GetStore().GetPortForwardBySubdomain(ctx, slug)
+	pf, err := s.getStore().GetPortForwardBySubdomain(ctx, slug)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -218,10 +218,10 @@ func (s *Server) ResolveServeSlug(ctx context.Context, slug string) (*network.Ta
 }
 
 func (s *Server) ResolveServeExposure(ctx context.Context, id string) (*network.TargetInfo, *network.Exposure, error) {
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil {
+	if s.getStore() == nil {
 		return nil, nil, fmt.Errorf("store not available")
 	}
-	pf, err := s.vmMgr.GetStore().GetPortForward(ctx, id)
+	pf, err := s.getStore().GetPortForward(ctx, id)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -232,7 +232,7 @@ func (s *Server) ResolveServeExposure(ctx context.Context, id string) (*network.
 }
 
 func (s *Server) resolveServeTarget(ctx context.Context, pf *db.PortForward) (*network.TargetInfo, *network.Exposure, error) {
-	st := s.vmMgr.GetStore()
+	st := s.getStore()
 	v, err := st.GetVMByOwner(ctx, pf.OwnerID, pf.VMID)
 	if err != nil || v == nil {
 		v, _ = st.GetVM(ctx, pf.VMID)
@@ -303,7 +303,7 @@ func (s *Server) handleServeAuthorize(w http.ResponseWriter, r *http.Request) {
 // lets the CLI and SDKs hand out private links without embedding long-lived
 // credentials in URLs.
 func (s *Server) handleServeToken(w http.ResponseWriter, r *http.Request, v *db.VM) {
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil || v == nil {
+	if s.getStore() == nil || v == nil {
 		httpError(w, "store not available", http.StatusInternalServerError)
 		return
 	}
@@ -327,7 +327,7 @@ func (s *Server) handleServeToken(w http.ResponseWriter, r *http.Request, v *db.
 			guestPort = req.Port
 		}
 	}
-	pfs, err := s.vmMgr.GetStore().ListPortForwardsForVM(r.Context(), v.OwnerID, v.ID, v.Name)
+	pfs, err := s.getStore().ListPortForwardsForVM(r.Context(), v.OwnerID, v.ID, v.Name)
 	if err != nil {
 		httpError(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -367,10 +367,10 @@ func (s *Server) handleServeToken(w http.ResponseWriter, r *http.Request, v *db.
 
 // serveExposureForURL maps an absolute serve URL back to its exposure record.
 func (s *Server) serveExposureForURL(ctx context.Context, u *url.URL) (*db.PortForward, error) {
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil || u == nil {
+	if s.getStore() == nil || u == nil {
 		return nil, fmt.Errorf("store not available")
 	}
-	st := s.vmMgr.GetStore()
+	st := s.getStore()
 	if s.cfg.ServeMode() == "subdomain" {
 		domain := s.cfg.ServeDomainResolved()
 		host := strings.ToLower(u.Hostname())
@@ -630,10 +630,10 @@ func (r *servePortRegistry) release(id string) {
 
 // restore reopens listeners for persisted port-mode exposures after a restart.
 func (r *servePortRegistry) restore(ctx context.Context) {
-	if r.server.vmMgr == nil || r.server.vmMgr.GetStore() == nil {
+	if r.server.getStore() == nil {
 		return
 	}
-	pfs, err := r.server.vmMgr.GetStore().ListPortForwards(ctx)
+	pfs, err := r.server.getStore().ListPortForwards(ctx)
 	if err != nil {
 		return
 	}
@@ -652,7 +652,7 @@ func (r *servePortRegistry) restore(ctx context.Context) {
 		if port != pf.HostPort || pf.PublicURL != wantURL {
 			pf.HostPort = port
 			pf.PublicURL = wantURL
-			if err := r.server.vmMgr.GetStore().SavePortForward(ctx, pf); err != nil {
+			if err := r.server.getStore().SavePortForward(ctx, pf); err != nil {
 				log.Printf("[computed] could not update restored serve %s: %v", pf.ID, err)
 			}
 		}

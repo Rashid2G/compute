@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { api } from '@/lib/api';
+import { dedupeWorkerPools } from '@/lib/utils';
 import type {
   AdminResourcesResponse,
   AuditEventRecord,
@@ -116,7 +117,7 @@ export function useCluster(options: { enabled?: boolean } = {}): ClusterSnapshot
       if (data.config) setConfig(data.config);
       if (data.queue) setQueue(data.queue);
       if (data.workers) setWorkers(data.workers);
-      if (data.pools) setPools(data.pools);
+      if (data.pools) setPools(dedupeWorkerPools(data.pools));
       if (data.worker_tokens) setWorkerTokens(data.worker_tokens);
       if (data.scheduling_policy) setSchedulingPolicy(data.scheduling_policy);
       if (data.resources) setResources(data.resources);
@@ -222,7 +223,7 @@ export function useCluster(options: { enabled?: boolean } = {}): ClusterSnapshot
             if (configRes.status === 'fulfilled') setConfig(configRes.value);
             if (queueRes.status === 'fulfilled') setQueue(queueRes.value);
             if (workersRes.status === 'fulfilled') setWorkers(workersRes.value);
-            if (poolsRes.status === 'fulfilled') setPools(poolsRes.value);
+            if (poolsRes.status === 'fulfilled') setPools(dedupeWorkerPools(poolsRes.value));
             if (tokensRes.status === 'fulfilled') setWorkerTokens(tokensRes.value);
             if (policyRes.status === 'fulfilled') setSchedulingPolicy(policyRes.value);
             if (resourcesRes.status === 'fulfilled') setResources(resourcesRes.value);

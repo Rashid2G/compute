@@ -10,11 +10,12 @@
 #   ./scripts/install.sh [options]
 #
 # Options:
+#   --worker              Prepare host & images for a standalone compute-worker node
 #   --images-only         Only bootstrap kernel, rootfs, and SSH key (skip preflight & host-prepare)
 #   --skip-preflight      Skip read-only preflight checks
 #   --skip-host-prepare   Skip loading kernel modules and sysctl settings
 #   --force               Force rebuild of the Ubuntu 24.04 rootfs image even if present
-#   --up                  Start the Docker Compose stack (`docker compose up -d`) after setup
+#   --up                  Start the Docker Compose stack (all-in-one, or worker when --worker is set)
 #   -h, --help            Show this help message
 set -euo pipefail
 
@@ -23,6 +24,7 @@ export PATH="${PATH}:/sbin:/usr/sbin:/usr/local/sbin:/usr/local/bin"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT}"
 
+WORKER_MODE=0
 IMAGES_ONLY=0
 SKIP_PREFLIGHT=0
 SKIP_HOST_PREPARE=0
@@ -31,6 +33,10 @@ START_STACK=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
+        --worker)
+            WORKER_MODE=1
+            shift
+            ;;
         --images-only)
             IMAGES_ONLY=1
             shift
@@ -102,7 +108,7 @@ fi
 
 echo ""
 echo "==> [3/4] Installing Firecracker kernel (${IMAGES_DIR}/vmlinux)..."
-mkdir -p "${DATA_DIR}" "${IMAGES_DIR}/ssh" "${DATA_DIR}/vms" 2>/dev/null || sudo mkdir -p "${DATA_DIR}" "${IMAGES_DIR}/ssh" "${DATA_DIR}/vms"
+mkdir -p "${DATA_DIR}" "${IMAGES_DIR}/ssh" "${DATA_DIR}/vms" "${COMPUTE_WORKER_DATA_DIR:-${DATA_DIR}/worker}" 2>/dev/null || sudo mkdir -p "${DATA_DIR}" "${IMAGES_DIR}/ssh" "${DATA_DIR}/vms" "${COMPUTE_WORKER_DATA_DIR:-${DATA_DIR}/worker}"
 if [ "$(id -u)" -ne 0 ] && { [ ! -w "${IMAGES_DIR}" ] || [ ! -w "${IMAGES_DIR}/ssh" ]; }; then
     sudo chown -R "$(id -u):$(id -g)" "${IMAGES_DIR}" 2>/dev/null || true
 fi
@@ -126,7 +132,22 @@ echo "  Rootfs:   ${IMAGES_DIR}/ubuntu-24.04.ext4"
 echo "  SSH Key:  ${IMAGES_DIR}/ssh/id_ed25519"
 echo "==================================================================="
 
-if [ "${START_STACK}" -eq 1 ]; then
+if [ "${WORKER_MODE}" -eq 1 ]; then
+    if [ "${START_STACK}" -eq 1 ]; then
+        echo ""
+        echo "==> Starting Compute worker via docker-compose.worker.yml..."
+        docker compose -f docker-compose.worker.yml up -d
+        echo "==> Compute worker started. Check health with:"
+        echo "    curl -fsS http://127.0.0.1:${COMPUTE_WORKER_HEALTH_PORT:-18081}/healthz"
+    else
+        echo ""
+        echo "Next steps (Standalone Worker):"
+        echo "  1. Create a token on master: compute worker token create --name docker-worker"
+        echo "  2. Configure .env (COMPUTE_CONTROL_PLANE and COMPUTE_WORKER_TOKEN)"
+        echo "  3. Start worker container:   docker compose -f docker-compose.worker.yml up -d   (or: make up-worker)"
+        echo "  4. Check worker readiness:   curl -fsS http://127.0.0.1:${COMPUTE_WORKER_HEALTH_PORT:-18081}/readyz"
+    fi
+elif [ "${START_STACK}" -eq 1 ]; then
     echo ""
     echo "==> Starting Compute stack via Docker Compose..."
     docker compose up -d
