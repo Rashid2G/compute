@@ -212,6 +212,7 @@ function createMockServer() {
   const bulkActionCalls = [];
   const migrateCalls = [];
   const workerUpdateCalls = [];
+  const workerMigrateCalls = [];
   const policyUpdateCalls = [];
   const poolMigrateCalls = [];
   const bulkDeleteCalls = [];
@@ -394,6 +395,23 @@ function createMockServer() {
       }
       if (p === '/api/v1/volumes' && req.method === 'GET') return json(200, volumes);
       if (p === '/api/v1/workers' && req.method === 'GET') return json(200, workers);
+      const workerMigrateMatch = p.match(/^\/api\/v1\/workers\/([^/]+)\/migrate$/);
+      if (workerMigrateMatch && req.method === 'POST') {
+        const wid = decodeURIComponent(workerMigrateMatch[1]);
+        workerMigrateCalls.push({ worker_id: wid, body });
+        if (body.cordon_source) {
+          workers = workers.map((w) => (w.id === wid ? { ...w, status: 'cordoned' } : w));
+        }
+        return json(200, {
+          source_worker_id: wid,
+          target_worker_id: body.target_worker_id || '',
+          target_pool_id: body.target_pool_id || '',
+          sandboxes_migrated: 2,
+          sandboxes_failed: 0,
+          migrated_vm_ids: ['sbx-alpha', 'sbx-stopped'],
+          errors: [],
+        });
+      }
       const workerUpdateMatch = p.match(/^\/api\/v1\/workers\/([^/]+)$/);
       if (workerUpdateMatch && (req.method === 'PATCH' || req.method === 'PUT')) {
         workerUpdateCalls.push({ id: workerUpdateMatch[1], body });
@@ -416,12 +434,14 @@ function createMockServer() {
       if (poolMigrateMatch && req.method === 'POST') {
         poolMigrateCalls.push({ pool: poolMigrateMatch[1], body });
         return json(200, {
-          source_pool: poolMigrateMatch[1],
-          target_pool: body.target_pool_id || '',
-          workers_moved: 1,
+          source_pool_id: poolMigrateMatch[1],
+          target_pool_id: body.target_pool_id || '',
+          workers_moved: body.migrate_workers ? 1 : 0,
           workers_failed: 0,
-          sandboxes_migrated: 1,
+          sandboxes_migrated: 2,
           sandboxes_failed: 0,
+          moved_worker_ids: body.migrate_workers ? ['nod-1'] : [],
+          migrated_vm_ids: ['sbx-paused', 'sbx-running'],
           errors: [],
         });
       }
@@ -697,10 +717,17 @@ function createMockServer() {
         }
         if (sub === 'migrate' && req.method === 'POST') {
           migrateCalls.push({ id, body });
+          const nextStatus =
+            typeof body.start === 'boolean'
+              ? body.start
+                ? 'running'
+                : 'stopped'
+              : src?.status || 'stopped';
           vms = vms.map((v) =>
             v.id === id
               ? {
                   ...v,
+                  status: nextStatus,
                   worker_id: body.target_worker_id || v.worker_id,
                   pool_id: body.target_pool_id || v.pool_id,
                 }
@@ -835,6 +862,7 @@ function createMockServer() {
     createCalls,
     migrateCalls,
     workerUpdateCalls,
+    workerMigrateCalls,
     policyUpdateCalls,
     poolMigrateCalls,
     bulkDeleteCalls,
@@ -928,6 +956,7 @@ test('Compute branding, self-hosted lifecycle UX, Milestone 3 Sandboxes, Raw Ter
     createCalls,
     migrateCalls,
     workerUpdateCalls,
+    workerMigrateCalls,
     policyUpdateCalls,
     poolMigrateCalls,
     bulkDeleteCalls,
@@ -1322,6 +1351,21 @@ test('Compute branding, self-hosted lifecycle UX, Milestone 3 Sandboxes, Raw Ter
       await waitFor(cdp, `window.__getToastsText().includes('Migrated pool')`, 3000, 'migrate pool toast');
       assert.equal(poolMigrateCalls.length, 1);
       assert.equal(poolMigrateCalls[0].body.target_pool_id, 'gpu-pool');
+
+      // Migrate Worker
+      await cdp.evalJS(`document.querySelector('button[title="Migrate Sandboxes Off Worker"]').click()`);
+      await waitFor(cdp, `document.querySelector('[role="dialog"][aria-label="Migrate Worker"]') !== null`, 3000, 'migrate worker modal open');
+      await cdp.evalJS(`(() => {
+        const dlg = document.querySelector('[role="dialog"][aria-label="Migrate Worker"]');
+        const workerSel = dlg.querySelector('select[aria-label="Destination Worker Node"]');
+        window.__setReactInput(workerSel, 'nod-2');
+        dlg.querySelector('form').requestSubmit();
+      })()`);
+      await waitFor(cdp, `document.querySelector('[role="dialog"][aria-label="Migrate Worker"]') === null`, 3000, 'migrate worker modal closed');
+      await waitFor(cdp, `window.__getToastsText().includes('Migrated worker')`, 3000, 'migrate worker toast');
+      assert.equal(workerMigrateCalls.length, 1);
+      assert.equal(workerMigrateCalls[0].body.target_worker_id, 'nod-2');
+      assert.equal(workerMigrateCalls[0].body.cordon_source, true);
     });
 
     await t.test('Create Sandbox count > 1 sends ONE queued bulk-create request', async () => {
@@ -1409,6 +1453,26 @@ test('Compute branding, self-hosted lifecycle UX, Milestone 3 Sandboxes, Raw Ter
       await waitFor(cdp, `window.__getToastsText().includes('Migrated sandbox sbx-alpha')`, 3000, 'migrate sandbox toast');
       assert.equal(migrateCalls.length, 1);
       assert.equal(migrateCalls[0].body.target_worker_id, 'nod-2');
+      assert.equal(migrateCalls[0].body.start, true);
+
+      // Second migration with Start on target unchecked leaves start=false.
+      await cdp.realClick(`document.querySelector('button[aria-label="More actions for sbx-alpha"]')`);
+      await waitFor(cdp, `Array.from(document.querySelectorAll('[role="menuitem"]')).some(el => el.innerText.trim() === 'Migrate Sandbox')`, 3000, 'migrate menu item open 2');
+      await sleep(120);
+      await cdp.realClick(`Array.from(document.querySelectorAll('[role="menuitem"]')).find(el => el.innerText.trim() === 'Migrate Sandbox')`);
+      await waitFor(cdp, `document.querySelector('form[aria-label="Migrate Sandbox"]') !== null`, 3000, 'migrate sandbox modal open 2');
+      await cdp.evalJS(`(() => {
+        const form = document.querySelector('form[aria-label="Migrate Sandbox"]');
+        const workerSel = form.querySelector('select[aria-label="Target Worker Node"]');
+        window.__setReactInput(workerSel, 'nod-1');
+        const startCheckbox = form.querySelector('input[type="checkbox"]');
+        if (startCheckbox && startCheckbox.checked) startCheckbox.click();
+        form.requestSubmit();
+      })()`);
+      await waitFor(cdp, `document.querySelector('form[aria-label="Migrate Sandbox"]') === null`, 3000, 'migrate sandbox modal closed 2');
+      await waitFor(cdp, `window.__getToastsText().includes('Migrated sandbox sbx-alpha')`, 3000, 'migrate sandbox toast 2');
+      assert.equal(migrateCalls.length, 2);
+      assert.equal(migrateCalls[1].body.start, false);
     });
 
     await t.test('Access Users tab displays signup status, provisions users, and deletes non-admin users', async () => {

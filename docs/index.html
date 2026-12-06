@@ -672,8 +672,8 @@ compute job run --image ubuntu-24 --pool gpu-pool --files ./ --cwd /workspace --
                 <td><code>disk_hard_enforcement=true</code> enforces <code>allocated_disk_mb</code>, <code>host_reserved_disk_mb</code> (<code>2048</code> MB), and free disk. Any disk/RAM/CPU hard limit breach returns HTTP <code>429</code> <code>ResourceLimitError</code> (<code>RESOURCE_LIMIT_EXCEEDED</code>).</td>
               </tr>
               <tr>
-                <td>Sandbox &amp; Pool Migration</td>
-                <td><code>POST /api/v1/vms/{id}/migrate</code> streams chunked gzipped disk + snapshot/mem state to <code>target_worker_id</code> or <code>target_pool_id</code> (<code>force: true</code> stops &amp; restarts running VMs). <code>POST /api/v1/pools/{id}/migrate</code> moves workers and capacity-preflighted sandboxes.</td>
+                <td>Sandbox, Worker &amp; Pool Migration</td>
+                <td><code>POST /api/v1/vms/{id}/migrate</code>, <code>POST /api/v1/workers/{id}/migrate</code>, and <code>POST /api/v1/pools/{id}/migrate</code> move sandboxes across worker nodes via disk-only sparse delta sync (base-image copy-on-write seeding + SHA-256 verification). Running sandboxes pre-copy online, stop cleanly for final delta sync, and optionally start on the target (controlled by <code>start</code>, defaulting to current run state).</td>
               </tr>
               <tr>
                 <td>Persistent <code>/api/v1/ws</code> Sync</td>
@@ -704,11 +704,17 @@ curl -fsS -X PATCH http://127.0.0.1:18080/api/v1/workers/gpu-node-01 \
   -H "Content-Type: application/json" \
   -d '{"allocated_vcpus": 12, "allocated_mem_mb": 24576, "allocated_disk_mb": 153600}'
 
-# Migrate a sandbox to another worker or pool
+# Migrate a sandbox's disk to another worker or pool (running sandboxes pre-copy online, stop for delta sync, and restart)
 curl -fsS -X POST http://127.0.0.1:18080/api/v1/vms/dev-api/migrate \
   -H "Authorization: Bearer $COMPUTE_API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"target_pool_id": "gpu-pool", "force": true}'</code></pre>
+  -d '{"target_pool_id": "gpu-pool"}'
+
+# Evacuate all sandboxes off a worker node and cordon it
+curl -fsS -X POST http://127.0.0.1:18080/api/v1/workers/worker-01/migrate \
+  -H "Authorization: Bearer $COMPUTE_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"cordon_source": true}'</code></pre>
         </div>
       </section>
 
@@ -971,7 +977,7 @@ compute unexpose web 8080</code></pre>
               <tr>
                 <td><span class="method-badge method-post">POST</span></td>
                 <td><code>/api/v1/vms/{id}/migrate</code></td>
-                <td>Migrate sandbox disk (and snapshot/mem if paused) to <code>target_worker_id</code> or <code>target_pool_id</code> (<code>force: true</code> for running VMs).</td>
+                <td>Migrate a sandbox disk to <code>target_worker_id</code> or <code>target_pool_id</code> (running sandboxes pre-copy online, stop briefly for final delta sync, and start on target unless <code>start: false</code>).</td>
               </tr>
               <tr>
                 <td><span class="method-badge method-post">POST</span></td>
@@ -990,8 +996,13 @@ compute unexpose web 8080</code></pre>
               </tr>
               <tr>
                 <td><span class="method-badge method-post">POST</span></td>
+                <td><code>/api/v1/workers/{id}/migrate</code></td>
+                <td>Migrate all sandbox disks off a worker node (optionally cordoning source with <code>cordon_source</code>).</td>
+              </tr>
+              <tr>
+                <td><span class="method-badge method-post">POST</span></td>
                 <td><code>/api/v1/pools/{id}/migrate</code></td>
-                <td>Migrate workers (<code>migrate_workers</code>) and/or capacity-preflighted sandboxes (<code>migrate_sandboxes</code>) out of a pool.</td>
+                <td>Migrate pool sandboxes (capacity-preflighted across target workers) and optionally workers (<code>migrate_workers</code>).</td>
               </tr>
               <tr>
                 <td><span class="method-badge method-get">GET</span> / <span class="method-badge method-patch">PUT</span></td>

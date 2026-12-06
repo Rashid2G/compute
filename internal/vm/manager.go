@@ -37,20 +37,21 @@ import (
 )
 
 type Config struct {
-	FirecrackerBinary   string
-	JailerBinary        string
-	JailerEnabled       bool
-	JailerBaseDir       string
-	JailerUID           int
-	JailerGID           int
-	JailerNetNS         string
-	JailerDevFallback   bool
-	JailerUseNamespaces bool
-	CgroupParent        string
-	CgroupEnforce       bool
-	CgroupDevOverride   bool
-	Defaults            config.DefaultsConfig
-	Resources           config.ResourceLimits
+	FirecrackerBinary     string
+	JailerBinary          string
+	JailerEnabled         bool
+	JailerBaseDir         string
+	JailerUID             int
+	JailerGID             int
+	JailerNetNS           string
+	JailerDevFallback     bool
+	JailerUseNamespaces   bool
+	CgroupParent          string
+	CgroupEnforce         bool
+	CgroupDevOverride     bool
+	ManagedByControlPlane bool
+	Defaults              config.DefaultsConfig
+	Resources             config.ResourceLimits
 }
 
 type Manager struct {
@@ -82,6 +83,7 @@ type Manager struct {
 	inFlightDiskMB        atomic.Int64
 	inFlightMemMB         atomic.Int64
 	inFlightNames         map[string]struct{}
+	activeTAPSetups       map[string]int
 	execMu                sync.Mutex
 	execCancels           map[string]map[uint64]context.CancelFunc
 	execNextID            uint64
@@ -90,6 +92,9 @@ type Manager struct {
 	agentMu               sync.RWMutex
 	agentClients          map[string]*agent.Client
 	agentLive             map[string]bool
+	baseImgMapMu          sync.Mutex
+	baseImgMapKey         string
+	baseImgMap            *api.WorkerVMArtifactMapResponse
 }
 
 func NewManager(cfg Config, store *db.Store, netMgr *network.Manager, storMgr *storage.Manager) *Manager {
@@ -1383,7 +1388,14 @@ func sameAccountOwners(ownerA, ownerB string) bool {
 func (m *Manager) listVMsForIsolation(ctx context.Context) []*db.VM {
 	if m.store != nil {
 		if vms, err := m.store.ListVMs(ctx); err == nil {
-			return vms
+			out := make([]*db.VM, 0, len(vms))
+			for _, v := range vms {
+				if v == nil || IsRemoteVM(v) {
+					continue
+				}
+				out = append(out, v)
+			}
+			return out
 		}
 	}
 	m.mu.RLock()
@@ -1391,7 +1403,7 @@ func (m *Manager) listVMsForIsolation(ctx context.Context) []*db.VM {
 	seen := make(map[string]bool)
 	var out []*db.VM
 	for _, v := range m.vms {
-		if v == nil {
+		if v == nil || IsRemoteVM(v) {
 			continue
 		}
 		key := v.InternalID
@@ -1450,7 +1462,7 @@ func (m *Manager) buildIsolationConfigForVM(targetVM *db.VM, allVMs []*db.VM) ne
 }
 
 func (m *Manager) applyVMNetworkIsolation(ctx context.Context, targetVM *db.VM) {
-	if m.netMgr == nil || targetVM == nil || targetVM.TAPDevice == "" {
+	if m.netMgr == nil || targetVM == nil || targetVM.TAPDevice == "" || IsRemoteVM(targetVM) {
 		return
 	}
 	allVMs := m.listVMsForIsolation(ctx)
@@ -1464,7 +1476,7 @@ func (m *Manager) reconcileAccountNetworkIsolation(ctx context.Context, ownerID 
 	}
 	allVMs := m.listVMsForIsolation(ctx)
 	for _, v := range allVMs {
-		if v == nil || v.TAPDevice == "" || v.Status != db.StatusRunning {
+		if v == nil || v.TAPDevice == "" || v.Status != db.StatusRunning || IsRemoteVM(v) {
 			continue
 		}
 		if !sameAccountOwners(v.OwnerID, ownerID) {
@@ -2059,6 +2071,34 @@ func (m *Manager) CloneVM(ctx context.Context, srcVMID string, req CreateRequest
 	return m.CreateVM(ctx, req)
 }
 
+func (m *Manager) markTAPInUse(tap string) func() {
+	tap = strings.TrimSpace(tap)
+	if tap == "" {
+		return func() {}
+	}
+	m.mu.Lock()
+	if m.activeTAPSetups == nil {
+		m.activeTAPSetups = make(map[string]int)
+	}
+	m.activeTAPSetups[tap]++
+	m.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			m.mu.Lock()
+			if m.activeTAPSetups != nil {
+				if count := m.activeTAPSetups[tap] - 1; count <= 0 {
+					delete(m.activeTAPSetups, tap)
+				} else {
+					m.activeTAPSetups[tap] = count
+				}
+			}
+			m.mu.Unlock()
+		})
+	}
+}
+
 // RunVM starts an existing VM immediately if resources permit, or queues it if MaxRunningVMs is reached
 func (m *Manager) RunVM(ctx context.Context, vmID string) error {
 	m.admissionMu.Lock()
@@ -2093,6 +2133,8 @@ func (m *Manager) RunVM(ctx context.Context, vmID string) error {
 	}
 
 	// Launch VM process
+	releaseTAP := m.markTAPInUse(vm.TAPDevice)
+	defer releaseTAP()
 	if err := m.startVMProcessWithCPUWeight(ctx, vm, cpuWeight); err != nil {
 		return err
 	}
@@ -2125,6 +2167,8 @@ func (m *Manager) startVMProcessWithCPUWeight(ctx context.Context, vm *db.VM, cp
 	}
 
 	// 1. Ensure Network & TAP
+	releaseTAP := m.markTAPInUse(vm.TAPDevice)
+	defer releaseTAP()
 	if err := m.netMgr.EnsureNetwork(ctx); err != nil {
 		return fmt.Errorf("failed to ensure network: %w", err)
 	}
@@ -2342,10 +2386,15 @@ func (m *Manager) startVMProcessWithCPUWeight(ctx context.Context, vm *db.VM, cp
 		return fmt.Errorf("failed to set boot source: %w", err)
 	}
 
-	// Root Drive (Persistent Disk)
+	// Root Drive (Persistent Disk): pass path relative to vmDir when colocated so
+	// Firecracker snapshots stay portable across nodes with different --vms-dir roots.
+	rootDrivePath := vm.DiskPath
+	if filepath.Clean(filepath.Dir(vm.DiskPath)) == filepath.Clean(vmDir) {
+		rootDrivePath = filepath.Base(vm.DiskPath)
+	}
 	if err := fcClient.AttachDrive(ctx, firecracker.Drive{
 		DriveID:      "rootfs",
-		PathOnHost:   vm.DiskPath,
+		PathOnHost:   rootDrivePath,
 		IsRootDevice: true,
 		IsReadOnly:   false,
 	}); err != nil {
@@ -2388,7 +2437,7 @@ func (m *Manager) startVMProcessWithCPUWeight(ctx context.Context, vm *db.VM, cp
 	if err := fcClient.SetVsock(ctx, firecracker.VsockConfig{
 		VsockID:  "vsock",
 		GuestCID: guestCID,
-		UdsPath:  vsockPath,
+		UdsPath:  "vsock.sock",
 	}); err != nil {
 		log.Printf("[vm-manager] Warning: failed to configure vsock for vm %s: %v", vm.ID, err)
 	}
@@ -2781,6 +2830,7 @@ func (m *Manager) processQueue(ctx context.Context) {
 
 		cpuWeight, queueReason, capErr := m.evaluatePlacement(ctx, v, false)
 		if capErr == nil && queueReason == "" {
+			releaseTAP := m.markTAPInUse(v.TAPDevice)
 			if err := m.startVMProcessWithCPUWeight(ctx, v, cpuWeight); err == nil {
 				now := time.Now().UTC()
 				v.Status = db.StatusRunning
@@ -2788,6 +2838,7 @@ func (m *Manager) processQueue(ctx context.Context) {
 				v.AutoHibernated = false
 				v.HibernateReason = ""
 				_ = m.saveVMRecord(ctx, v)
+				releaseTAP()
 				m.reconcileAccountNetworkIsolation(ctx, v.OwnerID)
 				vmLock.Unlock()
 				m.queueMu.Lock()
@@ -2798,6 +2849,7 @@ func (m *Manager) processQueue(ctx context.Context) {
 			} else {
 				v.Status = db.StatusFailed
 				_ = m.saveVMRecord(ctx, v)
+				releaseTAP()
 				vmLock.Unlock()
 				m.queueMu.Lock()
 				delete(m.queueReasons, id)
@@ -2905,7 +2957,7 @@ func (m *Manager) saveStateInternal(ctx context.Context, vmID string, autoHibern
 		return fmt.Errorf("vm %s not found: %w", vmID, err)
 	}
 
-	if vm.Status != db.StatusRunning || !m.isAlive(vm.PID) {
+	if !vm.Status.IsActiveRunning() || !m.isAlive(vm.PID) {
 		vmLock.Unlock()
 		return fmt.Errorf("vm %s is not running (status: %s)", vmID, vm.Status)
 	}
@@ -2922,10 +2974,13 @@ func (m *Manager) saveStateInternal(ctx context.Context, vmID string, autoHibern
 
 	m.mu.RLock()
 	snapFn := m.snapshotter
+	procChecker := m.processChecker
 	m.mu.RUnlock()
 
-	// Flush guest filesystem before pause and snapshot
-	_ = m.flushGuest(ctx, vm)
+	// Flush guest filesystem before pause and snapshot (skip unroutable SSH dials in mock-snapshotter tests).
+	if snapFn == nil || m.guestSyncer != nil || m.hasLiveAgent(vm) {
+		_ = m.flushGuest(ctx, vm)
+	}
 
 	if snapFn != nil {
 		if err := snapFn(ctx, vm, snapPath, memPath); err != nil {
@@ -2949,8 +3004,8 @@ func (m *Manager) saveStateInternal(ctx context.Context, vmID string, autoHibern
 		}
 	}
 
-	// 3. Stop process
-	if vm.PID > 0 && vm.PID != os.Getpid() {
+	// 3. Stop process (avoid signaling fake PIDs when processChecker + snapshotter are mocked in tests).
+	if vm.PID > 0 && vm.PID != os.Getpid() && !(snapFn != nil && procChecker != nil) {
 		_ = killProcess(vm.PID, syscall.SIGKILL)
 	}
 	if vm.SocketPath != "" {
@@ -2965,6 +3020,9 @@ func (m *Manager) saveStateInternal(ctx context.Context, vmID string, autoHibern
 	}
 	if m.netMgr != nil && vm.TAPDevice != "" {
 		_ = m.netMgr.RemoveTAP(ctx, vm.TAPDevice)
+	}
+	if m.cgroupMgr != nil {
+		_ = m.cgroupMgr.Teardown(vm.ID)
 	}
 
 	vm.Status = db.StatusPaused
@@ -2987,6 +3045,17 @@ func (m *Manager) saveStateInternal(ctx context.Context, vmID string, autoHibern
 
 // ResumeVM restores a paused/snapshotted VM
 func (m *Manager) ResumeVM(ctx context.Context, vmID string) error {
+	resumedVM, syncNet, gwIP, prefixLen, err := m.resumeVMCore(ctx, vmID)
+	if err != nil {
+		return err
+	}
+	if syncNet && resumedVM != nil {
+		m.syncGuestNetworkAfterResume(resumedVM, resumedVM.IPAddress, gwIP, prefixLen)
+	}
+	return nil
+}
+
+func (m *Manager) resumeVMCore(ctx context.Context, vmID string) (*db.VM, bool, string, int, error) {
 	m.admissionMu.Lock()
 	defer m.admissionMu.Unlock()
 
@@ -2996,33 +3065,33 @@ func (m *Manager) ResumeVM(ctx context.Context, vmID string) error {
 
 	vm, err := m.getVMUnsafe(ctx, vmID)
 	if err != nil || vm == nil {
-		return fmt.Errorf("vm %s not found: %w", vmID, err)
+		return nil, false, "", 0, fmt.Errorf("vm %s not found: %w", vmID, err)
 	}
 
 	if vm.SnapshotPath == "" || vm.MemFilePath == "" {
-		return fmt.Errorf("vm %s has no snapshot state saved", vmID)
+		return nil, false, "", 0, fmt.Errorf("vm %s has no snapshot state saved", vmID)
 	}
 	if _, err := os.Stat(vm.SnapshotPath); err != nil {
-		return fmt.Errorf("snapshot file missing at %s: %w", vm.SnapshotPath, err)
+		return nil, false, "", 0, fmt.Errorf("snapshot file missing at %s: %w", vm.SnapshotPath, err)
 	}
 	if _, err := os.Stat(vm.MemFilePath); err != nil {
-		return fmt.Errorf("memory dump missing at %s: %w", vm.MemFilePath, err)
+		return nil, false, "", 0, fmt.Errorf("memory dump missing at %s: %w", vm.MemFilePath, err)
 	}
 
 	// Capacity check for resume (with soft+hard CPU overcommit & RAM pressure reclaim)
 	cpuWeight, queueReason, capErr := m.evaluatePlacement(ctx, vm, true)
 	if capErr != nil {
-		return capErr
+		return nil, false, "", 0, capErr
 	}
 	if queueReason != "" {
 		vm.Status = db.StatusQueued
 		m.enqueue(vm.ID, queueReason)
-		return m.saveVMRecord(ctx, vm)
+		return nil, false, "", 0, m.saveVMRecord(ctx, vm)
 	}
 
 	if m.launcher != nil {
 		if err := m.launcher(ctx, vm); err != nil {
-			return err
+			return nil, false, "", 0, err
 		}
 		m.dequeue(vm.ID)
 		now := time.Now().UTC()
@@ -3032,18 +3101,20 @@ func (m *Manager) ResumeVM(ctx context.Context, vmID string) error {
 		vm.AutoHibernated = false
 		vm.HibernateReason = ""
 		if err := m.saveVMRecord(ctx, vm); err != nil {
-			return err
+			return nil, false, "", 0, err
 		}
 		m.reconcileAccountNetworkIsolation(ctx, vm.OwnerID)
-		return nil
+		return vm, false, "", 0, nil
 	}
 
 	// 1. Ensure Network & TAP
+	releaseTAP := m.markTAPInUse(vm.TAPDevice)
+	defer releaseTAP()
 	if err := m.netMgr.EnsureNetwork(ctx); err != nil {
-		return fmt.Errorf("failed to ensure network: %w", err)
+		return nil, false, "", 0, fmt.Errorf("failed to ensure network: %w", err)
 	}
 	if err := m.netMgr.SetupTAP(ctx, vm.TAPDevice); err != nil {
-		return fmt.Errorf("failed to setup TAP device: %w", err)
+		return nil, false, "", 0, fmt.Errorf("failed to setup TAP device: %w", err)
 	}
 	m.applyVMNetworkIsolation(ctx, vm)
 
@@ -3064,7 +3135,7 @@ func (m *Manager) ResumeVM(ctx context.Context, vmID string) error {
 			log.Printf("[vm-manager] Warning: cgroups v2 setup for resumed vm %s: %v", vm.ID, cgErr)
 			if m.isCgroupEnforced() {
 				_ = m.netMgr.RemoveTAP(ctx, vm.TAPDevice)
-				return fmt.Errorf("failed to setup cgroup limits for resumed vm: %w", cgErr)
+				return nil, false, "", 0, fmt.Errorf("failed to setup cgroup limits for resumed vm: %w", cgErr)
 			}
 		}
 	}
@@ -3072,10 +3143,16 @@ func (m *Manager) ResumeVM(ctx context.Context, vmID string) error {
 	// 3. Launch new Firecracker process
 	vmDir := m.getVMStorageDir(vm)
 	if err := os.MkdirAll(vmDir, 0755); err != nil {
-		return fmt.Errorf("failed to create vm directory %s: %w", vmDir, err)
+		return nil, false, "", 0, fmt.Errorf("failed to create vm directory %s: %w", vmDir, err)
 	}
 	sockPath := filepath.Join(vmDir, "firecracker.sock")
 	logPath := filepath.Join(vmDir, "firecracker.log")
+	m.invalidateAgent(vm.ID)
+	if vm.InternalID != "" {
+		m.invalidateAgent(vm.InternalID)
+	}
+	_ = os.Remove(filepath.Join(vmDir, "vsock.sock"))
+	_ = os.Remove(filepath.Join(vmDir, "v.sock"))
 
 	var success bool
 	var cmd *exec.Cmd
@@ -3110,7 +3187,7 @@ func (m *Manager) ResumeVM(ctx context.Context, vmID string) error {
 	if m.cfg.JailerEnabled {
 		if !jailer.IsJailerAvailable(m.cfg.JailerBinary) {
 			if !m.cfg.JailerDevFallback {
-				return fmt.Errorf("jailer is enabled but jailer binary is unavailable at %s (fail-closed)", m.cfg.JailerBinary)
+				return nil, false, "", 0, fmt.Errorf("jailer is enabled but jailer binary is unavailable at %s (fail-closed)", m.cfg.JailerBinary)
 			}
 			log.Printf("[vm-manager] Warning: jailer enabled but unavailable, falling back to un-jailed resume (dev override)")
 		} else {
@@ -3164,7 +3241,7 @@ func (m *Manager) ResumeVM(ctx context.Context, vmID string) error {
 				memPathToLoad = ip.MemFileInChroot
 			} else {
 				if !m.cfg.JailerDevFallback {
-					return fmt.Errorf("failed to resume inside jailer: %w (fail-closed)", jErr)
+					return nil, false, "", 0, fmt.Errorf("failed to resume inside jailer: %w (fail-closed)", jErr)
 				}
 				log.Printf("[vm-manager] Warning: failed to resume inside Jailer (%v), falling back to un-jailed resume (dev override)", jErr)
 			}
@@ -3175,7 +3252,7 @@ func (m *Manager) ResumeVM(ctx context.Context, vmID string) error {
 		var launchErr error
 		cmd, launchErr = firecracker.LaunchProcess(m.cfg.FirecrackerBinary, sockPath, sanitizeFirecrackerID(fcID), logPath)
 		if launchErr != nil {
-			return fmt.Errorf("failed to launch firecracker process: %w", launchErr)
+			return nil, false, "", 0, fmt.Errorf("failed to launch firecracker process: %w", launchErr)
 		}
 	}
 
@@ -3184,19 +3261,30 @@ func (m *Manager) ResumeVM(ctx context.Context, vmID string) error {
 		if aErr := m.cgroupMgr.Assign(vm.ID, cmd.Process.Pid); aErr != nil {
 			log.Printf("[vm-manager] Warning: cgroups assign for resumed vm %s: %v", vm.ID, aErr)
 			if m.isCgroupEnforced() {
-				return fmt.Errorf("failed to assign resumed process to cgroup: %w", aErr)
+				return nil, false, "", 0, fmt.Errorf("failed to assign resumed process to cgroup: %w", aErr)
 			}
 		}
 	}
 
 	if err := firecracker.WaitForSocket(sockPath, 5*time.Second); err != nil {
-		return fmt.Errorf("firecracker socket not ready: %w", err)
+		return nil, false, "", 0, fmt.Errorf("firecracker socket not ready: %w", err)
 	}
 
-	// 4. Load Snapshot with resume=true
+	// 4. Load Snapshot with resume=true and override host TAP / vsock UDS paths for portability across hosts/workers.
 	fcClient := firecracker.NewClient(sockPath)
-	if err := fcClient.LoadSnapshot(ctx, snapPathToLoad, memPathToLoad, true); err != nil {
-		return fmt.Errorf("failed to load snapshot: %w", err)
+	loadParams := firecracker.SnapshotLoadParams{
+		SnapshotPath: snapPathToLoad,
+		MemFilePath:  memPathToLoad,
+		ResumeVM:     true,
+		NetworkOverrides: []firecracker.NetworkOverride{
+			{IfaceID: "eth0", HostDevName: vm.TAPDevice},
+		},
+	}
+	if jailerProc == nil {
+		loadParams.VsockOverride = &firecracker.VsockOverride{UdsPath: "vsock.sock"}
+	}
+	if err := fcClient.LoadSnapshotWithOptions(ctx, loadParams); err != nil {
+		return nil, false, "", 0, fmt.Errorf("failed to load snapshot: %w", err)
 	}
 
 	success = true
@@ -3216,7 +3304,7 @@ func (m *Manager) ResumeVM(ctx context.Context, vmID string) error {
 		go m.watchProcessExit(vm.ID, vm.PID, cmd)
 	}
 	if err := m.saveVMRecord(ctx, vm); err != nil {
-		return err
+		return nil, false, "", 0, err
 	}
 	m.reconcileAccountNetworkIsolation(ctx, vm.OwnerID)
 	m.maybeSyncSSHKeys(vm)
@@ -3228,7 +3316,86 @@ func (m *Manager) ResumeVM(ctx context.Context, vmID string) error {
 		_ = m.SyncClock(syncCtx, id, time.Now().UnixNano())
 	}(vm.ID)
 
-	return nil
+	// Reconcile guest IP/gateway synchronously after releasing locks (essential when migrated across worker subnets).
+	var syncNet bool
+	var gwIP string
+	prefixLen := 24
+	if m.netMgr != nil && vm.IPAddress != "" && vm.IPAddress != "dhcp" {
+		gwIP = m.netMgr.GetGatewayIP()
+		if maskIP := net.ParseIP(m.netMgr.GetNetmask()).To4(); maskIP != nil {
+			if ones, bits := net.IPMask(maskIP).Size(); bits == 32 && ones > 0 {
+				prefixLen = ones
+			}
+		}
+		syncNet = true
+	}
+
+	vmCopy := *vm
+	return &vmCopy, syncNet, gwIP, prefixLen, nil
+}
+
+func (m *Manager) syncGuestNetworkAfterResume(vm *db.VM, expectedIP, gwIP string, prefixLen int) {
+	if vm == nil {
+		return
+	}
+	parsedIP := net.ParseIP(strings.TrimSpace(expectedIP)).To4()
+	if parsedIP == nil {
+		return
+	}
+	ipStr := parsedIP.String()
+	gwStr := ""
+	if parsedGW := net.ParseIP(strings.TrimSpace(gwIP)).To4(); parsedGW != nil {
+		gwStr = parsedGW.String()
+	}
+	if prefixLen <= 0 || prefixLen > 32 {
+		prefixLen = 24
+	}
+
+	cidr := fmt.Sprintf("%s/%d", ipStr, prefixLen)
+	escapedCIDR := strings.ReplaceAll(cidr, ".", "\\.")
+	var cmd string
+	if gwStr != "" {
+		cmd = fmt.Sprintf(
+			"if ! ip -4 -o addr show dev eth0 2>/dev/null | grep -qE '[[:space:]]%s([[:space:]]|$)'; then ip addr flush dev eth0 && ip addr add %s brd + dev eth0 && ip link set eth0 up && ip route replace default via %s dev eth0 && { ping -c 1 -W 1 %s >/dev/null 2>&1 || true; }; fi",
+			escapedCIDR, cidr, gwStr, gwStr,
+		)
+	} else {
+		cmd = fmt.Sprintf(
+			"if ! ip -4 -o addr show dev eth0 2>/dev/null | grep -qE '[[:space:]]%s([[:space:]]|$)'; then ip addr flush dev eth0 && ip addr add %s brd + dev eth0 && ip link set eth0 up; fi",
+			escapedCIDR, cidr,
+		)
+	}
+
+	var lastDetail string
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		probeCtx, probeCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		client, ok := m.tryAgent(probeCtx, vm)
+		if ok && client != nil {
+			res, execErr := client.Exec(probeCtx, agent.Request{
+				Cmd:        []string{"sh", "-c", cmd},
+				User:       "root",
+				TimeoutSec: 3,
+			})
+			probeCancel()
+			if execErr == nil && res != nil && res.ExitCode == 0 {
+				return
+			}
+			if execErr != nil {
+				lastDetail = execErr.Error()
+			} else if res != nil {
+				lastDetail = fmt.Sprintf("exit=%d stderr=%s", res.ExitCode, strings.TrimSpace(res.Stderr))
+			}
+		} else {
+			probeCancel()
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if lastDetail != "" {
+		log.Printf("[vm-manager] Warning: timed out reconciling guest IP %s on resumed vm %s over vsock agent (%s)", cidr, vm.ID, lastDetail)
+		return
+	}
+	log.Printf("[vm-manager] Warning: timed out reconciling guest IP %s on resumed vm %s over vsock agent", cidr, vm.ID)
 }
 
 // StopVM gracefully shuts down a running VM, flushing caches, and cleaning runtime resources
@@ -3563,32 +3730,81 @@ func (m *Manager) deleteVMInternal(ctx context.Context, vmID string, deferred bo
 	return nil
 }
 
-// CleanupLocalVMFiles stops any local process/TAP/cgroup/storage artifacts for vmID without deleting its DB record.
-// Used when migrating a VM off nod_host_local onto a remote worker.
+// ForceDeleteVM clears deletion protection on the local VM record and deletes the VM.
+// Intended exclusively for control-plane-driven post-migration cleanup on a source worker.
+func (m *Manager) ForceDeleteVM(ctx context.Context, vmID string) error {
+	vmLock := m.getVMLock(vmID)
+	vmLock.Lock()
+	vm, err := m.getVMUnsafe(ctx, vmID)
+	if err == nil && vm != nil && vm.Protected {
+		vm.Protected = false
+		_ = m.saveVMRecord(ctx, vm)
+	}
+	vmLock.Unlock()
+	return m.DeleteVM(ctx, vmID)
+}
+
+// CleanupLocalVMFiles stops any local process/TAP/cgroup/storage artifacts for vmID without mutating its DB record.
+// Used when migrating a VM off nod_host_local onto a remote worker (where DB state is shared and already updated).
 func (m *Manager) CleanupLocalVMFiles(ctx context.Context, vmID string) error {
+	m.CancelVMExecs(vmID)
 	vmLock := m.getVMLock(vmID)
 	vmLock.Lock()
 	defer vmLock.Unlock()
 
 	vm, _ := m.getVMUnsafe(ctx, vmID)
-	if vm != nil {
-		_ = m.netMgr.ConfigureVMPublicIP(ctx, vm.IPAddress, vm.TAPDevice, false)
-	}
-	stopKey := vmID
-	if vm != nil && vm.InternalID != "" {
-		stopKey = vm.InternalID
-	}
-	_ = m.stopVMUnlocked(ctx, stopKey, false, true)
 	m.dequeue(vmID)
+	m.invalidateAgent(vmID)
+
+	isLocalOwner := vm != nil && (vm.WorkerID == "" || vm.WorkerID == "nod_host_local")
 	if vm != nil {
+		m.CancelVMExecs(vm.ID, vm.InternalID, vm.Name)
 		m.dequeue(vm.ID)
 		m.dequeue(vm.InternalID)
 		m.dequeue(vm.Name)
-		if vm.TAPDevice != "" {
-			_ = m.netMgr.RemoveTAP(ctx, vm.TAPDevice)
+		if vm.InternalID != "" {
+			m.invalidateAgent(vm.InternalID)
 		}
-		if vm.IPAddress != "" && vm.IPAddress != "dhcp" {
-			_ = m.netMgr.ReleaseDHCPLease(ctx, vm.MACAddress, vm.IPAddress)
+		if isLocalOwner {
+			if m.netMgr != nil {
+				_ = m.netMgr.ConfigureVMPublicIP(ctx, vm.IPAddress, vm.TAPDevice, false)
+				if vm.TAPDevice != "" {
+					_ = m.netMgr.RemoveTAP(ctx, vm.TAPDevice)
+				}
+				if vm.IPAddress != "" && vm.IPAddress != "dhcp" {
+					_ = m.netMgr.ReleaseDHCPLease(ctx, vm.MACAddress, vm.IPAddress)
+				}
+			}
+			if vm.PID > 0 && vm.PID != os.Getpid() && m.isAlive(vm.PID) {
+				_ = killProcess(vm.PID, syscall.SIGKILL)
+			}
+			if vm.SocketPath != "" {
+				_ = os.Remove(vm.SocketPath)
+			}
+			if vsockPath := m.GetVMVsockPath(vm); vsockPath != "" {
+				_ = os.Remove(vsockPath)
+			}
+		}
+	}
+
+	if jProc := m.removeJailerProcess(vmID); jProc != nil {
+		_ = jProc.Stop(2 * time.Second)
+		_ = jProc.Cleanup()
+	}
+	if vm != nil {
+		if jProc := m.removeJailerProcess(vm.ID); jProc != nil {
+			_ = jProc.Stop(2 * time.Second)
+			_ = jProc.Cleanup()
+		}
+		if vm.InternalID != "" {
+			if jProc := m.removeJailerProcess(vm.InternalID); jProc != nil {
+				_ = jProc.Stop(2 * time.Second)
+				_ = jProc.Cleanup()
+			}
+		}
+		m.cleanupJailer(vm.ID)
+		if vm.InternalID != "" {
+			m.cleanupJailer(vm.InternalID)
 		}
 		if m.cgroupMgr != nil {
 			_ = m.cgroupMgr.Teardown(vm.ID)
@@ -3596,15 +3812,21 @@ func (m *Manager) CleanupLocalVMFiles(ctx context.Context, vmID string) error {
 				_ = m.cgroupMgr.Teardown(vm.InternalID)
 			}
 		}
-		m.cleanupJailer(vm.ID)
-		if vm.InternalID != "" {
-			m.cleanupJailer(vm.InternalID)
-			_ = m.storMgr.CleanupVM(vm.InternalID)
-		} else {
-			_ = m.storMgr.CleanupVM(vm.ID)
+		if m.storMgr != nil {
+			if vm.InternalID != "" {
+				_ = m.storMgr.CleanupVM(vm.InternalID)
+			} else {
+				_ = m.storMgr.CleanupVM(vm.ID)
+			}
 		}
-	} else if m.storMgr != nil {
-		_ = m.storMgr.CleanupVM(vmID)
+	} else {
+		if m.cgroupMgr != nil {
+			_ = m.cgroupMgr.Teardown(vmID)
+		}
+		m.cleanupJailer(vmID)
+		if m.storMgr != nil {
+			_ = m.storMgr.CleanupVM(vmID)
+		}
 	}
 	return nil
 }
@@ -3622,6 +3844,12 @@ func (m *Manager) ReconcileAndPrune(ctx context.Context) ([]string, error) {
 
 	activeTAPs := make(map[string]bool)
 	knownTAPs := make(map[string]bool)
+	for tap, cnt := range m.activeTAPSetups {
+		if cnt > 0 && tap != "" {
+			activeTAPs[tap] = true
+			knownTAPs[tap] = true
+		}
+	}
 	reconcileOwners := make(map[string]bool)
 	for _, v := range vms {
 		if IsRemoteVM(v) {
@@ -3629,6 +3857,10 @@ func (m *Manager) ReconcileAndPrune(ctx context.Context) ([]string, error) {
 		}
 		if v.TAPDevice != "" {
 			knownTAPs[v.TAPDevice] = true
+			if m.activeTAPSetups[v.TAPDevice] > 0 {
+				activeTAPs[v.TAPDevice] = true
+				continue
+			}
 		}
 		switch v.Status {
 		case db.StatusRunning:
@@ -4179,6 +4411,7 @@ func (m *Manager) ExecVM(ctx context.Context, vmID string, req ExecRequest) (*Ex
 				TimeoutSec: req.Timeout,
 			})
 			if err != nil {
+				m.invalidateAgentOnDialErr(vm, err)
 				return nil, err
 			}
 			return &ExecResponse{
@@ -4253,6 +4486,7 @@ func (m *Manager) ExecVMInput(ctx context.Context, vmID string, req ExecRequest,
 				TimeoutSec: req.Timeout,
 			})
 			if err != nil {
+				m.invalidateAgentOnDialErr(vm, err)
 				return nil, err
 			}
 			return &ExecResponse{

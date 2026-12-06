@@ -303,10 +303,10 @@ func printUsageTo(w io.Writer) {
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Core Commands:")
 	fmt.Fprintln(w, "  auth               User accounts, authentication and API keys (login, signup, whoami, keys, logout)")
-	fmt.Fprintln(w, "  sandbox, vm        Manage isolated compute sandboxes (list, create, start, stop, exec, ssh, delete, info)")
+	fmt.Fprintln(w, "  sandbox, vm        Manage isolated compute sandboxes (list, create, start, stop, exec, ssh, migrate, delete, info)")
 	fmt.Fprintln(w, "  job, jobs          Run and monitor distributed compute jobs (run, list, info, logs, cancel)")
-	fmt.Fprintln(w, "  worker, workers    Manage worker nodes and enrollments (token create, list, info, cordon, drain, delete)")
-	fmt.Fprintln(w, "  pool, pools        Manage worker pools (list, create, delete)")
+	fmt.Fprintln(w, "  worker, workers    Manage worker nodes and enrollments (token create, list, info, cordon, uncordon, drain, migrate, delete)")
+	fmt.Fprintln(w, "  pool, pools        Manage worker pools (list, create, migrate, delete)")
 	fmt.Fprintln(w, "  image, images      Manage base and custom rootfs images (list, build, inspect, delete)")
 	fmt.Fprintln(w, "  template, templates Manage VM disk templates (list, create, launch, inspect, delete)")
 	fmt.Fprintln(w, "  keys               Manage saved SSH public keys (list, add, update, apply, delete)")
@@ -848,6 +848,9 @@ func handleSandboxCommand(ctx context.Context, client *DaemonClient, args []stri
 		}
 		fmt.Printf("Sandbox %s: network isolation set to %s\n", updated.Name, updated.NetworkIsolation)
 
+	case "migrate":
+		handleSandboxMigrateCommand(ctx, client, subArgs)
+
 	case "images", "image":
 		handleImageCommand(ctx, client, append([]string{"list"}, subArgs...))
 
@@ -974,12 +977,15 @@ func handleSandboxSSH(ctx context.Context, client *DaemonClient, args []string) 
 		os.Exit(1)
 	}
 
-	if v.Status != "running" {
+	if !v.Status.IsActiveRunning() && v.Status != db.StatusPaused {
 		fmt.Fprintf(os.Stderr, "Sandbox '%s' is not running (status: %s). Start it with: compute sandbox start %s\n", v.Name, v.Status, v.Name)
 		os.Exit(1)
 	}
 
-	canonicalID := v.ID
+	canonicalID := v.InternalID
+	if canonicalID == "" {
+		canonicalID = v.ID
+	}
 
 	if proxyMode {
 		query := url.Values{}
@@ -987,6 +993,11 @@ func handleSandboxSSH(ctx context.Context, client *DaemonClient, args []string) 
 		query.Set("mode", "stdio")
 		if user != "" {
 			query.Set("user", user)
+		}
+		if len(command) > 0 {
+			if p, convErr := strconv.Atoi(strings.TrimSpace(command[0])); convErr == nil && p > 0 && p <= 65535 {
+				query.Set("port", strconv.Itoa(p))
+			}
 		}
 
 		wsCtx, wsCancel := context.WithCancel(context.Background())
@@ -1575,8 +1586,17 @@ func handleWorkerCommand(ctx context.Context, client *DaemonClient, args []strin
 		fmt.Println("Worker Enrollment Token Generated:")
 		fmt.Printf("  Token: %s\n", resp.Token)
 		fmt.Println()
-		fmt.Println("Run this command on your worker machine to enroll:")
-		fmt.Printf("  compute-worker run --control-plane %s --token %s --pool %s\n", client.baseURL, resp.Token, *pool)
+		nameFlag := ""
+		dockerNameEnv := ""
+		if *name != "" {
+			nameFlag = fmt.Sprintf(" --name %s", *name)
+			dockerNameEnv = fmt.Sprintf(" COMPUTE_WORKER_NAME=%s", *name)
+		}
+		fmt.Println("Run with Docker Compose on your worker host:")
+		fmt.Printf("  COMPUTE_CONTROL_PLANE=%s COMPUTE_WORKER_TOKEN=%s%s COMPUTE_POOL_ID=%s docker compose -f docker-compose.worker.yml up -d\n", client.baseURL, resp.Token, dockerNameEnv, *pool)
+		fmt.Println()
+		fmt.Println("Or run with the compute-worker binary directly:")
+		fmt.Printf("  sudo compute-worker run --control-plane %s --token %s%s --pool %s\n", client.baseURL, resp.Token, nameFlag, *pool)
 
 	case "info":
 		if len(args) < 2 {
@@ -1604,6 +1624,16 @@ func handleWorkerCommand(ctx context.Context, client *DaemonClient, args []strin
 		}
 		fmt.Printf("Worker %s cordoned\n", args[1])
 
+	case "uncordon":
+		if len(args) < 2 {
+			printCommandError("missing required worker ID.", "Usage: compute worker uncordon <id>", "worker")
+		}
+		if err := client.UncordonWorker(ctx, args[1]); err != nil {
+			fmt.Fprintf(os.Stderr, "Error uncordoning worker: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("Worker %s uncordoned\n", args[1])
+
 	case "drain":
 		if len(args) < 2 {
 			printCommandError("missing required worker ID.", "Usage: compute worker drain <id>", "worker")
@@ -1613,6 +1643,9 @@ func handleWorkerCommand(ctx context.Context, client *DaemonClient, args []strin
 			os.Exit(1)
 		}
 		fmt.Printf("Worker %s draining\n", args[1])
+
+	case "migrate":
+		handleWorkerMigrateCommand(ctx, client, args[1:])
 
 	case "delete", "rm":
 		if len(args) < 2 {
@@ -1670,6 +1703,9 @@ func handlePoolCommand(ctx context.Context, client *DaemonClient, args []string)
 		}
 		fmt.Printf("Pool created: ID=%s Name=%s\n", pool.ID, pool.Name)
 
+	case "migrate":
+		handlePoolMigrateCommand(ctx, client, args[1:])
+
 	case "delete", "rm":
 		if len(args) < 2 {
 			printCommandError("missing required pool ID.", "Usage: compute pool delete <id>", "pool")
@@ -1682,6 +1718,193 @@ func handlePoolCommand(ctx context.Context, client *DaemonClient, args []string)
 
 	default:
 		printCommandError(fmt.Sprintf("unknown pool command '%s'.", sub), "", "pool")
+	}
+}
+
+func reorderFlagsFirst(args []string, valueFlags map[string]bool) []string {
+	var flags []string
+	var positional []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			positional = append(positional, args[i+1:]...)
+			break
+		}
+		if len(arg) > 1 && arg[0] == '-' {
+			flags = append(flags, arg)
+			if !strings.Contains(arg, "=") {
+				name := strings.TrimLeft(arg, "-")
+				if valueFlags[name] && i+1 < len(args) {
+					flags = append(flags, args[i+1])
+					i++
+				}
+			}
+			continue
+		}
+		positional = append(positional, arg)
+	}
+	return append(flags, positional...)
+}
+
+func resolveWorkerID(ctx context.Context, client *DaemonClient, ref string) string {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return ""
+	}
+	workers, err := client.ListWorkers(ctx)
+	if err != nil {
+		return ref
+	}
+	for _, w := range workers {
+		if w.ID == ref || w.Name == ref {
+			return w.ID
+		}
+	}
+	return ref
+}
+
+func resolvePoolID(ctx context.Context, client *DaemonClient, ref string) string {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return ""
+	}
+	pools, err := client.ListPools(ctx)
+	if err != nil {
+		return ref
+	}
+	for _, p := range pools {
+		if p.ID == ref || p.Name == ref {
+			return p.ID
+		}
+	}
+	return ref
+}
+
+func handleSandboxMigrateCommand(ctx context.Context, client *DaemonClient, args []string) {
+	fs := flag.NewFlagSet("sandbox migrate", flag.ExitOnError)
+	targetWorker := fs.String("worker", "", "Destination worker node ID or name")
+	targetPool := fs.String("pool", "", "Destination worker pool ID or name")
+	startFlag := fs.Bool("start", false, "Start sandbox on target after migration (defaults to keeping current run state)")
+	_ = fs.Parse(reorderFlagsFirst(args, map[string]bool{
+		"worker": true,
+		"pool":   true,
+	}))
+	if fs.NArg() < 1 {
+		printCommandError("missing required sandbox name or ID.", "Usage: compute sandbox migrate <name|id> [--worker <id|name>] [--pool <id|name>] [--start=true|false]", "sandbox")
+	}
+
+	targetRef, err := resolveSandboxReference(ctx, client, fs.Arg(0))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error resolving sandbox %s: %v\n", fs.Arg(0), err)
+		os.Exit(1)
+	}
+
+	var startPtr *bool
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "start" {
+			val := *startFlag
+			startPtr = &val
+		}
+	})
+
+	migCtx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	defer cancel()
+
+	migrated, err := client.MigrateVM(migCtx, targetRef.ID, api.MigrateVMRequest{
+		TargetWorkerID: resolveWorkerID(ctx, client, *targetWorker),
+		TargetPoolID:   resolvePoolID(ctx, client, *targetPool),
+		Start:          startPtr,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error migrating sandbox %s: %v\n", targetRef.ID, err)
+		os.Exit(1)
+	}
+	fmt.Printf("Sandbox %s (%s): migrated to worker %s (pool=%s status=%s)\n",
+		migrated.Name, migrated.ID, migrated.WorkerID, migrated.PoolID, migrated.Status)
+}
+
+func handleWorkerMigrateCommand(ctx context.Context, client *DaemonClient, args []string) {
+	fs := flag.NewFlagSet("worker migrate", flag.ExitOnError)
+	targetWorker := fs.String("target-worker", "", "Destination worker node ID or name")
+	targetPool := fs.String("target-pool", "", "Destination worker pool ID or name")
+	cordon := fs.Bool("cordon", true, "Cordon the source worker before migrating sandboxes")
+	_ = fs.Parse(reorderFlagsFirst(args, map[string]bool{
+		"target-worker": true,
+		"target-pool":   true,
+	}))
+	if fs.NArg() < 1 {
+		printCommandError("missing required worker ID or name.", "Usage: compute worker migrate <id|name> [--target-worker <id|name>] [--target-pool <id|name>] [--cordon=true|false]", "worker")
+	}
+
+	workerID := resolveWorkerID(ctx, client, fs.Arg(0))
+	migCtx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	defer cancel()
+
+	resp, err := client.MigrateWorker(migCtx, workerID, api.MigrateWorkerRequest{
+		TargetWorkerID: resolveWorkerID(ctx, client, *targetWorker),
+		TargetPoolID:   resolvePoolID(ctx, client, *targetPool),
+		CordonSource:   *cordon,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error migrating worker %s: %v\n", workerID, err)
+		os.Exit(1)
+	}
+	fmt.Printf("Worker %s migration (cordoned=%v): migrated=%d failed=%d\n",
+		resp.SourceWorkerID, *cordon, resp.SandboxesMigrated, resp.SandboxesFailed)
+	if len(resp.MigratedVMIDs) > 0 {
+		fmt.Printf("  Migrated sandboxes: %s\n", strings.Join(resp.MigratedVMIDs, ", "))
+	}
+	for _, errMsg := range resp.Errors {
+		fmt.Fprintf(os.Stderr, "  Error: %s\n", errMsg)
+	}
+	if resp.SandboxesFailed > 0 {
+		os.Exit(1)
+	}
+}
+
+func handlePoolMigrateCommand(ctx context.Context, client *DaemonClient, args []string) {
+	fs := flag.NewFlagSet("pool migrate", flag.ExitOnError)
+	targetPool := fs.String("target-pool", "", "Destination worker pool ID or name")
+	targetWorker := fs.String("target-worker", "", "Specific destination worker node ID or name")
+	moveWorkers := fs.Bool("move-workers", false, "Also move non-controller worker nodes into destination pool")
+	_ = fs.Parse(reorderFlagsFirst(args, map[string]bool{
+		"target-pool":   true,
+		"target-worker": true,
+	}))
+	if fs.NArg() < 1 {
+		printCommandError("missing required source pool ID or name.", "Usage: compute pool migrate <id|name> [--target-pool <id|name>] [--target-worker <id|name>] [--move-workers]", "pool")
+	}
+
+	poolID := resolvePoolID(ctx, client, fs.Arg(0))
+	destPoolID := resolvePoolID(ctx, client, *targetPool)
+	destWorkerID := resolveWorkerID(ctx, client, *targetWorker)
+	if destPoolID == "" && destWorkerID == "" {
+		printCommandError("specify --target-pool or --target-worker.", "Usage: compute pool migrate <id|name> [--target-pool <id|name>] [--target-worker <id|name>] [--move-workers]", "pool")
+	}
+
+	migCtx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	defer cancel()
+
+	resp, err := client.MigratePool(migCtx, poolID, api.MigratePoolRequest{
+		TargetPoolID:     destPoolID,
+		TargetWorkerID:   destWorkerID,
+		MigrateWorkers:   *moveWorkers,
+		MigrateSandboxes: true,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error migrating pool %s: %v\n", poolID, err)
+		os.Exit(1)
+	}
+	fmt.Printf("Pool %s -> %s migration: sandboxes migrated=%d failed=%d, workers moved=%d failed=%d\n",
+		resp.SourcePoolID, resp.TargetPoolID, resp.SandboxesMigrated, resp.SandboxesFailed, resp.WorkersMoved, resp.WorkersFailed)
+	if len(resp.MigratedVMIDs) > 0 {
+		fmt.Printf("  Migrated sandboxes: %s\n", strings.Join(resp.MigratedVMIDs, ", "))
+	}
+	for _, errMsg := range resp.Errors {
+		fmt.Fprintf(os.Stderr, "  Error: %s\n", errMsg)
+	}
+	if resp.SandboxesFailed > 0 || resp.WorkersFailed > 0 {
+		os.Exit(1)
 	}
 }
 
@@ -2195,6 +2418,9 @@ func handleVersionCommand(ctx context.Context, client *DaemonClient, args []stri
 
 	if daemonInfo != nil {
 		fmt.Printf("\nDaemon (%s):\n", client.baseURL)
+		if daemonInfo.Mode != "" {
+			fmt.Printf("  Mode:        %s\n", daemonInfo.Mode)
+		}
 		fmt.Print(daemonInfo.Detailed("  "))
 		fmt.Println()
 	}

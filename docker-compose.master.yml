@@ -1,0 +1,64 @@
+name: compute-master
+
+# Unprivileged Compute control plane (master-only mode).
+# Does not require /dev/kvm, Firecracker, privileged mode, or host networking.
+# Enroll compute-worker nodes via docker-compose.worker.yml from one or more
+# KVM hosts over outbound WebSocket tunnels.
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  compute-master:
+    image: ${COMPUTE_MASTER_IMAGE:-ghcr.io/rashid2g/compute-master}:${COMPUTE_VERSION:-0.1.0}
+    pull_policy: ${COMPUTE_PULL_POLICY:-build}
+    build:
+      context: .
+      dockerfile: Dockerfile.master
+    restart: unless-stopped
+    stop_grace_period: 20s
+    logging: *default-logging
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "${COMPUTE_BIND_ADDRESS:-127.0.0.1}:${COMPUTE_API_PORT:-18080}:18080"
+    environment:
+      COMPUTE_MODE: "master"
+      COMPUTE_LISTEN: "0.0.0.0:18080"
+      COMPUTE_DATA_DIR: "/var/lib/compute"
+      COMPUTE_DB_PATH: ${COMPUTE_DB_PATH:-}
+      COMPUTE_AUTH_ENABLED: ${COMPUTE_AUTH_ENABLED:-true}
+      COMPUTE_SIGNUP_ENABLED: ${COMPUTE_SIGNUP_ENABLED:-false}
+      COMPUTE_ADMIN_USERNAME: ${COMPUTE_ADMIN_USERNAME:-admin}
+      COMPUTE_ADMIN_EMAIL: ${COMPUTE_ADMIN_EMAIL:-admin@compute.local}
+      # Set a strong COMPUTE_ADMIN_PASSWORD in .env (or clear COMPUTE_ADMIN_PASSWORD=
+      # and set COMPUTE_ADMIN_SECRET) before starting; non-loopback 0.0.0.0:18080
+      # intentionally rejects the default "admin" password.
+      COMPUTE_ADMIN_PASSWORD: ${COMPUTE_ADMIN_PASSWORD-admin}
+      COMPUTE_ADMIN_SECRET: ${COMPUTE_ADMIN_SECRET:-}
+      COMPUTE_TLS_CERT_FILE: ${COMPUTE_TLS_CERT_FILE:-}
+      COMPUTE_TLS_KEY_FILE: ${COMPUTE_TLS_KEY_FILE:-}
+      COMPUTE_PUBLIC_URL: ${COMPUTE_PUBLIC_URL:-}
+      COMPUTE_SERVE_DOMAIN: ${COMPUTE_SERVE_DOMAIN:-}
+      COMPUTE_SERVE_BIND: ${COMPUTE_SERVE_BIND:-}
+      COMPUTE_SERVE_PORT_START: ${COMPUTE_SERVE_PORT_START:-18400}
+      COMPUTE_SERVE_PORT_END: ${COMPUTE_SERVE_PORT_END:-18500}
+      COMPUTE_SERVE_TLS_CERT_FILE: ${COMPUTE_SERVE_TLS_CERT_FILE:-}
+      COMPUTE_SERVE_TLS_KEY_FILE: ${COMPUTE_SERVE_TLS_KEY_FILE:-}
+      COMPUTE_SERVE_TOKEN_KEY: ${COMPUTE_SERVE_TOKEN_KEY:-}
+      COMPUTE_TRUSTED_PROXIES: ${COMPUTE_TRUSTED_PROXIES:-}
+      COMPUTE_RATE_LIMIT_ENABLED: ${COMPUTE_RATE_LIMIT_ENABLED:-}
+      COMPUTE_ALLOW_UNREADY_STARTUP: ${COMPUTE_ALLOW_UNREADY_STARTUP:-}
+    volumes:
+      - ${COMPUTE_MASTER_DATA_DIR:-./data/master}:/var/lib/compute
+    healthcheck:
+      test: ["CMD-SHELL", "if [ -n \"$${COMPUTE_TLS_CERT_FILE}\" ] || [ -n \"${COMPUTE_TLS_CERT_FILE:-}\" ]; then curl -fsSk \"https://127.0.0.1:18080/api/v1/ready\"; else curl -fsS \"http://127.0.0.1:18080/api/v1/ready\"; fi"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s

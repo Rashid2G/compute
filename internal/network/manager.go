@@ -790,8 +790,12 @@ func (m *Manager) SetupTAP(ctx context.Context, tapName string) error {
 	_, err := m.runner.Run(ctx, "ip", "link", "show", tapName)
 	if err == nil {
 		// Exists, ensure attached to bridge and brought up
-		m.runner.Run(ctx, "ip", "link", "set", "dev", tapName, "master", m.cfg.BridgeName)
-		m.runner.Run(ctx, "ip", "link", "set", "dev", tapName, "up")
+		if out, err := m.runner.Run(ctx, "ip", "link", "set", "dev", tapName, "master", m.cfg.BridgeName); err != nil {
+			return fmt.Errorf("failed to attach existing tap %s to bridge %s (%s): %w", tapName, m.cfg.BridgeName, string(out), err)
+		}
+		if out, err := m.runner.Run(ctx, "ip", "link", "set", "dev", tapName, "up"); err != nil {
+			return fmt.Errorf("failed to bring up existing tap %s (%s): %w", tapName, string(out), err)
+		}
 		return nil
 	}
 

@@ -255,3 +255,59 @@ func TestSchedulerMatching(t *testing.T) {
 		t.Fatalf("expected 0 assigned, got %d", assigned)
 	}
 }
+
+func TestHeartbeat_StaleDrainingDoesNotOverwriteReady(t *testing.T) {
+	reg := NewWorkerRegistry()
+	store := newMockStore()
+	sched := NewScheduler(reg, store)
+
+	w := &Worker{
+		ID:     "w-stale",
+		PoolID: "default",
+		Status: "ready",
+	}
+	store.nodes[w.ID] = &db.WorkerNode{
+		ID:     w.ID,
+		Name:   w.ID,
+		PoolID: "default",
+		Status: "ready",
+	}
+
+	// 1. Stale in-flight draining/cordoned heartbeats after uncordon must not overwrite DB or live "ready" state.
+	for _, staleStatus := range []string{"draining", "cordoned"} {
+		hbRaw, _ := json.Marshal(api.WorkerHeartbeat{
+			WorkerMessage: api.WorkerMessage{Version: 1, Type: "worker.heartbeat", WorkerID: w.ID},
+			Status:        staleStatus,
+		})
+		if err := sched.HandleWorkerMessage(context.Background(), w, api.WorkerMessage{Type: "worker.heartbeat"}, hbRaw); err != nil {
+			t.Fatalf("HandleWorkerMessage(%s) error: %v", staleStatus, err)
+		}
+		if got := store.nodes[w.ID].Status; got != "ready" {
+			t.Fatalf("expected DB status to remain ready after stale %q heartbeat, got %q", staleStatus, got)
+		}
+		_, liveStatus, _, _, _ := w.SnapshotState()
+		if liveStatus != "ready" {
+			t.Fatalf("expected live status to remain ready after stale %q heartbeat, got %q", staleStatus, liveStatus)
+		}
+	}
+
+	// 2. Admin-set "cordoned" or "draining" in DB must be preserved even if heartbeat reports "ready".
+	for _, adminStatus := range []string{"cordoned", "draining"} {
+		store.nodes[w.ID].Status = adminStatus
+		w.SetStatus(adminStatus)
+		hbRaw, _ := json.Marshal(api.WorkerHeartbeat{
+			WorkerMessage: api.WorkerMessage{Version: 1, Type: "worker.heartbeat", WorkerID: w.ID},
+			Status:        "ready",
+		})
+		if err := sched.HandleWorkerMessage(context.Background(), w, api.WorkerMessage{Type: "worker.heartbeat"}, hbRaw); err != nil {
+			t.Fatalf("HandleWorkerMessage(ready under %s) error: %v", adminStatus, err)
+		}
+		if got := store.nodes[w.ID].Status; got != adminStatus {
+			t.Fatalf("expected DB status %q preserved on ready heartbeat, got %q", adminStatus, got)
+		}
+		_, liveStatus, _, _, _ := w.SnapshotState()
+		if liveStatus != adminStatus {
+			t.Fatalf("expected live status %q preserved on ready heartbeat, got %q", adminStatus, liveStatus)
+		}
+	}
+}

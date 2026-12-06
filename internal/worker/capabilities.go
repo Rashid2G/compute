@@ -3,6 +3,7 @@ package worker
 import (
 	"bufio"
 	"os"
+	"os/exec"
 	"runtime"
 	"strconv"
 	"strings"
@@ -122,4 +123,30 @@ func sampleCPUUsagePercent() float64 {
 		}
 	}
 	return 0
+}
+
+// DetectFirecrackerVersion returns the Firecracker version string reported by binPath, or "".
+func DetectFirecrackerVersion(binPath string) string {
+	binPath = strings.TrimSpace(binPath)
+	if binPath == "" {
+		binPath = "firecracker"
+	}
+	resolved, err := exec.LookPath(binPath)
+	if err != nil {
+		return ""
+	}
+	out, err := exec.Command(resolved, "--version").Output()
+	if err != nil {
+		return ""
+	}
+	fields := strings.Fields(string(out))
+	for _, f := range fields {
+		if strings.HasPrefix(f, "v") && len(f) > 1 {
+			return f
+		}
+	}
+	if len(fields) >= 2 && strings.EqualFold(fields[0], "Firecracker") {
+		return fields[1]
+	}
+	return strings.TrimSpace(string(out))
 }

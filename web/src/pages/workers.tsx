@@ -32,7 +32,7 @@ import type {
   WorkerPoolRecord,
   WorkerTokenRecord,
 } from '@/lib/types';
-import { cn } from '@/lib/utils';
+import { cn, dedupeWorkerPools } from '@/lib/utils';
 
 interface WorkersPageProps {
   workers?: WorkerNodeRecord[];
@@ -109,7 +109,7 @@ export function WorkersPage({
   onRefresh,
 }: WorkersPageProps) {
   const [workers, setWorkers] = useState<WorkerNodeRecord[]>(propWorkers || []);
-  const [pools, setPools] = useState<WorkerPoolRecord[]>(propPools || []);
+  const [pools, setPools] = useState<WorkerPoolRecord[]>(() => dedupeWorkerPools(propPools));
   const [tokens, setTokens] = useState<WorkerTokenRecord[]>(propTokens || []);
   const [policy, setPolicy] = useState<ClusterSchedulingPolicy>(
     propPolicy ?? DEFAULT_POLICY,
@@ -130,6 +130,7 @@ export function WorkersPage({
   const [newTokenPool, setNewTokenPool] = useState('default');
   const [generatedToken, setGeneratedToken] = useState<string | null>(null);
   const [generatedTokenName, setGeneratedTokenName] = useState('');
+  const [enrollTab, setEnrollTab] = useState<'docker' | 'binary'>('docker');
   const [copiedToken, setCopiedToken] = useState(false);
 
   const [createPoolOpen, setCreatePoolOpen] = useState(false);
@@ -147,9 +148,13 @@ export function WorkersPage({
   const [migratePoolTarget, setMigratePoolTarget] = useState<WorkerPoolRecord | null>(null);
   const [migrateDestPool, setMigrateDestPool] = useState('');
   const [migrateDestWorker, setMigrateDestWorker] = useState('');
-  const [migrateWorkersFlag, setMigrateWorkersFlag] = useState(true);
-  const [migrateSandboxesFlag, setMigrateSandboxesFlag] = useState(true);
-  const [migrateForceFlag, setMigrateForceFlag] = useState(false);
+  const [migrateWorkersFlag, setMigrateWorkersFlag] = useState(false);
+
+  // Worker Migration modal state
+  const [migrateWorkerTarget, setMigrateWorkerTarget] = useState<WorkerNodeRecord | null>(null);
+  const [migrateWorkerDestWorker, setMigrateWorkerDestWorker] = useState('');
+  const [migrateWorkerDestPool, setMigrateWorkerDestPool] = useState('');
+  const [migrateWorkerCordon, setMigrateWorkerCordon] = useState(true);
 
   const applyServerPolicy = useCallback((next: ClusterSchedulingPolicy) => {
     setPolicy(next);
@@ -167,7 +172,7 @@ export function WorkersPage({
         isAdmin ? api.getSchedulingPolicy() : Promise.resolve(null),
       ]);
       if (wRes.status === 'fulfilled') setWorkers(wRes.value || []);
-      if (pRes.status === 'fulfilled') setPools(pRes.value || []);
+      if (pRes.status === 'fulfilled') setPools(dedupeWorkerPools(pRes.value));
       if (tRes.status === 'fulfilled') setTokens(tRes.value || []);
       if (polRes.status === 'fulfilled' && polRes.value && !policyDirtyRef.current) {
         applyServerPolicy(polRes.value);
@@ -182,7 +187,7 @@ export function WorkersPage({
   }, [propWorkers]);
 
   useEffect(() => {
-    if (propPools) setPools(propPools);
+    if (propPools) setPools(dedupeWorkerPools(propPools));
   }, [propPools]);
 
   useEffect(() => {
@@ -370,9 +375,7 @@ export function WorkersPage({
     const otherPool = pools.find((p) => p.name !== pool.name);
     setMigrateDestPool(otherPool?.name || '');
     setMigrateDestWorker('');
-    setMigrateWorkersFlag(true);
-    setMigrateSandboxesFlag(true);
-    setMigrateForceFlag(false);
+    setMigrateWorkersFlag(false);
   }
 
   function handleMigratePoolSubmit(e: React.FormEvent) {
@@ -383,8 +386,7 @@ export function WorkersPage({
       target_pool_id: migrateDestPool.trim() || undefined,
       target_worker_id: migrateDestWorker.trim() || undefined,
       migrate_workers: migrateWorkersFlag,
-      migrate_sandboxes: migrateSandboxesFlag,
-      force: migrateForceFlag,
+      migrate_sandboxes: true,
     };
     setMigratePoolTarget(null);
 
@@ -411,6 +413,52 @@ export function WorkersPage({
       })
       .catch((err) => {
         toast.error(`Pool migration failed: ${errorMessage(err)}`, {
+          id: toastID,
+        });
+      });
+  }
+
+  function openMigrateWorkerModal(node: WorkerNodeRecord) {
+    setMigrateWorkerTarget(node);
+    setMigrateWorkerDestWorker('');
+    setMigrateWorkerDestPool('');
+    setMigrateWorkerCordon(true);
+  }
+
+  function handleMigrateWorkerSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!migrateWorkerTarget) return;
+    const src = migrateWorkerTarget;
+    const payload = {
+      target_worker_id: migrateWorkerDestWorker.trim() || undefined,
+      target_pool_id: migrateWorkerDestPool.trim() || undefined,
+      cordon_source: migrateWorkerCordon,
+    };
+    setMigrateWorkerTarget(null);
+
+    const toastID = toast.loading(`Migrating worker "${src.name}"…`);
+    void api
+      .migrateWorker(src.id, payload)
+      .then(async (res) => {
+        const desc = `${res.sandboxes_migrated} sandbox(es) migrated${
+          res.errors && res.errors.length > 0 ? ` · errors: ${res.errors.join('; ')}` : ''
+        }`;
+        if (res.sandboxes_failed > 0) {
+          toast.warning(`Worker migration completed with warnings`, {
+            id: toastID,
+            description: desc,
+          });
+        } else {
+          toast.success(`Migrated worker "${src.name}"`, {
+            id: toastID,
+            description: desc,
+          });
+        }
+        await loadData();
+        onRefresh?.();
+      })
+      .catch((err) => {
+        toast.error(`Worker migration failed: ${errorMessage(err)}`, {
           id: toastID,
         });
       });
@@ -508,9 +556,23 @@ export function WorkersPage({
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="font-display text-[22px] font-medium tracking-tight text-foreground">
-            Worker Nodes
-          </h1>
+          <div className="flex items-center gap-2.5">
+            <h1 className="font-display text-[22px] font-medium tracking-tight text-foreground">
+              Worker Nodes
+            </h1>
+            <span
+              className={cn(
+                'inline-flex items-center border px-2 py-0.5 font-mono text-[10.5px] uppercase tracking-wider',
+                config?.server?.mode === 'master'
+                  ? 'border-primary/40 bg-primary/10 text-primary'
+                  : 'border-border bg-muted/40 text-muted-foreground',
+              )}
+            >
+              {config?.server?.mode === 'master'
+                ? 'Master (Control Plane)'
+                : 'All-in-One'}
+            </span>
+          </div>
           <p className="text-[12px] text-muted-foreground">
             Bare-metal KVM hypervisor nodes, placement pools, and mTLS lease
             heartbeats.
@@ -720,36 +782,69 @@ export function WorkersPage({
             </button>
           </form>
 
-          {generatedToken && (
-            <div className="border border-primary bg-selected/60 p-3 space-y-2">
-              <div className="flex items-center justify-between text-[11.5px]">
-                <span className="font-medium text-foreground">
-                  Run on target KVM host:
-                </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    void navigator.clipboard.writeText(
-                      `sudo compute-worker run --control-plane ${window.location.origin} --token ${generatedToken}${generatedTokenName ? ` --name ${generatedTokenName}` : ''} --pool ${newTokenPool}`,
-                    );
-                    setCopiedToken(true);
-                    setTimeout(() => setCopiedToken(false), 1500);
-                  }}
-                  className="inline-flex items-center gap-1 text-foreground hover:underline"
-                >
-                  {copiedToken ? (
-                    <Check className="h-3.5 w-3.5 text-success" />
-                  ) : (
-                    <Copy className="h-3.5 w-3.5" />
-                  )}
-                  <span>Copy Command</span>
-                </button>
+          {generatedToken && (() => {
+            const nameArg = generatedTokenName ? ` --name ${generatedTokenName}` : '';
+            const dockerNameEnv = generatedTokenName ? ` COMPUTE_WORKER_NAME=${generatedTokenName}` : '';
+            const dockerCmd = `COMPUTE_CONTROL_PLANE=${window.location.origin} COMPUTE_WORKER_TOKEN=${generatedToken}${dockerNameEnv} COMPUTE_POOL_ID=${newTokenPool} docker compose -f docker-compose.worker.yml up -d`;
+            const binaryCmd = `sudo compute-worker run --control-plane ${window.location.origin} --token ${generatedToken}${nameArg} --pool ${newTokenPool}`;
+            const activeCmd = enrollTab === 'docker' ? dockerCmd : binaryCmd;
+            return (
+              <div className="border border-primary bg-selected/60 p-3 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
+                  <div className="flex items-center gap-2">
+                    <span className="font-medium text-foreground">
+                      Run on target KVM host:
+                    </span>
+                    <div className="inline-flex border border-border bg-background text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => setEnrollTab('docker')}
+                        className={cn(
+                          'px-2 py-0.5 transition-colors',
+                          enrollTab === 'docker'
+                            ? 'bg-primary text-primary-foreground font-medium'
+                            : 'text-muted-foreground hover:text-foreground',
+                        )}
+                      >
+                        Docker Compose
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEnrollTab('binary')}
+                        className={cn(
+                          'px-2 py-0.5 transition-colors',
+                          enrollTab === 'binary'
+                            ? 'bg-primary text-primary-foreground font-medium'
+                            : 'text-muted-foreground hover:text-foreground',
+                        )}
+                      >
+                        Binary
+                      </button>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard.writeText(activeCmd);
+                      setCopiedToken(true);
+                      setTimeout(() => setCopiedToken(false), 1500);
+                    }}
+                    className="inline-flex items-center gap-1 text-foreground hover:underline"
+                  >
+                    {copiedToken ? (
+                      <Check className="h-3.5 w-3.5 text-success" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )}
+                    <span>Copy Command</span>
+                  </button>
+                </div>
+                <pre className="overflow-x-auto bg-[#0a0a0b] p-2.5 font-mono text-[11.5px] text-[#f5f5f4]">
+                  {activeCmd}
+                </pre>
               </div>
-              <pre className="overflow-x-auto bg-[#0a0a0b] p-2.5 font-mono text-[11.5px] text-[#f5f5f4]">
-                {`sudo compute-worker run --control-plane ${window.location.origin} --token ${generatedToken}${generatedTokenName ? ` --name ${generatedTokenName}` : ''} --pool ${newTokenPool}`}
-              </pre>
-            </div>
-          )}
+            );
+          })()}
 
           {tokens.length > 0 && (
             <div className="space-y-1.5">
@@ -1032,6 +1127,17 @@ export function WorkersPage({
                           >
                             Drain
                           </button>
+                          {isAdmin && (
+                            <button
+                              type="button"
+                              onClick={() => openMigrateWorkerModal(node)}
+                              title="Migrate Sandboxes Off Worker"
+                              className="inline-flex items-center gap-1 border border-border bg-background px-2 py-1 text-[11px] text-foreground hover:border-primary"
+                            >
+                              <ArrowRightLeft className="h-3 w-3" />
+                              <span>Migrate</span>
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => void handleReconcile(node)}
@@ -1865,6 +1971,10 @@ export function WorkersPage({
                 </select>
               </div>
 
+              <p className="text-[11px] text-muted-foreground">
+                Migrates sandbox disks in this pool onto the destination worker/pool.
+              </p>
+
               <div className="space-y-1.5 pt-1">
                 <label className="flex items-center gap-2 text-foreground">
                   <input
@@ -1873,25 +1983,7 @@ export function WorkersPage({
                     onChange={(e) => setMigrateWorkersFlag(e.target.checked)}
                     className="accent-primary"
                   />
-                  <span>Migrate worker nodes into destination pool</span>
-                </label>
-                <label className="flex items-center gap-2 text-foreground">
-                  <input
-                    type="checkbox"
-                    checked={migrateSandboxesFlag}
-                    onChange={(e) => setMigrateSandboxesFlag(e.target.checked)}
-                    className="accent-primary"
-                  />
-                  <span>Migrate sandboxes to destination pool/worker</span>
-                </label>
-                <label className="flex items-center gap-2 text-foreground">
-                  <input
-                    type="checkbox"
-                    checked={migrateForceFlag}
-                    onChange={(e) => setMigrateForceFlag(e.target.checked)}
-                    className="accent-primary"
-                  />
-                  <span>Force stop &amp; migrate running sandboxes</span>
+                  <span>Also move worker nodes into destination pool</span>
                 </label>
               </div>
             </div>
@@ -1909,6 +2001,112 @@ export function WorkersPage({
                 className="h-8 bg-primary hover:bg-primary-hover px-3 text-[12px] font-medium text-primary-foreground"
               >
                 Start Pool Migration
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Migrate Worker Modal */}
+      {migrateWorkerTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Migrate Worker"
+        >
+          <form
+            onSubmit={handleMigrateWorkerSubmit}
+            className="w-full max-w-md border border-border bg-background p-5 space-y-4"
+          >
+            <div className="flex items-center justify-between border-b border-border pb-3">
+              <div>
+                <h3 className="text-[14px] font-medium text-foreground">
+                  Migrate Worker &ldquo;{migrateWorkerTarget.name}&rdquo;
+                </h3>
+                <p className="text-[11px] text-muted-foreground">
+                  Evacuate sandboxes off this worker node to other healthy nodes.
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close migrate worker dialog"
+                onClick={() => setMigrateWorkerTarget(null)}
+                className="text-muted-foreground hover:text-foreground"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3 text-[12px]">
+              <div>
+                <label className="block text-[11px] text-muted-foreground mb-1">
+                  Destination Worker Node (optional)
+                </label>
+                <select
+                  aria-label="Destination Worker Node"
+                  value={migrateWorkerDestWorker}
+                  onChange={(e) => setMigrateWorkerDestWorker(e.target.value)}
+                  className="h-8 w-full border border-border bg-background px-2 font-mono text-[12px] text-foreground focus:border-primary focus:outline-none"
+                >
+                  <option value="">Auto-select healthy worker</option>
+                  {workers
+                    .filter((w) => w.id !== migrateWorkerTarget.id)
+                    .map((w) => (
+                      <option key={w.id} value={w.id}>
+                        {w.name} ({w.pool_id} · {w.status})
+                      </option>
+                    ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] text-muted-foreground mb-1">
+                  Destination Pool (optional)
+                </label>
+                <select
+                  aria-label="Destination Pool"
+                  value={migrateWorkerDestPool}
+                  onChange={(e) => setMigrateWorkerDestPool(e.target.value)}
+                  className="h-8 w-full border border-border bg-background px-2 font-mono text-[12px] text-foreground focus:border-primary focus:outline-none"
+                >
+                  <option value="">Keep current pool / auto-place</option>
+                  {pools.map((p) => (
+                    <option key={p.id || p.name} value={p.name}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <p className="text-[11px] text-muted-foreground">
+                Migrates all sandbox disks off this worker host cleanly.
+              </p>
+
+              <label className="flex items-center gap-2 text-foreground pt-1">
+                <input
+                  type="checkbox"
+                  checked={migrateWorkerCordon}
+                  onChange={(e) => setMigrateWorkerCordon(e.target.checked)}
+                  className="accent-primary"
+                />
+                <span>Cordon source worker before migrating</span>
+              </label>
+            </div>
+
+            <div className="flex justify-end gap-2 border-t border-border pt-3">
+              <button
+                type="button"
+                onClick={() => setMigrateWorkerTarget(null)}
+                className="h-8 border border-border bg-background px-3 text-[12px] text-foreground hover:bg-muted/40"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="h-8 bg-primary hover:bg-primary-hover px-3 text-[12px] font-medium text-primary-foreground"
+              >
+                Start Worker Migration
               </button>
             </div>
           </form>

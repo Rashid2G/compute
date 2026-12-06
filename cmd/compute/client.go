@@ -42,6 +42,7 @@ type DaemonClient struct {
 // externally reachable base URL the daemon advertises (empty when unset).
 type DaemonVersion struct {
 	version.Info
+	Mode      string `json:"mode,omitempty"`
 	PublicURL string `json:"public_url,omitempty"`
 }
 
@@ -103,6 +104,13 @@ func (c *DaemonClient) GetAPIKey() string {
 }
 
 func (c *DaemonClient) doRequest(ctx context.Context, method, path string, body interface{}, result interface{}) error {
+	return c.doRequestWithClient(ctx, c.httpClient, method, path, body, result)
+}
+
+func (c *DaemonClient) doRequestWithClient(ctx context.Context, httpClient *http.Client, method, path string, body interface{}, result interface{}) error {
+	if httpClient == nil {
+		httpClient = c.httpClient
+	}
 	var bodyReader io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)
@@ -122,7 +130,7 @@ func (c *DaemonClient) doRequest(ctx context.Context, method, path string, body 
 		req.Header.Set("X-API-Key", c.apiKey)
 	}
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("connection to daemon failed: %w", err)
 	}
@@ -195,6 +203,15 @@ func (c *DaemonClient) ResumeVM(ctx context.Context, id string) (*db.VM, error) 
 	var vm db.VM
 	err := c.doRequest(ctx, http.MethodPost, "/api/v1/vms/"+id+"/resume", nil, &vm)
 	return &vm, err
+}
+
+func (c *DaemonClient) MigrateVM(ctx context.Context, id string, req api.MigrateVMRequest) (*db.VM, error) {
+	var vm db.VM
+	err := c.doRequestWithClient(ctx, c.streamClient, http.MethodPost, "/api/v1/vms/"+url.PathEscape(id)+"/migrate", req, &vm)
+	if err != nil {
+		return nil, err
+	}
+	return &vm, nil
 }
 
 func (c *DaemonClient) StopVM(ctx context.Context, id string) (*db.VM, error) {
@@ -596,8 +613,21 @@ func (c *DaemonClient) CordonWorker(ctx context.Context, id string) error {
 	return c.doRequest(ctx, http.MethodPost, "/api/v1/workers/"+id+"/cordon", nil, nil)
 }
 
+func (c *DaemonClient) UncordonWorker(ctx context.Context, id string) error {
+	return c.doRequest(ctx, http.MethodPost, "/api/v1/workers/"+id+"/uncordon", nil, nil)
+}
+
 func (c *DaemonClient) DrainWorker(ctx context.Context, id string) error {
 	return c.doRequest(ctx, http.MethodPost, "/api/v1/workers/"+id+"/drain", nil, nil)
+}
+
+func (c *DaemonClient) MigrateWorker(ctx context.Context, id string, req api.MigrateWorkerRequest) (*api.WorkerMigrationResponse, error) {
+	var resp api.WorkerMigrationResponse
+	err := c.doRequestWithClient(ctx, c.streamClient, http.MethodPost, "/api/v1/workers/"+url.PathEscape(id)+"/migrate", req, &resp)
+	if err != nil {
+		return nil, err
+	}
+	return &resp, nil
 }
 
 func (c *DaemonClient) DeleteWorker(ctx context.Context, id string) error {
@@ -620,6 +650,15 @@ func (c *DaemonClient) CreatePool(ctx context.Context, name string) (*db.WorkerP
 		return nil, err
 	}
 	return &pool, nil
+}
+
+func (c *DaemonClient) MigratePool(ctx context.Context, id string, req api.MigratePoolRequest) (*api.PoolMigrationResponse, error) {
+	var resp api.PoolMigrationResponse
+	err := c.doRequestWithClient(ctx, c.streamClient, http.MethodPost, "/api/v1/pools/"+url.PathEscape(id)+"/migrate", req, &resp)
+	if err != nil {
+		return nil, err
+	}
+	return &resp, nil
 }
 
 func (c *DaemonClient) DeletePool(ctx context.Context, id string) error {

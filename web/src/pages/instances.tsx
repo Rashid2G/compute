@@ -181,7 +181,7 @@ export function InstancesPage({
   const [migrateTarget, setMigrateTarget] = useState<VM | null>(null);
   const [migrateWorkerId, setMigrateWorkerId] = useState('');
   const [migratePoolId, setMigratePoolId] = useState('');
-  const [migrateForce, setMigrateForce] = useState(false);
+  const [migrateStart, setMigrateStart] = useState(false);
 
   // Detail cards state: Volumes & Port Forwards
   const [volumes, setVolumes] = useState<VolumeRecord[]>(propVolumes || []);
@@ -327,7 +327,7 @@ export function InstancesPage({
     setMigrateTarget(vm);
     setMigrateWorkerId('');
     setMigratePoolId(vm.pool_id || '');
-    setMigrateForce(false);
+    setMigrateStart(vm.status === 'running');
   }
 
   function handleMigrateSubmit(e: React.FormEvent) {
@@ -338,7 +338,7 @@ export function InstancesPage({
     const payload = {
       target_worker_id: migrateWorkerId || undefined,
       target_pool_id: migratePoolId || undefined,
-      force: migrateForce,
+      start: migrateStart,
     };
     setMigrateTarget(null);
 
@@ -1076,7 +1076,7 @@ export function InstancesPage({
                   const isChecked = selectedIds.includes(vm.id);
                   const isSelected = selectedVM?.id === vm.id;
                   const access = sandboxAccess(vm);
-                  const addressLabel = access.urlHost || access.sshHost || '—';
+                  const addressLabel = access.urlHost || access.ssh || access.sshHost || '—';
                   const addressHint = access.urlResolvable
                     ? access.urlNote
                     : access.sshNote || access.urlNote;
@@ -1140,7 +1140,7 @@ export function InstancesPage({
                           {primaryAddress ? (
                             <CopyButton
                               value={primaryAddress}
-                              label={access.url ? 'Copy URL' : 'Copy SSH name'}
+                              label={access.url ? 'Copy URL' : 'Copy SSH command'}
                               className="h-4 w-4"
                             />
                           ) : null}
@@ -2034,14 +2034,23 @@ export function InstancesPage({
                     ))}
                 </select>
               </div>
-              <label className="flex items-center gap-2 text-[12px] text-muted-foreground cursor-pointer">
+              <label className="flex items-start gap-2 rounded-md border border-border bg-secondary/20 px-3 py-2 text-xs cursor-pointer">
                 <input
                   type="checkbox"
-                  checked={migrateForce}
-                  onChange={(e) => setMigrateForce(e.target.checked)}
-                  className="h-3.5 w-3.5 accent-primary"
+                  checked={migrateStart}
+                  onChange={(e) => setMigrateStart(e.target.checked)}
+                  className="mt-0.5 h-3.5 w-3.5 rounded border-border accent-primary"
                 />
-                <span>Force stop &amp; migrate if currently running</span>
+                <span>
+                  <span className="font-medium text-foreground block">
+                    Start on target after migration
+                  </span>
+                  <span className="text-[11px] text-muted-foreground">
+                    {migrateTarget.status === 'running'
+                      ? 'Pre-copies disk online, stops briefly for final delta sync, and starts on the target node when checked.'
+                      : 'Transfers the sandbox disk cleanly to the target node.'}
+                  </span>
+                </span>
               </label>
             </div>
             <div className="flex justify-end gap-2 pt-2 border-t border-border">

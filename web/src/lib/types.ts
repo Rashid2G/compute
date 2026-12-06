@@ -275,6 +275,7 @@ export interface LaunchTemplateRequest {
 
 export interface DaemonConfig {
   server: {
+    mode?: string;
     listen: string;
     db_path: string;
     firecracker_bin: string;
@@ -860,7 +861,7 @@ export interface UpdateWorkerRequest {
 export interface MigrateVMRequest {
   target_worker_id?: string;
   target_pool_id?: string;
-  force?: boolean;
+  start?: boolean;
 }
 
 export interface MigratePoolRequest {
@@ -868,7 +869,6 @@ export interface MigratePoolRequest {
   target_worker_id?: string;
   migrate_workers?: boolean;
   migrate_sandboxes?: boolean;
-  force?: boolean;
 }
 
 export interface PoolMigrationResponse {
@@ -879,6 +879,22 @@ export interface PoolMigrationResponse {
   sandboxes_migrated: number;
   sandboxes_failed: number;
   moved_worker_ids: string[];
+  migrated_vm_ids: string[];
+  errors?: string[];
+}
+
+export interface MigrateWorkerRequest {
+  target_worker_id?: string;
+  target_pool_id?: string;
+  cordon_source?: boolean;
+}
+
+export interface WorkerMigrationResponse {
+  source_worker_id: string;
+  target_worker_id?: string;
+  target_pool_id?: string;
+  sandboxes_migrated: number;
+  sandboxes_failed: number;
   migrated_vm_ids: string[];
   errors?: string[];
 }

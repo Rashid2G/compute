@@ -24,43 +24,70 @@ func TestSandboxAccessSSHPrecedence(t *testing.T) {
 	cases := []struct {
 		name        string
 		vm          *db.VM
+		wantSSH     string
+		wantProxy   string
 		wantHost    string
 		wantKind    string
 		resolvable  bool
 		noteContain string
 	}{
 		{
-			name: "hostname with delegated zone",
+			name: "remote worker routes through daemon",
 			vm: &db.VM{
-				ID: "vm-1", Name: "spark", IPAddress: "172.16.0.2",
+				ID: "vm-1", Name: "spark", IPAddress: "172.16.0.3",
+				WorkerID: "wrk-1",
 				Hostname: testDelegatedHostname,
 			},
-			wantHost:    testDelegatedHostname,
-			wantKind:    SSHHostHostname,
+			wantSSH:     "compute ssh spark",
+			wantProxy:   `ssh -o ProxyCommand="compute ssh --proxy %h" compute@spark`,
+			wantHost:    "spark",
+			wantKind:    SSHHostDaemon,
 			resolvable:  true,
-			noteContain: "delegated",
+			noteContain: "worker wrk-1",
 		},
 		{
-			name: "public IP before guest IP",
+			name: "public IP and hostname never emit direct ssh",
 			vm: &db.VM{
 				ID: "vm-1", Name: "spark", IPAddress: "172.16.0.2", PublicIP: "198.51.100.1",
+				Hostname: testDelegatedHostname,
 			},
-			wantHost:   "198.51.100.1",
-			wantKind:   SSHHostPublicIP,
-			resolvable: true,
+			wantSSH:     "compute ssh spark",
+			wantProxy:   `ssh -o ProxyCommand="compute ssh --proxy %h" compute@spark`,
+			wantHost:    "spark",
+			wantKind:    SSHHostDaemon,
+			resolvable:  true,
+			noteContain: "Compute daemon",
 		},
 		{
-			name:       "guest IP last resort",
-			vm:         &db.VM{ID: "vm-1", Name: "spark", IPAddress: "172.16.0.2"},
-			wantHost:   "172.16.0.2",
-			wantKind:   SSHHostIP,
-			resolvable: true,
+			name: "guest IP only routes through daemon",
+			vm: &db.VM{
+				ID: "vm-1", Name: "spark", IPAddress: "172.16.0.2",
+			},
+			wantSSH:     "compute ssh spark",
+			wantProxy:   `ssh -o ProxyCommand="compute ssh --proxy %h" compute@spark`,
+			wantHost:    "spark",
+			wantKind:    SSHHostDaemon,
+			resolvable:  true,
+			noteContain: "Compute daemon",
 		},
 		{
-			name:       "no address",
-			vm:         &db.VM{ID: "vm-1", Name: "spark"},
-			wantKind:   SSHHostNone,
-			resolvable: false,
+			name: "ID fallback when name is empty",
+			vm: &db.VM{
+				ID: "vm-1",
+			},
+			wantSSH:     "compute ssh vm-1",
+			wantProxy:   `ssh -o ProxyCommand="compute ssh --proxy %h" compute@vm-1`,
+			wantHost:    "vm-1",
+			wantKind:    SSHHostDaemon,
+			resolvable:  true,
+			noteContain: "Compute daemon",
+		},
+		{
+			name:        "no sandbox identifier",
+			vm:          &db.VM{},
+			wantKind:    SSHHostNone,
+			resolvable:  false,
+			noteContain: "unavailable",
 		},
 	}
 
@@ -76,8 +103,14 @@ func TestSandboxAccessSSHPrecedence(t *testing.T) {
 			if acc.SSHResolvable != tc.resolvable {
 				t.Fatalf("SSHResolvable = %v, want %v (note: %s)", acc.SSHResolvable, tc.resolvable, acc.SSHNote)
 			}
-			if tc.wantHost != "" && acc.SSH != "ssh compute@"+tc.wantHost {
-				t.Fatalf("SSH = %q", acc.SSH)
+			if acc.SSH != tc.wantSSH {
+				t.Fatalf("SSH = %q, want %q", acc.SSH, tc.wantSSH)
+			}
+			if acc.ProxySSH != tc.wantProxy {
+				t.Fatalf("ProxySSH = %q, want %q", acc.ProxySSH, tc.wantProxy)
+			}
+			if strings.Contains(acc.SSH, "172.16.") || strings.Contains(acc.SSH, "198.51.") {
+				t.Fatalf("SSH leaked direct IP: %q", acc.SSH)
 			}
 			if tc.noteContain != "" && !strings.Contains(acc.SSHNote, tc.noteContain) {
 				t.Fatalf("SSHNote = %q, want containing %q", acc.SSHNote, tc.noteContain)
@@ -87,9 +120,12 @@ func TestSandboxAccessSSHPrecedence(t *testing.T) {
 }
 
 func TestSandboxAccessCustomSSHUser(t *testing.T) {
-	acc := sandboxAccessForVM(&db.VM{Name: "spark", Hostname: testDelegatedHostname}, "root", 0)
-	if acc.SSH != "ssh root@"+testDelegatedHostname {
+	acc := sandboxAccessForVM(&db.VM{Name: "spark", Hostname: testDelegatedHostname, WorkerID: "wrk-1"}, "root", 0)
+	if acc.SSH != "compute ssh root@spark" {
 		t.Fatalf("SSH = %q", acc.SSH)
+	}
+	if acc.ProxySSH != `ssh -o ProxyCommand="compute ssh --proxy %h" root@spark` {
+		t.Fatalf("ProxySSH = %q", acc.ProxySSH)
 	}
 }
 
@@ -176,6 +212,7 @@ func TestSandboxAccessPortURLs(t *testing.T) {
 func TestSandboxAccessLines(t *testing.T) {
 	acc := sandboxAccessForVM(&db.VM{
 		ID: "vm-1", Name: "spark", IPAddress: "172.16.0.2",
+		WorkerID: "wrk-2",
 		Hostname: testDelegatedHostname,
 	}, "compute", 0)
 	lines := strings.Join(sandboxAccessLines(acc), "\n")
@@ -183,10 +220,11 @@ func TestSandboxAccessLines(t *testing.T) {
 		"Hostname:",
 		testDelegatedHostname,
 		"SSH:",
-		"ssh compute@" + testDelegatedHostname,
+		"compute ssh spark",
+		"OpenSSH:",
+		`ssh -o ProxyCommand="compute ssh --proxy %h" compute@spark`,
 		"URL:",
 		"CLI:",
-		"compute ssh spark",
 	} {
 		if !strings.Contains(lines, want) {
 			t.Fatalf("access lines missing %q:\n%s", want, lines)
@@ -209,8 +247,8 @@ func TestWriteSandboxListAddsURLOrSSHColumn(t *testing.T) {
 	if !strings.Contains(out, "http://"+testDelegatedHostname+"/") {
 		t.Fatalf("row missing URL:\n%s", out)
 	}
-	if !strings.Contains(out, "172.16.0.3") {
-		t.Fatalf("row missing SSH/IP fallback:\n%s", out)
+	if !strings.Contains(out, "compute ssh plain") {
+		t.Fatalf("row missing daemon SSH fallback:\n%s", out)
 	}
 	// Existing columns keep their order.
 	if !strings.HasPrefix(strings.TrimSpace(strings.Split(out, "\n")[0]), "ID") {

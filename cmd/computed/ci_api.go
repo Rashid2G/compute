@@ -105,7 +105,7 @@ func normalizeCIImageID(raw string) string {
 }
 
 func (s *Server) listAccessibleCIRepos(ctx context.Context, r *http.Request) ([]*db.GitHubConnection, error) {
-	st := s.vmMgr.GetStore()
+	st := s.getStore()
 	_, isAdmin := s.currentOwnerID(r)
 	if isAdmin {
 		return st.ListGitHubConnections(ctx, "")
@@ -135,12 +135,12 @@ func (s *Server) listAccessibleCIRepos(ctx context.Context, r *http.Request) ([]
 }
 
 func (s *Server) handleCIRepos(w http.ResponseWriter, r *http.Request) {
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil {
+	if s.getStore() == nil {
 		httpError(w, "store not available", http.StatusInternalServerError)
 		return
 	}
 	ctx := r.Context()
-	st := s.vmMgr.GetStore()
+	st := s.getStore()
 
 	switch r.Method {
 	case http.MethodGet:
@@ -230,7 +230,7 @@ func (s *Server) handleCIRepos(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCIRepoActions(w http.ResponseWriter, r *http.Request) {
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil {
+	if s.getStore() == nil {
 		httpError(w, "store not available", http.StatusInternalServerError)
 		return
 	}
@@ -239,7 +239,7 @@ func (s *Server) handleCIRepoActions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	st := s.vmMgr.GetStore()
+	st := s.getStore()
 
 	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/v1/ci/repos/"), "/")
 	parts := strings.Split(rest, "/")
@@ -397,7 +397,7 @@ func (s *Server) launchRepoCIJob(
 	authorizedOwners []string,
 	source string,
 ) (*db.Job, error) {
-	st := s.vmMgr.GetStore()
+	st := s.getStore()
 	branch := strings.TrimSpace(req.Branch)
 	if branch == "" {
 		branch = conn.DefaultBranch
@@ -550,12 +550,12 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		httpError(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil {
+	if s.getStore() == nil {
 		httpError(w, "store not available", http.StatusInternalServerError)
 		return
 	}
 	ctx := r.Context()
-	st := s.vmMgr.GetStore()
+	st := s.getStore()
 
 	body, err := io.ReadAll(io.LimitReader(r.Body, 2<<20))
 	if err != nil {

@@ -3,6 +3,7 @@ package vm
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -131,6 +132,16 @@ func (m *Manager) invalidateAgent(vmID string) {
 	defer m.agentMu.Unlock()
 	delete(m.agentClients, vmID)
 	delete(m.agentLive, vmID)
+}
+
+func (m *Manager) invalidateAgentOnDialErr(vm *db.VM, err error) {
+	if vm == nil || (!errors.Is(err, agent.ErrVsockConnect) && !errors.Is(err, agent.ErrHandshake)) {
+		return
+	}
+	m.invalidateAgent(vm.ID)
+	if vm.InternalID != "" {
+		m.invalidateAgent(vm.InternalID)
+	}
 }
 
 // ReadFile reads file contents from inside the VM, preferring vsock compute-agent and falling back to SSH.

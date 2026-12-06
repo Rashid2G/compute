@@ -10,6 +10,9 @@ import (
 
 func TestDefaultConfig(t *testing.T) {
 	cfg := DefaultConfig()
+	if cfg.EffectiveMode() != ModeAllInOne || cfg.IsMasterOnly() {
+		t.Fatalf("expected default mode %q, got %q", ModeAllInOne, cfg.EffectiveMode())
+	}
 	if cfg.Server.ListenAddr != "127.0.0.1:18080" {
 		t.Fatalf("expected 127.0.0.1:18080, got %s", cfg.Server.ListenAddr)
 	}
@@ -369,5 +372,59 @@ func TestEnvAPIPortPreservesListenHostAndZeroIntOverride(t *testing.T) {
 	}
 	if cfg.Resources.MinFreeDiskSpaceMB != 0 {
 		t.Fatalf("expected MinFreeDiskSpaceMB 0, got %d", cfg.Resources.MinFreeDiskSpaceMB)
+	}
+}
+
+func TestModeNormalizationAndConfigFile(t *testing.T) {
+	clearEnv(t)
+	cases := []struct {
+		in      string
+		want    string
+		wantErr bool
+	}{
+		{"", ModeAllInOne, false},
+		{"all-in-one", ModeAllInOne, false},
+		{"allinone", ModeAllInOne, false},
+		{"standalone", ModeAllInOne, false},
+		{"local", ModeAllInOne, false},
+		{"master", ModeMaster, false},
+		{"MASTER", ModeMaster, false},
+		{"control-plane", ModeMaster, false},
+		{"controlplane", ModeMaster, false},
+		{"worker", "", true},
+		{"invalid", "", true},
+	}
+	for _, tc := range cases {
+		got, err := NormalizeMode(tc.in)
+		if (err != nil) != tc.wantErr {
+			t.Fatalf("NormalizeMode(%q) err=%v, wantErr=%v", tc.in, err, tc.wantErr)
+		}
+		if got != tc.want {
+			t.Fatalf("NormalizeMode(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "master.json")
+	if err := os.WriteFile(path, []byte(`{"server":{"mode":"master","listen":"0.0.0.0:18080","firecracker_bin":"/nonexistent/firecracker"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfigFile(path)
+	if err != nil {
+		t.Fatalf("LoadConfigFile(master): %v", err)
+	}
+	if !cfg.IsMasterOnly() || cfg.EffectiveMode() != ModeMaster {
+		t.Fatalf("expected master mode, got %+v", cfg.Server)
+	}
+	if cfg.Server.FirecrackerBin != "/nonexistent/firecracker" {
+		t.Fatalf("master mode should not rewrite firecracker_bin via LookPath, got %q", cfg.Server.FirecrackerBin)
+	}
+
+	badPath := filepath.Join(dir, "bad-mode.json")
+	if err := os.WriteFile(badPath, []byte(`{"server":{"mode":"bogus"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfigFile(badPath); err == nil {
+		t.Fatal("expected error for invalid server.mode in JSON config")
 	}
 }

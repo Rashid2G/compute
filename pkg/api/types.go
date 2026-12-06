@@ -299,11 +299,11 @@ type UpdateWorkerRequest struct {
 	Status          *string            `json:"status,omitempty"`
 }
 
-// MigrateVMRequest migrates a sandbox to a target worker or pool.
+// MigrateVMRequest migrates a sandbox disk to a target worker or pool.
 type MigrateVMRequest struct {
 	TargetWorkerID string `json:"target_worker_id,omitempty"`
 	TargetPoolID   string `json:"target_pool_id,omitempty"`
-	Force          bool   `json:"force,omitempty"`
+	Start          *bool  `json:"start,omitempty"`
 }
 
 // MigratePoolRequest moves workers and/or sandboxes out of a pool.
@@ -312,7 +312,6 @@ type MigratePoolRequest struct {
 	TargetWorkerID   string `json:"target_worker_id,omitempty"`
 	MigrateWorkers   bool   `json:"migrate_workers,omitempty"`
 	MigrateSandboxes bool   `json:"migrate_sandboxes,omitempty"`
-	Force            bool   `json:"force,omitempty"`
 }
 
 // PoolMigrationResponse summarizes a pool migration operation.
@@ -324,6 +323,24 @@ type PoolMigrationResponse struct {
 	SandboxesMigrated int      `json:"sandboxes_migrated"`
 	SandboxesFailed   int      `json:"sandboxes_failed"`
 	MovedWorkerIDs    []string `json:"moved_worker_ids"`
+	MigratedVMIDs     []string `json:"migrated_vm_ids"`
+	Errors            []string `json:"errors,omitempty"`
+}
+
+// MigrateWorkerRequest migrates all sandboxes off a worker node.
+type MigrateWorkerRequest struct {
+	TargetWorkerID string `json:"target_worker_id,omitempty"`
+	TargetPoolID   string `json:"target_pool_id,omitempty"`
+	CordonSource   bool   `json:"cordon_source,omitempty"`
+}
+
+// WorkerMigrationResponse summarizes a worker node migration operation.
+type WorkerMigrationResponse struct {
+	SourceWorkerID    string   `json:"source_worker_id"`
+	TargetWorkerID    string   `json:"target_worker_id,omitempty"`
+	TargetPoolID      string   `json:"target_pool_id,omitempty"`
+	SandboxesMigrated int      `json:"sandboxes_migrated"`
+	SandboxesFailed   int      `json:"sandboxes_failed"`
 	MigratedVMIDs     []string `json:"migrated_vm_ids"`
 	Errors            []string `json:"errors,omitempty"`
 }

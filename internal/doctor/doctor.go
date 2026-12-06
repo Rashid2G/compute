@@ -43,6 +43,37 @@ type Report struct {
 	Checks []Check `json:"checks"`
 }
 
+// WorkerCheckConfig defines parameters checked on a compute worker host.
+type WorkerCheckConfig struct {
+	DataDir            string
+	ImagesDir          string
+	VMsDir             string
+	DBPath             string
+	FirecrackerBin     string
+	DefaultKernel      string
+	DefaultRootfs      string
+	SSHKeyPath         string
+	BridgeName         string
+	MinFreeDiskSpaceMB int64
+	JailerEnabled      bool
+	JailerBinary       string
+}
+
+type runtimeCheckParams struct {
+	Mode               string
+	DBPath             string
+	ImagesDir          string
+	DefaultKernel      string
+	DefaultRootfs      string
+	SSHKeyPath         string
+	FirecrackerBin     string
+	BridgeName         string
+	MinFreeDiskSpaceMB int64
+	JailerEnabled      bool
+	JailerBinary       string
+	IncludeBridge      bool
+}
+
 // Run executes the readiness checks for cfg.
 func Run(cfg config.GlobalConfig) Report {
 	return run(cfg, true)
@@ -54,25 +85,90 @@ func Preflight(cfg config.GlobalConfig) Report {
 	return run(cfg, false)
 }
 
+// RunWorker executes full readiness checks for a compute worker node.
+func RunWorker(cfg WorkerCheckConfig) Report {
+	return runWorker(cfg, true)
+}
+
+// PreflightWorker runs startup checks before worker networking is initialized.
+func PreflightWorker(cfg WorkerCheckConfig) Report {
+	return runWorker(cfg, false)
+}
+
 func run(cfg config.GlobalConfig, includeBridge bool) Report {
+	if cfg.IsMasterOnly() {
+		dbPath := firstNonEmpty(cfg.Server.DBPath, "/var/lib/compute/data/state.db")
+		checks := []Check{
+			ok("mode", Info, config.ModeMaster),
+			ok("os", Info, runtime.GOOS),
+			ok("arch", Info, runtime.GOARCH),
+			checkDBWritable(dbPath),
+			checkDiskSpace(filepath.Dir(dbPath), cfg.Resources.MinFreeDiskSpaceMB),
+		}
+		return aggregateChecks(checks)
+	}
+
+	return runLocalRuntimeChecks(runtimeCheckParams{
+		Mode:               config.ModeAllInOne,
+		DBPath:             cfg.Server.DBPath,
+		ImagesDir:          cfg.Images.ImagesDir,
+		DefaultKernel:      cfg.Images.DefaultKernel,
+		DefaultRootfs:      cfg.Images.DefaultRootfs,
+		SSHKeyPath:         cfg.Images.SSHKeyPath,
+		FirecrackerBin:     cfg.Server.FirecrackerBin,
+		BridgeName:         cfg.Network.BridgeName,
+		MinFreeDiskSpaceMB: cfg.Resources.MinFreeDiskSpaceMB,
+		JailerEnabled:      cfg.Server.JailerEnabled,
+		JailerBinary:       cfg.Server.JailerBinary,
+		IncludeBridge:      includeBridge,
+	})
+}
+
+func runWorker(cfg WorkerCheckConfig, includeBridge bool) Report {
+	dataDir := firstNonEmpty(cfg.DataDir, "/var/lib/compute")
+	imagesDir := firstNonEmpty(cfg.ImagesDir, filepath.Join(dataDir, "images"))
+	dbPath := firstNonEmpty(cfg.DBPath, filepath.Join(dataDir, "worker", "worker.db"))
+	sshKeyPath := firstNonEmpty(cfg.SSHKeyPath, filepath.Join(imagesDir, "ssh", "id_ed25519"))
+	return runLocalRuntimeChecks(runtimeCheckParams{
+		Mode:               "worker",
+		DBPath:             dbPath,
+		ImagesDir:          imagesDir,
+		DefaultKernel:      firstNonEmpty(cfg.DefaultKernel, "vmlinux"),
+		DefaultRootfs:      firstNonEmpty(cfg.DefaultRootfs, config.DefaultRootfsName),
+		SSHKeyPath:         sshKeyPath,
+		FirecrackerBin:     firstNonEmpty(cfg.FirecrackerBin, "/usr/local/bin/firecracker"),
+		BridgeName:         firstNonEmpty(cfg.BridgeName, "mft3br0"),
+		MinFreeDiskSpaceMB: cfg.MinFreeDiskSpaceMB,
+		JailerEnabled:      cfg.JailerEnabled,
+		JailerBinary:       firstNonEmpty(cfg.JailerBinary, "/usr/local/bin/jailer"),
+		IncludeBridge:      includeBridge,
+	})
+}
+
+func runLocalRuntimeChecks(p runtimeCheckParams) Report {
 	checks := []Check{
+		ok("mode", Info, p.Mode),
 		checkOS(),
 		checkArch(),
 		checkHostNetwork(),
 		checkKVM(),
-		checkFirecracker(cfg.Server.FirecrackerBin),
-		checkKernel(cfg.Images.ImagesDir, cfg.Images.DefaultKernel),
-		checkRootfs(cfg.Images.ImagesDir, cfg.Images.DefaultRootfs),
-		checkSSHKey(cfg.Images.SSHKeyPath),
-		checkImagesDir(cfg.Images.ImagesDir),
-		checkDBWritable(cfg.Server.DBPath),
+		checkFirecracker(p.FirecrackerBin),
+		checkKernel(p.ImagesDir, p.DefaultKernel),
+		checkRootfs(p.ImagesDir, p.DefaultRootfs),
+		checkSSHKey(p.SSHKeyPath),
+		checkImagesDir(p.ImagesDir),
+		checkDBWritable(p.DBPath),
 		checkCgroups(),
-		checkDiskSpace(cfg.Images.ImagesDir, cfg.Resources.MinFreeDiskSpaceMB),
-		checkJailer(cfg.Server.JailerEnabled, cfg.Server.JailerBinary),
+		checkDiskSpace(p.ImagesDir, p.MinFreeDiskSpaceMB),
+		checkJailer(p.JailerEnabled, p.JailerBinary),
 	}
-	if includeBridge {
-		checks = append(checks, checkBridge(cfg.Network.BridgeName))
+	if p.IncludeBridge {
+		checks = append(checks, checkBridge(p.BridgeName))
 	}
+	return aggregateChecks(checks)
+}
+
+func aggregateChecks(checks []Check) Report {
 	report := Report{OK: true, Checks: checks}
 	for _, c := range checks {
 		if !c.OK && c.Severity == Critical {
