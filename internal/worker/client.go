@@ -22,14 +22,16 @@ import (
 )
 
 type Client struct {
-	Config     Config
-	Supervisor WorkloadSupervisor
-	VMManager  *vm.Manager
-	mu         sync.Mutex
-	conn       *websocket.Conn
-	streamCtx  context.Context
-	workerID   string
-	seq        int64
+	Config           Config
+	Supervisor       WorkloadSupervisor
+	VMManager        *vm.Manager
+	OnNetworkDNSSync func(context.Context, api.WorkerNetworkDNSSync) error
+	OnNetworkWGSync  func(context.Context, api.WorkerNetworkWGSync) error
+	mu               sync.Mutex
+	conn             *websocket.Conn
+	streamCtx        context.Context
+	workerID         string
+	seq              int64
 
 	tunMu       sync.Mutex
 	tunnels     map[string]*clientTunnel
@@ -368,6 +370,32 @@ func (c *Client) runOnce(ctx context.Context) error {
 			var frame api.WorkerTunnelClose
 			if err := json.Unmarshal(b, &frame); err == nil {
 				c.handleTunnelClose(frame)
+			}
+		case "network.dns.sync":
+			var msg api.WorkerNetworkDNSSync
+			if err := json.Unmarshal(b, &msg); err != nil {
+				log.Printf("[worker] invalid network.dns.sync payload: %v", err)
+				continue
+			}
+			if cb := c.OnNetworkDNSSync; cb != nil {
+				go func(m api.WorkerNetworkDNSSync) {
+					if err := cb(connCtx, m); err != nil {
+						log.Printf("[worker] network.dns.sync failed for network %s: %v", m.NetworkID, err)
+					}
+				}(msg)
+			}
+		case "network.wg.sync":
+			var msg api.WorkerNetworkWGSync
+			if err := json.Unmarshal(b, &msg); err != nil {
+				log.Printf("[worker] invalid network.wg.sync payload: %v", err)
+				continue
+			}
+			if cb := c.OnNetworkWGSync; cb != nil {
+				go func(m api.WorkerNetworkWGSync) {
+					if err := cb(connCtx, m); err != nil {
+						log.Printf("[worker] network.wg.sync failed for network %s: %v", m.NetworkID, err)
+					}
+				}(msg)
 			}
 		}
 	}

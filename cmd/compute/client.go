@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -103,6 +104,20 @@ func (c *DaemonClient) GetAPIKey() string {
 	return c.apiKey
 }
 
+type daemonHTTPError struct {
+	StatusCode int
+	Message    string
+}
+
+func (e *daemonHTTPError) Error() string {
+	return e.Message
+}
+
+func isNotFoundError(err error) bool {
+	var httpErr *daemonHTTPError
+	return errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusNotFound
+}
+
 func (c *DaemonClient) doRequest(ctx context.Context, method, path string, body interface{}, result interface{}) error {
 	return c.doRequestWithClient(ctx, c.httpClient, method, path, body, result)
 }
@@ -146,9 +161,15 @@ func (c *DaemonClient) doRequestWithClient(ctx context.Context, httpClient *http
 			Error string `json:"error"`
 		}
 		if json.Unmarshal(respBytes, &errObj) == nil && errObj.Error != "" {
-			return fmt.Errorf("daemon error: %s", errObj.Error)
+			return &daemonHTTPError{
+				StatusCode: resp.StatusCode,
+				Message:    fmt.Sprintf("daemon error: %s", errObj.Error),
+			}
 		}
-		return fmt.Errorf("daemon error (status %d): %s", resp.StatusCode, string(respBytes))
+		return &daemonHTTPError{
+			StatusCode: resp.StatusCode,
+			Message:    fmt.Sprintf("daemon error (status %d): %s", resp.StatusCode, string(respBytes)),
+		}
 	}
 
 	if result != nil && len(respBytes) > 0 {
@@ -248,6 +269,89 @@ func (c *DaemonClient) SetVMNetworkIsolation(ctx context.Context, id, mode strin
 		"network_isolation": mode,
 	}, &vm)
 	return &vm, err
+}
+
+// CreateNetworkRequest is the request payload for POST /api/v1/networks.
+type CreateNetworkRequest struct {
+	Name       string `json:"name"`
+	CIDR       string `json:"cidr,omitempty"`
+	EgressMode string `json:"egress_mode,omitempty"`
+	DNSEnabled *bool  `json:"dns_enabled,omitempty"`
+}
+
+// NetworkRecord represents a named shared virtual network returned by /api/v1/networks.
+type NetworkRecord struct {
+	ID               string `json:"id"`
+	OwnerID          string `json:"owner_id,omitempty"`
+	Name             string `json:"name"`
+	CIDR             string `json:"cidr"`
+	GatewayIP        string `json:"gateway_ip"`
+	VNI              int    `json:"vni,omitempty"`
+	EgressMode       string `json:"egress_mode"`
+	DNSEnabled       bool   `json:"dns_enabled"`
+	AllocationsCount int    `json:"allocations_count,omitempty"`
+	CreatedAt        int64  `json:"created_at,omitempty"`
+	UpdatedAt        int64  `json:"updated_at,omitempty"`
+}
+
+// NetworkAllocation represents a sandbox IP lease within a named network.
+type NetworkAllocation struct {
+	ID        string `json:"id,omitempty"`
+	NetworkID string `json:"network_id,omitempty"`
+	VMID      string `json:"vm_id"`
+	VMName    string `json:"vm_name,omitempty"`
+	Runtime   string `json:"runtime,omitempty"`
+	DNSName   string `json:"dns_name,omitempty"`
+	IP        string `json:"ip,omitempty"`
+	MAC       string `json:"mac,omitempty"`
+	NodeID    string `json:"node_id,omitempty"`
+	Status    string `json:"status,omitempty"`
+	CreatedAt int64  `json:"created_at,omitempty"`
+}
+
+// NetworkDetail is the detailed response returned by GET /api/v1/networks/<idOrName>.
+type NetworkDetail struct {
+	NetworkRecord
+	Allocations []*NetworkAllocation `json:"allocations,omitempty"`
+	DNSNames    []string             `json:"dns_names,omitempty"`
+}
+
+func (c *DaemonClient) CreateNetwork(ctx context.Context, req CreateNetworkRequest) (*NetworkRecord, error) {
+	var netRec NetworkRecord
+	err := c.doRequest(ctx, http.MethodPost, "/api/v1/networks", req, &netRec)
+	if err != nil {
+		return nil, err
+	}
+	return &netRec, nil
+}
+
+func (c *DaemonClient) ListNetworks(ctx context.Context) ([]*NetworkRecord, error) {
+	var nets []*NetworkRecord
+	err := c.doRequest(ctx, http.MethodGet, "/api/v1/networks", nil, &nets)
+	return nets, err
+}
+
+func (c *DaemonClient) GetNetwork(ctx context.Context, idOrName string) (*NetworkDetail, error) {
+	var detail NetworkDetail
+	err := c.doRequest(ctx, http.MethodGet, "/api/v1/networks/"+url.PathEscape(idOrName), nil, &detail)
+	if err != nil {
+		return nil, err
+	}
+	return &detail, nil
+}
+
+func (c *DaemonClient) DeleteNetwork(ctx context.Context, idOrName string, force bool) error {
+	path := "/api/v1/networks/" + url.PathEscape(idOrName)
+	if force {
+		path += "?force=true"
+	}
+	return c.doRequest(ctx, http.MethodDelete, path, nil, nil)
+}
+
+func (c *DaemonClient) ListNetworkAllocationsByNetwork(ctx context.Context, idOrName string) ([]*NetworkAllocation, error) {
+	var allocs []*NetworkAllocation
+	err := c.doRequest(ctx, http.MethodGet, "/api/v1/networks/"+url.PathEscape(idOrName)+"/allocations", nil, &allocs)
+	return allocs, err
 }
 
 func (c *DaemonClient) GetNetworkInfo(ctx context.Context) (*network.NetworkInfo, error) {

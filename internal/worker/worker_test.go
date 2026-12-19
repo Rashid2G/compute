@@ -856,3 +856,184 @@ func TestWorkerHello_ProtocolV2CapabilitiesAndFeatures(t *testing.T) {
 		t.Fatalf("timed out waiting for v2 WorkerHello")
 	}
 }
+
+func TestWorkerClient_NetworkSyncDispatch(t *testing.T) {
+	t.Run("dispatches_dns_and_wg_without_blocking_read_loop", func(t *testing.T) {
+		dnsEntered := make(chan api.WorkerNetworkDNSSync, 1)
+		dnsRelease := make(chan struct{})
+		dnsDone := make(chan struct{})
+		wgReceived := make(chan api.WorkerNetworkWGSync, 1)
+
+		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+			if err != nil {
+				return
+			}
+			defer conn.Close(websocket.StatusNormalClosure, "")
+			if _, _, err := conn.Read(r.Context()); err != nil {
+				return
+			}
+			ack, _ := json.Marshal(api.WorkerHelloAck{
+				WorkerMessage: api.WorkerMessage{Version: ProtocolVersion, Type: "worker.hello_ack", WorkerID: "wrk-net-1"},
+				Accepted:      true,
+				WorkerID:      "wrk-net-1",
+			})
+			_ = conn.Write(r.Context(), websocket.MessageText, ack)
+
+			dnsMsg, _ := json.Marshal(api.WorkerNetworkDNSSync{
+				WorkerMessage: api.WorkerMessage{Version: ProtocolVersion, Type: "network.dns.sync", WorkerID: "wrk-net-1"},
+				NetworkID:     "net-1",
+				NetworkName:   "app-net",
+				GatewayIP:     "10.100.0.1",
+				EgressMode:    "nat",
+				Records:       map[string]string{"web.app-net.internal": "10.100.0.2"},
+			})
+			_ = conn.Write(r.Context(), websocket.MessageText, dnsMsg)
+
+			wgMsg, _ := json.Marshal(api.WorkerNetworkWGSync{
+				WorkerMessage: api.WorkerMessage{Version: ProtocolVersion, Type: "network.wg.sync", WorkerID: "wrk-net-1"},
+				NetworkID:     "net-1",
+				Peers: []api.WorkerWGPeer{
+					{
+						NodeID:     "wrk-net-2",
+						PublicKey:  "pub-key-2",
+						Endpoint:   "203.0.113.2:51820",
+						AllowedIPs: []string{"10.100.0.10/32"},
+					},
+				},
+			})
+			_ = conn.Write(r.Context(), websocket.MessageText, wgMsg)
+
+			<-r.Context().Done()
+		})
+		srv := httptest.NewServer(handler)
+		defer srv.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+
+		client := &Client{
+			Config: Config{
+				ControlPlaneURL: srv.URL,
+				Name:            "net-worker",
+				Token:           "tok-net",
+			},
+			OnNetworkDNSSync: func(ctx context.Context, msg api.WorkerNetworkDNSSync) error {
+				dnsEntered <- msg
+				select {
+				case <-dnsRelease:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				close(dnsDone)
+				return nil
+			},
+			OnNetworkWGSync: func(ctx context.Context, msg api.WorkerNetworkWGSync) error {
+				wgReceived <- msg
+				return nil
+			},
+		}
+		go func() { _ = client.Run(ctx) }()
+
+		var gotDNS api.WorkerNetworkDNSSync
+		select {
+		case gotDNS = <-dnsEntered:
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for network.dns.sync callback")
+		}
+
+		// WG sync must be dispatched while DNS callback is still blocked.
+		var gotWG api.WorkerNetworkWGSync
+		select {
+		case gotWG = <-wgReceived:
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for network.wg.sync callback (read loop blocked?)")
+		}
+		close(dnsRelease)
+
+		select {
+		case <-dnsDone:
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for network.dns.sync callback to finish")
+		}
+
+		if gotDNS.NetworkID != "net-1" || gotDNS.NetworkName != "app-net" || gotDNS.GatewayIP != "10.100.0.1" || gotDNS.EgressMode != "nat" {
+			t.Fatalf("unexpected network.dns.sync payload: %+v", gotDNS)
+		}
+		if gotDNS.Records["web.app-net.internal"] != "10.100.0.2" {
+			t.Fatalf("unexpected DNS records: %+v", gotDNS.Records)
+		}
+		if gotWG.NetworkID != "net-1" || len(gotWG.Peers) != 1 || gotWG.Peers[0].NodeID != "wrk-net-2" || gotWG.Peers[0].PublicKey != "pub-key-2" {
+			t.Fatalf("unexpected network.wg.sync payload: %+v", gotWG)
+		}
+		if len(gotWG.Peers[0].AllowedIPs) != 1 || gotWG.Peers[0].AllowedIPs[0] != "10.100.0.10/32" {
+			t.Fatalf("unexpected WG peer allowed_ips: %+v", gotWG.Peers[0].AllowedIPs)
+		}
+	})
+
+	t.Run("nil_callbacks_and_invalid_json_do_not_panic_or_stall", func(t *testing.T) {
+		gotHeartbeat := make(chan struct{}, 1)
+		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+			if err != nil {
+				return
+			}
+			defer conn.Close(websocket.StatusNormalClosure, "")
+			if _, _, err := conn.Read(r.Context()); err != nil {
+				return
+			}
+			ack, _ := json.Marshal(api.WorkerHelloAck{
+				WorkerMessage: api.WorkerMessage{Version: ProtocolVersion, Type: "worker.hello_ack", WorkerID: "wrk-net-nil"},
+				Accepted:      true,
+				WorkerID:      "wrk-net-nil",
+			})
+			_ = conn.Write(r.Context(), websocket.MessageText, ack)
+
+			frames := []string{
+				`{"protocol_version":2,"type":"network.dns.sync","network_id":"net-1"}`,
+				`{"protocol_version":2,"type":"network.wg.sync","network_id":"net-1"}`,
+				`{"protocol_version":2,"type":"network.dns.sync","records":"not-a-map"}`,
+				`{"protocol_version":2,"type":"network.wg.sync","peers":"not-a-slice"}`,
+				`{"protocol_version":2,"type":"worker.undrain","worker_id":"wrk-net-nil"}`,
+			}
+			for _, f := range frames {
+				_ = conn.Write(r.Context(), websocket.MessageText, []byte(f))
+			}
+
+			for {
+				_, raw, err := conn.Read(r.Context())
+				if err != nil {
+					return
+				}
+				var head api.WorkerMessage
+				if json.Unmarshal(raw, &head) == nil && head.Type == "worker.heartbeat" {
+					select {
+					case gotHeartbeat <- struct{}{}:
+					default:
+					}
+					return
+				}
+			}
+		})
+		srv := httptest.NewServer(handler)
+		defer srv.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+
+		client := &Client{
+			Config: Config{
+				ControlPlaneURL: srv.URL,
+				Name:            "net-worker-nil",
+				Token:           "tok-net-nil",
+			},
+		}
+		go func() { _ = client.Run(ctx) }()
+
+		select {
+		case <-gotHeartbeat:
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for heartbeat after nil-callback network sync frames")
+		}
+	})
+}

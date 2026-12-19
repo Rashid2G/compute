@@ -20,14 +20,14 @@ const (
 )
 
 // NormalizeNetworkIsolation canonicalizes a sandbox network isolation mode.
-// Empty string defaults to NetworkIsolationAccount. Returns ("", false) for
+// Empty string defaults to NetworkIsolationIsolated. Returns ("", false) for
 // unrecognized non-empty values.
 func NormalizeNetworkIsolation(mode string) (string, bool) {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "", NetworkIsolationAccount, "shared", "all", "same-account", "same_account", "peers":
-		return NetworkIsolationAccount, true
-	case NetworkIsolationIsolated, "self", "private", "standalone", NetworkIsolationStrict:
+	case "", NetworkIsolationIsolated, "self", "private", "standalone", NetworkIsolationStrict:
 		return NetworkIsolationIsolated, true
+	case NetworkIsolationAccount, "shared", "all", "same-account", "same_account", "peers":
+		return NetworkIsolationAccount, true
 	case NetworkIsolationNoInternet, "no_internet", "airgapped", "air-gapped":
 		return NetworkIsolationNoInternet, true
 	case NetworkIsolationNone:

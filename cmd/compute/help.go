@@ -340,6 +340,38 @@ Commands:
   inspect, show            Display template details and hardware specs.
   delete, rm               Delete a template.`,
 
+	"network": `Manage named shared virtual networks and inspect cluster networking.
+
+Usage:
+  compute network create <name> [--cidr <cidr>] [--egress nat|none] [--no-dns] [--json]
+  compute network list [--json]
+  compute network inspect <name|id> [--json]
+  compute network delete <name|id> [--force] [--json]
+  compute network allocations [<network>] [--json]
+  compute network info
+  compute network prune
+  compute network config [--json]
+  compute network port-forward [list] [--vm <name|id>] [--json]
+
+Commands:
+  create                   Create a named shared subnet (--cidr, --egress nat|none, --no-dns, --json).
+  list, ls                 List named shared networks (ID, NAME, CIDR, GATEWAY, EGRESS, DNS, ATTACHED).
+  inspect                  Show named network details, attached sandboxes, and DNS names (falls back to legacy VM inspect on 404).
+  delete, rm               Delete a named network (--force, --json).
+  allocations              List IP allocations for a named network, or cluster-wide VM IP leases when omitted.
+  info, status, show       Display host bridge/NAT network status.
+  prune                    Clean up orphaned TAP devices and stale allocations.
+  config                   Display daemon network configuration.
+  port-forward             List ingress port-forward records (--vm, --json).
+
+Examples:
+  compute network create appnet --cidr 10.200.1.0/24
+  compute net create isolated-net --egress none --no-dns
+  compute net ls
+  compute network inspect appnet
+  compute network allocations appnet
+  compute network rm appnet --force`,
+
 	"gui": `Launch the Compute Web UI dashboard.
 
 Usage:
@@ -430,6 +462,8 @@ func init() {
 	commandHelp["web"] = commandHelp["gui"]
 	commandHelp["key"] = commandHelp["keys"]
 	commandHelp["ssh-keys"] = commandHelp["keys"]
+	commandHelp["net"] = commandHelp["network"]
+	commandHelp["networks"] = commandHelp["network"]
 }
 
 func printCommandError(reason string, usage string, group string) {

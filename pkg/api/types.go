@@ -405,3 +405,39 @@ type BulkVMsResponse struct {
 	// GET /api/v1/operations/{id} while the work is still in flight.
 	OperationIDs []string `json:"operation_ids,omitempty"`
 }
+
+// NetworkCreateRequest creates a named virtual network overlay.
+type NetworkCreateRequest struct {
+	Name       string `json:"name"`
+	CIDR       string `json:"cidr,omitempty"`
+	EgressMode string `json:"egress_mode,omitempty"`
+	DNSEnabled *bool  `json:"dns_enabled,omitempty"`
+}
+
+// NetworkResponse describes a virtual network overlay and its allocation count.
+type NetworkResponse struct {
+	ID               string `json:"id"`
+	OwnerID          string `json:"owner_id"`
+	Name             string `json:"name"`
+	CIDR             string `json:"cidr"`
+	GatewayIP        string `json:"gateway_ip"`
+	VNI              int    `json:"vni"`
+	EgressMode       string `json:"egress_mode"`
+	DNSEnabled       bool   `json:"dns_enabled"`
+	AllocationsCount int    `json:"allocations_count"`
+	CreatedAt        int64  `json:"created_at"`
+	UpdatedAt        int64  `json:"updated_at"`
+}
+
+// NetworkAllocationResponse describes an IP/MAC allocation within a virtual network.
+type NetworkAllocationResponse struct {
+	ID        string `json:"id"`
+	NetworkID string `json:"network_id"`
+	IP        string `json:"ip"`
+	VMID      string `json:"vm_id"`
+	VMName    string `json:"vm_name,omitempty"`
+	Runtime   string `json:"runtime,omitempty"`
+	MAC       string `json:"mac"`
+	NodeID    string `json:"node_id,omitempty"`
+	CreatedAt int64  `json:"created_at"`
+}

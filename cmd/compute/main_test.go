@@ -1338,3 +1338,343 @@ func TestHelpDocumentsRuntimesContainerAndConsole(t *testing.T) {
 		t.Errorf("ssh help missing --force-ssh")
 	}
 }
+
+func TestNetworkCRUDAndLegacyFallbackCLI(t *testing.T) {
+	var lastCreateReq CreateNetworkRequest
+	var lastDeleteForce string
+	var hitLegacyInspect bool
+	var hitConfig bool
+	var hitPortForwards bool
+	var hitPrune bool
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/networks", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method {
+		case http.MethodPost:
+			if err := json.NewDecoder(r.Body).Decode(&lastCreateReq); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			dnsEnabled := true
+			if lastCreateReq.DNSEnabled != nil {
+				dnsEnabled = *lastCreateReq.DNSEnabled
+			}
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(&NetworkRecord{
+				ID:         "net-1",
+				Name:       lastCreateReq.Name,
+				CIDR:       lastCreateReq.CIDR,
+				GatewayIP:  "10.200.1.1",
+				VNI:        10042,
+				EgressMode: lastCreateReq.EgressMode,
+				DNSEnabled: dnsEnabled,
+			})
+		case http.MethodGet:
+			_ = json.NewEncoder(w).Encode([]*NetworkRecord{
+				{
+					ID:               "net-1",
+					Name:             "appnet",
+					CIDR:             "10.200.1.0/24",
+					GatewayIP:        "10.200.1.1",
+					VNI:              10042,
+					EgressMode:       "nat",
+					DNSEnabled:       true,
+					AllocationsCount: 2,
+				},
+				{
+					ID:               "net-2",
+					Name:             "airgap",
+					CIDR:             "10.200.2.0/24",
+					GatewayIP:        "10.200.2.1",
+					EgressMode:       "none",
+					DNSEnabled:       false,
+					AllocationsCount: 0,
+				},
+			})
+		}
+	})
+
+	mux.HandleFunc("/api/v1/networks/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		rest := strings.TrimPrefix(r.URL.Path, "/api/v1/networks/")
+		if strings.HasSuffix(rest, "/allocations") && r.Method == http.MethodGet {
+			netName := strings.TrimSuffix(rest, "/allocations")
+			if netName == "appnet" {
+				_ = json.NewEncoder(w).Encode([]*NetworkAllocation{
+					{
+						ID:        "alloc-1",
+						NetworkID: "net-1",
+						VMID:      "vm-1",
+						VMName:    "web",
+						DNSName:   "web.appnet.internal",
+						IP:        "10.200.1.10",
+						MAC:       "02:00:00:00:00:01",
+						NodeID:    "node-a",
+						Status:    "running",
+					},
+				})
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprintln(w, `{"error":"network not found"}`)
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			if rest == "appnet" || rest == "net-1" {
+				_ = json.NewEncoder(w).Encode(&NetworkDetail{
+					NetworkRecord: NetworkRecord{
+						ID:               "net-1",
+						Name:             "appnet",
+						CIDR:             "10.200.1.0/24",
+						GatewayIP:        "10.200.1.1",
+						VNI:              10042,
+						EgressMode:       "nat",
+						DNSEnabled:       true,
+						AllocationsCount: 2,
+					},
+					Allocations: []*NetworkAllocation{
+						{
+							VMID:    "vm-1",
+							VMName:  "web",
+							IP:      "10.200.1.10",
+							MAC:     "02:00:00:00:00:01",
+							DNSName: "web.appnet.internal",
+							Status:  "running",
+						},
+						{
+							VMID:    "vm-2",
+							VMName:  "db",
+							IP:      "10.200.1.11",
+							MAC:     "02:00:00:00:00:02",
+							DNSName: "db.appnet.internal",
+							Status:  "running",
+						},
+					},
+					DNSNames: []string{"web.appnet.internal", "db.appnet.internal"},
+				})
+				return
+			}
+			if rest == "broken-net" {
+				w.WriteHeader(http.StatusInternalServerError)
+				fmt.Fprintln(w, `{"error":"store unavailable"}`)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprintln(w, `{"error":"network not found"}`)
+		case http.MethodDelete:
+			lastDeleteForce = r.URL.Query().Get("force")
+			fmt.Fprintf(w, `{"status":"deleted","id":%q}`, rest)
+		}
+	})
+
+	// Legacy endpoints
+	mux.HandleFunc("/api/v1/network", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintln(w, `{"mode":"nat","bridge_name":"compute0","bridge_ip":"172.16.0.1","subnet":"172.16.0.0/16","gateway_ip":"172.16.0.1","netmask":"255.255.0.0","nat_enabled":true,"bridge_active":true,"allocated_ips":3}`)
+	})
+	mux.HandleFunc("/api/v1/network/allocations", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintln(w, `[{"vm_id":"vm-legacy","vm_name":"legacy-box","status":"running","ip_address":"172.16.0.5","mac_address":"02:aa:bb:cc:dd:ee","tap_device":"tap5"}]`)
+	})
+	mux.HandleFunc("/api/v1/network/inspect/legacy-box", func(w http.ResponseWriter, _ *http.Request) {
+		hitLegacyInspect = true
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintln(w, `{"vm_id":"vm-legacy","vm_name":"legacy-box","status":"running","ip_address":"172.16.0.5","mac_address":"02:aa:bb:cc:dd:ee","tap_device":"tap5","bridge_name":"compute0","gateway":"172.16.0.1","reachable":true,"connectivity":"ok"}`)
+	})
+	mux.HandleFunc("/api/v1/network/prune", func(w http.ResponseWriter, _ *http.Request) {
+		hitPrune = true
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintln(w, `{"status":"ok","pruned_taps":["tap99"]}`)
+	})
+	mux.HandleFunc("/api/v1/network/config", func(w http.ResponseWriter, _ *http.Request) {
+		hitConfig = true
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintln(w, `{"mode":"nat","bridge_name":"compute0","bridge_ip":"172.16.0.1/16","subnet":"172.16.0.0/16"}`)
+	})
+	mux.HandleFunc("/api/v1/network/port-forwards", func(w http.ResponseWriter, _ *http.Request) {
+		hitPortForwards = true
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintln(w, `[{"id":"pf-1","vm_id":"vm-1","vm_name":"web","guest_port":8080,"public":true,"public_url":"https://web-8080.example.com","status":"active"}]`)
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	runCLI := func(args ...string) (string, string, error) {
+		t.Helper()
+		cmdArgs := append([]string{"-test.run=TestCLIHelperProcess", "--"}, args...)
+		cmd := exec.Command(os.Args[0], cmdArgs...)
+		cmd.Env = append(os.Environ(), "COMPUTE_TEST_HELPER=1", "COMPUTE_DAEMON="+srv.URL)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		return stdout.String(), stderr.String(), err
+	}
+
+	// 1. Create named network (with flags after positional arg)
+	stdout, stderr, err := runCLI("network", "create", "isolated-net", "--cidr", "10.200.9.0/24", "--egress", "none", "--no-dns")
+	if err != nil {
+		t.Fatalf("network create failed: %v\nstdout: %s\nstderr: %s", err, stdout, stderr)
+	}
+	if !strings.Contains(stdout, "Network Created Successfully") || !strings.Contains(stdout, "isolated-net") || !strings.Contains(stdout, "disabled") {
+		t.Fatalf("unexpected network create output:\n%s", stdout)
+	}
+
+	// Create via `net` alias with --json
+	stdout, stderr, err = runCLI("net", "create", "appnet", "--cidr", "10.200.1.0/24", "--egress", "nat", "--json")
+	if err != nil {
+		t.Fatalf("net create --json failed: %v\nstderr: %s", err, stderr)
+	}
+	var created NetworkRecord
+	if err := json.Unmarshal([]byte(stdout), &created); err != nil {
+		t.Fatalf("invalid create JSON: %v\n%s", err, stdout)
+	}
+	if created.Name != "appnet" || created.EgressMode != "nat" || !created.DNSEnabled {
+		t.Fatalf("unexpected created record: %+v", created)
+	}
+	if lastCreateReq.Name != "appnet" || lastCreateReq.CIDR != "10.200.1.0/24" || lastCreateReq.DNSEnabled == nil || !*lastCreateReq.DNSEnabled {
+		t.Fatalf("unexpected create payload sent to daemon: %+v", lastCreateReq)
+	}
+
+	// Invalid --egress fails cleanly
+	if _, stderr, err = runCLI("network", "create", "bad", "--egress", "bridge"); err == nil || !strings.Contains(stderr, "invalid --egress") {
+		t.Fatalf("expected invalid --egress error, err=%v stderr=%q", err, stderr)
+	}
+
+	// 2. List networks (table & --json)
+	stdout, stderr, err = runCLI("network", "ls")
+	if err != nil {
+		t.Fatalf("network ls failed: %v\nstderr: %s", err, stderr)
+	}
+	for _, want := range []string{"ID", "NAME", "CIDR", "GATEWAY", "EGRESS", "DNS", "ATTACHED", "appnet", "10.200.1.0/24", "enabled", "2", "airgap", "none", "disabled"} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("network ls output missing %q:\n%s", want, stdout)
+		}
+	}
+	stdout, stderr, err = runCLI("net", "list", "--json")
+	if err != nil {
+		t.Fatalf("net list --json failed: %v\nstderr: %s", err, stderr)
+	}
+	var listed []*NetworkRecord
+	if err := json.Unmarshal([]byte(stdout), &listed); err != nil {
+		t.Fatalf("invalid list JSON: %v\n%s", err, stdout)
+	}
+	if len(listed) != 2 || listed[0].AllocationsCount != 2 {
+		t.Fatalf("unexpected listed networks: %+v", listed)
+	}
+
+	// 3. Inspect named network (text & --json)
+	stdout, stderr, err = runCLI("network", "inspect", "appnet")
+	if err != nil {
+		t.Fatalf("network inspect appnet failed: %v\nstderr: %s", err, stderr)
+	}
+	for _, want := range []string{"appnet", "net-1", "10.200.1.0/24", "web", "10.200.1.10", "db", "web.appnet.internal", "db.appnet.internal"} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("network inspect output missing %q:\n%s", want, stdout)
+		}
+	}
+	if stderr != "" {
+		t.Fatalf("expected no stderr on named network inspect, got: %q", stderr)
+	}
+	stdout, stderr, err = runCLI("network", "inspect", "appnet", "--json")
+	if err != nil {
+		t.Fatalf("network inspect appnet --json failed: %v\nstderr: %s", err, stderr)
+	}
+	var detail NetworkDetail
+	if err := json.Unmarshal([]byte(stdout), &detail); err != nil {
+		t.Fatalf("invalid inspect JSON: %v\n%s", err, stdout)
+	}
+	if len(detail.Allocations) != 2 || len(detail.DNSNames) != 2 {
+		t.Fatalf("unexpected detail: %+v", detail)
+	}
+
+	// 4. Inspect unknown network falls back to legacy VM inspect on 404 with deprecation hint
+	hitLegacyInspect = false
+	stdout, stderr, err = runCLI("network", "inspect", "legacy-box")
+	if err != nil {
+		t.Fatalf("network inspect legacy-box failed: %v\nstderr: %s", err, stderr)
+	}
+	if !hitLegacyInspect {
+		t.Fatalf("expected 404 fallback to hit legacy inspect endpoint")
+	}
+	if !strings.Contains(stdout, "legacy-box") || !strings.Contains(stdout, "tap5") {
+		t.Fatalf("unexpected legacy inspect stdout:\n%s", stdout)
+	}
+	if !strings.Contains(stderr, "deprecated") {
+		t.Fatalf("expected deprecation hint on stderr, got: %q", stderr)
+	}
+
+	// Non-404 error does NOT fall back
+	hitLegacyInspect = false
+	if _, stderr, err = runCLI("network", "inspect", "broken-net"); err == nil || !strings.Contains(stderr, "store unavailable") || hitLegacyInspect {
+		t.Fatalf("expected non-404 inspect failure without fallback, err=%v stderr=%q hitLegacy=%v", err, stderr, hitLegacyInspect)
+	}
+
+	// 5. Delete named network (with and without --force, plus --json)
+	lastDeleteForce = "unset"
+	stdout, stderr, err = runCLI("network", "delete", "appnet")
+	if err != nil {
+		t.Fatalf("network delete failed: %v\nstderr: %s", err, stderr)
+	}
+	if !strings.Contains(stdout, "Network Deleted: appnet") || lastDeleteForce != "" {
+		t.Fatalf("unexpected delete result: stdout=%q force=%q", stdout, lastDeleteForce)
+	}
+	stdout, stderr, err = runCLI("net", "rm", "appnet", "--force", "--json")
+	if err != nil {
+		t.Fatalf("net rm --force --json failed: %v\nstderr: %s", err, stderr)
+	}
+	if lastDeleteForce != "true" || !strings.Contains(stdout, `"force": true`) {
+		t.Fatalf("expected force=true delete, stdout=%q force=%q", stdout, lastDeleteForce)
+	}
+
+	// 6. Allocations (named network & legacy cluster-wide)
+	stdout, stderr, err = runCLI("network", "allocations", "appnet")
+	if err != nil {
+		t.Fatalf("network allocations appnet failed: %v\nstderr: %s", err, stderr)
+	}
+	for _, want := range []string{"VM ID", "DNS NAME", "web", "10.200.1.10", "web.appnet.internal", "node-a"} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("network allocations appnet missing %q:\n%s", want, stdout)
+		}
+	}
+	stdout, stderr, err = runCLI("network", "allocations")
+	if err != nil {
+		t.Fatalf("network allocations (legacy) failed: %v\nstderr: %s", err, stderr)
+	}
+	for _, want := range []string{"IP ADDRESS", "PUBLIC IP", "TAP", "vm-legacy", "legacy-box", "172.16.0.5", "tap5"} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("legacy network allocations missing %q:\n%s", want, stdout)
+		}
+	}
+
+	// 7. Existing info, prune, config, port-forward subcommands
+	stdout, stderr, err = runCLI("network", "info")
+	if err != nil || !strings.Contains(stdout, "compute0") {
+		t.Fatalf("network info failed: %v stdout=%q stderr=%q", err, stdout, stderr)
+	}
+	stdout, stderr, err = runCLI("network", "prune")
+	if err != nil || !hitPrune || !strings.Contains(stdout, "tap99") {
+		t.Fatalf("network prune failed: %v stdout=%q stderr=%q", err, stdout, stderr)
+	}
+	stdout, stderr, err = runCLI("network", "config")
+	if err != nil || !hitConfig || !strings.Contains(stdout, "compute0") {
+		t.Fatalf("network config failed: %v stdout=%q stderr=%q", err, stdout, stderr)
+	}
+	stdout, stderr, err = runCLI("network", "port-forward")
+	if err != nil || !hitPortForwards || !strings.Contains(stdout, "https://web-8080.example.com") {
+		t.Fatalf("network port-forward failed: %v stdout=%q stderr=%q", err, stdout, stderr)
+	}
+
+	// 8. Help documents network/net subcommands
+	for _, want := range []string{"create", "list", "inspect", "delete", "allocations", "info", "prune"} {
+		if !strings.Contains(commandHelp["network"], want) {
+			t.Errorf("network help missing %q", want)
+		}
+	}
+	if commandHelp["net"] != commandHelp["network"] {
+		t.Errorf("expected commandHelp[net] alias to match commandHelp[network]")
+	}
+}

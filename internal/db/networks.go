@@ -214,6 +214,94 @@ func (s *Store) GetNetworkIPAllocationByVM(ctx context.Context, vmID string) (*N
 	return &a, nil
 }
 
+// ListAllNetworks returns all networks across all owners cluster-wide.
+func (s *Store) ListAllNetworks(ctx context.Context) ([]*Network, error) {
+	return s.ListNetworks(ctx, "")
+}
+
+// ListAllNetworkIPAllocations returns all network IP allocations cluster-wide.
+func (s *Store) ListAllNetworkIPAllocations(ctx context.Context) ([]*NetworkIPAllocation, error) {
+	return s.ListNetworkIPAllocations(ctx, "")
+}
+
+// ListNetworkVMs returns all VMs attached to networkID.
+func (s *Store) ListNetworkVMs(ctx context.Context, networkID string) ([]*VM, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	query := `
+	SELECT id, internal_id, owner_id, name, status, desired_running, vcpus, memory_mb, disk_mb, ip_address, public_ip, public_ip_enabled, network_isolation, mac_address, tap_device, tailscale_enabled, tailnet_ip, tailnet_dns, tailscale_device_id,
+	       rootfs_path, kernel_path, disk_path, snapshot_path, mem_file_path, ssh_key_path, ssh_key_name, ssh_public_key, ssh_password_enabled,
+	       pid, socket_path, protected, description, startup_script, pool_id, worker_id, last_activity_at, auto_hibernated, hibernate_reason,
+	       pending_migration_worker_id, pending_migration_pool_id, pending_migration_requested_at,
+	       runtime, runtime_config_json, network_id, created_at, updated_at
+	FROM vms
+	WHERE network_id = ?
+	ORDER BY created_at ASC;
+	`
+	rows, err := s.reader().QueryContext(ctx, query, networkID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var vms []*VM
+	for rows.Next() {
+		vm := &VM{}
+		var status string
+		var pubEnabledInt, desiredRunning, protectedInt, tsEnabledInt, sshPasswordEnabledInt, autoHibernatedInt int
+		err := rows.Scan(
+			&vm.ID, &vm.InternalID, &vm.OwnerID, &vm.Name, &status, &desiredRunning, &vm.VCPUs, &vm.MemoryMB, &vm.DiskMB,
+			&vm.IPAddress, &vm.PublicIP, &pubEnabledInt, &vm.NetworkIsolation, &vm.MACAddress, &vm.TAPDevice,
+			&tsEnabledInt, &vm.TailnetIP, &vm.TailnetDNS, &vm.TailscaleDeviceID, &vm.RootfsPath,
+			&vm.KernelPath, &vm.DiskPath, &vm.SnapshotPath, &vm.MemFilePath,
+			&vm.SSHKeyPath, &vm.SSHKeyName, &vm.SSHPublicKey, &sshPasswordEnabledInt, &vm.PID, &vm.SocketPath, &protectedInt, &vm.Description, &vm.StartupScript,
+			&vm.PoolID, &vm.WorkerID, &vm.LastActivityAt, &autoHibernatedInt, &vm.HibernateReason,
+			&vm.PendingMigrationWorkerID, &vm.PendingMigrationPoolID, &vm.PendingMigrationRequestedAt,
+			&vm.Runtime, &vm.RuntimeConfigJSON, &vm.NetworkID, &vm.CreatedAt, &vm.UpdatedAt,
+		)
+		if err != nil {
+			return nil, err
+		}
+		vm.Status = VMStatus(status)
+		vm.DesiredRunning = desiredRunning != 0
+		vm.PublicIPEnabled = pubEnabledInt != 0
+		if norm, ok := NormalizeNetworkIsolation(vm.NetworkIsolation); ok {
+			vm.NetworkIsolation = norm
+		} else {
+			vm.NetworkIsolation = NetworkIsolationIsolated
+		}
+		vm.Protected = protectedInt != 0
+		vm.TailscaleEnabled = tsEnabledInt != 0
+		vm.SSHPasswordEnabled = sshPasswordEnabledInt != 0
+		vm.AutoHibernated = autoHibernatedInt != 0
+		if vm.Runtime == "" {
+			vm.Runtime = "firecracker"
+		}
+		if vm.RuntimeConfigJSON == "" {
+			vm.RuntimeConfigJSON = "{}"
+		}
+		if vm.PublicIPEnabled && vm.PublicIP == "" && vm.IPAddress != "" {
+			vm.PublicIP = vm.IPAddress
+		}
+		vms = append(vms, vm)
+	}
+	return vms, rows.Err()
+}
+
+// UpdateVMNetworkID attaches or detaches a VM (matched by internal_id or id) to networkID.
+func (s *Store) UpdateVMNetworkID(ctx context.Context, vmID, networkID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	_, err := s.writer().ExecContext(ctx, `
+		UPDATE vms
+		SET network_id = ?, updated_at = ?
+		WHERE internal_id = ? OR id = ?;
+	`, networkID, time.Now().UTC(), vmID, vmID)
+	return err
+}
+
 func scanNetwork(row *sql.Row) (*Network, error) {
 	var n Network
 	var dnsInt int

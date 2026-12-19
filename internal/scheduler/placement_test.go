@@ -666,3 +666,255 @@ func TestSelectNodeForSandbox_RuntimeAndProtocolFiltering(t *testing.T) {
 		}
 	})
 }
+
+func TestSelectNodeForSandbox_NetworkLocality(t *testing.T) {
+	ctx := context.Background()
+	p := db.DefaultSchedulingPolicy()
+	p.Strategy = "least_loaded"
+
+	mustJSON := func(v any) string {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+
+	v1Caps := mustJSON(map[string]any{
+		"virtualization": true,
+		"firecracker":    true,
+	})
+	v2BasicCaps := mustJSON(map[string]any{
+		"protocol_version": 2,
+		"features":         []string{"multi_runtime", "virtual_networks", "node_dns"},
+		"runtimes": map[string]api.RuntimeCapability{
+			"firecracker": {Kind: "firecracker", Available: true},
+		},
+	})
+	v2WGCaps := mustJSON(map[string]any{
+		"protocol_version": 2,
+		"features":         []string{"multi_runtime", "virtual_networks", "node_dns", "wg_mesh"},
+		"runtimes": map[string]api.RuntimeCapability{
+			"firecracker": {Kind: "firecracker", Available: true},
+		},
+	})
+
+	newNode := func(id, name, status, caps string, usedMem int) *db.WorkerNode {
+		return &db.WorkerNode{
+			ID:               id,
+			Name:             name,
+			PoolID:           "default",
+			Status:           status,
+			AllocatedVCPUs:   16,
+			AllocatedMemMB:   8192,
+			AllocatedDiskMB:  100000,
+			UsedMemMB:        usedMem,
+			CapabilitiesJSON: caps,
+		}
+	}
+
+	t.Run("v1_worker_rejected_for_named_network", func(t *testing.T) {
+		v1Node := newNode("wrk-v1", "v1", "ready", v1Caps, 0)
+		_, err := SelectNodeForSandbox(ctx, []*db.WorkerNode{v1Node}, nil, SandboxPlacementRequest{
+			NetworkID: "net-app",
+			VCPUs:     1,
+			MemoryMB:  512,
+			DiskMB:    1024,
+		}, p)
+		if err == nil || !strings.Contains(err.Error(), "protocol v2") || !strings.Contains(err.Error(), "net-app") {
+			t.Fatalf("expected protocol v2 rejection naming network, got: %v", err)
+		}
+
+		// Explicit v1 worker is also rejected for named network.
+		_, err = SelectNodeForSandbox(ctx, []*db.WorkerNode{v1Node}, nil, SandboxPlacementRequest{
+			WorkerID:  "wrk-v1",
+			NetworkID: "net-app",
+			VCPUs:     1,
+			MemoryMB:  512,
+			DiskMB:    1024,
+		}, p)
+		if err == nil || !strings.Contains(err.Error(), "protocol v2") || !strings.Contains(err.Error(), "net-app") {
+			t.Fatalf("expected explicit v1 worker protocol v2 rejection, got: %v", err)
+		}
+	})
+
+	t.Run("step3a_strict_pinning_success_and_matching_worker", func(t *testing.T) {
+		pinned := newNode("wrk-pin", "pin-node", "ready", v2BasicCaps, 4096)
+		empty := newNode("wrk-empty", "empty-node", "ready", v2WGCaps, 0)
+		nodes := []*db.WorkerNode{empty, pinned}
+
+		chosen, err := SelectNodeForSandbox(ctx, nodes, nil, SandboxPlacementRequest{
+			NetworkID:           "net-app",
+			NetworkPinnedNodeID: "wrk-pin",
+			VCPUs:               1,
+			MemoryMB:            512,
+			DiskMB:              1024,
+		}, p)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if chosen.ID != "wrk-pin" {
+			t.Fatalf("expected strict pin to wrk-pin despite wrk-empty having more headroom, got %s", chosen.ID)
+		}
+
+		// Matching explicit WorkerID by ID and by Name succeeds.
+		for _, wID := range []string{"wrk-pin", "pin-node"} {
+			chosen, err = SelectNodeForSandbox(ctx, nodes, nil, SandboxPlacementRequest{
+				WorkerID:            wID,
+				NetworkID:           "net-app",
+				NetworkPinnedNodeID: "wrk-pin",
+				VCPUs:               1,
+				MemoryMB:            512,
+				DiskMB:              1024,
+			}, p)
+			if err != nil || chosen.ID != "wrk-pin" {
+				t.Fatalf("expected WorkerID=%q matching pinned node to succeed, got %+v err=%v", wID, chosen, err)
+			}
+		}
+	})
+
+	t.Run("step3a_strict_pinning_conflicting_explicit_worker_error", func(t *testing.T) {
+		pinned := newNode("wrk-pin", "pin-node", "ready", v2BasicCaps, 0)
+		other := newNode("wrk-other", "other-node", "ready", v2BasicCaps, 0)
+		_, err := SelectNodeForSandbox(ctx, []*db.WorkerNode{pinned, other}, nil, SandboxPlacementRequest{
+			WorkerID:            "wrk-other",
+			NetworkID:           "net-app",
+			NetworkPinnedNodeID: "wrk-pin",
+			VCPUs:               1,
+			MemoryMB:            512,
+			DiskMB:              1024,
+		}, p)
+		if err == nil {
+			t.Fatal("expected error for conflicting explicit WorkerID")
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "net-app") || !strings.Contains(msg, "wrk-pin") || !strings.Contains(msg, "wrk-other") || !strings.Contains(msg, "L2/L3 locality") {
+			t.Fatalf("expected actionable locality conflict error, got: %q", msg)
+		}
+	})
+
+	t.Run("step3a_strict_pinning_missing_and_offline_node_errors", func(t *testing.T) {
+		other := newNode("wrk-other", "other-node", "ready", v2WGCaps, 0)
+		_, err := SelectNodeForSandbox(ctx, []*db.WorkerNode{other}, nil, SandboxPlacementRequest{
+			NetworkID:           "net-app",
+			NetworkPinnedNodeID: "wrk-gone",
+			VCPUs:               1,
+			MemoryMB:            512,
+			DiskMB:              1024,
+		}, p)
+		if err == nil || !strings.Contains(err.Error(), "net-app") || !strings.Contains(err.Error(), "wrk-gone") || !strings.Contains(err.Error(), "not found") {
+			t.Fatalf("expected actionable missing pinned node error, got: %v", err)
+		}
+
+		offline := newNode("wrk-off", "off-node", "offline", v2WGCaps, 0)
+		_, err = SelectNodeForSandbox(ctx, []*db.WorkerNode{offline, other}, nil, SandboxPlacementRequest{
+			NetworkID:           "net-app",
+			NetworkPinnedNodeID: "wrk-off",
+			VCPUs:               1,
+			MemoryMB:            512,
+			DiskMB:              1024,
+		}, p)
+		if err == nil || !strings.Contains(err.Error(), "net-app") || !strings.Contains(err.Error(), "wrk-off") || !strings.Contains(err.Error(), "offline") {
+			t.Fatalf("expected actionable offline pinned node error, got: %v", err)
+		}
+	})
+
+	t.Run("step3a_strict_pinning_capacity_error_wraps_resource_limit", func(t *testing.T) {
+		full := newNode("wrk-full", "full-node", "ready", v2BasicCaps, 7900)
+		empty := newNode("wrk-empty", "empty-node", "ready", v2WGCaps, 0)
+		_, err := SelectNodeForSandbox(ctx, []*db.WorkerNode{full, empty}, nil, SandboxPlacementRequest{
+			NetworkID:           "net-app",
+			NetworkPinnedNodeID: "wrk-full",
+			VCPUs:               1,
+			MemoryMB:            1024,
+			DiskMB:              1024,
+		}, p)
+		if err == nil {
+			t.Fatal("expected capacity error when pinned node is full")
+		}
+		var rle *api.ResourceLimitError
+		if !errors.As(err, &rle) || rle.Resource != "memory" || rle.NodeID != "wrk-full" {
+			t.Fatalf("expected wrapped memory ResourceLimitError for wrk-full, got %T: %v", err, err)
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "net-app") || !strings.Contains(msg, "wrk-full") || !strings.Contains(msg, "L2/L3 locality") {
+			t.Fatalf("expected error to mention network pin and locality, got: %q", msg)
+		}
+	})
+
+	t.Run("step3a_strict_pinning_rejects_v1_pinned_node", func(t *testing.T) {
+		pinnedV1 := newNode("wrk-pin-v1", "pin-v1", "ready", v1Caps, 0)
+		_, err := SelectNodeForSandbox(ctx, []*db.WorkerNode{pinnedV1}, nil, SandboxPlacementRequest{
+			NetworkID:           "net-app",
+			NetworkPinnedNodeID: "wrk-pin-v1",
+			VCPUs:               1,
+			MemoryMB:            512,
+			DiskMB:              1024,
+		}, p)
+		if err == nil || !strings.Contains(err.Error(), "protocol v2") || !strings.Contains(err.Error(), "net-app") || !strings.Contains(err.Error(), "wrk-pin-v1") {
+			t.Fatalf("expected protocol v2 rejection for v1 pinned node, got: %v", err)
+		}
+	})
+
+	t.Run("step3b_multi_node_prefers_pinned_node_when_it_fits", func(t *testing.T) {
+		pinned := newNode("wrk-pin", "pin-node", "ready", v2BasicCaps, 4096)
+		wgEmpty := newNode("wrk-wg", "wg-node", "ready", v2WGCaps, 0)
+		chosen, err := SelectNodeForSandbox(ctx, []*db.WorkerNode{wgEmpty, pinned}, nil, SandboxPlacementRequest{
+			NetworkID:             "net-mesh",
+			NetworkPinnedNodeID:   "wrk-pin",
+			AllowMultiNodeNetwork: true,
+			VCPUs:                 1,
+			MemoryMB:              512,
+			DiskMB:                1024,
+		}, p)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if chosen.ID != "wrk-pin" {
+			t.Fatalf("expected Step 3B to prefer pinned node wrk-pin when it fits, got %s", chosen.ID)
+		}
+	})
+
+	t.Run("step3b_multi_node_fallback_prefers_wg_mesh_when_pinned_full", func(t *testing.T) {
+		pinnedFull := newNode("wrk-pin-full", "pin-full", "ready", v2WGCaps, 7900)
+		v1Empty := newNode("wrk-v1", "v1-node", "ready", v1Caps, 0)
+		v2BasicEmpty := newNode("wrk-v2-basic", "v2-basic", "ready", v2BasicCaps, 0)
+		v2WGBusy := newNode("wrk-v2-wg", "v2-wg", "ready", v2WGCaps, 4096)
+
+		chosen, err := SelectNodeForSandbox(ctx, []*db.WorkerNode{pinnedFull, v1Empty, v2BasicEmpty, v2WGBusy}, nil, SandboxPlacementRequest{
+			NetworkID:             "net-mesh",
+			NetworkPinnedNodeID:   "wrk-pin-full",
+			AllowMultiNodeNetwork: true,
+			VCPUs:                 1,
+			MemoryMB:              1024,
+			DiskMB:                1024,
+		}, p)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if chosen.ID != "wrk-v2-wg" {
+			t.Fatalf("expected Step 3B fallback to prefer WG-capable v2 node wrk-v2-wg over non-WG wrk-v2-basic and v1 wrk-v1, got %s", chosen.ID)
+		}
+	})
+
+	t.Run("step3b_multi_node_fallback_to_plain_v2_when_no_wg_mesh", func(t *testing.T) {
+		pinnedOffline := newNode("wrk-pin-off", "pin-off", "offline", v2WGCaps, 0)
+		v1Empty := newNode("wrk-v1", "v1-node", "ready", v1Caps, 0)
+		v2Basic := newNode("wrk-v2-basic", "v2-basic", "ready", v2BasicCaps, 1024)
+
+		chosen, err := SelectNodeForSandbox(ctx, []*db.WorkerNode{pinnedOffline, v1Empty, v2Basic}, nil, SandboxPlacementRequest{
+			NetworkID:             "net-mesh",
+			NetworkPinnedNodeID:   "wrk-pin-off",
+			AllowMultiNodeNetwork: true,
+			VCPUs:                 1,
+			MemoryMB:              512,
+			DiskMB:                1024,
+		}, p)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if chosen.ID != "wrk-v2-basic" {
+			t.Fatalf("expected Step 3B fallback to select ready v2 node wrk-v2-basic, got %s", chosen.ID)
+		}
+	})
+}

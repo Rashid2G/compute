@@ -376,3 +376,30 @@ type WorkerVMUpdateConfigRequest struct {
 	SSHPasswordEnabled *bool   `json:"ssh_password_enabled,omitempty"`
 	PoolID             *string `json:"pool_id,omitempty"`
 }
+
+// WorkerNetworkDNSSync pushes authoritative DNS records for a virtual network
+// to a connected worker (type: "network.dns.sync").
+type WorkerNetworkDNSSync struct {
+	WorkerMessage
+	NetworkID   string            `json:"network_id"`
+	NetworkName string            `json:"network_name"`
+	GatewayIP   string            `json:"gateway_ip,omitempty"`
+	EgressMode  string            `json:"egress_mode,omitempty"`
+	Records     map[string]string `json:"records,omitempty"`
+}
+
+// WorkerWGPeer describes a remote WireGuard peer participating in a mesh network.
+type WorkerWGPeer struct {
+	NodeID     string   `json:"node_id"`
+	PublicKey  string   `json:"public_key"`
+	Endpoint   string   `json:"endpoint"`
+	AllowedIPs []string `json:"allowed_ips,omitempty"`
+}
+
+// WorkerNetworkWGSync pushes WireGuard peer state for a virtual network
+// to a connected worker (type: "network.wg.sync").
+type WorkerNetworkWGSync struct {
+	WorkerMessage
+	NetworkID string         `json:"network_id"`
+	Peers     []WorkerWGPeer `json:"peers,omitempty"`
+}

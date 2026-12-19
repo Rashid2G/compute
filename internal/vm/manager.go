@@ -1364,7 +1364,7 @@ func resolveNetworkIsolation(mode string, isolated *bool) (string, error) {
 		}
 		return db.NetworkIsolationAccount, nil
 	}
-	return db.NetworkIsolationAccount, nil
+	return db.NetworkIsolationIsolated, nil
 }
 
 func sameAccountOwners(ownerA, ownerB string) bool {
@@ -4113,8 +4113,8 @@ func (m *Manager) InspectNetworkForOwner(ctx context.Context, vmID, ownerID stri
 	if vm.PublicIPEnabled && publicIP == "" && vm.IPAddress != "" {
 		publicIP = vm.IPAddress
 	}
-	networkIsolation := db.NetworkIsolationAccount
-	if db.IsNetworkIsolated(vm) {
+	networkIsolation, ok := db.NormalizeNetworkIsolation(vm.NetworkIsolation)
+	if !ok {
 		networkIsolation = db.NetworkIsolationIsolated
 	}
 	return &NetworkInspectResult{
@@ -4234,8 +4234,8 @@ func (m *Manager) UpdateVMConfig(ctx context.Context, vmID string, req UpdateVMC
 			return nil, err
 		}
 		nextNetworkIsolation = resolved
-		currentIsolation := db.NetworkIsolationAccount
-		if db.IsNetworkIsolated(vm) {
+		currentIsolation, ok := db.NormalizeNetworkIsolation(vm.NetworkIsolation)
+		if !ok {
 			currentIsolation = db.NetworkIsolationIsolated
 		}
 		if currentIsolation != nextNetworkIsolation || vm.NetworkIsolation != nextNetworkIsolation {

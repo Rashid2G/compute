@@ -32,6 +32,7 @@ import (
 	"github.com/Rashid2G/compute/internal/image"
 	"github.com/Rashid2G/compute/internal/jobs"
 	"github.com/Rashid2G/compute/internal/master/auth"
+	"github.com/Rashid2G/compute/internal/master/ipam"
 	"github.com/Rashid2G/compute/internal/master/pki"
 	"github.com/Rashid2G/compute/internal/network"
 	cruntime "github.com/Rashid2G/compute/internal/runtime"
@@ -56,6 +57,7 @@ type Server struct {
 	store         *db.Store
 	vmMgr         *vm.Manager
 	sandboxSvc    *sandbox.Service
+	ipamCtrl      *ipam.Controller
 	cfg           config.GlobalConfig
 	mux           *http.ServeMux
 	workers       *scheduler.WorkerRegistry
@@ -479,10 +481,16 @@ func NewServerWithDeps(st *db.Store, vmMgr *vm.Manager, cfg config.GlobalConfig)
 		sandboxSvc = sandbox.NewService(cruntime.NewRegistry(fcDrv, qemuDrv, podmanDrv))
 	}
 
+	var ipamCtrl *ipam.Controller
+	if st != nil {
+		ipamCtrl = ipam.NewController(st)
+	}
+
 	s := &Server{
 		store:       st,
 		vmMgr:       vmMgr,
 		sandboxSvc:  sandboxSvc,
+		ipamCtrl:    ipamCtrl,
 		cfg:         cfg,
 		mux:         http.NewServeMux(),
 		workers:     workers,
@@ -943,6 +951,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/v1/network/inspect/", s.wrapAuth(s.handleNetworkInspect))
 	s.mux.HandleFunc("/api/v1/network/prune", s.wrapAuth(s.handleNetworkPrune))
 	s.mux.HandleFunc("/api/v1/network/config", s.wrapAuth(s.handleNetworkConfig))
+	s.mux.HandleFunc("/api/v1/networks", s.wrapAuth(s.handleNetworks))
+	s.mux.HandleFunc("/api/v1/networks/", s.wrapAuth(s.handleNetworkActions))
 	s.mux.HandleFunc("/api/v1/images", s.wrapAuth(s.handleImages))
 	s.mux.HandleFunc("/api/v1/images/", s.wrapAuth(s.handleImageActions))
 	s.mux.HandleFunc("/api/v1/templates", s.wrapAuth(s.handleTemplates))
@@ -1973,6 +1983,10 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 					err = exec.DeleteVM(bgCtx, isAdmin, false, v)
 				}
 				if err == nil {
+					if s.ipamCtrl != nil && v.NetworkID != "" {
+						_ = s.ipamCtrl.ReleaseIP(bgCtx, vmIdentifier(v))
+						s.syncNetworkDNSToWorkers(bgCtx, v.NetworkID)
+					}
 					s.recordEvent("sandbox.deleted", actor, requestedID, "delivered", 40, map[string]string{"id": requestedID})
 					s.broadcastClusterUpdate()
 				}

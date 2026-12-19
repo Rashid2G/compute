@@ -678,7 +678,7 @@ func (s *Store) saveVMWithExecutor(ctx context.Context, exec execContext, vm *VM
 	}
 	netIsolation, ok := NormalizeNetworkIsolation(vm.NetworkIsolation)
 	if !ok {
-		netIsolation = NetworkIsolationAccount
+		netIsolation = NetworkIsolationIsolated
 	}
 	vm.NetworkIsolation = netIsolation
 
@@ -825,7 +825,7 @@ func (s *Store) GetVMByOwner(ctx context.Context, ownerID, idOrName string) (*VM
 	if norm, ok := NormalizeNetworkIsolation(vm.NetworkIsolation); ok {
 		vm.NetworkIsolation = norm
 	} else {
-		vm.NetworkIsolation = NetworkIsolationAccount
+		vm.NetworkIsolation = NetworkIsolationIsolated
 	}
 	vm.Protected = protectedInt != 0
 	vm.TailscaleEnabled = tsEnabledInt != 0
@@ -899,7 +899,7 @@ func (s *Store) ListVMsByOwner(ctx context.Context, ownerID string) ([]*VM, erro
 		if norm, ok := NormalizeNetworkIsolation(vm.NetworkIsolation); ok {
 			vm.NetworkIsolation = norm
 		} else {
-			vm.NetworkIsolation = NetworkIsolationAccount
+			vm.NetworkIsolation = NetworkIsolationIsolated
 		}
 		vm.Protected = protectedInt != 0
 		vm.TailscaleEnabled = tsEnabledInt != 0
@@ -1017,7 +1017,7 @@ func (s *Store) GetNetworkAllocations(ctx context.Context) ([]*NetworkAllocation
 			if norm, ok := NormalizeNetworkIsolation(a.NetworkIsolation); ok {
 				a.NetworkIsolation = norm
 			} else {
-				a.NetworkIsolation = NetworkIsolationAccount
+				a.NetworkIsolation = NetworkIsolationIsolated
 			}
 			if a.PublicIPEnabled && a.PublicIP == "" && a.IPAddress != "" {
 				a.PublicIP = a.IPAddress
@@ -1053,7 +1053,7 @@ func (s *Store) GetNetworkAllocation(ctx context.Context, tapOrID string) (*Netw
 	if norm, ok := NormalizeNetworkIsolation(a.NetworkIsolation); ok {
 		a.NetworkIsolation = norm
 	} else {
-		a.NetworkIsolation = NetworkIsolationAccount
+		a.NetworkIsolation = NetworkIsolationIsolated
 	}
 	if a.PublicIPEnabled && a.PublicIP == "" && a.IPAddress != "" {
 		a.PublicIP = a.IPAddress

@@ -1042,7 +1042,7 @@ func TestStore_NetworkIsolationPersistenceAndMigration(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	vmAcc := &VM{
+	vmDefault := &VM{
 		ID:               "vm-iso-default",
 		InternalID:       "ins_iso_default",
 		Name:             "vm-iso-default",
@@ -1051,7 +1051,18 @@ func TestStore_NetworkIsolationPersistenceAndMigration(t *testing.T) {
 		IPAddress:        "172.16.0.21",
 		MACAddress:       "06:00:ac:10:00:15",
 		TAPDevice:        "mftap-21",
-		NetworkIsolation: "", // should normalize to account
+		NetworkIsolation: "", // should normalize to isolated by default
+	}
+	vmAcc := &VM{
+		ID:               "vm-iso-account",
+		InternalID:       "ins_iso_account",
+		Name:             "vm-iso-account",
+		OwnerID:          "usr_1",
+		Status:           StatusRunning,
+		IPAddress:        "172.16.0.23",
+		MACAddress:       "06:00:ac:10:00:17",
+		TAPDevice:        "mftap-23",
+		NetworkIsolation: NetworkIsolationAccount, // explicit opt-in still works
 	}
 	vmIso := &VM{
 		ID:               "vm-iso-only",
@@ -1064,6 +1075,9 @@ func TestStore_NetworkIsolationPersistenceAndMigration(t *testing.T) {
 		TAPDevice:        "mftap-22",
 		NetworkIsolation: NetworkIsolationIsolated,
 	}
+	if err := store.SaveVM(ctx, vmDefault); err != nil {
+		t.Fatalf("SaveVM vmDefault: %v", err)
+	}
 	if err := store.SaveVM(ctx, vmAcc); err != nil {
 		t.Fatalf("SaveVM vmAcc: %v", err)
 	}
@@ -1071,9 +1085,13 @@ func TestStore_NetworkIsolationPersistenceAndMigration(t *testing.T) {
 		t.Fatalf("SaveVM vmIso: %v", err)
 	}
 
-	gotAcc, err := store.GetVMByOwner(ctx, "usr_1", "vm-iso-default")
+	gotDefault, err := store.GetVMByOwner(ctx, "usr_1", "vm-iso-default")
+	if err != nil || gotDefault == nil || gotDefault.NetworkIsolation != NetworkIsolationIsolated {
+		t.Fatalf("expected default network_isolation=isolated, got %+v (err=%v)", gotDefault, err)
+	}
+	gotAcc, err := store.GetVMByOwner(ctx, "usr_1", "vm-iso-account")
 	if err != nil || gotAcc == nil || gotAcc.NetworkIsolation != NetworkIsolationAccount {
-		t.Fatalf("expected default network_isolation=account, got %+v (err=%v)", gotAcc, err)
+		t.Fatalf("expected explicit network_isolation=account, got %+v (err=%v)", gotAcc, err)
 	}
 	gotIso, err := store.GetVMByOwner(ctx, "usr_1", "vm-iso-only")
 	if err != nil || gotIso == nil || gotIso.NetworkIsolation != NetworkIsolationIsolated {
@@ -1085,8 +1103,8 @@ func TestStore_NetworkIsolationPersistenceAndMigration(t *testing.T) {
 		t.Fatalf("expected allocation network_isolation=isolated, got %+v (err=%v)", alloc, err)
 	}
 	allocs, err := store.GetNetworkAllocations(ctx)
-	if err != nil || len(allocs) != 2 {
-		t.Fatalf("expected 2 allocations, got %d (err=%v)", len(allocs), err)
+	if err != nil || len(allocs) != 3 {
+		t.Fatalf("expected 3 allocations, got %d (err=%v)", len(allocs), err)
 	}
 	_ = store.Close()
 
@@ -1097,15 +1115,18 @@ func TestStore_NetworkIsolationPersistenceAndMigration(t *testing.T) {
 	defer reopened.Close()
 
 	listed, err := reopened.ListVMsByOwner(ctx, "usr_1")
-	if err != nil || len(listed) != 2 {
+	if err != nil || len(listed) != 3 {
 		t.Fatalf("ListVMsByOwner after reopen: %d (err=%v)", len(listed), err)
 	}
 	gotByID := map[string]string{}
 	for _, v := range listed {
 		gotByID[v.ID] = v.NetworkIsolation
 	}
-	if gotByID["vm-iso-default"] != NetworkIsolationAccount {
-		t.Fatalf("expected vm-iso-default to be account, got %q", gotByID["vm-iso-default"])
+	if gotByID["vm-iso-default"] != NetworkIsolationIsolated {
+		t.Fatalf("expected vm-iso-default to be isolated, got %q", gotByID["vm-iso-default"])
+	}
+	if gotByID["vm-iso-account"] != NetworkIsolationAccount {
+		t.Fatalf("expected vm-iso-account to be account, got %q", gotByID["vm-iso-account"])
 	}
 	if gotByID["vm-iso-only"] != NetworkIsolationIsolated {
 		t.Fatalf("expected vm-iso-only to be isolated, got %q", gotByID["vm-iso-only"])

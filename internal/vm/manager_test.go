@@ -958,12 +958,20 @@ func TestVMNetworkIsolationModesAndAccountReconciliation(t *testing.T) {
 	ctx := context.Background()
 	m, store, _, runner := testManager(t)
 
-	vmA, err := m.CreateVM(ctx, CreateRequest{Name: "alice-a", OwnerID: "usr_alice"})
+	vmDefaultIso, err := m.CreateVM(ctx, CreateRequest{Name: "alice-default-iso", OwnerID: "usr_alice"})
+	if err != nil {
+		t.Fatalf("create vmDefaultIso: %v", err)
+	}
+	if vmDefaultIso.NetworkIsolation != db.NetworkIsolationIsolated {
+		t.Fatalf("expected default network_isolation=isolated, got %q", vmDefaultIso.NetworkIsolation)
+	}
+
+	vmA, err := m.CreateVM(ctx, CreateRequest{Name: "alice-a", OwnerID: "usr_alice", NetworkIsolation: "account"})
 	if err != nil {
 		t.Fatalf("create vmA: %v", err)
 	}
 	if vmA.NetworkIsolation != db.NetworkIsolationAccount {
-		t.Fatalf("expected default network_isolation=account, got %q", vmA.NetworkIsolation)
+		t.Fatalf("expected explicit network_isolation=account, got %q", vmA.NetworkIsolation)
 	}
 
 	vmB, err := m.CreateVM(ctx, CreateRequest{Name: "alice-b", OwnerID: "usr_alice", NetworkIsolation: "account"})
@@ -971,7 +979,7 @@ func TestVMNetworkIsolationModesAndAccountReconciliation(t *testing.T) {
 		t.Fatalf("create vmB: %v", err)
 	}
 
-	vmC, err := m.CreateVM(ctx, CreateRequest{Name: "alice-org", OwnerID: "org_alice"})
+	vmC, err := m.CreateVM(ctx, CreateRequest{Name: "alice-org", OwnerID: "org_alice", NetworkIsolation: "account"})
 	if err != nil {
 		t.Fatalf("create vmC (personal org): %v", err)
 	}

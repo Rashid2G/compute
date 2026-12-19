@@ -360,8 +360,14 @@ func (s *Server) reserveNodePlacement(ctx context.Context, req vm.CreateRequest,
 				reqRuntime = "podman"
 			}
 			reqProto := 0
+			var pinnedNodeID string
 			if reqRuntime != "firecracker" || strings.TrimSpace(req.NetworkID) != "" {
 				reqProto = 2
+			}
+			if strings.TrimSpace(req.NetworkID) != "" && s.ipamCtrl != nil {
+				if pNode, err := s.ipamCtrl.PinnedNodeForNetwork(ctx, strings.TrimSpace(req.NetworkID)); err == nil {
+					pinnedNodeID = pNode
+				}
 			}
 			chosen, selErr := scheduler.SelectNodeForSandbox(ctx, workers, localNode, scheduler.SandboxPlacementRequest{
 				WorkerID:               req.WorkerID,
@@ -372,6 +378,8 @@ func (s *Server) reserveNodePlacement(ctx context.Context, req vm.CreateRequest,
 				SkipCPUCheck:           !req.AutoStart,
 				Runtime:                reqRuntime,
 				RequireProtocolVersion: reqProto,
+				NetworkID:              strings.TrimSpace(req.NetworkID),
+				NetworkPinnedNodeID:    pinnedNodeID,
 			}, policy)
 			if selErr != nil {
 				var rle *api.ResourceLimitError
@@ -436,6 +444,17 @@ func (s *Server) executeCreateVM(ctx context.Context, isAdmin bool, req vm.Creat
 	if !req.AutoStart && req.Start != nil && *req.Start {
 		req.AutoStart = true
 	}
+	if netRef := strings.TrimSpace(req.NetworkID); netRef != "" && s.ipamCtrl != nil {
+		lookupOwner := req.OwnerID
+		if isAdmin {
+			lookupOwner = ""
+		}
+		netRec, netErr := s.ipamCtrl.GetNetwork(ctx, lookupOwner, netRef)
+		if netErr != nil {
+			return nil, &httpStatusError{code: http.StatusNotFound, err: fmt.Errorf("network %q not found", netRef)}
+		}
+		req.NetworkID = netRec.ID
+	}
 	vcpus, memoryMB, diskMB := s.estimateRequestResources(ctx, req)
 	if err := s.enforceCreateQuotaWithAdmin(ctx, isAdmin, req.OwnerID, vcpus, memoryMB, diskMB); err != nil {
 		return nil, &httpStatusError{code: http.StatusTooManyRequests, err: err}
@@ -498,6 +517,21 @@ func (s *Server) executeCreateVM(ctx context.Context, isAdmin bool, req vm.Creat
 			return nil, &httpStatusError{code: http.StatusBadRequest, err: err}
 		}
 		return nil, err
+	}
+
+	if created != nil && created.NetworkID != "" && s.ipamCtrl != nil {
+		nodeID := created.WorkerID
+		if nodeID == "" {
+			nodeID = "nod_host_local"
+		}
+		if alloc, allocErr := s.ipamCtrl.AllocateIP(ctx, created.NetworkID, vmIdentifier(created), nodeID); allocErr == nil && alloc != nil {
+			created.IPAddress = alloc.IP
+			created.MACAddress = alloc.MAC
+			_ = s.saveVMRecord(ctx, created)
+			s.syncNetworkDNSToWorkers(ctx, created.NetworkID)
+		} else if allocErr != nil {
+			log.Printf("[computed] warning: failed to allocate IP on network %s for %s: %v", created.NetworkID, created.ID, allocErr)
+		}
 	}
 
 	// Auto-start runs outside createPlaceMu while the node placement reservation

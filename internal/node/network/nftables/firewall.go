@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"net"
+	"os/exec"
 
 	"github.com/google/nftables"
 	"github.com/google/nftables/binaryutil"
@@ -11,11 +12,102 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Firewall manages kernel nftables tables and rules for Compute VPC isolation.
+const (
+	// InetTableName is the single inet nftables table owned by Compute.
+	InetTableName = "compute"
+	// BridgeTableName is the single bridge nftables table owned by Compute.
+	BridgeTableName = "compute_l2"
+
+	// IsolatedBridgeName is the default isolated-by-default host bridge.
+	IsolatedBridgeName = "cmpbr-iso"
+	// BridgePrefix is the canonical prefix for all Compute bridges.
+	BridgePrefix = "cmpbr-"
+	// TAPPrefix is the canonical prefix for Firecracker TAP interfaces.
+	TAPPrefix = "cmptap-"
+	// VethPrefix is the canonical prefix for container/sandbox veth interfaces.
+	VethPrefix = "cmpveth-"
+
+	// WireGuardInterface is the default cross-node L3 WireGuard interface.
+	WireGuardInterface = "wg-compute"
+	// WireGuardTCPMSS is the TCP MSS clamp value for WireGuard transit (1420 MTU - 40).
+	WireGuardTCPMSS uint16 = 1380
+
+	// ethertypeIPv6 is the IEEE 802.3 EtherType for IPv6.
+	ethertypeIPv6 uint16 = 0x86dd
+	// tcpFlagSYN is the TCP SYN flag bit (RFC 9293).
+	tcpFlagSYN byte = 0x02
+	// tcpOptMaxSeg is TCP option kind 2 (Maximum Segment Size).
+	tcpOptMaxSeg uint8 = 2
+	// icmpTypeEchoRequest is ICMPv4 Echo Request type 8.
+	icmpTypeEchoRequest byte = 8
+	// ifNameSize matches Linux IFNAMSIZ (16 bytes).
+	ifNameSize = 16
+)
+
+// DefaultEgressDenyCIDRs blocks sandbox egress to private, loopback, link-local,
+// and CGNAT address spaces over non-peer internet routes.
+var DefaultEgressDenyCIDRs = []string{
+	"169.254.0.0/16",
+	"10.0.0.0/8",
+	"172.16.0.0/12",
+	"192.168.0.0/16",
+	"100.64.0.0/10",
+	"127.0.0.0/8",
+}
+
+// NetworkPolicy describes per-network L3 policy on a Compute bridge.
+type NetworkPolicy struct {
+	BridgeName string
+	GatewayIP  string
+	Airgapped  bool
+	AllowPeers bool
+}
+
+// GuestRule describes a sandbox host-side interface (cmptap-* or cmpveth-*)
+// for L2 anti-spoofing in table bridge compute_l2.
+type GuestRule struct {
+	IfName     string
+	IP         string
+	MAC        string
+	BridgeName string
+}
+
+// FirewallConfig is the complete desired ruleset state for atomic nftables reconciliation.
+type FirewallConfig struct {
+	Networks        []NetworkPolicy
+	Guests          []GuestRule
+	EgressDenyCIDRs []string
+	WGInterface     string
+	TCPMSS          uint16
+}
+
+func (c FirewallConfig) effectiveEgressDenyCIDRs() []string {
+	if len(c.EgressDenyCIDRs) > 0 {
+		return c.EgressDenyCIDRs
+	}
+	return DefaultEgressDenyCIDRs
+}
+
+func (c FirewallConfig) effectiveWGInterface() string {
+	if c.WGInterface != "" {
+		return c.WGInterface
+	}
+	return WireGuardInterface
+}
+
+func (c FirewallConfig) effectiveTCPMSS() uint16 {
+	if c.TCPMSS > 0 {
+		return c.TCPMSS
+	}
+	return WireGuardTCPMSS
+}
+
+// Firewall manages kernel nftables tables (table inet compute + table bridge compute_l2).
 type Firewall struct {
 	conn *nftables.Conn
 }
 
+// NewFirewall opens a netlink connection to kernel nftables.
 func NewFirewall() (*Firewall, error) {
 	conn, err := nftables.New()
 	if err != nil {
@@ -24,286 +116,522 @@ func NewFirewall() (*Firewall, error) {
 	return &Firewall{conn: conn}, nil
 }
 
+// ifNameExactExprs appends expressions matching exact interface name (iifname or oifname).
+func ifNameExactExprs(key expr.MetaKey, name string) []expr.Any {
+	return []expr.Any{
+		&expr.Meta{Key: key, Register: 1},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte(name + "\x00")},
+	}
+}
+
+// ifNameNotExactExprs appends expressions matching interface name != name.
+func ifNameNotExactExprs(key expr.MetaKey, name string) []expr.Any {
+	return []expr.Any{
+		&expr.Meta{Key: key, Register: 1},
+		&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: []byte(name + "\x00")},
+	}
+}
+
+// ifNamePrefixExprs appends expressions matching interface name prefix (e.g. "cmpbr-").
+func ifNamePrefixExprs(key expr.MetaKey, prefix string) []expr.Any {
+	mask := make([]byte, ifNameSize)
+	data := make([]byte, ifNameSize)
+	for i := 0; i < len(prefix) && i < ifNameSize; i++ {
+		mask[i] = 0xff
+		data[i] = prefix[i]
+	}
+	return []expr.Any{
+		&expr.Meta{Key: key, Register: 1},
+		&expr.Bitwise{
+			SourceRegister: 1,
+			DestRegister:   1,
+			Len:            ifNameSize,
+			Mask:           mask,
+			Xor:            make([]byte, ifNameSize),
+		},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: data},
+	}
+}
+
+func ipDestCIDRExprs(cidr string) ([]expr.Any, bool) {
+	_, ipNet, err := net.ParseCIDR(cidr)
+	if err != nil {
+		return nil, false
+	}
+	ip4 := ipNet.IP.To4()
+	if ip4 == nil || len(ipNet.Mask) != 4 {
+		return nil, false
+	}
+	masked := make([]byte, 4)
+	for i := 0; i < 4; i++ {
+		masked[i] = ip4[i] & ipNet.Mask[i]
+	}
+	return []expr.Any{
+		&expr.Meta{Key: expr.MetaKeyNFPROTO, Register: 1},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.NFPROTO_IPV4}},
+		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: 16, Len: 4},
+		&expr.Bitwise{
+			SourceRegister: 1,
+			DestRegister:   1,
+			Len:            4,
+			Mask:           []byte(ipNet.Mask),
+			Xor:            make([]byte, 4),
+		},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: masked},
+	}, true
+}
+
+func tcpMSSClampRule(table *nftables.Table, chain *nftables.Chain, dirKey expr.MetaKey, wgIface string, mss uint16) *nftables.Rule {
+	mssBytes := binaryutil.BigEndian.PutUint16(mss)
+	exprs := append([]expr.Any{}, ifNameExactExprs(dirKey, wgIface)...)
+	exprs = append(exprs,
+		&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.IPPROTO_TCP}},
+		// TCP flags byte is at transport header offset 13; check SYN bit.
+		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseTransportHeader, Offset: 13, Len: 1},
+		&expr.Bitwise{
+			SourceRegister: 1,
+			DestRegister:   1,
+			Len:            1,
+			Mask:           []byte{tcpFlagSYN},
+			Xor:            []byte{0x00},
+		},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{tcpFlagSYN}},
+		// Read TCP option MAXSEG (kind 2, offset 2, len 2) into reg 1.
+		&expr.Exthdr{
+			DestRegister: 1,
+			Type:         tcpOptMaxSeg,
+			Offset:       2,
+			Len:          2,
+			Op:           expr.ExthdrOpTcpopt,
+		},
+		&expr.Cmp{Op: expr.CmpOpGt, Register: 1, Data: mssBytes},
+		// Rewrite TCP MAXSEG option to mss.
+		&expr.Immediate{Register: 1, Data: mssBytes},
+		&expr.Exthdr{
+			SourceRegister: 1,
+			Type:           tcpOptMaxSeg,
+			Offset:         2,
+			Len:            2,
+			Op:             expr.ExthdrOpTcpopt,
+		},
+	)
+	return &nftables.Rule{
+		Table: table,
+		Chain: chain,
+		Exprs: exprs,
+	}
+}
+
+// BuildInetForwardRules builds the complete forward chain rules for table inet compute:
+//  1. Hairpin drop on cmpbr-iso (closes L3 hairpin bypass).
+//  2. Per-network airgap drops (iifname <br> oifname != <br> drop, and symmetric inbound).
+//  3. TCP MSS clamp (default 1380) for WireGuard cross-node transit (wg-compute).
+//  4. Intra-bridge and WireGuard peer accepts for non-airgapped named cmpbr-<hex> bridges.
+//  5. Strict inter-network isolation catch-all (iifname "cmpbr-*" oifname "cmpbr-*" drop).
+//  6. Default egress deny CIDRs for outbound internet traffic from cmpbr-*.
+func BuildInetForwardRules(table *nftables.Table, chain *nftables.Chain, cfg FirewallConfig) []*nftables.Rule {
+	var rules []*nftables.Rule
+	wgIface := cfg.effectiveWGInterface()
+	mss := cfg.effectiveTCPMSS()
+
+	// 1. Close L3 hairpin bypass on isolated bridge.
+	hairpinExprs := append([]expr.Any{}, ifNameExactExprs(expr.MetaKeyIIFNAME, IsolatedBridgeName)...)
+	hairpinExprs = append(hairpinExprs, ifNameExactExprs(expr.MetaKeyOIFNAME, IsolatedBridgeName)...)
+	hairpinExprs = append(hairpinExprs, &expr.Verdict{Kind: expr.VerdictDrop})
+	rules = append(rules, &nftables.Rule{Table: table, Chain: chain, Exprs: hairpinExprs})
+
+	// 2. Per-network airgap rules (egress_mode: none).
+	for _, nw := range cfg.Networks {
+		if !nw.Airgapped || nw.BridgeName == "" {
+			continue
+		}
+		outExprs := append([]expr.Any{}, ifNameExactExprs(expr.MetaKeyIIFNAME, nw.BridgeName)...)
+		outExprs = append(outExprs, ifNameNotExactExprs(expr.MetaKeyOIFNAME, nw.BridgeName)...)
+		outExprs = append(outExprs, &expr.Verdict{Kind: expr.VerdictDrop})
+		rules = append(rules, &nftables.Rule{Table: table, Chain: chain, Exprs: outExprs})
+
+		inExprs := append([]expr.Any{}, ifNameExactExprs(expr.MetaKeyOIFNAME, nw.BridgeName)...)
+		inExprs = append(inExprs, ifNameNotExactExprs(expr.MetaKeyIIFNAME, nw.BridgeName)...)
+		inExprs = append(inExprs, &expr.Verdict{Kind: expr.VerdictDrop})
+		rules = append(rules, &nftables.Rule{Table: table, Chain: chain, Exprs: inExprs})
+	}
+
+	// 3. Clamp TCP MSS before any WireGuard accept rules terminate evaluation.
+	rules = append(rules,
+		tcpMSSClampRule(table, chain, expr.MetaKeyOIFNAME, wgIface, mss),
+		tcpMSSClampRule(table, chain, expr.MetaKeyIIFNAME, wgIface, mss),
+	)
+
+	// 4. Allow intra-bridge traffic on named cmpbr-<hex> bridges and WireGuard peer routes
+	// for non-airgapped bridges. Note: cmpbr-iso never permits intra-bridge or WG peer transit.
+	for _, nw := range cfg.Networks {
+		if nw.BridgeName == "" || nw.BridgeName == IsolatedBridgeName || !nw.AllowPeers {
+			continue
+		}
+		intraExprs := append([]expr.Any{}, ifNameExactExprs(expr.MetaKeyIIFNAME, nw.BridgeName)...)
+		intraExprs = append(intraExprs, ifNameExactExprs(expr.MetaKeyOIFNAME, nw.BridgeName)...)
+		intraExprs = append(intraExprs, &expr.Verdict{Kind: expr.VerdictAccept})
+		rules = append(rules, &nftables.Rule{Table: table, Chain: chain, Exprs: intraExprs})
+
+		if !nw.Airgapped {
+			wgOutExprs := append([]expr.Any{}, ifNameExactExprs(expr.MetaKeyIIFNAME, nw.BridgeName)...)
+			wgOutExprs = append(wgOutExprs, ifNameExactExprs(expr.MetaKeyOIFNAME, wgIface)...)
+			wgOutExprs = append(wgOutExprs, &expr.Verdict{Kind: expr.VerdictAccept})
+			rules = append(rules, &nftables.Rule{Table: table, Chain: chain, Exprs: wgOutExprs})
+
+			wgInExprs := append([]expr.Any{}, ifNameExactExprs(expr.MetaKeyIIFNAME, wgIface)...)
+			wgInExprs = append(wgInExprs, ifNameExactExprs(expr.MetaKeyOIFNAME, nw.BridgeName)...)
+			wgInExprs = append(wgInExprs, &expr.Verdict{Kind: expr.VerdictAccept})
+			rules = append(rules, &nftables.Rule{Table: table, Chain: chain, Exprs: wgInExprs})
+		}
+	}
+
+	// 5. Strict inter-network isolation catch-all: any remaining cmpbr-* -> cmpbr-*
+	// traffic is cross-bridge (or cmpbr-iso hairpin) and must be dropped.
+	crossExprs := append([]expr.Any{}, ifNamePrefixExprs(expr.MetaKeyIIFNAME, BridgePrefix)...)
+	crossExprs = append(crossExprs, ifNamePrefixExprs(expr.MetaKeyOIFNAME, BridgePrefix)...)
+	crossExprs = append(crossExprs, &expr.Verdict{Kind: expr.VerdictDrop})
+	rules = append(rules, &nftables.Rule{Table: table, Chain: chain, Exprs: crossExprs})
+
+	// 6. Default egress deny CIDRs for outbound internet traffic from cmpbr-*.
+	for _, cidr := range cfg.effectiveEgressDenyCIDRs() {
+		cidrExprs, ok := ipDestCIDRExprs(cidr)
+		if !ok {
+			continue
+		}
+		exprs := append([]expr.Any{}, ifNamePrefixExprs(expr.MetaKeyIIFNAME, BridgePrefix)...)
+		exprs = append(exprs, cidrExprs...)
+		exprs = append(exprs, &expr.Verdict{Kind: expr.VerdictDrop})
+		rules = append(rules, &nftables.Rule{Table: table, Chain: chain, Exprs: exprs})
+	}
+
+	return rules
+}
+
+// BuildInetInputRules builds the host input guard chain rules for table inet compute:
+// from cmpbr-* bridges, allow ONLY DHCP (UDP 67/68), DNS (UDP/TCP 53) to bridge gateway,
+// and ICMP echo-request to bridge gateway; drop all other guest-to-host packets.
+func BuildInetInputRules(table *nftables.Table, chain *nftables.Chain, cfg FirewallConfig) []*nftables.Rule {
+	var rules []*nftables.Rule
+
+	// Allow DHCP client traffic (UDP dport 67/68) from cmpbr-*.
+	for _, port := range []uint16{67, 68} {
+		exprs := append([]expr.Any{}, ifNamePrefixExprs(expr.MetaKeyIIFNAME, BridgePrefix)...)
+		exprs = append(exprs,
+			&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
+			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.IPPROTO_UDP}},
+			&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseTransportHeader, Offset: 2, Len: 2},
+			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binaryutil.BigEndian.PutUint16(port)},
+			&expr.Verdict{Kind: expr.VerdictAccept},
+		)
+		rules = append(rules, &nftables.Rule{Table: table, Chain: chain, Exprs: exprs})
+	}
+
+	// Allow DNS (UDP/TCP 53) and ICMP echo-request ONLY to each bridge's gateway IP.
+	for _, nw := range cfg.Networks {
+		gw := net.ParseIP(nw.GatewayIP).To4()
+		if nw.BridgeName == "" || gw == nil {
+			continue
+		}
+		for _, proto := range []byte{unix.IPPROTO_UDP, unix.IPPROTO_TCP} {
+			exprs := append([]expr.Any{}, ifNameExactExprs(expr.MetaKeyIIFNAME, nw.BridgeName)...)
+			exprs = append(exprs,
+				&expr.Meta{Key: expr.MetaKeyNFPROTO, Register: 1},
+				&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.NFPROTO_IPV4}},
+				&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: 16, Len: 4},
+				&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: gw},
+				&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
+				&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{proto}},
+				&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseTransportHeader, Offset: 2, Len: 2},
+				&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binaryutil.BigEndian.PutUint16(53)},
+				&expr.Verdict{Kind: expr.VerdictAccept},
+			)
+			rules = append(rules, &nftables.Rule{Table: table, Chain: chain, Exprs: exprs})
+		}
+
+		icmpExprs := append([]expr.Any{}, ifNameExactExprs(expr.MetaKeyIIFNAME, nw.BridgeName)...)
+		icmpExprs = append(icmpExprs,
+			&expr.Meta{Key: expr.MetaKeyNFPROTO, Register: 1},
+			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.NFPROTO_IPV4}},
+			&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: 16, Len: 4},
+			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: gw},
+			&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
+			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.IPPROTO_ICMP}},
+			&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseTransportHeader, Offset: 0, Len: 1},
+			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{icmpTypeEchoRequest}},
+			&expr.Verdict{Kind: expr.VerdictAccept},
+		)
+		rules = append(rules, &nftables.Rule{Table: table, Chain: chain, Exprs: icmpExprs})
+	}
+
+	// Default drop all other guest-to-host packets from cmpbr-*.
+	dropExprs := append([]expr.Any{}, ifNamePrefixExprs(expr.MetaKeyIIFNAME, BridgePrefix)...)
+	dropExprs = append(dropExprs, &expr.Verdict{Kind: expr.VerdictDrop})
+	rules = append(rules, &nftables.Rule{Table: table, Chain: chain, Exprs: dropExprs})
+
+	return rules
+}
+
+// BuildBridgeL2PreroutingRules builds L2 anti-spoofing and EtherType allowlist rules
+// for table bridge compute_l2 prerouting across unified guest interfaces (cmptap-*, cmpveth-*).
+func BuildBridgeL2PreroutingRules(table *nftables.Table, chain *nftables.Chain, guests []GuestRule) ([]*nftables.Rule, error) {
+	var rules []*nftables.Rule
+
+	for _, g := range guests {
+		guestRules, err := buildGuestAntiSpoofRules(table, chain, g.IfName, g.IP, g.MAC)
+		if err != nil {
+			return nil, err
+		}
+		rules = append(rules, guestRules...)
+	}
+
+	return rules, nil
+}
+
+func buildGuestAntiSpoofRules(table *nftables.Table, chain *nftables.Chain, ifName, assignedIP, assignedMAC string) ([]*nftables.Rule, error) {
+	mac, err := net.ParseMAC(assignedMAC)
+	if err != nil || len(mac) != 6 {
+		return nil, fmt.Errorf("invalid MAC %q for %s", assignedMAC, ifName)
+	}
+	ip := net.ParseIP(assignedIP).To4()
+	if ip == nil {
+		return nil, fmt.Errorf("invalid IPv4 address %q for %s", assignedIP, ifName)
+	}
+	if ifName == "" {
+		return nil, fmt.Errorf("guest interface name cannot be empty")
+	}
+
+	iif := ifNameExactExprs(expr.MetaKeyIIFNAME, ifName)
+	var rules []*nftables.Rule
+
+	// 1. Source MAC check: drop if ether saddr != guest MAC.
+	r1 := append([]expr.Any{}, iif...)
+	r1 = append(r1,
+		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseLLHeader, Offset: 6, Len: 6},
+		&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: mac},
+		&expr.Verdict{Kind: expr.VerdictDrop},
+	)
+	rules = append(rules, &nftables.Rule{Table: table, Chain: chain, Exprs: r1})
+
+	// 2. Explicitly drop IPv6 (0x86dd) frames.
+	r2 := append([]expr.Any{}, iif...)
+	r2 = append(r2,
+		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseLLHeader, Offset: 12, Len: 2},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binaryutil.BigEndian.PutUint16(ethertypeIPv6)},
+		&expr.Verdict{Kind: expr.VerdictDrop},
+	)
+	rules = append(rules, &nftables.Rule{Table: table, Chain: chain, Exprs: r2})
+
+	// 3. EtherType allowlist: allow ONLY IPv4 (0x0800) and ARP (0x0806); drop all others.
+	r3 := append([]expr.Any{}, iif...)
+	r3 = append(r3,
+		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseLLHeader, Offset: 12, Len: 2},
+		&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: binaryutil.BigEndian.PutUint16(unix.ETH_P_IP)},
+		&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: binaryutil.BigEndian.PutUint16(unix.ETH_P_ARP)},
+		&expr.Verdict{Kind: expr.VerdictDrop},
+	)
+	rules = append(rules, &nftables.Rule{Table: table, Chain: chain, Exprs: r3})
+
+	// 4. IPv4: drop rogue guest DHCP server packets (UDP sport 67).
+	r4 := append([]expr.Any{}, iif...)
+	r4 = append(r4,
+		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseLLHeader, Offset: 12, Len: 2},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binaryutil.BigEndian.PutUint16(unix.ETH_P_IP)},
+		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: 9, Len: 1},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.IPPROTO_UDP}},
+		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseTransportHeader, Offset: 0, Len: 2},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binaryutil.BigEndian.PutUint16(67)},
+		&expr.Verdict{Kind: expr.VerdictDrop},
+	)
+	rules = append(rules, &nftables.Rule{Table: table, Chain: chain, Exprs: r4})
+
+	// 5. IPv4: exempt DHCP client discover/request (0.0.0.0 -> 255.255.255.255, UDP 68 -> 67).
+	r5 := append([]expr.Any{}, iif...)
+	r5 = append(r5,
+		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseLLHeader, Offset: 12, Len: 2},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binaryutil.BigEndian.PutUint16(unix.ETH_P_IP)},
+		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: 12, Len: 4},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{0, 0, 0, 0}},
+		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: 16, Len: 4},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{255, 255, 255, 255}},
+		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: 9, Len: 1},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.IPPROTO_UDP}},
+		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseTransportHeader, Offset: 0, Len: 2},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binaryutil.BigEndian.PutUint16(68)},
+		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseTransportHeader, Offset: 2, Len: 2},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binaryutil.BigEndian.PutUint16(67)},
+		&expr.Verdict{Kind: expr.VerdictAccept},
+	)
+	rules = append(rules, &nftables.Rule{Table: table, Chain: chain, Exprs: r5})
+
+	// 6. IPv4: drop any other packet whose source IP != guest allocated IPv4.
+	r6 := append([]expr.Any{}, iif...)
+	r6 = append(r6,
+		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseLLHeader, Offset: 12, Len: 2},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binaryutil.BigEndian.PutUint16(unix.ETH_P_IP)},
+		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: 12, Len: 4},
+		&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: ip},
+		&expr.Verdict{Kind: expr.VerdictDrop},
+	)
+	rules = append(rules, &nftables.Rule{Table: table, Chain: chain, Exprs: r6})
+
+	// 7. ARP: verify sender MAC (offset 8, len 6) == guest MAC.
+	r7 := append([]expr.Any{}, iif...)
+	r7 = append(r7,
+		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseLLHeader, Offset: 12, Len: 2},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binaryutil.BigEndian.PutUint16(unix.ETH_P_ARP)},
+		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: 8, Len: 6},
+		&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: mac},
+		&expr.Verdict{Kind: expr.VerdictDrop},
+	)
+	rules = append(rules, &nftables.Rule{Table: table, Chain: chain, Exprs: r7})
+
+	// 8. ARP: verify sender IP (offset 14, len 4) == guest IPv4.
+	r8 := append([]expr.Any{}, iif...)
+	r8 = append(r8,
+		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseLLHeader, Offset: 12, Len: 2},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binaryutil.BigEndian.PutUint16(unix.ETH_P_ARP)},
+		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: 14, Len: 4},
+		&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: ip},
+		&expr.Verdict{Kind: expr.VerdictDrop},
+	)
+	rules = append(rules, &nftables.Rule{Table: table, Chain: chain, Exprs: r8})
+
+	return rules, nil
+}
+
+// ApplyAtomic atomically replaces table inet compute and table bridge compute_l2
+// in a single netlink transaction.
+func (f *Firewall) ApplyAtomic(cfg FirewallConfig) error {
+	tableInet := &nftables.Table{
+		Family: nftables.TableFamilyINet,
+		Name:   InetTableName,
+	}
+	tableBridge := &nftables.Table{
+		Family: nftables.TableFamilyBridge,
+		Name:   BridgeTableName,
+	}
+
+	// Build guest rules before mutating the connection batch so validation errors
+	// leave the pending batch clean.
+	bridgePrerouting := &nftables.Chain{
+		Name:     "prerouting",
+		Table:    tableBridge,
+		Type:     nftables.ChainTypeFilter,
+		Hooknum:  nftables.ChainHookPrerouting,
+		Priority: nftables.ChainPriorityFilter,
+	}
+	l2Rules, err := BuildBridgeL2PreroutingRules(tableBridge, bridgePrerouting, cfg.Guests)
+	if err != nil {
+		return err
+	}
+
+	// AddTable + DelTable + AddTable is an atomic idempotent table replace in nf_tables.
+	f.conn.AddTable(tableInet)
+	f.conn.DelTable(tableInet)
+	f.conn.AddTable(tableInet)
+
+	inetInput := f.conn.AddChain(&nftables.Chain{
+		Name:     "input",
+		Table:    tableInet,
+		Type:     nftables.ChainTypeFilter,
+		Hooknum:  nftables.ChainHookInput,
+		Priority: nftables.ChainPriorityFilter,
+	})
+	inetForward := f.conn.AddChain(&nftables.Chain{
+		Name:     "forward",
+		Table:    tableInet,
+		Type:     nftables.ChainTypeFilter,
+		Hooknum:  nftables.ChainHookForward,
+		Priority: nftables.ChainPriorityFilter,
+	})
+
+	for _, r := range BuildInetInputRules(tableInet, inetInput, cfg) {
+		f.conn.AddRule(r)
+	}
+	for _, r := range BuildInetForwardRules(tableInet, inetForward, cfg) {
+		f.conn.AddRule(r)
+	}
+
+	f.conn.AddTable(tableBridge)
+	f.conn.DelTable(tableBridge)
+	f.conn.AddTable(tableBridge)
+	f.conn.AddChain(bridgePrerouting)
+
+	for _, r := range l2Rules {
+		f.conn.AddRule(r)
+	}
+
+	return f.conn.Flush()
+}
+
 // EnsureBaseChains provisions the compute inet table and standard filter chains.
 func (f *Firewall) EnsureBaseChains() error {
 	table := f.conn.AddTable(&nftables.Table{
 		Family: nftables.TableFamilyINet,
-		Name:   "compute",
+		Name:   InetTableName,
 	})
-
-	// Input chain: drop all incoming traffic to host from mfb* bridges except DNS (53) & ICMP
-	inputChain := f.conn.AddChain(&nftables.Chain{
+	f.conn.AddChain(&nftables.Chain{
 		Name:     "input",
 		Table:    table,
 		Type:     nftables.ChainTypeFilter,
 		Hooknum:  nftables.ChainHookInput,
 		Priority: nftables.ChainPriorityFilter,
 	})
-
-	// Forward chain: isolation and drop cross-VPC
-	forwardChain := f.conn.AddChain(&nftables.Chain{
+	f.conn.AddChain(&nftables.Chain{
 		Name:     "forward",
 		Table:    table,
 		Type:     nftables.ChainTypeFilter,
 		Hooknum:  nftables.ChainHookForward,
 		Priority: nftables.ChainPriorityFilter,
 	})
-
-	_ = inputChain
-	_ = forwardChain
-
 	return f.conn.Flush()
 }
 
-// ApplyAntiSpoofRules adds anti-IP/MAC spoofing rules for a specific TAP interface.
-func (f *Firewall) ApplyAntiSpoofRules(tapName, assignedIP, assignedMAC string) error {
+// ApplyAntiSpoofRules appends L2 anti-spoofing rules for a single guest interface
+// to table bridge compute_l2 prerouting.
+func (f *Firewall) ApplyAntiSpoofRules(ifName, assignedIP, assignedMAC string) error {
 	table := &nftables.Table{
 		Family: nftables.TableFamilyBridge,
-		Name:   "compute",
+		Name:   BridgeTableName,
 	}
-	f.conn.AddTable(table)
-
-	chain := f.conn.AddChain(&nftables.Chain{
+	chain := &nftables.Chain{
 		Name:     "prerouting",
 		Table:    table,
 		Type:     nftables.ChainTypeFilter,
 		Hooknum:  nftables.ChainHookPrerouting,
 		Priority: nftables.ChainPriorityFilter,
-	})
+	}
 
-	mac, err := net.ParseMAC(assignedMAC)
+	rules, err := buildGuestAntiSpoofRules(table, chain, ifName, assignedIP, assignedMAC)
 	if err != nil {
-		return fmt.Errorf("invalid MAC: %w", err)
-	}
-	ip := net.ParseIP(assignedIP).To4()
-	if ip == nil {
-		return fmt.Errorf("invalid IPv4 address: %s", assignedIP)
+		return err
 	}
 
-	// 1. Drop packets from tapName if source MAC does not match assignedMAC
-	f.conn.AddRule(&nftables.Rule{
-		Table: table,
-		Chain: chain,
-		Exprs: []expr.Any{
-			// [ meta load iifname => reg 1 ]
-			&expr.Meta{Key: expr.MetaKeyIIFNAME, Register: 1},
-			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte(tapName + "\x00")},
-
-			// [ payload load 6 bytes @ link header + 6 => reg 1 ] (source MAC)
-			&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseLLHeader, Offset: 6, Len: 6},
-			&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: mac},
-
-			// [ immediate drop ]
-			&expr.Verdict{Kind: expr.VerdictDrop},
-		},
-	})
-
-	// 2. Drop packets from tapName if source IP does not match assignedIP
-	f.conn.AddRule(&nftables.Rule{
-		Table: table,
-		Chain: chain,
-		Exprs: []expr.Any{
-			&expr.Meta{Key: expr.MetaKeyIIFNAME, Register: 1},
-			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte(tapName + "\x00")},
-
-			// Check ether type is IPv4 (0x0800) at LL header offset 12
-			&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseLLHeader, Offset: 12, Len: 2},
-			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binaryutil.BigEndian.PutUint16(unix.ETH_P_IP)},
-
-			// Check source IP at NetworkHeader offset 12
-			&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: 12, Len: 4},
-			&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: ip},
-
-			&expr.Verdict{Kind: expr.VerdictDrop},
-		},
-	})
-
-	// 3. Drop rogue DHCP server packets (UDP source port 67) from untrusted guest
-	f.conn.AddRule(&nftables.Rule{
-		Table: table,
-		Chain: chain,
-		Exprs: []expr.Any{
-			&expr.Meta{Key: expr.MetaKeyIIFNAME, Register: 1},
-			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte(tapName + "\x00")},
-
-			// IP protocol == UDP (17) at NetworkHeader offset 9
-			&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: 9, Len: 1},
-			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.IPPROTO_UDP}},
-
-			// UDP source port == 67 (DHCP server) at TransportHeader offset 0
-			&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseTransportHeader, Offset: 0, Len: 2},
-			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binaryutil.BigEndian.PutUint16(67)},
-
-			&expr.Verdict{Kind: expr.VerdictDrop},
-		},
-	})
-
-	// 4. Drop rogue ARP spoofing: in ARP packets (EtherType 0x0806), verify source MAC matches assignedMAC
-	f.conn.AddRule(&nftables.Rule{
-		Table: table,
-		Chain: chain,
-		Exprs: []expr.Any{
-			&expr.Meta{Key: expr.MetaKeyIIFNAME, Register: 1},
-			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte(tapName + "\x00")},
-
-			// EtherType == ARP (0x0806) at LL header offset 12
-			&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseLLHeader, Offset: 12, Len: 2},
-			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binaryutil.BigEndian.PutUint16(unix.ETH_P_ARP)},
-
-			// Check ARP sender hardware address (offset 8 of ARP payload, len 6)
-			&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: 8, Len: 6},
-			&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: mac},
-
-			&expr.Verdict{Kind: expr.VerdictDrop},
-		},
-	})
-
+	f.conn.AddTable(table)
+	f.conn.AddChain(chain)
+	for _, r := range rules {
+		f.conn.AddRule(r)
+	}
 	return f.conn.Flush()
 }
 
-// BuildBridgeIsolationRules returns the nftables rules for isolating a TAP interface on the bridge,
-// including intra-tenant peer ACCEPT rules and an explicit default DROP rule for cross-tenant TAP traffic.
-func BuildBridgeIsolationRules(table *nftables.Table, chain *nftables.Chain, tapName string, allowedPeerIPs []string) []*nftables.Rule {
-	var rules []*nftables.Rule
+// RemoveRulesForTAP removes all L2 anti-spoofing rules associated with ifName.
+func (f *Firewall) RemoveRulesForTAP(ifName string) error {
+	needle := []byte(ifName + "\x00")
+	rawNeedle := []byte(ifName)
 
-	// 1. Allow communication to explicit intra-tenant peer IPs
-	for _, peerIPStr := range allowedPeerIPs {
-		peerIP := net.ParseIP(peerIPStr).To4()
-		if peerIP == nil {
-			continue
-		}
+	tableBridge := &nftables.Table{Family: nftables.TableFamilyBridge, Name: BridgeTableName}
+	chainPrerouting := &nftables.Chain{Name: "prerouting", Table: tableBridge}
 
-		var exprs []expr.Any
-		if table.Family == nftables.TableFamilyBridge {
-			exprs = []expr.Any{
-				&expr.Meta{Key: expr.MetaKeyIIFNAME, Register: 1},
-				&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte(tapName + "\x00")},
-
-				// EtherType is IPv4 (0x0800) at LL header offset 12
-				&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseLLHeader, Offset: 12, Len: 2},
-				&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binaryutil.BigEndian.PutUint16(unix.ETH_P_IP)},
-
-				// Destination IP at NetworkHeader offset 16
-				&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: 16, Len: 4},
-				&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: peerIP},
-
-				&expr.Verdict{Kind: expr.VerdictAccept},
-			}
-		} else {
-			exprs = []expr.Any{
-				&expr.Meta{Key: expr.MetaKeyIIFNAME, Register: 1},
-				&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte(tapName + "\x00")},
-
-				// Destination IP at NetworkHeader offset 16
-				&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: 16, Len: 4},
-				&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: peerIP},
-
-				&expr.Verdict{Kind: expr.VerdictAccept},
-			}
-		}
-
-		rules = append(rules, &nftables.Rule{
-			Table: table,
-			Chain: chain,
-			Exprs: exprs,
-		})
-	}
-
-	// 2. Explicit default DROP rule for forward traffic originating from the guest TAP device
-	// targeting any other TAP device on the bridge (matching `iptables -A FORWARD -i <tap> -o mftap-+ -j DROP`)
-	dropRule := &nftables.Rule{
-		Table: table,
-		Chain: chain,
-		Exprs: []expr.Any{
-			&expr.Meta{Key: expr.MetaKeyIIFNAME, Register: 1},
-			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte(tapName + "\x00")},
-
-			&expr.Meta{Key: expr.MetaKeyOIFNAME, Register: 1},
-			&expr.Bitwise{
-				SourceRegister: 1,
-				DestRegister:   1,
-				Len:            16,
-				Mask:           []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
-				Xor:            make([]byte, 16),
-			},
-			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: append([]byte("mftap-"), make([]byte, 10)...)},
-
-			&expr.Verdict{Kind: expr.VerdictDrop},
-		},
-	}
-	rules = append(rules, dropRule)
-
-	return rules
-}
-
-// ApplyBridgeIsolation configures cross-tenant lateral movement blocking on the bridge.
-func (f *Firewall) ApplyBridgeIsolation(tapName string, allowedPeerIPs []string) error {
-	tableBridge := &nftables.Table{
-		Family: nftables.TableFamilyBridge,
-		Name:   "compute",
-	}
-	f.conn.AddTable(tableBridge)
-
-	chainBridge := f.conn.AddChain(&nftables.Chain{
-		Name:     "forward",
-		Table:    tableBridge,
-		Type:     nftables.ChainTypeFilter,
-		Hooknum:  nftables.ChainHookForward,
-		Priority: nftables.ChainPriorityFilter,
-	})
-
-	for _, r := range BuildBridgeIsolationRules(tableBridge, chainBridge, tapName, allowedPeerIPs) {
-		f.conn.AddRule(r)
-	}
-
-	tableFilter := &nftables.Table{
-		Family: nftables.TableFamilyINet,
-		Name:   "compute",
-	}
-	f.conn.AddTable(tableFilter)
-
-	chainFilter := f.conn.AddChain(&nftables.Chain{
-		Name:     "forward",
-		Table:    tableFilter,
-		Type:     nftables.ChainTypeFilter,
-		Hooknum:  nftables.ChainHookForward,
-		Priority: nftables.ChainPriorityFilter,
-	})
-
-	for _, r := range BuildBridgeIsolationRules(tableFilter, chainFilter, tapName, allowedPeerIPs) {
-		f.conn.AddRule(r)
-	}
-
-	return f.conn.Flush()
-}
-
-// RemoveRulesForTAP removes all anti-spoofing and isolation rules associated with tapName.
-func (f *Firewall) RemoveRulesForTAP(tapName string) error {
-	needle := []byte(tapName + "\x00")
-	rawNeedle := []byte(tapName)
-
-	// Query and clean both tableBridge (prerouting and forward) and tableFilter (forward)
-	tableBridge := &nftables.Table{Family: nftables.TableFamilyBridge, Name: "compute"}
-	tableFilter := &nftables.Table{Family: nftables.TableFamilyINet, Name: "compute"}
-
-	targets := []struct {
-		table *nftables.Table
-		chain *nftables.Chain
-	}{
-		{table: tableBridge, chain: &nftables.Chain{Name: "prerouting", Table: tableBridge}},
-		{table: tableBridge, chain: &nftables.Chain{Name: "forward", Table: tableBridge}},
-		{table: tableFilter, chain: &nftables.Chain{Name: "forward", Table: tableFilter}},
-	}
-
-	for _, tgt := range targets {
-		rules, err := f.conn.GetRules(tgt.table, tgt.chain)
-		if err == nil {
-			for _, r := range rules {
-				for _, e := range r.Exprs {
-					if cmp, ok := e.(*expr.Cmp); ok && (bytes.Equal(cmp.Data, needle) || bytes.Equal(cmp.Data, rawNeedle)) {
-						_ = f.conn.DelRule(r)
-						break
-					}
+	rules, err := f.conn.GetRules(tableBridge, chainPrerouting)
+	if err == nil {
+		for _, r := range rules {
+			for _, e := range r.Exprs {
+				if cmp, ok := e.(*expr.Cmp); ok && (bytes.Equal(cmp.Data, needle) || bytes.Equal(cmp.Data, rawNeedle)) {
+					_ = f.conn.DelRule(r)
+					break
 				}
 			}
 		}
@@ -311,11 +639,75 @@ func (f *Firewall) RemoveRulesForTAP(tapName string) error {
 	return f.conn.Flush()
 }
 
-// Flush removes all rules managed by Compute.
+// Flush removes both Compute nftables tables (inet compute and bridge compute_l2).
 func (f *Firewall) Flush() error {
-	tableBridge := &nftables.Table{Family: nftables.TableFamilyBridge, Name: "compute"}
+	tableBridge := &nftables.Table{Family: nftables.TableFamilyBridge, Name: BridgeTableName}
+	tableInet := &nftables.Table{Family: nftables.TableFamilyINet, Name: InetTableName}
+	f.conn.AddTable(tableBridge)
 	f.conn.DelTable(tableBridge)
-	tableInet := &nftables.Table{Family: nftables.TableFamilyINet, Name: "compute"}
+	f.conn.AddTable(tableInet)
 	f.conn.DelTable(tableInet)
 	return f.conn.Flush()
+}
+
+// TeardownLegacyRules removes legacy iptables/ebtables/arptables chains and jump rules
+// (COMPUTE_EGRESS, COMPUTE_HOST_IN, COMPUTE_ISO_*) during cutover to atomic nftables.
+// Missing binaries, chains, or rules are ignored so startup succeeds on clean hosts.
+func TeardownLegacyRules(runner func(name string, args ...string) error) error {
+	if runner == nil {
+		runner = func(name string, args ...string) error {
+			return exec.Command(name, args...).Run()
+		}
+	}
+
+	commands := []struct {
+		name string
+		args []string
+	}{
+		// iptables: detach jumps, flush, and delete legacy chains
+		{"iptables", []string{"-w", "-D", "FORWARD", "-j", "COMPUTE_EGRESS"}},
+		{"iptables", []string{"-w", "-F", "COMPUTE_EGRESS"}},
+		{"iptables", []string{"-w", "-X", "COMPUTE_EGRESS"}},
+		{"iptables", []string{"-w", "-D", "INPUT", "-j", "COMPUTE_HOST_IN"}},
+		{"iptables", []string{"-w", "-F", "COMPUTE_HOST_IN"}},
+		{"iptables", []string{"-w", "-X", "COMPUTE_HOST_IN"}},
+		{"iptables", []string{"-w", "-D", "FORWARD", "-j", "COMPUTE_ISO_FWD"}},
+		{"iptables", []string{"-w", "-F", "COMPUTE_ISO_FWD"}},
+		{"iptables", []string{"-w", "-X", "COMPUTE_ISO_FWD"}},
+		{"iptables", []string{"-w", "-D", "INPUT", "-j", "COMPUTE_ISO_IN"}},
+		{"iptables", []string{"-w", "-F", "COMPUTE_ISO_IN"}},
+		{"iptables", []string{"-w", "-X", "COMPUTE_ISO_IN"}},
+		{"iptables", []string{"-w", "-D", "OUTPUT", "-j", "COMPUTE_ISO_OUT"}},
+		{"iptables", []string{"-w", "-F", "COMPUTE_ISO_OUT"}},
+		{"iptables", []string{"-w", "-X", "COMPUTE_ISO_OUT"}},
+
+		// ebtables: detach jumps, flush, and delete legacy isolation chains
+		{"ebtables", []string{"-D", "FORWARD", "-j", "COMPUTE_ISO_FWD"}},
+		{"ebtables", []string{"-F", "COMPUTE_ISO_FWD"}},
+		{"ebtables", []string{"-X", "COMPUTE_ISO_FWD"}},
+		{"ebtables", []string{"-D", "INPUT", "-j", "COMPUTE_ISO_IN"}},
+		{"ebtables", []string{"-F", "COMPUTE_ISO_IN"}},
+		{"ebtables", []string{"-X", "COMPUTE_ISO_IN"}},
+		{"ebtables", []string{"-D", "OUTPUT", "-j", "COMPUTE_ISO_OUT"}},
+		{"ebtables", []string{"-F", "COMPUTE_ISO_OUT"}},
+		{"ebtables", []string{"-X", "COMPUTE_ISO_OUT"}},
+
+		// arptables: detach jumps, flush, and delete legacy isolation chains
+		{"arptables", []string{"-D", "FORWARD", "-j", "COMPUTE_ISO_FWD"}},
+		{"arptables", []string{"-F", "COMPUTE_ISO_FWD"}},
+		{"arptables", []string{"-X", "COMPUTE_ISO_FWD"}},
+		{"arptables", []string{"-D", "INPUT", "-j", "COMPUTE_ISO_IN"}},
+		{"arptables", []string{"-F", "COMPUTE_ISO_IN"}},
+		{"arptables", []string{"-X", "COMPUTE_ISO_IN"}},
+		{"arptables", []string{"-D", "OUTPUT", "-j", "COMPUTE_ISO_OUT"}},
+		{"arptables", []string{"-F", "COMPUTE_ISO_OUT"}},
+		{"arptables", []string{"-X", "COMPUTE_ISO_OUT"}},
+	}
+
+	for _, cmd := range commands {
+		// Best-effort cleanup: ignore missing binaries, chains, or rules.
+		_ = runner(cmd.name, cmd.args...)
+	}
+
+	return nil
 }
