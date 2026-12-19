@@ -17,6 +17,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/Rashid2G/compute/internal/db"
+	"github.com/Rashid2G/compute/pkg/api"
 )
 
 func TestDaemonClientHTTPErrorResponses(t *testing.T) {
@@ -2020,5 +2021,183 @@ func TestNodeCLIInviteWaitListRevoke(t *testing.T) {
 		if err != nil || !strings.Contains(stdout, "invite") || !strings.Contains(stdout, "revoke") || !strings.Contains(stdout, "invites") {
 			t.Fatalf("%s help failed: err=%v stdout=%q stderr=%q", cmd, err, stdout, stderr)
 		}
+	}
+}
+
+func TestCapabilitiesAndGlobalJSONCLI(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/capabilities", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(api.ClusterCapabilitiesResponse{
+			DefaultRuntime:  "firecracker",
+			ProtocolVersion: 2,
+			Runtimes: map[string]api.RuntimeCapability{
+				"firecracker": {
+					Kind:            "firecracker",
+					Available:       true,
+					Version:         "1.7.0",
+					RequiresKVM:     true,
+					SupportsSuspend: true,
+				},
+				"qemu": {
+					Kind:              "qemu",
+					Available:         false,
+					RequiresKVM:       true,
+					SupportsSuspend:   false,
+					ReasonUnavailable: "qemu-system-x86_64 missing",
+				},
+				"podman": {
+					Kind:            "podman",
+					Available:       true,
+					Version:         "5.1.0",
+					RequiresKVM:     false,
+					SupportsSuspend: false,
+				},
+			},
+			DefaultImages: map[string]string{
+				"firecracker": "ubuntu-24.04",
+				"podman":      "alpine:3.20",
+			},
+			SchedulingPolicy: api.ClusterSchedulingPolicy{
+				Strategy:               "least_loaded",
+				CPUWeight:              0.5,
+				MemoryWeight:           0.4,
+				DiskWeight:             0.1,
+				CPUSoftOvercommitRatio: 2.0,
+				CPUHardOvercommitRatio: 4.0,
+				MemoryHardGuarantee:    true,
+			},
+			Features: []string{"shared_networks", "live_migration"},
+		})
+	})
+	mux.HandleFunc("/api/v1/vms", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode([]*db.VM{
+			{ID: "vm-1", Name: "alpha", Runtime: "firecracker", Status: db.StatusRunning},
+		})
+	})
+	mux.HandleFunc("/api/v1/workers", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode([]*db.WorkerNode{
+			{ID: "nod-1", Name: "metal-1", PoolID: "default", Status: "ready", Arch: "amd64"},
+		})
+	})
+	mux.HandleFunc("/api/v1/networks", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode([]*NetworkRecord{
+			{ID: "net-1", Name: "appnet", CIDR: "10.200.1.0/24", GatewayIP: "10.200.1.1", EgressMode: "nat", DNSEnabled: true},
+		})
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	runCLI := func(args ...string) (string, string, error) {
+		t.Helper()
+		cmdArgs := append([]string{"-test.run=TestCLIHelperProcess", "--"}, args...)
+		cmd := exec.Command(os.Args[0], cmdArgs...)
+		cmd.Env = append(os.Environ(), "COMPUTE_TEST_HELPER=1", "COMPUTE_DAEMON="+srv.URL)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		return stdout.String(), stderr.String(), err
+	}
+
+	// 1. capabilities text output
+	stdout, stderr, err := runCLI("capabilities")
+	if err != nil {
+		t.Fatalf("compute capabilities failed: %v\nstdout: %s\nstderr: %s", err, stdout, stderr)
+	}
+	for _, want := range []string{
+		"Default Runtime:  firecracker",
+		"Protocol Version: 2",
+		"RUNTIME", "AVAILABLE", "VERSION", "KVM", "SUSPEND", "REASON",
+		"firecracker", "1.7.0",
+		"qemu", "qemu-system-x86_64 missing",
+		"podman", "5.1.0",
+		"Default Images:", "ubuntu-24.04", "alpine:3.20",
+		"Scheduling Policy:", "least_loaded",
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("capabilities output missing %q:\n%s", want, stdout)
+		}
+	}
+
+	// 2. capabilities --json and --json capabilities
+	for _, args := range [][]string{{"capabilities", "--json"}, {"--json", "capabilities"}} {
+		stdout, stderr, err = runCLI(args...)
+		if err != nil {
+			t.Fatalf("%v failed: %v\nstderr: %s", args, err, stderr)
+		}
+		var caps api.ClusterCapabilitiesResponse
+		if err := json.Unmarshal([]byte(stdout), &caps); err != nil {
+			t.Fatalf("%v returned invalid JSON: %v\n%s", args, err, stdout)
+		}
+		if caps.DefaultRuntime != "firecracker" || caps.ProtocolVersion != 2 || caps.SchedulingPolicy.Strategy != "least_loaded" {
+			t.Fatalf("%v returned unexpected capabilities: %+v", args, caps)
+		}
+		if !caps.Runtimes["firecracker"].Available || caps.Runtimes["qemu"].Available {
+			t.Fatalf("%v returned unexpected runtimes: %+v", args, caps.Runtimes)
+		}
+	}
+
+	// 3. global --json before subcommand (and between command and subcommand)
+	for _, args := range [][]string{{"--json", "vm", "ls"}, {"vm", "--json", "ls"}} {
+		stdout, stderr, err = runCLI(args...)
+		if err != nil {
+			t.Fatalf("%v failed: %v\nstderr: %s", args, err, stderr)
+		}
+		var vms []*db.VM
+		if err := json.Unmarshal([]byte(stdout), &vms); err != nil {
+			t.Fatalf("%v returned invalid JSON: %v\n%s", args, err, stdout)
+		}
+		if len(vms) != 1 || vms[0].ID != "vm-1" {
+			t.Fatalf("%v returned unexpected vms: %+v", args, vms)
+		}
+	}
+
+	for _, args := range [][]string{{"--json", "node", "ls"}, {"node", "--json", "ls"}} {
+		stdout, stderr, err = runCLI(args...)
+		if err != nil {
+			t.Fatalf("%v failed: %v\nstderr: %s", args, err, stderr)
+		}
+		var nodes []*db.WorkerNode
+		if err := json.Unmarshal([]byte(stdout), &nodes); err != nil {
+			t.Fatalf("%v returned invalid JSON: %v\n%s", args, err, stdout)
+		}
+		if len(nodes) != 1 || nodes[0].ID != "nod-1" {
+			t.Fatalf("%v returned unexpected nodes: %+v", args, nodes)
+		}
+	}
+
+	for _, args := range [][]string{{"--json", "network", "ls"}, {"network", "--json", "ls"}} {
+		stdout, stderr, err = runCLI(args...)
+		if err != nil {
+			t.Fatalf("%v failed: %v\nstderr: %s", args, err, stderr)
+		}
+		var nets []*NetworkRecord
+		if err := json.Unmarshal([]byte(stdout), &nets); err != nil {
+			t.Fatalf("%v returned invalid JSON: %v\n%s", args, err, stdout)
+		}
+		if len(nets) != 1 || nets[0].ID != "net-1" {
+			t.Fatalf("%v returned unexpected networks: %+v", args, nets)
+		}
+	}
+
+	// 4. Help documents capabilities and global --json
+	var usageBuf bytes.Buffer
+	printUsageTo(&usageBuf)
+	for _, want := range []string{"capabilities", "--json"} {
+		if !strings.Contains(usageBuf.String(), want) {
+			t.Fatalf("usage missing %q:\n%s", want, usageBuf.String())
+		}
+	}
+	if _, ok := commandHelp["capabilities"]; !ok {
+		t.Fatal("commandHelp missing capabilities entry")
 	}
 }

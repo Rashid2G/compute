@@ -1,12 +1,28 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, ChevronDown, Play, Shield, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  Box,
+  ChevronDown,
+  Cpu,
+  Monitor,
+  Network,
+  Play,
+  Plus,
+  Shield,
+  Terminal,
+  X,
+} from 'lucide-react';
+import { toast } from 'sonner';
 
-import { api } from '@/lib/api';
+import { CopyButton } from '@/components/copy-button';
+import { api, errorMessage } from '@/lib/api';
 import type {
+  ClusterCapabilitiesResponse,
   CreateVMRequest,
   DaemonConfig,
   ImageListItem,
   NetworkIsolationMode,
+  NetworkResponse,
   SSHKey,
   StatsResult,
   Template,
@@ -14,6 +30,9 @@ import type {
   WorkerPoolRecord,
 } from '@/lib/types';
 import { cn, dedupeWorkerPools } from '@/lib/utils';
+
+type RuntimeKind = 'firecracker' | 'qemu' | 'podman';
+type NetworkMode = 'isolated' | 'shared';
 
 interface CreateVMDialogProps {
   open: boolean;
@@ -24,8 +43,44 @@ interface CreateVMDialogProps {
   pools?: WorkerPoolRecord[];
   templates?: Template[];
   stats?: StatsResult | null;
+  capabilities?: ClusterCapabilitiesResponse | null;
+  networks?: NetworkResponse[];
+  onNetworkCreated?: () => void;
   onCreate: (payload: CreateVMRequest, autoStart: boolean) => Promise<void>;
   onBulkCreate?: (payloads: CreateVMRequest[], autoStart: boolean) => Promise<void>;
+}
+
+const RUNTIME_OPTIONS: Array<{
+  id: RuntimeKind;
+  label: string;
+  subtitle: string;
+  icon: typeof Cpu;
+}> = [
+  {
+    id: 'firecracker',
+    label: 'MicroVM',
+    subtitle: 'Firecracker',
+    icon: Cpu,
+  },
+  {
+    id: 'qemu',
+    label: 'Full VM',
+    subtitle: 'QEMU / KVM',
+    icon: Monitor,
+  },
+  {
+    id: 'podman',
+    label: 'Container',
+    subtitle: 'Podman OCI',
+    icon: Box,
+  },
+];
+
+const PODMAN_QUICK_IMAGES = ['ubuntu:24.04', 'alpine:3.20', 'redis:7', 'postgres:16'];
+
+function shellQuote(value: string): string {
+  if (/^[a-zA-Z0-9._/:@=-]+$/.test(value)) return value;
+  return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
 type PlacementMode = 'auto' | 'pool' | 'worker';
@@ -62,10 +117,14 @@ export function CreateVMDialog({
   pools: propPools,
   templates: propTemplates,
   stats: propStats,
+  capabilities,
+  networks: propNetworks,
+  onNetworkCreated,
   onCreate,
   onBulkCreate,
 }: CreateVMDialogProps) {
   const defaultImageName = config?.defaults?.image || 'ubuntu-24';
+  const [runtime, setRuntime] = useState<RuntimeKind>('firecracker');
   const [vcpus, setVcpus] = useState<1 | 2 | 4>(1);
   const [memoryMbInput, setMemoryMbInput] = useState('512');
   const [diskGbInput, setDiskGbInput] = useState(String(DEFAULT_DISK_GB));
@@ -73,13 +132,28 @@ export function CreateVMDialog({
   const [sandboxName, setSandboxName] = useState('');
   const [selectedImage, setSelectedImage] = useState(defaultImageName);
   const [fromSource, setFromSource] = useState('fresh');
+  // QEMU-specific options
+  const [qemuImage, setQemuImage] = useState('ubuntu-24.04-cloudimg');
+  const [qemuUefi, setQemuUefi] = useState(false);
+  const [qemuIsoPath, setQemuIsoPath] = useState('');
+  // Podman-specific options
+  const [podmanImage, setPodmanImage] = useState('ubuntu:24.04');
+  const [podmanCmd, setPodmanCmd] = useState('');
+  // Placement & access
   const [placementMode, setPlacementMode] = useState<PlacementMode>('auto');
   const [selectedPoolId, setSelectedPoolId] = useState('');
   const [selectedWorkerId, setSelectedWorkerId] = useState('');
   const [sshKeyId, setSshKeyId] = useState('');
   const [sshPassword, setSshPassword] = useState('');
+  // Network options
+  const [networkMode, setNetworkMode] = useState<NetworkMode>('isolated');
+  const [selectedNetworkId, setSelectedNetworkId] = useState('');
   const [networkIsolation, setNetworkIsolation] =
     useState<NetworkIsolationMode>('account');
+  const [createNetOpen, setCreateNetOpen] = useState(false);
+  const [newNetName, setNewNetName] = useState('');
+  const [newNetCidr, setNewNetCidr] = useState('');
+  const [creatingNet, setCreatingNet] = useState(false);
   const [protectedVM, setProtectedVM] = useState(false);
   const [buildCommand, setBuildCommand] = useState('');
   const [startupScript, setStartupScript] = useState('');
@@ -87,6 +161,8 @@ export function CreateVMDialog({
   const [fetchedTemplates, setFetchedTemplates] = useState<Template[]>([]);
   const [fetchedWorkers, setFetchedWorkers] = useState<WorkerNodeRecord[]>([]);
   const [fetchedPools, setFetchedPools] = useState<WorkerPoolRecord[]>([]);
+  const [fetchedNetworks, setFetchedNetworks] = useState<NetworkResponse[]>([]);
+  const [createdNetworks, setCreatedNetworks] = useState<NetworkResponse[]>([]);
   const [sshKeys, setSshKeys] = useState<SSHKey[]>([]);
   const [fetchedStats, setFetchedStats] = useState<StatsResult | null>(null);
 
@@ -112,13 +188,16 @@ export function CreateVMDialog({
   }, [propImages, config, defaultImageName]);
 
   const memoryTouchedRef = useRef(false);
+  const runtimeTouchedRef = useRef(false);
   const hasPropTemplatesRef = useRef(Boolean(propTemplates && propTemplates.length > 0));
   const hasPropWorkersRef = useRef(Boolean(propWorkers && propWorkers.length > 0));
   const hasPropPoolsRef = useRef(Boolean(propPools && propPools.length > 0));
+  const hasPropNetworksRef = useRef(propNetworks !== undefined);
   const hasPropStatsRef = useRef(Boolean(propStats));
   hasPropTemplatesRef.current = Boolean(propTemplates && propTemplates.length > 0);
   hasPropWorkersRef.current = Boolean(propWorkers && propWorkers.length > 0);
   hasPropPoolsRef.current = Boolean(propPools && propPools.length > 0);
+  hasPropNetworksRef.current = propNetworks !== undefined;
   hasPropStatsRef.current = Boolean(propStats);
 
   const templates = useMemo(
@@ -133,7 +212,40 @@ export function CreateVMDialog({
     () => dedupeWorkerPools(propPools && propPools.length > 0 ? propPools : fetchedPools),
     [propPools, fetchedPools],
   );
+  const networks = useMemo(() => {
+    const base = propNetworks !== undefined ? propNetworks : fetchedNetworks;
+    const byId = new Map<string, NetworkResponse>();
+    for (const n of base) byId.set(n.id, n);
+    for (const n of createdNetworks) {
+      if (!byId.has(n.id)) byId.set(n.id, n);
+    }
+    return Array.from(byId.values());
+  }, [propNetworks, fetchedNetworks, createdNetworks]);
   const stats = propStats ?? fetchedStats;
+
+  useEffect(() => {
+    if (!open || !capabilities?.runtimes || runtimeTouchedRef.current) return;
+    const fcCap = capabilities.runtimes.firecracker;
+    if (!fcCap || fcCap.available) return;
+    const fallbackOrder: RuntimeKind[] = ['firecracker', 'qemu', 'podman'];
+    const defRt = capabilities.default_runtime as RuntimeKind | undefined;
+    if (defRt && capabilities.runtimes[defRt]?.available) {
+      setRuntime(defRt);
+      return;
+    }
+    const firstAvail = fallbackOrder.find((r) => capabilities.runtimes[r]?.available);
+    if (firstAvail) setRuntime(firstAvail);
+  }, [open, capabilities]);
+
+  useEffect(() => {
+    if (!open || !capabilities?.default_images) return;
+    if (capabilities.default_images.qemu) {
+      setQemuImage((cur) => (cur === 'ubuntu-24.04-cloudimg' ? capabilities.default_images!.qemu : cur));
+    }
+    if (capabilities.default_images.podman) {
+      setPodmanImage((cur) => (cur === 'ubuntu:24.04' ? capabilities.default_images!.podman : cur));
+    }
+  }, [open, capabilities]);
 
   useEffect(() => {
     if (!open) return;
@@ -154,6 +266,12 @@ export function CreateVMDialog({
         .listPools()
         .then((res) => setFetchedPools(res || []))
         .catch(() => setFetchedPools([]));
+    }
+    if (!hasPropNetworksRef.current) {
+      void api
+        .listNetworks()
+        .then((res) => setFetchedNetworks(res || []))
+        .catch(() => setFetchedNetworks([]));
     }
     void api
       .listKeys()
@@ -228,6 +346,8 @@ export function CreateVMDialog({
   useEffect(() => {
     if (!open) {
       memoryTouchedRef.current = false;
+      runtimeTouchedRef.current = false;
+      setRuntime('firecracker');
       setSandboxName('');
       setVcpus(1);
       setMemoryMbInput('512');
@@ -235,30 +355,149 @@ export function CreateVMDialog({
       setProtectedVM(false);
       setSshPassword('');
       setSshKeyId('');
+      setNetworkMode('isolated');
+      setSelectedNetworkId('');
       setNetworkIsolation('account');
+      setCreateNetOpen(false);
+      setNewNetName('');
+      setNewNetCidr('');
       setDiskGbInput(String(DEFAULT_DISK_GB));
       setSelectedImage(defaultImageName);
       setFromSource('fresh');
+      setQemuImage(capabilities?.default_images?.qemu || 'ubuntu-24.04-cloudimg');
+      setQemuUefi(false);
+      setQemuIsoPath('');
+      setPodmanImage(capabilities?.default_images?.podman || 'ubuntu:24.04');
+      setPodmanCmd('');
       setPlacementMode('auto');
       setSelectedPoolId('');
       setSelectedWorkerId('');
+      setCreatedNetworks([]);
     }
-  }, [open, defaultImageName]);
+  }, [open, defaultImageName, capabilities]);
 
   if (!open) return null;
 
-  const memoryMb = Math.max(128, Math.round(Number(memoryMbInput) || 512));
-  const diskGb = Math.max(1, Math.round(Number(diskGbInput) || DEFAULT_DISK_GB));
+  const minMemoryMb = runtime === 'podman' ? 64 : 128;
+  const minDiskGb = runtime === 'podman' ? 0 : 1;
+  const parsedMemory = Number(memoryMbInput);
+  const memoryMb = Math.max(
+    minMemoryMb,
+    Math.round(Number.isFinite(parsedMemory) && parsedMemory > 0 ? parsedMemory : 512),
+  );
+  const parsedDisk = diskGbInput.trim() === '' ? (runtime === 'podman' ? 0 : DEFAULT_DISK_GB) : Number(diskGbInput);
+  const diskGb = Math.max(
+    minDiskGb,
+    Math.round(Number.isFinite(parsedDisk) ? parsedDisk : DEFAULT_DISK_GB),
+  );
   const count = Math.max(1, Math.min(20, Math.round(Number(countInput) || 1)));
 
   const willQueue = maxUsableMb !== null && memoryMb > maxUsableMb;
   const defaultKey = sshKeys.find((k) => k.is_default) ?? null;
+  const selectedNetwork =
+    networkMode === 'shared'
+      ? networks.find((n) => n.id === selectedNetworkId || n.name === selectedNetworkId) ?? null
+      : null;
+
+  const cliCommand = (() => {
+    const parts: string[] = ['compute', 'vm', 'create'];
+    if (runtime === 'qemu') parts.push('--full-vm');
+    else if (runtime === 'podman') parts.push('--container');
+    if (sandboxName.trim()) {
+      parts.push('--name', shellQuote(sandboxName.trim()));
+    }
+    parts.push('--vcpus', String(vcpus));
+    parts.push('--memory', String(memoryMb));
+    if (diskGb > 0 || runtime !== 'podman') {
+      parts.push('--disk', String(diskGb));
+    }
+    if (runtime === 'firecracker') {
+      if (fromSource.startsWith('tpl:')) {
+        parts.push('--template', shellQuote(fromSource.slice(4)));
+      } else if (fromSource.startsWith('img:')) {
+        parts.push('--image', shellQuote(fromSource.slice(4)));
+      } else {
+        parts.push('--image', shellQuote(selectedImage || defaultImageName));
+      }
+    } else if (runtime === 'qemu') {
+      if (qemuImage.trim()) parts.push('--image', shellQuote(qemuImage.trim()));
+      if (qemuUefi) parts.push('--uefi');
+      if (qemuIsoPath.trim()) parts.push('--iso', shellQuote(qemuIsoPath.trim()));
+    } else if (runtime === 'podman') {
+      if (podmanImage.trim()) parts.push('--image', shellQuote(podmanImage.trim()));
+      if (podmanCmd.trim()) parts.push('--cmd', shellQuote(podmanCmd.trim()));
+    }
+    if (selectedNetwork) {
+      parts.push('--network', shellQuote(selectedNetwork.name || selectedNetwork.id));
+    } else if (networkIsolation === 'isolated') {
+      parts.push('--isolated');
+    }
+    if (placementMode === 'pool' && selectedPoolId) {
+      parts.push('--pool', shellQuote(selectedPoolId));
+    } else if (placementMode === 'worker' && selectedWorkerId) {
+      parts.push('--worker', shellQuote(selectedWorkerId));
+    }
+    parts.push('--start');
+    return parts.join(' ');
+  })();
+
+  async function handleCreateNetwork() {
+    const trimmedName = newNetName.trim();
+    if (!trimmedName) {
+      toast.error('Network name is required');
+      return;
+    }
+    setCreatingNet(true);
+    try {
+      const created = await api.createNetwork({
+        name: trimmedName,
+        cidr: newNetCidr.trim() || undefined,
+      });
+      setCreatedNetworks((prev) => [...prev, created]);
+      setNetworkMode('shared');
+      setSelectedNetworkId(created.id);
+      setNewNetName('');
+      setNewNetCidr('');
+      setCreateNetOpen(false);
+      toast.success(`Created network ${created.name}`);
+      onNetworkCreated?.();
+    } catch (err) {
+      toast.error(`Failed to create network: ${errorMessage(err)}`);
+    } finally {
+      setCreatingNet(false);
+    }
+  }
+
+  function handleSelectRuntime(next: RuntimeKind) {
+    const cap = capabilities?.runtimes?.[next];
+    if (cap && !cap.available) return;
+    runtimeTouchedRef.current = true;
+    setRuntime(next);
+    if (next === 'podman') {
+      setDiskGbInput('0');
+    } else if (diskGbInput === '0') {
+      setDiskGbInput(String(DEFAULT_DISK_GB));
+    }
+  }
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     const baseName = sandboxName.trim();
-    const calculatedDiskMb = Math.max(1, Math.round(diskGb)) * 1024;
+    const calculatedDiskMb =
+      runtime === 'podman' && diskGb === 0 ? 0 : Math.max(1, Math.round(diskGb)) * 1024;
     const totalToCreate = Math.max(1, count);
+
+    let runtimeConfig: Record<string, unknown> | undefined;
+    if (runtime === 'qemu') {
+      const rc: Record<string, unknown> = {};
+      if (qemuUefi) rc.uefi = true;
+      if (qemuIsoPath.trim()) rc.iso_path = qemuIsoPath.trim();
+      if (Object.keys(rc).length > 0) runtimeConfig = rc;
+    } else if (runtime === 'podman') {
+      if (podmanCmd.trim()) {
+        runtimeConfig = { cmd: podmanCmd.trim() };
+      }
+    }
 
     const payloads: CreateVMRequest[] = Array.from({ length: totalToCreate }, (_, i) => {
       let name: string | undefined;
@@ -268,11 +507,14 @@ export function CreateVMDialog({
 
       const payload: CreateVMRequest = {
         name: name || undefined,
+        runtime,
+        runtime_config: runtimeConfig,
         vcpus,
         memory_mb: memoryMb,
         disk_mb: calculatedDiskMb,
         public_ip_enabled: true,
         network_isolation: networkIsolation,
+        network_id: networkMode === 'shared' && selectedNetworkId ? selectedNetworkId : undefined,
         protected: protectedVM,
         ssh_key_id: sshKeyId && sshKeyId !== 'none' ? sshKeyId : undefined,
         ssh_no_default_key: sshKeyId === 'none' || undefined,
@@ -291,12 +533,18 @@ export function CreateVMDialog({
         }
       }
 
-      if (fromSource.startsWith('tpl:')) {
-        payload.template = fromSource.slice(4);
-      } else if (fromSource.startsWith('img:')) {
-        payload.image = fromSource.slice(4);
-      } else {
-        payload.image = selectedImage || defaultImageName;
+      if (runtime === 'firecracker') {
+        if (fromSource.startsWith('tpl:')) {
+          payload.template = fromSource.slice(4);
+        } else if (fromSource.startsWith('img:')) {
+          payload.image = fromSource.slice(4);
+        } else {
+          payload.image = selectedImage || defaultImageName;
+        }
+      } else if (runtime === 'qemu') {
+        payload.image = qemuImage.trim() || 'ubuntu-24.04-cloudimg';
+      } else if (runtime === 'podman') {
+        payload.image = podmanImage.trim() || 'ubuntu:24.04';
       }
 
       return payload;
@@ -304,16 +552,28 @@ export function CreateVMDialog({
 
     onOpenChange(false);
     memoryTouchedRef.current = false;
+    runtimeTouchedRef.current = false;
+    setRuntime('firecracker');
     setSandboxName('');
     setBuildCommand('');
     setStartupScript('');
     setSshPassword('');
+    setNetworkMode('isolated');
+    setSelectedNetworkId('');
     setNetworkIsolation('account');
+    setCreateNetOpen(false);
+    setNewNetName('');
+    setNewNetCidr('');
     setProtectedVM(false);
     setDiskGbInput(String(DEFAULT_DISK_GB));
     setMemoryMbInput('512');
     setSelectedImage(defaultImageName);
     setFromSource('fresh');
+    setQemuImage(capabilities?.default_images?.qemu || 'ubuntu-24.04-cloudimg');
+    setQemuUefi(false);
+    setQemuIsoPath('');
+    setPodmanImage(capabilities?.default_images?.podman || 'ubuntu:24.04');
+    setPodmanCmd('');
     setPlacementMode('auto');
     setSelectedPoolId('');
     setSelectedWorkerId('');
@@ -343,7 +603,7 @@ export function CreateVMDialog({
         role="dialog"
         aria-modal="true"
         aria-labelledby="advanced-create-title"
-        className="w-full max-w-[460px] max-h-[92vh] overflow-y-auto border border-border bg-background p-6 text-foreground my-auto"
+        className="w-full max-w-[540px] max-h-[92vh] overflow-y-auto border border-border bg-background p-6 text-foreground my-auto"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between mb-5">
@@ -355,7 +615,11 @@ export function CreateVMDialog({
               New sandbox
             </h2>
             <p className="mt-0.5 font-mono text-[10.5px] text-muted-foreground">
-              Ubuntu 24.04 LTS (ubuntu-24)
+              {runtime === 'firecracker'
+                ? 'Ubuntu 24.04 LTS (ubuntu-24)'
+                : runtime === 'qemu'
+                  ? `QEMU full VM (${qemuImage || 'ubuntu-24.04-cloudimg'})`
+                  : `Podman container (${podmanImage || 'ubuntu:24.04'})`}
             </p>
           </div>
           <button
@@ -369,6 +633,64 @@ export function CreateVMDialog({
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-4">
+          <div className="space-y-1.5">
+            <label className="block text-[12px] text-muted-foreground">
+              Runtime
+            </label>
+            <div className="grid grid-cols-3 gap-2">
+              {RUNTIME_OPTIONS.map((opt) => {
+                const Icon = opt.icon;
+                const cap = capabilities?.runtimes?.[opt.id];
+                const isUnavailable = Boolean(cap && !cap.available);
+                const selected = runtime === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    disabled={isUnavailable}
+                    onClick={() => handleSelectRuntime(opt.id)}
+                    aria-pressed={selected}
+                    title={isUnavailable ? cap?.reason_unavailable || 'Unavailable on cluster' : opt.label}
+                    className={cn(
+                      'flex flex-col items-start border p-2.5 text-left transition-colors',
+                      selected
+                        ? 'border-primary bg-selected text-selected-foreground'
+                        : isUnavailable
+                          ? 'border-border/60 bg-muted/20 text-muted-foreground opacity-60 cursor-not-allowed'
+                          : 'border-border bg-background text-foreground hover:border-foreground/40 cursor-pointer',
+                    )}
+                  >
+                    <div className="flex w-full items-center justify-between gap-1">
+                      <Icon className={cn('h-3.5 w-3.5', selected ? 'text-primary' : 'text-muted-foreground')} />
+                      <span
+                        className={cn(
+                          'border px-1 py-0.5 font-mono text-[8.5px] uppercase leading-none',
+                          cap
+                            ? cap.available
+                              ? 'border-success/40 bg-success/10 text-success'
+                              : 'border-destructive/40 bg-destructive/10 text-destructive'
+                            : 'border-border bg-muted/30 text-muted-foreground',
+                        )}
+                      >
+                        {cap ? (cap.available ? 'ready' : 'unavail') : 'default'}
+                      </span>
+                    </div>
+                    <span className="mt-1.5 text-[12px] font-medium leading-tight">
+                      {opt.label}
+                    </span>
+                    <span className="text-[10px] text-muted-foreground leading-tight">
+                      {opt.subtitle}
+                    </span>
+                    {isUnavailable && cap?.reason_unavailable ? (
+                      <span className="mt-1 line-clamp-2 font-mono text-[9px] text-destructive/90 leading-tight">
+                        {cap.reason_unavailable}
+                      </span>
+                    ) : null}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
           <div className="space-y-1.5">
             <label className="block text-[12px] text-muted-foreground">
               Name (optional)
@@ -468,8 +790,8 @@ export function CreateVMDialog({
               <input
                 type="number"
                 aria-label="Memory in megabytes"
-                min={128}
-                step={128}
+                min={minMemoryMb}
+                step={runtime === 'podman' ? 64 : 128}
                 value={memoryMbInput}
                 onChange={(e) => {
                   memoryTouchedRef.current = true;
@@ -481,10 +803,10 @@ export function CreateVMDialog({
             <div className="space-y-1.5">
               <div className="flex items-center justify-between">
                 <label className="block text-[12px] text-muted-foreground">
-                  Disk size
+                  {runtime === 'podman' ? 'Disk (0=ephemeral)' : 'Disk size'}
                 </label>
                 <div className="flex items-center gap-1">
-                  {[10, 20, 50, 100].map((preset) => (
+                  {(runtime === 'podman' ? [0, 10, 20, 50] : [10, 20, 50, 100]).map((preset) => (
                     <button
                       key={preset}
                       type="button"
@@ -505,7 +827,7 @@ export function CreateVMDialog({
                 <input
                   type="number"
                   aria-label="Disk size in GB"
-                  min={1}
+                  min={minDiskGb}
                   max={2048}
                   value={diskGbInput}
                   onChange={(e) => setDiskGbInput(e.target.value)}
@@ -518,7 +840,7 @@ export function CreateVMDialog({
             </div>
           </div>
 
-          {(templates.length > 0 || availableImages.length > 1) && (
+          {runtime === 'firecracker' && (templates.length > 0 || availableImages.length > 1) && (
             <div className="space-y-1.5">
               <label className="block text-[12px] text-muted-foreground">
                 {templates.length > 0 ? 'Snapshot / Image (optional)' : 'Sandbox image'}
@@ -555,6 +877,94 @@ export function CreateVMDialog({
                   ))}
                 </select>
                 <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+              </div>
+            </div>
+          )}
+
+          {runtime === 'qemu' && (
+            <div className="space-y-3 border border-border bg-muted/15 p-3">
+              <div className="space-y-1.5">
+                <label className="block text-[12px] text-muted-foreground">
+                  Cloud image
+                </label>
+                <input
+                  type="text"
+                  aria-label="QEMU cloud image"
+                  value={qemuImage}
+                  onChange={(e) => setQemuImage(e.target.value)}
+                  placeholder="ubuntu-24.04-cloudimg"
+                  className="h-9 w-full border border-border bg-background px-3 font-mono text-[12px] text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label className="block text-[12px] text-muted-foreground">
+                  ISO path (optional)
+                </label>
+                <input
+                  type="text"
+                  aria-label="QEMU ISO path"
+                  value={qemuIsoPath}
+                  onChange={(e) => setQemuIsoPath(e.target.value)}
+                  placeholder="/var/lib/compute/images/installer.iso"
+                  className="h-9 w-full border border-border bg-background px-3 font-mono text-[12px] text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none"
+                />
+              </div>
+              <label className="flex items-center gap-2 text-[12px] text-foreground cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={qemuUefi}
+                  onChange={(e) => setQemuUefi(e.target.checked)}
+                  className="h-3.5 w-3.5 accent-primary cursor-pointer"
+                />
+                <span>Enable UEFI boot (OVMF)</span>
+              </label>
+            </div>
+          )}
+
+          {runtime === 'podman' && (
+            <div className="space-y-3 border border-border bg-muted/15 p-3">
+              <div className="space-y-1.5">
+                <label className="block text-[12px] text-muted-foreground">
+                  OCI image
+                </label>
+                <input
+                  type="text"
+                  aria-label="Container OCI image"
+                  value={podmanImage}
+                  onChange={(e) => setPodmanImage(e.target.value)}
+                  placeholder="ubuntu:24.04"
+                  className="h-9 w-full border border-border bg-background px-3 font-mono text-[12px] text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none"
+                />
+                <div className="flex flex-wrap gap-1 pt-0.5">
+                  {PODMAN_QUICK_IMAGES.map((img) => (
+                    <button
+                      key={img}
+                      type="button"
+                      onClick={() => setPodmanImage(img)}
+                      className={cn(
+                        'border px-1.5 py-0.5 font-mono text-[10px] transition-colors',
+                        podmanImage === img
+                          ? 'border-primary bg-selected text-selected-foreground'
+                          : 'border-border bg-background text-muted-foreground hover:text-foreground',
+                      )}
+                    >
+                      {img}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="space-y-1.5">
+                <label className="block text-[12px] text-muted-foreground">
+                  Command override (optional)
+                </label>
+                <input
+                  type="text"
+                  aria-label="Container command"
+                  value={podmanCmd}
+                  onChange={(e) => setPodmanCmd(e.target.value)}
+                  placeholder="e.g. redis-server --appendonly yes"
+                  className="h-9 w-full border border-border bg-background px-3 font-mono text-[12px] text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none"
+                />
               </div>
             </div>
           )}
@@ -696,46 +1106,158 @@ export function CreateVMDialog({
             </p>
           </div>
 
-          <div className="space-y-1.5">
+          <div className="space-y-2">
             <label className="block text-[12px] text-muted-foreground">
-              Sandbox network access
+              Network
             </label>
             <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"
-                onClick={() => setNetworkIsolation('account')}
+                onClick={() => {
+                  setNetworkMode('isolated');
+                  setSelectedNetworkId('');
+                }}
                 className={cn(
                   'flex flex-col items-start border px-3 py-2 text-left transition-colors',
-                  networkIsolation === 'account'
+                  networkMode === 'isolated'
                     ? 'border-primary bg-selected text-selected-foreground'
                     : 'border-border bg-background text-foreground hover:border-foreground/40',
                 )}
               >
                 <span className="text-[12px] font-medium leading-tight">
-                  Account sandboxes
+                  Isolated (Default)
                 </span>
                 <span className="mt-1 text-[10px] text-muted-foreground leading-tight">
-                  Can communicate with all non-isolated sandboxes in your account
+                  Default sandbox networking
                 </span>
               </button>
               <button
                 type="button"
-                onClick={() => setNetworkIsolation('isolated')}
+                onClick={() => setNetworkMode('shared')}
                 className={cn(
                   'flex flex-col items-start border px-3 py-2 text-left transition-colors',
-                  networkIsolation === 'isolated'
+                  networkMode === 'shared'
                     ? 'border-primary bg-selected text-selected-foreground'
                     : 'border-border bg-background text-foreground hover:border-foreground/40',
                 )}
               >
-                <span className="text-[12px] font-medium leading-tight">
-                  Isolated
+                <span className="flex items-center gap-1 text-[12px] font-medium leading-tight">
+                  <Network className="h-3 w-3" />
+                  <span>Shared Subnet</span>
                 </span>
                 <span className="mt-1 text-[10px] text-muted-foreground leading-tight">
-                  Isolated on its own; blocked from other sandboxes
+                  Attach to a named virtual overlay network
                 </span>
               </button>
             </div>
+
+            {networkMode === 'isolated' ? (
+              <div className="grid grid-cols-2 gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setNetworkIsolation('account')}
+                  className={cn(
+                    'flex flex-col items-start border px-2.5 py-1.5 text-left transition-colors',
+                    networkIsolation === 'account'
+                      ? 'border-primary bg-selected/60 text-selected-foreground'
+                      : 'border-border bg-background text-muted-foreground hover:text-foreground',
+                  )}
+                >
+                  <span className="text-[11px] font-medium leading-tight">
+                    Account sandboxes
+                  </span>
+                  <span className="mt-0.5 text-[9.5px] text-muted-foreground leading-tight">
+                    Reach non-isolated account sandboxes
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setNetworkIsolation('isolated')}
+                  className={cn(
+                    'flex flex-col items-start border px-2.5 py-1.5 text-left transition-colors',
+                    networkIsolation === 'isolated'
+                      ? 'border-primary bg-selected/60 text-selected-foreground'
+                      : 'border-border bg-background text-muted-foreground hover:text-foreground',
+                  )}
+                >
+                  <span className="text-[11px] font-medium leading-tight">
+                    Strictly isolated
+                  </span>
+                  <span className="mt-0.5 text-[9.5px] text-muted-foreground leading-tight">
+                    Blocked from other sandboxes
+                  </span>
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-2 pt-1">
+                <div className="flex items-center gap-2">
+                  <div className="relative flex-1">
+                    <select
+                      aria-label="Shared network"
+                      value={selectedNetworkId}
+                      onChange={(e) => setSelectedNetworkId(e.target.value)}
+                      className="h-9 w-full appearance-none border border-border bg-background px-3 pr-8 font-mono text-[12px] text-foreground focus:border-primary focus:outline-none"
+                    >
+                      <option value="">Select shared network…</option>
+                      {networks.map((net) => (
+                        <option key={net.id} value={net.id}>
+                          {net.name} ({net.cidr})
+                        </option>
+                      ))}
+                    </select>
+                    <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setCreateNetOpen((v) => !v)}
+                    className="inline-flex h-9 shrink-0 items-center gap-1 border border-border bg-background px-2.5 text-[11px] font-medium text-foreground hover:border-primary transition-colors"
+                  >
+                    <Plus className="h-3 w-3" />
+                    <span>Create Network</span>
+                  </button>
+                </div>
+
+                {createNetOpen && (
+                  <div className="space-y-2 border border-border bg-muted/20 p-2.5">
+                    <div className="grid grid-cols-2 gap-2">
+                      <input
+                        type="text"
+                        aria-label="New network name"
+                        value={newNetName}
+                        onChange={(e) => setNewNetName(e.target.value)}
+                        placeholder="app-mesh"
+                        className="h-8 w-full border border-border bg-background px-2.5 font-mono text-[11.5px] text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none"
+                      />
+                      <input
+                        type="text"
+                        aria-label="New network CIDR"
+                        value={newNetCidr}
+                        onChange={(e) => setNewNetCidr(e.target.value)}
+                        placeholder="10.42.0.0/24 (optional)"
+                        className="h-8 w-full border border-border bg-background px-2.5 font-mono text-[11.5px] text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none"
+                      />
+                    </div>
+                    <div className="flex justify-end gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setCreateNetOpen(false)}
+                        className="h-7 border border-border px-2.5 text-[11px] text-muted-foreground hover:text-foreground"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        disabled={creatingNet || !newNetName.trim()}
+                        onClick={() => void handleCreateNetwork()}
+                        className="h-7 bg-primary px-2.5 text-[11px] font-medium text-primary-foreground hover:bg-primary-hover disabled:opacity-50"
+                      >
+                        {creatingNet ? 'Creating…' : 'Create'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="space-y-1.5">
@@ -832,16 +1354,35 @@ export function CreateVMDialog({
             ) : null}
           </div>
 
-          <div className="flex justify-end pt-2">
-            <button
-              type="submit"
-              className="flex h-9 items-center gap-2 bg-primary hover:bg-primary-hover px-4 text-[13px] font-medium text-primary-foreground transition-colors disabled:opacity-50"
-            >
-              <Play className="h-3 w-3 fill-current" />
-              <span>
-                {count > 1 ? `Create ${count} sandboxes` : 'Create'}
-              </span>
-            </button>
+          <div className="border-t border-border pt-3 space-y-2.5">
+            <div className="flex items-center justify-between gap-2 border border-border bg-muted/20 px-2.5 py-1.5">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <Terminal className="h-3 w-3 shrink-0 text-muted-foreground" />
+                <code
+                  className="truncate font-mono text-[10.5px] text-muted-foreground"
+                  title={cliCommand}
+                >
+                  {cliCommand}
+                </code>
+              </div>
+              <CopyButton
+                value={cliCommand}
+                label="Copy CLI command"
+                className="h-6 w-6 shrink-0"
+              />
+            </div>
+
+            <div className="flex justify-end">
+              <button
+                type="submit"
+                className="flex h-9 items-center gap-2 bg-primary hover:bg-primary-hover px-4 text-[13px] font-medium text-primary-foreground transition-colors disabled:opacity-50"
+              >
+                <Play className="h-3 w-3 fill-current" />
+                <span>
+                  {count > 1 ? `Create ${count} sandboxes` : 'Create'}
+                </span>
+              </button>
+            </div>
           </div>
         </form>
       </div>

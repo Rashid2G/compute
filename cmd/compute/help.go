@@ -412,6 +412,18 @@ Flags:
   --short                  Print version string only
   --json                   Output version information in JSON format`,
 
+	"capabilities": `Display cluster-wide runtime capabilities, default images, and scheduling policy.
+
+Usage:
+  compute capabilities [--json]
+  compute --json capabilities
+
+Flags:
+  --json                   Output raw ClusterCapabilitiesResponse JSON
+
+Global flag:
+  --json                   Accepted before or after subcommands (e.g. compute --json vm ls).`,
+
 	"completion": `Generate shell autocompletion script.
 
 Usage:

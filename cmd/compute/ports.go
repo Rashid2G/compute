@@ -78,7 +78,7 @@ func ingressURL(client *DaemonClient, publicURL string) string {
 		return publicURL
 	}
 	base := client.BaseURL()
-	if public := client.ingressBaseURL(); public != "" {
+	if public := client.IngressBaseURL(); public != "" {
 		base = public
 	}
 	if base == "" {
@@ -141,7 +141,7 @@ func handleExposeCommand(ctx context.Context, client *DaemonClient, args []strin
 		os.Exit(1)
 	}
 
-	if *asJSON {
+	if shouldJSON(*asJSON) {
 		_ = json.NewEncoder(os.Stdout).Encode(pf)
 		return
 	}
@@ -185,7 +185,7 @@ func handlePortsCommand(ctx context.Context, client *DaemonClient, args []string
 		fmt.Fprintf(os.Stderr, "Error listing exposed ports: %v\n", err)
 		os.Exit(1)
 	}
-	if *asJSON {
+	if shouldJSON(*asJSON) {
 		_ = json.NewEncoder(os.Stdout).Encode(pfs)
 		return
 	}

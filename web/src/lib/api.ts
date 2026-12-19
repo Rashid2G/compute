@@ -8,6 +8,7 @@ import type {
   BulkVMsRequest,
   BulkVMsResponse,
   CloneVMOptions,
+  ClusterCapabilitiesResponse,
   ClusterSchedulingPolicy,
   CreateCIRepoRequest,
   CreateTemplateRequest,
@@ -30,8 +31,13 @@ import type {
   MigrateWorkerRequest,
   NetworkAllocation,
   NetworkConfig,
+  NetworkCreateRequest,
+  NetworkDetailResponse,
   NetworkInspectResult,
   NetworkIsolationMode,
+  NetworkResponse,
+  NodeInviteCreateRequest,
+  NodeInviteResponse,
   OTelConfigRecord,
   OperationRecord,
   PoolMigrationResponse,
@@ -594,6 +600,62 @@ export const api = {
 
   networkConfig(): Promise<NetworkConfig> {
     return request<NetworkConfig>('/network/config');
+  },
+
+  getCapabilities(): Promise<ClusterCapabilitiesResponse> {
+    return request<ClusterCapabilitiesResponse>('/capabilities');
+  },
+
+  listNetworks(): Promise<NetworkResponse[]> {
+    return request<NetworkResponse[]>('/networks');
+  },
+
+  createNetwork(req: NetworkCreateRequest): Promise<NetworkResponse> {
+    return request<NetworkResponse>('/networks', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    });
+  },
+
+  getNetwork(idOrName: string): Promise<NetworkDetailResponse> {
+    return request<NetworkDetailResponse>(`/networks/${encodeURIComponent(idOrName)}`);
+  },
+
+  deleteNetwork(idOrName: string, force?: boolean): Promise<void> {
+    const query = force ? '?force=true' : '';
+    return request<void>(`/networks/${encodeURIComponent(idOrName)}${query}`, {
+      method: 'DELETE',
+    });
+  },
+
+  listNodeInvites(): Promise<NodeInviteResponse[]> {
+    return request<NodeInviteResponse[]>('/nodes/invites');
+  },
+
+  createNodeInvite(req: NodeInviteCreateRequest): Promise<NodeInviteResponse> {
+    return request<NodeInviteResponse>('/nodes/invites', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    });
+  },
+
+  revokeNodeInvite(id: string): Promise<void> {
+    return request<void>(`/nodes/invites/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  revokeWorker(id: string): Promise<void> {
+    return request<void>(`/nodes/${encodeURIComponent(id)}/revoke`, {
+      method: 'POST',
+    });
+  },
+
+  consoleWSURL(vmId: string): string {
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const token = getStoredToken();
+    const tokenQuery = token ? `?token=${encodeURIComponent(token)}` : '';
+    return `${protocol}//${window.location.host}${BASE_PATH}/vms/${encodeURIComponent(vmId)}/console${tokenQuery}`;
   },
 
   setVMPublicIP(id: string, enabled: boolean): Promise<VM> {

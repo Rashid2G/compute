@@ -12,6 +12,7 @@ import {
   HelpCircle,
   Loader2,
   MoreHorizontal,
+  Network,
   Pause,
   Play,
   Plus,
@@ -60,6 +61,7 @@ import { primarySandboxAddress, sandboxAccess } from '@/lib/sandbox-access';
 import { openSSHTerminalWindow } from '@/lib/terminal';
 import type {
   AuditEventRecord,
+  NetworkResponse,
   OperationRecord,
   PortForwardRecord,
   VM,
@@ -73,6 +75,7 @@ interface InstancesPageProps {
   vms: VM[];
   workers?: WorkerNodeRecord[];
   pools?: WorkerPoolRecord[];
+  networks?: NetworkResponse[];
   volumes?: VolumeRecord[];
   portForwards?: PortForwardRecord[];
   events?: AuditEventRecord[];
@@ -88,6 +91,57 @@ interface InstancesPageProps {
   onInspect: (vm: VM) => void;
   onConsole?: (vm: VM) => void;
   onRefresh?: () => void | Promise<void>;
+}
+
+function getRuntimeMeta(runtime?: string): {
+  label: string;
+  title: string;
+  className: string;
+} {
+  const kind = (runtime || 'firecracker').toLowerCase();
+  if (kind === 'qemu') {
+    return {
+      label: 'QEMU',
+      title: 'QEMU Full VM',
+      className: 'border-violet-500/40 bg-violet-500/10 text-violet-300',
+    };
+  }
+  if (kind === 'podman') {
+    return {
+      label: 'Podman',
+      title: 'Podman Container',
+      className: 'border-cyan-500/40 bg-cyan-500/10 text-cyan-300',
+    };
+  }
+  return {
+    label: 'FC',
+    title: 'Firecracker MicroVM',
+    className: 'border-border bg-muted/40 text-muted-foreground',
+  };
+}
+
+function openConsoleWindow(vmId: string): Window | null {
+  const url = `${window.location.origin}${window.location.pathname}#/terminal/${encodeURIComponent(vmId)}?mode=console`;
+  const title = `compute_console_${vmId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+  const width = Math.min(1060, Math.max(800, window.screen.availWidth - 100));
+  const height = Math.min(720, Math.max(520, window.screen.availHeight - 100));
+  const left = Math.max(0, Math.round((window.screen.availWidth - width) / 2));
+  const top = Math.max(0, Math.round((window.screen.availHeight - height) / 2));
+  const features = [
+    `width=${width}`,
+    `height=${height}`,
+    `left=${left}`,
+    `top=${top}`,
+    'menubar=no',
+    'toolbar=no',
+    'location=no',
+    'status=no',
+    'resizable=yes',
+    'scrollbars=no',
+  ].join(',');
+  const win = window.open(url, title, features);
+  if (win) win.focus();
+  return win;
 }
 
 const DEFAULT_DISK_MB = 20480; // 20 GB
@@ -118,6 +172,7 @@ export function InstancesPage({
   vms: rawVMs,
   workers = [],
   pools = [],
+  networks = [],
   volumes: propVolumes,
   portForwards: propPortForwards,
   isLoading,
@@ -133,6 +188,15 @@ export function InstancesPage({
   onRefresh,
 }: InstancesPageProps) {
   const vms = useMemo(() => rawVMs.filter(isVisibleSandbox), [rawVMs]);
+
+  const networkNameById = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const n of networks) {
+      map[n.id] = n.name;
+      map[n.name] = n.name;
+    }
+    return map;
+  }, [networks]);
 
   // Track persisted terminal session VM IDs across card clicks
   const [persistedTerminalVMIds, setPersistedTerminalVMIds] = useState<string[]>([]);
@@ -1122,6 +1186,40 @@ export function InstancesPage({
                       <td className="py-2 px-1.5">
                         <div className="flex items-center gap-1.5 font-medium text-foreground">
                           <span>{vm.name}</span>
+                          {(() => {
+                            const rt = getRuntimeMeta(vm.runtime);
+                            return (
+                              <span
+                                title={rt.title}
+                                className={cn(
+                                  'inline-flex items-center border px-1 py-0.5 text-[9px] font-mono uppercase leading-none',
+                                  rt.className,
+                                )}
+                              >
+                                {rt.label}
+                              </span>
+                            );
+                          })()}
+                          <span
+                            title={
+                              vm.network_id
+                                ? `Shared network: ${networkNameById[vm.network_id] || vm.network_id}`
+                                : 'Isolated network (default)'
+                            }
+                            className={cn(
+                              'inline-flex items-center gap-0.5 border px-1 py-0.5 text-[9px] font-mono leading-none',
+                              vm.network_id
+                                ? 'border-primary/40 bg-primary/10 text-primary dark:text-[var(--accent-bright)]'
+                                : 'border-border bg-muted/30 text-muted-foreground',
+                            )}
+                          >
+                            <Network className="h-2.5 w-2.5" />
+                            <span>
+                              {vm.network_id
+                                ? networkNameById[vm.network_id] || vm.network_id
+                                : 'Isolated'}
+                            </span>
+                          </span>
                           {vm.protected && (
                             <span
                               title="Deletion protected"
@@ -1380,6 +1478,13 @@ export function InstancesPage({
                                 Pop Out Terminal
                               </DropdownMenuItem>
                               <DropdownMenuItem
+                                onSelect={() => openConsoleWindow(vm.id)}
+                                disabled={!vm.status.startsWith('running')}
+                              >
+                                <ExternalLink className="h-3.5 w-3.5" />
+                                Console
+                              </DropdownMenuItem>
+                              <DropdownMenuItem
                                 onSelect={() => access.ssh && copyText(access.ssh)}
                                 disabled={!access.ssh}
                               >
@@ -1458,6 +1563,40 @@ export function InstancesPage({
               <span className="font-display text-[14px] font-semibold text-foreground truncate">
                 {selectedVM.name}
               </span>
+              {(() => {
+                const rt = getRuntimeMeta(selectedVM.runtime);
+                return (
+                  <span
+                    title={rt.title}
+                    className={cn(
+                      'inline-flex items-center border px-1.5 py-0.5 font-mono text-[9.5px] uppercase tracking-wider leading-none',
+                      rt.className,
+                    )}
+                  >
+                    {rt.label}
+                  </span>
+                );
+              })()}
+              <span
+                title={
+                  selectedVM.network_id
+                    ? `Shared network: ${networkNameById[selectedVM.network_id] || selectedVM.network_id}`
+                    : 'Isolated network (default)'
+                }
+                className={cn(
+                  'inline-flex items-center gap-1 border px-1.5 py-0.5 font-mono text-[9.5px] leading-none',
+                  selectedVM.network_id
+                    ? 'border-primary/40 bg-primary/10 text-primary dark:text-[var(--accent-bright)]'
+                    : 'border-border bg-muted/30 text-muted-foreground',
+                )}
+              >
+                <Network className="h-2.5 w-2.5" />
+                <span>
+                  {selectedVM.network_id
+                    ? networkNameById[selectedVM.network_id] || selectedVM.network_id
+                    : 'Isolated'}
+                </span>
+              </span>
               <span
                 className={cn(
                   'inline-flex items-center gap-1 border px-1.5 py-0.5 font-mono text-[9.5px] uppercase tracking-wider',
@@ -1533,6 +1672,15 @@ export function InstancesPage({
                   </button>
                   <button
                     type="button"
+                    onClick={() => openConsoleWindow(selectedVM.id)}
+                    className="inline-flex h-7 items-center gap-1 border border-border bg-background px-2.5 font-mono text-[11px] text-foreground hover:border-primary transition-colors"
+                    title="Open raw runtime console (QEMU/Podman/Firecracker)"
+                  >
+                    <Terminal className="h-3 w-3" />
+                    <span>Console</span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={() =>
                       openSSHTerminalWindow(
                         selectedVM.id,
@@ -1588,6 +1736,13 @@ export function InstancesPage({
                   <DropdownMenuItem onSelect={() => setOptionsTarget(selectedVM)}>
                     <SlidersHorizontal className="h-3.5 w-3.5 text-primary" />
                     All Options &amp; Settings
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    onSelect={() => openConsoleWindow(selectedVM.id)}
+                    disabled={!selectedVM.status.startsWith('running')}
+                  >
+                    <Terminal className="h-3.5 w-3.5" />
+                    Console
                   </DropdownMenuItem>
                   <DropdownMenuSeparator />
                   {selectedVM.status.startsWith('running') ? (

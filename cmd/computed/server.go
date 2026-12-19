@@ -3171,25 +3171,28 @@ func (s *Server) handleTemplateActions(w http.ResponseWriter, r *http.Request) {
 }
 
 type ClusterSnapshot struct {
-	Type             string                      `json:"type"`
-	Stats            *vm.StatsResult             `json:"stats,omitempty"`
-	VMs              []*db.VM                    `json:"vms"`
-	Allocations      []*db.NetworkAllocation     `json:"allocations"`
-	NetworkConfig    network.Config              `json:"network_config"`
-	Config           config.GlobalConfig         `json:"config"`
-	Queue            map[string]interface{}      `json:"queue"`
-	Workers          []*db.WorkerNode            `json:"workers"`
-	Pools            *[]*db.WorkerPool           `json:"pools,omitempty"`
-	WorkerTokens     *[]api.WorkerTokenResponse  `json:"worker_tokens,omitempty"`
-	SchedulingPolicy *db.ClusterSchedulingPolicy `json:"scheduling_policy,omitempty"`
-	Resources        *adminResourcesResponse     `json:"resources,omitempty"`
-	Templates        []*db.Template              `json:"templates"`
-	Images           []ImageListItem             `json:"images"`
-	PortForwards     []*db.PortForward           `json:"port_forwards"`
-	Jobs             []*db.Job                   `json:"jobs"`
-	Volumes          []*db.Volume                `json:"volumes"`
-	Events           []*db.AuditEvent            `json:"events"`
-	Timestamp        time.Time                   `json:"timestamp"`
+	Type             string                           `json:"type"`
+	Stats            *vm.StatsResult                  `json:"stats,omitempty"`
+	VMs              []*db.VM                         `json:"vms"`
+	Allocations      []*db.NetworkAllocation          `json:"allocations"`
+	NetworkConfig    network.Config                   `json:"network_config"`
+	Config           config.GlobalConfig              `json:"config"`
+	Queue            map[string]interface{}           `json:"queue"`
+	Workers          []*db.WorkerNode                 `json:"workers"`
+	Pools            *[]*db.WorkerPool                `json:"pools,omitempty"`
+	WorkerTokens     *[]api.WorkerTokenResponse       `json:"worker_tokens,omitempty"`
+	NodeInvites      *[]api.NodeInviteResponse        `json:"node_invites,omitempty"`
+	Capabilities     *api.ClusterCapabilitiesResponse `json:"capabilities,omitempty"`
+	Networks         []api.NetworkResponse            `json:"networks"`
+	SchedulingPolicy *db.ClusterSchedulingPolicy      `json:"scheduling_policy,omitempty"`
+	Resources        *adminResourcesResponse          `json:"resources,omitempty"`
+	Templates        []*db.Template                   `json:"templates"`
+	Images           []ImageListItem                  `json:"images"`
+	PortForwards     []*db.PortForward                `json:"port_forwards"`
+	Jobs             []*db.Job                        `json:"jobs"`
+	Volumes          []*db.Volume                     `json:"volumes"`
+	Events           []*db.AuditEvent                 `json:"events"`
+	Timestamp        time.Time                        `json:"timestamp"`
 }
 
 func workerTokenMaskID(raw string) string {
@@ -3412,6 +3415,37 @@ func (s *Server) getClusterSnapshot(ctx context.Context, authCtx *auth.AuthConte
 		eventsList = []*db.AuditEvent{}
 	}
 
+	caps := s.buildClusterCapabilities(ctx)
+	networksList := make([]api.NetworkResponse, 0)
+	if s.ipamCtrl != nil {
+		listOwner := ""
+		if scoped && authCtx != nil && authCtx.User != nil {
+			listOwner = authCtx.User.ID
+		}
+		if nets, err := s.ipamCtrl.ListNetworks(ctx, listOwner); err == nil {
+			for _, n := range nets {
+				if n == nil {
+					continue
+				}
+				allocs, _ := s.ipamCtrl.ListAllocations(ctx, n.ID)
+				networksList = append(networksList, networkToAPIResponse(n, len(allocs)))
+			}
+		}
+	}
+	var nodeInvitesPtr *[]api.NodeInviteResponse
+	if isAdmin && st != nil {
+		if invites, err := st.ListNodeInvites(ctx); err == nil {
+			invList := make([]api.NodeInviteResponse, 0, len(invites))
+			for _, inv := range invites {
+				if inv == nil {
+					continue
+				}
+				invList = append(invList, nodeInviteToResponse(inv))
+			}
+			nodeInvitesPtr = &invList
+		}
+	}
+
 	return &ClusterSnapshot{
 		Type:             "snapshot",
 		Stats:            stats,
@@ -3423,6 +3457,9 @@ func (s *Server) getClusterSnapshot(ctx context.Context, authCtx *auth.AuthConte
 		Workers:          workers,
 		Pools:            poolsPtr,
 		WorkerTokens:     tokensPtr,
+		NodeInvites:      nodeInvitesPtr,
+		Capabilities:     &caps,
+		Networks:         networksList,
 		SchedulingPolicy: policyPtr,
 		Resources:        resourcesPtr,
 		Templates:        templatesList,

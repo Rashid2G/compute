@@ -5,12 +5,16 @@ import { dedupeWorkerPools } from '@/lib/utils';
 import type {
   AdminResourcesResponse,
   AuditEventRecord,
+  ClusterCapabilitiesResponse,
   ClusterSchedulingPolicy,
   DaemonConfig,
   ImageListItem,
   JobRecord,
   NetworkAllocation,
   NetworkConfig,
+  NetworkResponse,
+  NodeInviteResponse,
+  NodeJoinedEvent,
   PortForwardRecord,
   QueueResult,
   StatsResult,
@@ -27,6 +31,10 @@ export interface ClusterSnapshot {
   vms: VM[];
   allocations: NetworkAllocation[];
   networkConfig: NetworkConfig | null;
+  networks: NetworkResponse[];
+  capabilities: ClusterCapabilitiesResponse | null;
+  nodeInvites: NodeInviteResponse[];
+  lastJoinedNode: NodeJoinedEvent | null;
   config: DaemonConfig | null;
   queue: QueueResult | null;
   workers: WorkerNodeRecord[];
@@ -55,6 +63,10 @@ export function useCluster(options: { enabled?: boolean } = {}): ClusterSnapshot
   const [vms, setVMs] = useState<VM[]>([]);
   const [allocations, setAllocations] = useState<NetworkAllocation[]>([]);
   const [networkConfig, setNetworkConfig] = useState<NetworkConfig | null>(null);
+  const [networks, setNetworks] = useState<NetworkResponse[]>([]);
+  const [capabilities, setCapabilities] = useState<ClusterCapabilitiesResponse | null>(null);
+  const [nodeInvites, setNodeInvites] = useState<NodeInviteResponse[]>([]);
+  const [lastJoinedNode, setLastJoinedNode] = useState<NodeJoinedEvent | null>(null);
   const [config, setConfig] = useState<DaemonConfig | null>(null);
   const [queue, setQueue] = useState<QueueResult | null>(null);
   const [workers, setWorkers] = useState<WorkerNodeRecord[]>([]);
@@ -88,11 +100,15 @@ export function useCluster(options: { enabled?: boolean } = {}): ClusterSnapshot
 
   const applySnapshotData = useCallback(
     (data: {
+      type?: string;
       stats?: StatsResult;
       vms?: VM[];
       allocations?: NetworkAllocation[];
       network_config?: NetworkConfig;
       networkConfig?: NetworkConfig;
+      networks?: NetworkResponse[];
+      capabilities?: ClusterCapabilitiesResponse | null;
+      node_invites?: NodeInviteResponse[];
       config?: DaemonConfig;
       queue?: QueueResult;
       workers?: WorkerNodeRecord[];
@@ -108,12 +124,20 @@ export function useCluster(options: { enabled?: boolean } = {}): ClusterSnapshot
       events?: AuditEventRecord[];
       timestamp?: string;
     }) => {
+      if (data.type === 'node.joined') {
+        setLastJoinedNode(data as unknown as NodeJoinedEvent);
+        setLastUpdated(new Date());
+        return;
+      }
       if (data.stats) setStats(data.stats);
       if (data.vms) setVMs(data.vms);
       if (data.allocations) setAllocations(data.allocations);
       if (data.network_config || data.networkConfig) {
         setNetworkConfig(data.network_config || data.networkConfig || null);
       }
+      if (data.networks) setNetworks(data.networks);
+      if (data.capabilities) setCapabilities(data.capabilities);
+      if (data.node_invites) setNodeInvites(data.node_invites);
       if (data.config) setConfig(data.config);
       if (data.queue) setQueue(data.queue);
       if (data.workers) setWorkers(data.workers);
@@ -187,6 +211,9 @@ export function useCluster(options: { enabled?: boolean } = {}): ClusterSnapshot
               jobsRes,
               volumesRes,
               eventsRes,
+              capabilitiesRes,
+              networksRes,
+              nodeInvitesRes,
             ] = await Promise.allSettled([
               api.health(),
               api.stats(),
@@ -206,6 +233,9 @@ export function useCluster(options: { enabled?: boolean } = {}): ClusterSnapshot
               api.listJobs(),
               api.listVolumes(),
               api.listEvents(),
+              api.getCapabilities(),
+              api.listNetworks(),
+              api.listNodeInvites(),
             ]);
 
             if (health.status === 'fulfilled') {
@@ -233,6 +263,9 @@ export function useCluster(options: { enabled?: boolean } = {}): ClusterSnapshot
             if (jobsRes.status === 'fulfilled') setJobs(jobsRes.value);
             if (volumesRes.status === 'fulfilled') setVolumes(volumesRes.value);
             if (eventsRes.status === 'fulfilled') setEvents(eventsRes.value);
+            if (capabilitiesRes.status === 'fulfilled') setCapabilities(capabilitiesRes.value);
+            if (networksRes.status === 'fulfilled') setNetworks(networksRes.value);
+            if (nodeInvitesRes.status === 'fulfilled') setNodeInvites(nodeInvitesRes.value);
 
             if (
               [
@@ -327,6 +360,11 @@ export function useCluster(options: { enabled?: boolean } = {}): ClusterSnapshot
           if (unmounted) return;
           try {
             const data = JSON.parse(event.data);
+            if (data && data.type === 'node.joined') {
+              setLastJoinedNode(data as NodeJoinedEvent);
+              setLastUpdated(new Date());
+              return;
+            }
             receivedSnapshot = true;
             applySnapshotDataRef.current(data);
           } catch {
@@ -400,6 +438,10 @@ export function useCluster(options: { enabled?: boolean } = {}): ClusterSnapshot
     vms,
     allocations,
     networkConfig,
+    networks,
+    capabilities,
+    nodeInvites,
+    lastJoinedNode,
     config,
     queue,
     workers,

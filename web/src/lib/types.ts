@@ -1,3 +1,46 @@
+import type {
+  NetworkAllocationResponse,
+  NetworkResponse,
+  RuntimeCapability,
+} from './types.generated';
+
+export type {
+  RuntimeCapability,
+  ClusterCapabilitiesResponse,
+  NetworkCreateRequest,
+  NetworkResponse,
+  NetworkAllocationResponse,
+  NodeInviteCreateRequest,
+  NodeInviteResponse,
+  NodeJoinRequest,
+  NodeJoinResponse,
+} from './types.generated';
+
+export interface NetworkDetailResponse extends NetworkResponse {
+  allocations: NetworkAllocationResponse[];
+  dns_names?: string[];
+}
+
+export interface NodeJoinedEvent {
+  type?: 'node.joined';
+  node_id?: string;
+  name?: string;
+  pool_id?: string;
+  node?: {
+    id?: string;
+    name?: string;
+    pool_id?: string;
+    total_vcpus?: number;
+    total_mem_mb?: number;
+    total_disk_mb?: number;
+    arch?: string;
+  };
+  runtimes?: Record<string, RuntimeCapability>;
+  invite_id?: string;
+  timestamp?: string;
+  [key: string]: unknown;
+}
+
 export type VMStatus =
   | 'created'
   | 'queued'
@@ -57,6 +100,9 @@ export interface VM {
   startup_script?: string;
   pool_id?: string;
   worker_id?: string;
+  runtime?: string;
+  runtime_config_json?: string;
+  network_id?: string;
   last_activity_at?: string | null;
   auto_hibernated?: boolean;
   hibernate_reason?: string;
@@ -111,6 +157,9 @@ export interface CreateVMRequest {
   template?: string;
   pool_id?: string;
   worker_id?: string;
+  runtime?: string;
+  runtime_config?: Record<string, unknown>;
+  network_id?: string;
   ip_address?: string;
   mac_address?: string;
   public_ip?: boolean;
@@ -352,6 +401,10 @@ export interface WorkerNodeRecord {
   available_disk_mb?: number;
   labels_json: string;
   capabilities_json: string;
+  runtimes_json?: string;
+  protocol_version?: number;
+  features_json?: string;
+  revoked_at?: string | null;
   agent_version: string;
   fc_version: string;
   last_heartbeat?: string | null;

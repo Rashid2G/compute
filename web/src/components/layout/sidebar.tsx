@@ -8,6 +8,7 @@ import {
   Lock,
   LogOut,
   Moon,
+  Network,
   PanelLeftClose,
   PanelLeftOpen,
   Settings,
@@ -93,6 +94,11 @@ export function Sidebar({
       id: 'storage',
       label: 'Volumes',
       icon: HardDrive,
+    },
+    {
+      id: 'networks',
+      label: 'Networks',
+      icon: Network,
     },
     {
       id: 'jobs',

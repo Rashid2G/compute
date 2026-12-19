@@ -29,6 +29,7 @@ import { CIPage } from '@/pages/ci';
 import { ImagesPage } from '@/pages/images';
 import { ImagesTemplatesPage } from '@/pages/images-templates';
 import { InstancesPage } from '@/pages/instances';
+import { NetworkPage } from '@/pages/network';
 import { ResourcesPage } from '@/pages/resources';
 import { SettingsPage } from '@/pages/settings';
 import { SSHTerminalWindow } from '@/pages/ssh-terminal-window';
@@ -538,6 +539,7 @@ export default function App() {
             pools={cluster.pools}
             volumes={cluster.volumes}
             portForwards={cluster.portForwards}
+            networks={cluster.networks}
             events={cluster.events}
             isLoading={cluster.isLoading}
             isAdmin={isAdmin}
@@ -586,6 +588,18 @@ export default function App() {
             onRefresh={() => void cluster.refresh(true)}
           />
         );
+      case 'networks':
+        return (
+          <NetworkPage
+            vms={visibleVMs}
+            allocations={cluster.allocations}
+            networkConfig={cluster.networkConfig}
+            portForwards={cluster.portForwards}
+            networks={cluster.networks}
+            onNetworksChanged={() => void cluster.refresh(true)}
+            onRefresh={() => void cluster.refresh(true)}
+          />
+        );
       case 'jobs':
         return (
           <CIPage
@@ -600,6 +614,8 @@ export default function App() {
             workers={cluster.workers}
             pools={cluster.pools}
             workerTokens={cluster.workerTokens}
+            nodeInvites={cluster.nodeInvites}
+            lastJoinedNode={cluster.lastJoinedNode}
             schedulingPolicy={cluster.schedulingPolicy}
             stats={cluster.stats}
             vms={visibleVMs}
@@ -814,6 +830,9 @@ export default function App() {
           pools={cluster.pools}
           templates={cluster.templates}
           stats={cluster.stats}
+          capabilities={cluster.capabilities}
+          networks={cluster.networks}
+          onNetworkCreated={() => void cluster.refresh(true)}
           onCreate={createVM}
           onBulkCreate={bulkCreateVMs}
         />

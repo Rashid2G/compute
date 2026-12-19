@@ -5,6 +5,7 @@ import {
   HardDrive,
   Layers,
   List,
+  Network,
   Settings,
   Zap,
   type LucideIcon,
@@ -15,6 +16,7 @@ export type PageId =
   | 'image'
   | 'snapshots'
   | 'storage'
+  | 'networks'
   | 'jobs'
   | 'workers'
   | 'resources'
@@ -82,6 +84,14 @@ export const PAGES: PageMeta[] = [
     section: 'infrastructure',
   },
   {
+    id: 'networks',
+    label: 'Networks',
+    shortLabel: 'Networks',
+    description: 'Isolated-by-default networking, shared virtual subnets, IP leases, and DNAT port forwards.',
+    icon: Network,
+    section: 'infrastructure',
+  },
+  {
     id: 'jobs',
     label: 'CI Jobs',
     shortLabel: 'CI Jobs',
@@ -127,6 +137,9 @@ export const ROUTE_ALIASES: Record<string, PageId> = {
   images: 'image',
   build: 'image',
   volumes: 'storage',
+  networks: 'networks',
+  net: 'networks',
+  nodes: 'workers',
   queue: 'jobs',
   ci: 'jobs',
   organization: 'workers',
