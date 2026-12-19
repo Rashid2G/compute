@@ -175,6 +175,9 @@ func (s *Server) dispatchRemoteVMCreate(ctx context.Context, req vm.CreateReques
 		AutoStart:         false, // Started explicitly by control plane after saving record.
 		Image:             req.Image,
 		Template:          req.Template,
+		Runtime:           req.Runtime,
+		RuntimeConfig:     req.RuntimeConfig,
+		NetworkID:         req.NetworkID,
 		IPAddress:         req.IPAddress,
 		MACAddress:        req.MACAddress,
 		PublicIP:          req.PublicIP,

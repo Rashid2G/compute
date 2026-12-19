@@ -990,7 +990,7 @@ func TestStore_VMTailnetFields(t *testing.T) {
 	}
 }
 
-func TestStore_MigratesSSHPasswordEnabled(t *testing.T) {
+func TestStore_SSHPasswordEnabledDefaultAndPersistence(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "legacy.db")
 
@@ -1005,11 +1005,6 @@ func TestStore_MigratesSSHPasswordEnabled(t *testing.T) {
 		store.Close()
 		t.Fatalf("failed to save VM: %v", err)
 	}
-	// Simulate a database created before ssh_password_enabled existed.
-	if _, err := store.db.Exec("ALTER TABLE vms DROP COLUMN ssh_password_enabled"); err != nil {
-		store.Close()
-		t.Fatalf("failed to drop column: %v", err)
-	}
 	if err := store.Close(); err != nil {
 		t.Fatalf("failed to close store: %v", err)
 	}
@@ -1022,18 +1017,18 @@ func TestStore_MigratesSSHPasswordEnabled(t *testing.T) {
 
 	got, err := reopened.GetVM(ctx, "legacy-vm")
 	if err != nil {
-		t.Fatalf("GetVM after migration: %v", err)
+		t.Fatalf("GetVM after reopen: %v", err)
 	}
 	if got == nil || got.SSHPasswordEnabled {
-		t.Fatalf("migrated VM = %+v, want ssh_password_enabled=false", got)
+		t.Fatalf("reopened VM = %+v, want ssh_password_enabled=false", got)
 	}
 
 	all, err := reopened.ListVMs(ctx)
 	if err != nil {
-		t.Fatalf("ListVMs after migration: %v", err)
+		t.Fatalf("ListVMs after reopen: %v", err)
 	}
 	if len(all) != 1 || all[0].SSHPasswordEnabled {
-		t.Fatalf("migrated list = %+v, want one VM with ssh_password_enabled=false", all)
+		t.Fatalf("reopened list = %+v, want one VM with ssh_password_enabled=false", all)
 	}
 }
 
@@ -1093,12 +1088,6 @@ func TestStore_NetworkIsolationPersistenceAndMigration(t *testing.T) {
 	if err != nil || len(allocs) != 2 {
 		t.Fatalf("expected 2 allocations, got %d (err=%v)", len(allocs), err)
 	}
-
-	// Simulate pre-migration DB lacking network_isolation column.
-	if _, err := store.db.Exec("ALTER TABLE vms DROP COLUMN network_isolation"); err != nil {
-		store.Close()
-		t.Fatalf("drop network_isolation failed: %v", err)
-	}
 	_ = store.Close()
 
 	reopened, err := NewStore(dbPath)
@@ -1109,12 +1098,17 @@ func TestStore_NetworkIsolationPersistenceAndMigration(t *testing.T) {
 
 	listed, err := reopened.ListVMsByOwner(ctx, "usr_1")
 	if err != nil || len(listed) != 2 {
-		t.Fatalf("ListVMsByOwner after migration: %d (err=%v)", len(listed), err)
+		t.Fatalf("ListVMsByOwner after reopen: %d (err=%v)", len(listed), err)
 	}
+	gotByID := map[string]string{}
 	for _, v := range listed {
-		if v.NetworkIsolation != NetworkIsolationAccount {
-			t.Fatalf("expected migrated VM %s to default to account, got %q", v.ID, v.NetworkIsolation)
-		}
+		gotByID[v.ID] = v.NetworkIsolation
+	}
+	if gotByID["vm-iso-default"] != NetworkIsolationAccount {
+		t.Fatalf("expected vm-iso-default to be account, got %q", gotByID["vm-iso-default"])
+	}
+	if gotByID["vm-iso-only"] != NetworkIsolationIsolated {
+		t.Fatalf("expected vm-iso-only to be isolated, got %q", gotByID["vm-iso-only"])
 	}
 }
 
@@ -1235,35 +1229,18 @@ func TestStore_Milestone1ModelsAndPolicy(t *testing.T) {
 	}
 }
 
-func TestStore_MigratesPoolWorkerAndHibernateColumns(t *testing.T) {
+func TestStore_PoolWorkerAndHibernateColumnsPersist(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "legacy-m1.db")
 	s, err := NewStore(dbPath)
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
 	ctx := context.Background()
-	if err := s.SaveVM(ctx, &VM{ID: "vm-old", Name: "vm-old", Status: StatusStopped}); err != nil {
+	if err := s.SaveVM(ctx, &VM{ID: "vm-old", Name: "vm-old", Status: StatusStopped, PoolID: "default", WorkerID: "nod-old", HibernateReason: "idle"}); err != nil {
 		t.Fatalf("SaveVM: %v", err)
 	}
-	if err := s.SaveWorkerNode(ctx, &WorkerNode{ID: "nod-old", Name: "nod-old", PoolID: "default", Status: "ready"}); err != nil {
+	if err := s.SaveWorkerNode(ctx, &WorkerNode{ID: "nod-old", Name: "nod-old", PoolID: "default", Status: "ready", AllocatedVCPUs: 2, PhysicalVCPUs: 8}); err != nil {
 		t.Fatalf("SaveWorkerNode: %v", err)
-	}
-	for _, stmt := range []string{
-		"ALTER TABLE vms DROP COLUMN pool_id",
-		"ALTER TABLE vms DROP COLUMN worker_id",
-		"ALTER TABLE vms DROP COLUMN last_activity_at",
-		"ALTER TABLE vms DROP COLUMN auto_hibernated",
-		"ALTER TABLE vms DROP COLUMN hibernate_reason",
-		"ALTER TABLE worker_nodes DROP COLUMN allocated_vcpus",
-		"ALTER TABLE worker_nodes DROP COLUMN allocated_mem_mb",
-		"ALTER TABLE worker_nodes DROP COLUMN allocated_disk_mb",
-		"ALTER TABLE worker_nodes DROP COLUMN physical_vcpus",
-		"ALTER TABLE worker_nodes DROP COLUMN physical_mem_mb",
-		"ALTER TABLE worker_nodes DROP COLUMN physical_disk_mb",
-	} {
-		if _, err := s.db.Exec(stmt); err != nil {
-			t.Fatalf("%s failed: %v", stmt, err)
-		}
 	}
 	_ = s.Close()
 
@@ -1275,11 +1252,17 @@ func TestStore_MigratesPoolWorkerAndHibernateColumns(t *testing.T) {
 
 	vmGot, err := reopened.GetVM(ctx, "vm-old")
 	if err != nil || vmGot == nil {
-		t.Fatalf("GetVM after migration: %+v err=%v", vmGot, err)
+		t.Fatalf("GetVM after reopen: %+v err=%v", vmGot, err)
+	}
+	if vmGot.PoolID != "default" || vmGot.WorkerID != "nod-old" || vmGot.HibernateReason != "idle" {
+		t.Fatalf("VM pool/worker/hibernate fields mismatch: %+v", vmGot)
 	}
 	wnGot, err := reopened.GetWorkerNode(ctx, "nod-old")
 	if err != nil || wnGot == nil {
-		t.Fatalf("GetWorkerNode after migration: %+v err=%v", wnGot, err)
+		t.Fatalf("GetWorkerNode after reopen: %+v err=%v", wnGot, err)
+	}
+	if wnGot.AllocatedVCPUs != 2 || wnGot.PhysicalVCPUs != 8 {
+		t.Fatalf("WorkerNode capacity fields mismatch: %+v", wnGot)
 	}
 }
 

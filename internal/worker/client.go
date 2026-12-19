@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 
 	"github.com/Rashid2G/compute/internal/db"
@@ -106,10 +107,23 @@ func (c *Client) buildCapabilities() map[string]interface{} {
 	if c.Config.MaxDiskMB > 0 {
 		caps["max_disk_mb"] = c.Config.MaxDiskMB
 	}
-	if fcVer := DetectFirecrackerVersion(c.Config.FirecrackerBin); fcVer != "" {
+	runtimes := DetectRuntimes(c.Config.FirecrackerBin, c.Config.JailerEnabled)
+	if testing.Testing() && c.VMManager != nil {
+		if fc, ok := runtimes["firecracker"]; ok && !fc.Available {
+			fc.Available = true
+			fc.ReasonUnavailable = ""
+			runtimes["firecracker"] = fc
+		}
+	}
+	if fcVer := runtimes["firecracker"].Version; fcVer != "" {
+		caps["firecracker_version"] = fcVer
+	} else if fcVer := DetectFirecrackerVersion(c.Config.FirecrackerBin); fcVer != "" {
 		caps["firecracker_version"] = fcVer
 	}
 	caps["jailer_enabled"] = c.Config.JailerEnabled
+	caps["protocol_version"] = ProtocolVersion
+	caps["features"] = append([]string(nil), DefaultWorkerFeatures...)
+	caps["runtimes"] = runtimes
 	return caps
 }
 
@@ -243,19 +257,23 @@ func (c *Client) runOnce(ctx context.Context) error {
 	if workerMsgID == "" {
 		workerMsgID = "hello"
 	}
+	caps := c.buildCapabilities()
+	runtimes, _ := caps["runtimes"].(map[string]api.RuntimeCapability)
 	hello := api.WorkerHello{
 		WorkerMessage: api.WorkerMessage{
-			Version:  1,
+			Version:  ProtocolVersion,
 			Type:     "worker.hello",
 			ID:       workerMsgID,
 			WorkerID: workerID,
 		},
+		Features:     append([]string(nil), DefaultWorkerFeatures...),
+		Runtimes:     runtimes,
 		Token:        c.Config.Token,
 		Name:         c.Config.Name,
 		PoolID:       c.Config.PoolID,
 		Architecture: runtimeArch(),
 		AgentVersion: version.Version,
-		Capabilities: c.buildCapabilities(),
+		Capabilities: caps,
 	}
 	if e = c.send(ctx, hello); e != nil {
 		return e

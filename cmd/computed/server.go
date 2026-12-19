@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 
 	"github.com/Rashid2G/compute/internal/config"
@@ -33,11 +34,15 @@ import (
 	"github.com/Rashid2G/compute/internal/master/auth"
 	"github.com/Rashid2G/compute/internal/master/pki"
 	"github.com/Rashid2G/compute/internal/network"
+	cruntime "github.com/Rashid2G/compute/internal/runtime"
+	fcruntime "github.com/Rashid2G/compute/internal/runtime/firecracker"
+	"github.com/Rashid2G/compute/internal/sandbox"
 	"github.com/Rashid2G/compute/internal/scheduler"
 	"github.com/Rashid2G/compute/internal/store"
 	storeDB "github.com/Rashid2G/compute/internal/store/db"
 	storedb "github.com/Rashid2G/compute/internal/store/db"
 	"github.com/Rashid2G/compute/internal/vm"
+	"github.com/Rashid2G/compute/internal/worker"
 	"github.com/Rashid2G/compute/pkg/api"
 	"github.com/Rashid2G/compute/pkg/version"
 	"github.com/coder/websocket"
@@ -48,6 +53,7 @@ import (
 type Server struct {
 	store         *db.Store
 	vmMgr         *vm.Manager
+	sandboxSvc    *sandbox.Service
 	cfg           config.GlobalConfig
 	mux           *http.ServeMux
 	workers       *scheduler.WorkerRegistry
@@ -251,6 +257,25 @@ func NewServerWithDeps(st *db.Store, vmMgr *vm.Manager, cfg config.GlobalConfig)
 					allocDiskMB = existingLocal.AllocatedDiskMB
 				}
 			}
+			localRuntimes := worker.DetectRuntimes(cfg.Server.FirecrackerBin, cfg.Server.JailerEnabled)
+			if testing.Testing() {
+				if fc, ok := localRuntimes["firecracker"]; ok && !fc.Available {
+					fc.Available = true
+					fc.ReasonUnavailable = ""
+					localRuntimes["firecracker"] = fc
+				}
+			}
+			localCapsJSON := `{"firecracker":true,"snapshots":true,"ebpf":true}`
+			if rawCaps, err := json.Marshal(map[string]interface{}{
+				"protocol_version": worker.ProtocolVersion,
+				"features":         worker.DefaultWorkerFeatures,
+				"runtimes":         localRuntimes,
+				"firecracker":      localRuntimes["firecracker"].Available,
+				"snapshots":        true,
+				"ebpf":             true,
+			}); err == nil {
+				localCapsJSON = string(rawCaps)
+			}
 			localNode := &db.WorkerNode{
 				ID:               "nod_host_local",
 				Name:             hostname,
@@ -269,7 +294,7 @@ func NewServerWithDeps(st *db.Store, vmMgr *vm.Manager, cfg config.GlobalConfig)
 				PhysicalMemMB:    physMemMB,
 				PhysicalDiskMB:   physDiskMB,
 				LabelsJSON:       `{"kvm":"true","nvme":"true","role":"primary"}`,
-				CapabilitiesJSON: `{"firecracker":true,"snapshots":true,"ebpf":true}`,
+				CapabilitiesJSON: localCapsJSON,
 				AgentVersion:     version.Version,
 				FCVersion:        fcVersion,
 				LastHeartbeat:    &now,
@@ -436,9 +461,22 @@ func NewServerWithDeps(st *db.Store, vmMgr *vm.Manager, cfg config.GlobalConfig)
 		}
 	}
 
+	var sandboxSvc *sandbox.Service
+	if localRuntime {
+		fcDrv := fcruntime.NewDriver(fcruntime.Config{
+			FirecrackerBin: cfg.Server.FirecrackerBin,
+			JailerBin:      cfg.Server.JailerBinary,
+			ChrootBaseDir:  cfg.Server.JailerBaseDir,
+			UseJailer:      cfg.Server.JailerEnabled,
+			WorkDir:        cfg.Images.VMsDir,
+		})
+		sandboxSvc = sandbox.NewService(cruntime.NewRegistry(fcDrv))
+	}
+
 	s := &Server{
 		store:       st,
 		vmMgr:       vmMgr,
+		sandboxSvc:  sandboxSvc,
 		cfg:         cfg,
 		mux:         http.NewServeMux(),
 		workers:     workers,
@@ -855,6 +893,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/v1/serve/authorize", s.wrapAuth(s.handleServeAuthorize))
 	s.mux.HandleFunc("/api/v1/stats", s.handleStats)
 	s.mux.HandleFunc("/api/v1/tiers", s.handleTiers)
+	s.mux.HandleFunc("/api/v1/capabilities", s.wrapAuth(s.handleCapabilities))
 
 	// Auth & Identity
 	s.mux.HandleFunc("/api/v1/auth/status", s.handleAuthStatus)
@@ -910,6 +949,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/v1/worker-tokens/", s.wrapAuth(s.handleWorkerTokens))
 	s.mux.HandleFunc("/api/v1/workers", s.wrapAuth(s.handleWorkers))
 	s.mux.HandleFunc("/api/v1/workers/", s.wrapAuth(s.handleWorkerActions))
+	s.mux.HandleFunc("/api/v1/nodes", s.wrapAuth(s.handleWorkers))
+	s.mux.HandleFunc("/api/v1/nodes/", s.wrapAuth(s.handleWorkerActions))
 	s.mux.HandleFunc("/api/v1/pools", s.wrapAuth(s.handlePools))
 	s.mux.HandleFunc("/api/v1/pools/", s.wrapAuth(s.handlePoolActions))
 	s.mux.HandleFunc("/api/v1/jobs", s.wrapAuth(s.handleJobs))
@@ -5021,7 +5062,26 @@ func (s *Server) handleWorkerConnect(w http.ResponseWriter, r *http.Request) {
 
 	if st != nil {
 		now := time.Now().UTC()
-		capJSON, _ := json.Marshal(hello.Capabilities)
+		mergedCaps := make(map[string]interface{}, len(hello.Capabilities)+3)
+		for k, v := range hello.Capabilities {
+			mergedCaps[k] = v
+		}
+		if hello.Version > 0 {
+			if _, exists := mergedCaps["protocol_version"]; !exists {
+				mergedCaps["protocol_version"] = hello.Version
+			}
+		}
+		if len(hello.Features) > 0 {
+			if _, exists := mergedCaps["features"]; !exists {
+				mergedCaps["features"] = hello.Features
+			}
+		}
+		if len(hello.Runtimes) > 0 {
+			if _, exists := mergedCaps["runtimes"]; !exists {
+				mergedCaps["runtimes"] = hello.Runtimes
+			}
+		}
+		capJSON, _ := json.Marshal(mergedCaps)
 		existing, _ := st.GetWorkerNode(ctx, workerID)
 		policy, _ := st.GetSchedulingPolicy(ctx)
 

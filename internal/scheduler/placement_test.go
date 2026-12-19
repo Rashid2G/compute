@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -481,4 +482,187 @@ func TestSchedulerScheduleNext_PolicyAndExclusion(t *testing.T) {
 	if len(store.attempts) != 0 {
 		t.Fatalf("expected 0 attempts on cordoned worker, got %d", len(store.attempts))
 	}
+}
+
+func TestSelectNodeForSandbox_RuntimeAndProtocolFiltering(t *testing.T) {
+	ctx := context.Background()
+	p := db.DefaultSchedulingPolicy()
+
+	mustJSON := func(v any) string {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+
+	v1LegacyNode := &db.WorkerNode{
+		ID:               "wrk-v1-legacy",
+		Name:             "legacy-fc",
+		PoolID:           "default",
+		Status:           "ready",
+		AllocatedVCPUs:   16,
+		AllocatedMemMB:   32768,
+		AllocatedDiskMB:  200000,
+		CapabilitiesJSON: mustJSON(map[string]any{"virtualization": true, "firecracker": true}),
+	}
+	v1NoFCNode := &db.WorkerNode{
+		ID:               "wrk-v1-nofc",
+		Name:             "legacy-nofc",
+		PoolID:           "default",
+		Status:           "ready",
+		AllocatedVCPUs:   16,
+		AllocatedMemMB:   32768,
+		AllocatedDiskMB:  200000,
+		CapabilitiesJSON: mustJSON(map[string]any{"virtualization": false}),
+	}
+	v2QEMUNode := &db.WorkerNode{
+		ID:              "wrk-v2-qemu",
+		Name:            "qemu-node",
+		PoolID:          "default",
+		Status:          "ready",
+		AllocatedVCPUs:  16,
+		AllocatedMemMB:  32768,
+		AllocatedDiskMB: 200000,
+		CapabilitiesJSON: mustJSON(map[string]any{
+			"protocol_version": 2,
+			"runtimes": map[string]api.RuntimeCapability{
+				"firecracker": {Kind: "firecracker", Available: false, ReasonUnavailable: "/dev/kvm unavailable"},
+				"qemu":        {Kind: "qemu", Available: true, RequiresKVM: true},
+				"podman":      {Kind: "podman", Available: false, ReasonUnavailable: "podman not found"},
+			},
+		}),
+	}
+	v2PodmanNode := &db.WorkerNode{
+		ID:              "wrk-v2-podman",
+		Name:            "podman-node",
+		PoolID:          "default",
+		Status:          "ready",
+		AllocatedVCPUs:  8,
+		AllocatedMemMB:  16384,
+		AllocatedDiskMB: 100000,
+		CapabilitiesJSON: mustJSON(map[string]any{
+			"runtimes": map[string]api.RuntimeCapability{
+				"podman": {Kind: "podman", Available: true},
+			},
+		}),
+	}
+
+	nodes := []*db.WorkerNode{v1LegacyNode, v1NoFCNode, v2QEMUNode, v2PodmanNode}
+
+	t.Run("default_runtime_selects_firecracker_legacy_v1", func(t *testing.T) {
+		chosen, err := SelectNodeForSandbox(ctx, nodes, nil, SandboxPlacementRequest{
+			VCPUs: 1, MemoryMB: 512, DiskMB: 1024,
+		}, p)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if chosen.ID != "wrk-v1-legacy" {
+			t.Fatalf("expected wrk-v1-legacy, got %s", chosen.ID)
+		}
+	})
+
+	t.Run("explicit_qemu_selects_v2_qemu_node", func(t *testing.T) {
+		chosen, err := SelectNodeForSandbox(ctx, nodes, nil, SandboxPlacementRequest{
+			Runtime: "qemu", VCPUs: 1, MemoryMB: 512, DiskMB: 1024,
+		}, p)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if chosen.ID != "wrk-v2-qemu" {
+			t.Fatalf("expected wrk-v2-qemu, got %s", chosen.ID)
+		}
+	})
+
+	t.Run("explicit_podman_selects_v2_node_without_explicit_protocol_version", func(t *testing.T) {
+		chosen, err := SelectNodeForSandbox(ctx, nodes, nil, SandboxPlacementRequest{
+			Runtime: "podman", VCPUs: 1, MemoryMB: 512, DiskMB: 1024,
+		}, p)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if chosen.ID != "wrk-v2-podman" {
+			t.Fatalf("expected wrk-v2-podman, got %s", chosen.ID)
+		}
+	})
+
+	t.Run("v1_worker_rejected_for_qemu_podman_and_require_v2", func(t *testing.T) {
+		for _, req := range []SandboxPlacementRequest{
+			{WorkerID: "wrk-v1-legacy", Runtime: "qemu", VCPUs: 1, MemoryMB: 512, DiskMB: 1024},
+			{WorkerID: "wrk-v1-legacy", Runtime: "podman", VCPUs: 1, MemoryMB: 512, DiskMB: 1024},
+			{WorkerID: "wrk-v1-legacy", Runtime: "firecracker", RequireProtocolVersion: 2, VCPUs: 1, MemoryMB: 512, DiskMB: 1024},
+		} {
+			_, err := SelectNodeForSandbox(ctx, nodes, nil, req, p)
+			if err == nil {
+				t.Fatalf("expected error for v1 worker with request %+v", req)
+			}
+			if !strings.Contains(err.Error(), "protocol v1") && !strings.Contains(err.Error(), "protocol v2") {
+				t.Fatalf("expected protocol version explanation, got: %v", err)
+			}
+		}
+	})
+
+	t.Run("explicit_worker_missing_runtime_includes_reason", func(t *testing.T) {
+		_, err := SelectNodeForSandbox(ctx, nodes, nil, SandboxPlacementRequest{
+			WorkerID: "wrk-v2-qemu", Runtime: "firecracker", VCPUs: 1, MemoryMB: 512, DiskMB: 1024,
+		}, p)
+		if err == nil || !strings.Contains(err.Error(), "/dev/kvm unavailable") {
+			t.Fatalf("expected actionable unavailable reason, got: %v", err)
+		}
+	})
+
+	t.Run("missing_runtime_error_lists_available_runtimes_not_capacity", func(t *testing.T) {
+		_, err := SelectNodeForSandbox(ctx, []*db.WorkerNode{v1LegacyNode, v2PodmanNode}, nil, SandboxPlacementRequest{
+			Runtime: "qemu", VCPUs: 1, MemoryMB: 512, DiskMB: 1024,
+		}, p)
+		if err == nil {
+			t.Fatal("expected error when no node supports qemu")
+		}
+		var rle *api.ResourceLimitError
+		if errors.As(err, &rle) {
+			t.Fatalf("expected missing-runtime error, not ResourceLimitError: %v", err)
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, `runtime "qemu"`) || !strings.Contains(msg, "firecracker") || !strings.Contains(msg, "podman") {
+			t.Fatalf("expected error to name requested and available runtimes, got: %q", msg)
+		}
+	})
+
+	t.Run("capacity_error_distinguished_when_runtime_supported", func(t *testing.T) {
+		tinyPodman := *v2PodmanNode
+		tinyPodman.ID = "wrk-v2-podman-tiny"
+		tinyPodman.AllocatedMemMB = 256
+		_, err := SelectNodeForSandbox(ctx, []*db.WorkerNode{v1LegacyNode, &tinyPodman}, nil, SandboxPlacementRequest{
+			Runtime: "podman", VCPUs: 1, MemoryMB: 1024, DiskMB: 512,
+		}, p)
+		var rle *api.ResourceLimitError
+		if !errors.As(err, &rle) || rle.Resource != "memory" {
+			t.Fatalf("expected memory ResourceLimitError when podman node lacks RAM, got %T: %v", err, err)
+		}
+	})
+
+	t.Run("require_protocol_v2_filters_out_v1_firecracker", func(t *testing.T) {
+		_, err := SelectNodeForSandbox(ctx, []*db.WorkerNode{v1LegacyNode}, nil, SandboxPlacementRequest{
+			Runtime: "firecracker", RequireProtocolVersion: 2, VCPUs: 1, MemoryMB: 512, DiskMB: 1024,
+		}, p)
+		if err == nil || !strings.Contains(err.Error(), "protocol v2") || !strings.Contains(err.Error(), "firecracker") {
+			t.Fatalf("expected protocol v2 error listing available firecracker runtime, got: %v", err)
+		}
+	})
+
+	t.Run("legacy_v1_firecracker_false_rejected", func(t *testing.T) {
+		fcFalse := &db.WorkerNode{
+			ID:               "wrk-v1-fcfalse",
+			Status:           "ready",
+			AllocatedVCPUs:   8,
+			AllocatedMemMB:   8192,
+			CapabilitiesJSON: mustJSON(map[string]any{"firecracker": false, "virtualization": true}),
+		}
+		_, err := SelectNodeForSandbox(ctx, []*db.WorkerNode{fcFalse}, nil, SandboxPlacementRequest{
+			Runtime: "firecracker", VCPUs: 1, MemoryMB: 512,
+		}, p)
+		if err == nil || !strings.Contains(err.Error(), `runtime "firecracker"`) {
+			t.Fatalf("expected firecracker=false rejection, got: %v", err)
+		}
+	})
 }

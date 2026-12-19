@@ -2,14 +2,54 @@ package worker
 
 import (
 	"bufio"
+	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
+
+	"github.com/Rashid2G/compute/pkg/api"
 )
+
+// ProtocolVersion is the worker protocol version advertised by this agent.
+const ProtocolVersion = 2
+
+// DefaultWorkerFeatures lists the optional capabilities supported by this agent.
+var DefaultWorkerFeatures = []string{"multi_runtime", "virtual_networks", "node_dns"}
+
+type runtimeProbe struct {
+	arch       string
+	openKVM    func() error
+	statFile   func(string) (os.FileInfo, error)
+	lookPath   func(string) (string, error)
+	execOutput func(name string, args ...string) ([]byte, error)
+	geteuid    func() int
+}
+
+func defaultRuntimeProbe() runtimeProbe {
+	return runtimeProbe{
+		arch: runtime.GOARCH,
+		openKVM: func() error {
+			f, err := os.OpenFile("/dev/kvm", os.O_RDWR, 0)
+			if err != nil {
+				return err
+			}
+			_ = f.Close()
+			return nil
+		},
+		statFile: os.Stat,
+		lookPath: exec.LookPath,
+		execOutput: func(name string, args ...string) ([]byte, error) {
+			return exec.Command(name, args...).Output()
+		},
+		geteuid: os.Geteuid,
+	}
+}
 
 var (
 	cpuSampleMu    sync.Mutex
@@ -149,4 +189,256 @@ func DetectFirecrackerVersion(binPath string) string {
 		return fields[1]
 	}
 	return strings.TrimSpace(string(out))
+}
+
+// DetectRuntimes probes the host for supported sandbox runtimes (firecracker,
+// qemu, and podman) and returns their capability metadata.
+func DetectRuntimes(firecrackerBin string, jailerEnabled bool) map[string]api.RuntimeCapability {
+	return detectRuntimes(firecrackerBin, jailerEnabled, defaultRuntimeProbe())
+}
+
+func detectRuntimes(firecrackerBin string, jailerEnabled bool, p runtimeProbe) map[string]api.RuntimeCapability {
+	kvmErr := p.openKVM()
+	kvmOK := kvmErr == nil
+
+	return map[string]api.RuntimeCapability{
+		"firecracker": probeFirecrackerRuntime(firecrackerBin, jailerEnabled, kvmOK, kvmErr, p),
+		"qemu":        probeQEMURuntime(kvmOK, kvmErr, p),
+		"podman":      probePodmanRuntime(p),
+	}
+}
+
+func resolveExecutable(bin string, p runtimeProbe) (string, error) {
+	bin = strings.TrimSpace(bin)
+	if bin == "" {
+		return "", fmt.Errorf("binary path is empty")
+	}
+	if info, err := p.statFile(bin); err == nil {
+		if info.Mode().IsRegular() && info.Mode().Perm()&0111 != 0 {
+			return bin, nil
+		}
+		return "", fmt.Errorf("%s is not executable", bin)
+	}
+	if found, err := p.lookPath(bin); err == nil {
+		return found, nil
+	}
+	if base := filepath.Base(bin); base != bin {
+		if found, err := p.lookPath(base); err == nil {
+			return found, nil
+		}
+	}
+	return "", fmt.Errorf("%s not found", bin)
+}
+
+func probeFirecrackerRuntime(firecrackerBin string, jailerEnabled, kvmOK bool, kvmErr error, p runtimeProbe) api.RuntimeCapability {
+	if strings.TrimSpace(firecrackerBin) == "" {
+		firecrackerBin = "firecracker"
+	}
+	resolved, binErr := resolveExecutable(firecrackerBin, p)
+	binOK := binErr == nil
+
+	cap := api.RuntimeCapability{
+		Kind:               "firecracker",
+		RequiresKVM:        true,
+		SupportsSuspend:    true,
+		SupportsDiskExport: true,
+		SupportsConsole:    true,
+		SupportsBridgeNet:  true,
+		Features: map[string]bool{
+			"kvm":       kvmOK,
+			"jailer":    jailerEnabled,
+			"snapshots": true,
+			"vsock":     true,
+		},
+	}
+
+	if binOK {
+		if out, err := p.execOutput(resolved, "--version"); err == nil {
+			cap.Version = parseFirecrackerVersion(string(out))
+		}
+	}
+
+	var reasons []string
+	if !kvmOK {
+		reasons = append(reasons, fmt.Sprintf("/dev/kvm unavailable: %v", kvmErr))
+	}
+	if !binOK {
+		reasons = append(reasons, fmt.Sprintf("firecracker binary: %v", binErr))
+	}
+	if len(reasons) == 0 {
+		cap.Available = true
+	} else {
+		cap.ReasonUnavailable = strings.Join(reasons, "; ")
+	}
+	return cap
+}
+
+func parseFirecrackerVersion(out string) string {
+	fields := strings.Fields(out)
+	for _, f := range fields {
+		if strings.HasPrefix(f, "v") && len(f) > 1 {
+			return f
+		}
+	}
+	if len(fields) >= 2 && strings.EqualFold(fields[0], "Firecracker") {
+		return fields[1]
+	}
+	return strings.TrimSpace(out)
+}
+
+func qemuSystemBinaryForArch(arch string) string {
+	switch arch {
+	case "amd64":
+		return "qemu-system-x86_64"
+	case "arm64":
+		return "qemu-system-aarch64"
+	default:
+		return "qemu-system-x86_64"
+	}
+}
+
+func probeQEMURuntime(kvmOK bool, kvmErr error, p runtimeProbe) api.RuntimeCapability {
+	qemuBinName := qemuSystemBinaryForArch(p.arch)
+	qemuPath, qemuErr := p.lookPath(qemuBinName)
+	qemuOK := qemuErr == nil
+	_, imgErr := p.lookPath("qemu-img")
+	qemuImgOK := imgErr == nil
+
+	cap := api.RuntimeCapability{
+		Kind:               "qemu",
+		RequiresKVM:        true,
+		SupportsSuspend:    true,
+		SupportsDiskExport: true,
+		SupportsConsole:    true,
+		SupportsBridgeNet:  true,
+		Features: map[string]bool{
+			"kvm":      kvmOK,
+			"qemu_img": qemuImgOK,
+		},
+	}
+
+	if qemuOK {
+		if out, err := p.execOutput(qemuPath, "--version"); err == nil {
+			cap.Version = parseQEMUVersion(string(out))
+		}
+	}
+
+	var reasons []string
+	if !kvmOK {
+		reasons = append(reasons, fmt.Sprintf("/dev/kvm unavailable: %v", kvmErr))
+	}
+	if !qemuOK {
+		reasons = append(reasons, fmt.Sprintf("%s not found", qemuBinName))
+	}
+	if !qemuImgOK {
+		reasons = append(reasons, "qemu-img not found")
+	}
+	if len(reasons) == 0 {
+		cap.Available = true
+	} else {
+		cap.ReasonUnavailable = strings.Join(reasons, "; ")
+	}
+	return cap
+}
+
+func parseQEMUVersion(out string) string {
+	// Typical first line: "QEMU emulator version 8.2.2 (Debian ...)"
+	line := strings.SplitN(strings.TrimSpace(out), "\n", 2)[0]
+	fields := strings.Fields(line)
+	for i, f := range fields {
+		if strings.EqualFold(f, "version") && i+1 < len(fields) {
+			return fields[i+1]
+		}
+	}
+	return strings.TrimSpace(line)
+}
+
+func probePodmanRuntime(p runtimeProbe) api.RuntimeCapability {
+	podmanPath, err := p.lookPath("podman")
+	if err != nil {
+		return api.RuntimeCapability{
+			Kind:               "podman",
+			Available:          false,
+			RequiresKVM:        false,
+			SupportsSuspend:    false,
+			SupportsDiskExport: false,
+			SupportsConsole:    true,
+			SupportsBridgeNet:  false,
+			ReasonUnavailable:  "podman binary not found",
+			Features: map[string]bool{
+				"rootful":    false,
+				"rootless":   false,
+				"bridge_net": false,
+			},
+		}
+	}
+
+	cap := api.RuntimeCapability{
+		Kind:               "podman",
+		Available:          true,
+		RequiresKVM:        false,
+		SupportsSuspend:    false,
+		SupportsDiskExport: false,
+		SupportsConsole:    true,
+	}
+
+	if out, err := p.execOutput(podmanPath, "--version"); err == nil {
+		cap.Version = parsePodmanVersion(string(out))
+	}
+
+	rootful := p.geteuid() == 0
+	if !rootful {
+		if out, err := p.execOutput(podmanPath, "info", "--format", "json"); err == nil {
+			if isRootless, ok := parsePodmanInfoRootless(out); ok && !isRootless {
+				rootful = true
+			}
+		}
+	} else {
+		// Honor explicit rootless report even if euid appears 0 (e.g. user namespace).
+		if out, err := p.execOutput(podmanPath, "info", "--format", "json"); err == nil {
+			if isRootless, ok := parsePodmanInfoRootless(out); ok && isRootless {
+				rootful = false
+			}
+		}
+	}
+
+	cap.SupportsBridgeNet = rootful
+	cap.Features = map[string]bool{
+		"rootful":    rootful,
+		"rootless":   !rootful,
+		"bridge_net": rootful,
+	}
+	if !rootful {
+		cap.ReasonUnavailable = "podman is rootless-only; bridge networking requires rootful podman"
+	}
+	return cap
+}
+
+func parsePodmanVersion(out string) string {
+	// Typical output: "podman version 4.9.3"
+	line := strings.SplitN(strings.TrimSpace(out), "\n", 2)[0]
+	fields := strings.Fields(line)
+	for i, f := range fields {
+		if strings.EqualFold(f, "version") && i+1 < len(fields) {
+			return fields[i+1]
+		}
+	}
+	return strings.TrimSpace(line)
+}
+
+func parsePodmanInfoRootless(data []byte) (rootless bool, ok bool) {
+	var info struct {
+		Host struct {
+			Security struct {
+				Rootless *bool `json:"rootless"`
+			} `json:"security"`
+		} `json:"host"`
+	}
+	if err := json.Unmarshal(data, &info); err != nil {
+		return false, false
+	}
+	if info.Host.Security.Rootless == nil {
+		return false, false
+	}
+	return *info.Host.Security.Rootless, true
 }

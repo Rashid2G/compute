@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Rashid2G/compute/internal/config"
@@ -156,5 +157,133 @@ func TestRunWorkerChecks(t *testing.T) {
 	}
 	if !names["firecracker"] || !names["ssh_key"] {
 		t.Fatalf("expected firecracker and ssh_key failures, got %+v", report.Failures())
+	}
+}
+
+func TestNonKVMContainerOnlyHostIsReady(t *testing.T) {
+	t.Setenv("COMPUTE_HOST_NETWORK", "1")
+	dir := t.TempDir()
+	imagesDir := filepath.Join(dir, "images")
+	if err := os.MkdirAll(imagesDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	keyPath := filepath.Join(imagesDir, "ssh", "id_ed25519")
+	writeFakeImages(t, imagesDir)
+	if _, err := image.Bootstrap(context.Background(), image.BootstrapOptions{
+		Mode: image.ModePrebuilt, ImagesDir: imagesDir, SSHKeyPath: keyPath, CurrentArch: "amd64",
+	}); err != nil {
+		t.Fatalf("bootstrap: %v", err)
+	}
+	// Remove kernel/rootfs so Firecracker cannot be considered ready.
+	_ = os.Remove(filepath.Join(imagesDir, "vmlinux"))
+	_ = os.Remove(filepath.Join(imagesDir, "ubuntu-24.04.ext4"))
+
+	probes := runtimeProbes{
+		arch:     "amd64",
+		openKVM:  func() error { return os.ErrNotExist },
+		statFile: func(string) (os.FileInfo, error) { return nil, os.ErrNotExist },
+		lookPath: func(bin string) (string, error) {
+			if bin == "podman" {
+				return "/usr/bin/podman", nil
+			}
+			return "", os.ErrNotExist
+		},
+		execOutput: func(name string, args ...string) ([]byte, error) {
+			return []byte(`{"host":{"security":{"rootless":false}}}`), nil
+		},
+		geteuid: func() int { return 0 },
+	}
+
+	report := runLocalRuntimeChecksWith(runtimeCheckParams{
+		Mode:               config.ModeAllInOne,
+		DBPath:             filepath.Join(dir, "db", "state.db"),
+		ImagesDir:          imagesDir,
+		DefaultKernel:      "vmlinux",
+		DefaultRootfs:      "ubuntu-24.04.ext4",
+		SSHKeyPath:         keyPath,
+		FirecrackerBin:     "/nonexistent/firecracker",
+		MinFreeDiskSpaceMB: 1,
+		IncludeBridge:      false,
+	}, probes)
+
+	if !report.OK {
+		t.Fatalf("expected non-KVM container-only report OK=true, got failures: %+v", report.Failures())
+	}
+	byName := map[string]Check{}
+	for _, c := range report.Checks {
+		byName[c.Name] = c
+	}
+	if !byName["runtimes"].OK || !strings.Contains(byName["runtimes"].Detail, "podman") {
+		t.Fatalf("expected runtimes pass mentioning podman, got %+v", byName["runtimes"])
+	}
+	if !byName["podman"].OK {
+		t.Fatalf("expected podman check OK, got %+v", byName["podman"])
+	}
+	for _, name := range []string{"kvm", "firecracker", "kernel", "rootfs", "qemu"} {
+		c, ok := byName[name]
+		if !ok {
+			t.Fatalf("expected check %q in report", name)
+		}
+		if c.OK || c.Severity != Warning {
+			t.Fatalf("expected %q downgraded to warning failure, got %+v", name, c)
+		}
+	}
+}
+
+func TestZeroRuntimesAvailableIsUnready(t *testing.T) {
+	t.Setenv("COMPUTE_HOST_NETWORK", "1")
+	dir := t.TempDir()
+	imagesDir := filepath.Join(dir, "images")
+	if err := os.MkdirAll(imagesDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	keyPath := filepath.Join(imagesDir, "ssh", "id_ed25519")
+	writeFakeImages(t, imagesDir)
+	if _, err := image.Bootstrap(context.Background(), image.BootstrapOptions{
+		Mode: image.ModePrebuilt, ImagesDir: imagesDir, SSHKeyPath: keyPath, CurrentArch: "amd64",
+	}); err != nil {
+		t.Fatalf("bootstrap: %v", err)
+	}
+
+	probes := runtimeProbes{
+		arch:     "amd64",
+		openKVM:  func() error { return os.ErrNotExist },
+		statFile: func(string) (os.FileInfo, error) { return nil, os.ErrNotExist },
+		lookPath: func(string) (string, error) { return "", os.ErrNotExist },
+		execOutput: func(name string, args ...string) ([]byte, error) {
+			return nil, os.ErrNotExist
+		},
+		geteuid: func() int { return 1000 },
+	}
+
+	report := runLocalRuntimeChecksWith(runtimeCheckParams{
+		Mode:               config.ModeAllInOne,
+		DBPath:             filepath.Join(dir, "db", "state.db"),
+		ImagesDir:          imagesDir,
+		DefaultKernel:      "vmlinux",
+		DefaultRootfs:      "ubuntu-24.04.ext4",
+		SSHKeyPath:         keyPath,
+		FirecrackerBin:     "/nonexistent/firecracker",
+		MinFreeDiskSpaceMB: 1,
+		IncludeBridge:      false,
+	}, probes)
+
+	if report.OK {
+		t.Fatalf("expected report OK=false when zero runtimes are available: %+v", report.Checks)
+	}
+	var rtCheck *Check
+	for i := range report.Checks {
+		if report.Checks[i].Name == "runtimes" {
+			rtCheck = &report.Checks[i]
+			break
+		}
+	}
+	if rtCheck == nil || rtCheck.OK || rtCheck.Severity != Critical {
+		t.Fatalf("expected critical runtimes failure, got %+v", rtCheck)
+	}
+	for _, want := range []string{"Firecracker", "QEMU", "Podman"} {
+		if !strings.Contains(rtCheck.Remediation, want) {
+			t.Fatalf("expected runtimes remediation to mention %q, got %q", want, rtCheck.Remediation)
+		}
 	}
 }

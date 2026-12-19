@@ -350,13 +350,28 @@ func (s *Server) reserveNodePlacement(ctx context.Context, req vm.CreateRequest,
 			}
 			applyInFlight(localNode)
 
+			reqRuntime := strings.ToLower(strings.TrimSpace(req.Runtime))
+			switch reqRuntime {
+			case "", "microvm":
+				reqRuntime = "firecracker"
+			case "full-vm", "fullvm":
+				reqRuntime = "qemu"
+			case "container", "oci":
+				reqRuntime = "podman"
+			}
+			reqProto := 0
+			if reqRuntime != "firecracker" || strings.TrimSpace(req.NetworkID) != "" {
+				reqProto = 2
+			}
 			chosen, selErr := scheduler.SelectNodeForSandbox(ctx, workers, localNode, scheduler.SandboxPlacementRequest{
-				WorkerID:     req.WorkerID,
-				PoolID:       req.PoolID,
-				VCPUs:        vcpus,
-				MemoryMB:     memoryMB,
-				DiskMB:       diskMB,
-				SkipCPUCheck: !req.AutoStart,
+				WorkerID:               req.WorkerID,
+				PoolID:                 req.PoolID,
+				VCPUs:                  vcpus,
+				MemoryMB:               memoryMB,
+				DiskMB:                 diskMB,
+				SkipCPUCheck:           !req.AutoStart,
+				Runtime:                reqRuntime,
+				RequireProtocolVersion: reqProto,
 			}, policy)
 			if selErr != nil {
 				var rle *api.ResourceLimitError

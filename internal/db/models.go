@@ -157,6 +157,9 @@ type VM struct {
 	PendingMigrationWorkerID    string     `json:"pending_migration_worker_id,omitempty"`
 	PendingMigrationPoolID      string     `json:"pending_migration_pool_id,omitempty"`
 	PendingMigrationRequestedAt *time.Time `json:"pending_migration_requested_at,omitempty"`
+	Runtime                     string     `json:"runtime,omitempty"`
+	RuntimeConfigJSON           string     `json:"runtime_config_json,omitempty"`
+	NetworkID                   string     `json:"network_id,omitempty"`
 	// Hostname is transient and response-only: the DNS-safe fully qualified
 	// sandbox name "<sandbox>.<username>.<base-domain>" populated by the API
 	// layer when DNS naming is configured. It is never persisted.
@@ -199,6 +202,9 @@ type CustomImage struct {
 	SizeMB       int         `json:"size_mb"`
 	Status       ImageStatus `json:"status"`
 	ErrorMessage string      `json:"error_message,omitempty"`
+	Runtime      string      `json:"runtime,omitempty"`
+	SourceURI    string      `json:"source_uri,omitempty"`
+	Format       string      `json:"format,omitempty"`
 	CreatedAt    time.Time   `json:"created_at"`
 	UpdatedAt    time.Time   `json:"updated_at"`
 }
@@ -233,6 +239,31 @@ type NetworkAllocation struct {
 	MACAddress       string    `json:"mac_address"`
 	TAPDevice        string    `json:"tap_device"`
 	UpdatedAt        time.Time `json:"updated_at"`
+}
+
+// Network represents an isolated virtual network overlay.
+type Network struct {
+	ID         string    `json:"id"`
+	OwnerID    string    `json:"owner_id"`
+	Name       string    `json:"name"`
+	CIDR       string    `json:"cidr"`
+	GatewayIP  string    `json:"gateway_ip"`
+	VNI        int       `json:"vni"`
+	EgressMode string    `json:"egress_mode"`
+	DNSEnabled bool      `json:"dns_enabled"`
+	CreatedAt  time.Time `json:"created_at"`
+	UpdatedAt  time.Time `json:"updated_at"`
+}
+
+// NetworkIPAllocation represents an allocated IP/MAC lease within a Network.
+type NetworkIPAllocation struct {
+	ID        string    `json:"id"`
+	NetworkID string    `json:"network_id"`
+	IP        string    `json:"ip"`
+	VMID      string    `json:"vm_id"`
+	MAC       string    `json:"mac"`
+	NodeID    string    `json:"node_id,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 // SSHKey represents a stored user public SSH key

@@ -587,3 +587,288 @@ func TestMigrateLegacyDatabases_StaggeredArrival(t *testing.T) {
 		t.Fatalf("expected migrated vm vm-staggered after staggered arrival, got count=%d err=%v", vmCount, err)
 	}
 }
+
+// TestMigration0005_PopulatedV2UpgradeAndConstraints verifies upgrading a populated v2 DB
+// all the way through migration 0005, checks that retired shadow tables are gone, all
+// indexes and trg_prevent_protected_vm_delete survive, image kinds/columns work, network
+// CRUD & constraints hold, quota usage queries vms/networks, and Down/Up roundtrips cleanly.
+func TestMigration0005_PopulatedV2UpgradeAndConstraints(t *testing.T) {
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "state.db")
+
+	// 1. Open at schema v2 and populate representative rows.
+	sV2, err := store.Open(dbPath, store.OpenOptions{SkipMigrations: true})
+	if err != nil {
+		t.Fatalf("Open(SkipMigrations) failed: %v", err)
+	}
+	goose.SetBaseFS(migrations.FS)
+	if err := goose.SetDialect("sqlite3"); err != nil {
+		_ = sV2.Close()
+		t.Fatalf("SetDialect failed: %v", err)
+	}
+	if err := goose.UpTo(sV2.Writer(), ".", 2); err != nil {
+		_ = sV2.Close()
+		t.Fatalf("goose.UpTo(2) failed: %v", err)
+	}
+
+	now := time.Now().UTC().Unix()
+	for _, stmt := range []string{
+		fmt.Sprintf(`INSERT INTO users (id, email, username, password_hash, role, created_at, updated_at)
+			VALUES ('usr_m5', 'm5@compute.local', 'm5user', 'hash', 'user', %d, %d)`, now, now),
+		fmt.Sprintf(`INSERT INTO images (id, owner_id, kind, name, os_family, arch, status, created_at)
+			VALUES ('img_m5', 'usr_m5', 'vm', 'ubuntu-m5', 'ubuntu', 'amd64', 'ready', %d)`, now),
+		fmt.Sprintf(`INSERT INTO vpcs (id, owner_id, name, cidr, vni, created_at)
+			VALUES ('vpc_m5', 'usr_m5', 'vpc-m5', '10.99.0.0/24', 9900, %d)`, now),
+		fmt.Sprintf(`INSERT INTO instances (id, owner_id, name, kind, image_id, vcpus, memory_mb, vpc_id, desired_state, state, created_at, updated_at)
+			VALUES ('ins_m5', 'usr_m5', 'inst-m5', 'vm', 'img_m5', 2, 1024, 'vpc_m5', 'running', 'running', %d, %d)`, now, now),
+	} {
+		if _, err := sV2.Writer().Exec(stmt); err != nil {
+			_ = sV2.Close()
+			t.Fatalf("seed v2 failed (%s): %v", stmt, err)
+		}
+	}
+
+	// Migrate to v4, insert a VM with empty internal_id and protected=1 to verify backfill + trigger survival.
+	if err := goose.UpTo(sV2.Writer(), ".", 4); err != nil {
+		_ = sV2.Close()
+		t.Fatalf("goose.UpTo(4) failed: %v", err)
+	}
+	if _, err := sV2.Writer().Exec(`
+		INSERT INTO vms (id, internal_id, owner_id, name, status, vcpus, memory_mb, ip_address, mac_address, tap_device, rootfs_path, kernel_path, disk_path, protected, created_at, updated_at)
+		VALUES ('vm_prot_m5', '', 'usr_m5', 'prot-vm', 'running', 2, 1024, '10.50.0.2', '02:00:00:50:00:02', 'tap-m5', '/r', '/k', '/d', 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+	`); err != nil {
+		_ = sV2.Close()
+		t.Fatalf("seed protected vm failed: %v", err)
+	}
+	_ = sV2.Close()
+
+	// 2. Upgrade through migration 0005.
+	s, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("store.Open upgrading to 0005 failed: %v", err)
+	}
+	defer s.Close()
+
+	ctx := context.Background()
+
+	// Foreign keys enabled & clean.
+	var fkEnabled int
+	if err := s.Writer().QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&fkEnabled); err != nil || fkEnabled != 1 {
+		t.Fatalf("expected foreign_keys=1, got %d (err=%v)", fkEnabled, err)
+	}
+	fkRows, err := s.Writer().QueryContext(ctx, "PRAGMA foreign_key_check")
+	if err != nil {
+		t.Fatalf("PRAGMA foreign_key_check failed: %v", err)
+	}
+	hasViolation := fkRows.Next()
+	fkRows.Close()
+	if hasViolation {
+		t.Fatal("expected zero foreign key violations after migration 0005")
+	}
+
+	// Retired 0001 tables are gone.
+	for _, tbl := range []string{"ip_allocations", "instance_secrets", "snapshots", "instances", "vpcs", "node_join_tokens"} {
+		var name string
+		if err := s.Reader().QueryRowContext(ctx, "SELECT name FROM sqlite_master WHERE type='table' AND name=?", tbl).Scan(&name); err == nil {
+			t.Fatalf("expected retired table %s to be dropped", tbl)
+		}
+	}
+
+	// Protected VM internal_id was backfilled and trigger survives.
+	var internalID, runtimeVal, runtimeCfg, networkID string
+	if err := s.Reader().QueryRowContext(ctx, "SELECT internal_id, runtime, runtime_config_json, network_id FROM vms WHERE id='vm_prot_m5'").
+		Scan(&internalID, &runtimeVal, &runtimeCfg, &networkID); err != nil {
+		t.Fatalf("query vm_prot_m5 failed: %v", err)
+	}
+	if internalID != "vm_prot_m5" || runtimeVal != "firecracker" || runtimeCfg != "{}" || networkID != "" {
+		t.Fatalf("unexpected backfilled/default vm fields: internal_id=%q runtime=%q cfg=%q network_id=%q", internalID, runtimeVal, runtimeCfg, networkID)
+	}
+	if _, err := s.Writer().ExecContext(ctx, "DELETE FROM vms WHERE id='vm_prot_m5'"); err == nil {
+		t.Fatal("expected trg_prevent_protected_vm_delete to abort deletion")
+	}
+
+	// Expected indexes exist.
+	for _, idx := range []string{
+		"idx_vms_internal_id_unique", "idx_vms_runtime", "idx_vms_network_id",
+		"idx_jobs_queue", "idx_github_connections_owner", "idx_github_connections_repo_url",
+		"idx_workers_pool_status", "idx_job_logs_job_seq", "idx_volumes_status",
+		"idx_volumes_owner", "idx_audit_events_ts", "idx_operations_owner_created",
+		"idx_operations_status", "idx_operations_task", "idx_operations_target",
+		"idx_task_records_owner", "idx_port_forwards_vm", "idx_port_forwards_owner",
+		"idx_port_forwards_host_port", "idx_environments_owner", "idx_environments_owner_name",
+		"idx_networks_owner", "idx_network_ip_allocations_network", "idx_network_ip_allocations_node",
+		"idx_images_runtime",
+	} {
+		var name string
+		if err := s.Reader().QueryRowContext(ctx, "SELECT name FROM sqlite_master WHERE type='index' AND name=?", idx).Scan(&name); err != nil {
+			t.Errorf("expected index %s to exist: %v", idx, err)
+		}
+	}
+
+	// Image table preserved seeded row, defaults new columns, and enforces updated kind CHECK.
+	var imgRuntime, imgSource, imgFormat string
+	if err := s.Reader().QueryRowContext(ctx, "SELECT runtime, source_uri, format FROM images WHERE id='img_m5'").
+		Scan(&imgRuntime, &imgSource, &imgFormat); err != nil {
+		t.Fatalf("seeded image img_m5 missing after 0005: %v", err)
+	}
+	if imgRuntime != "firecracker" || imgSource != "" || imgFormat != "ext4" {
+		t.Fatalf("unexpected image defaults: runtime=%q source_uri=%q format=%q", imgRuntime, imgSource, imgFormat)
+	}
+	if _, err := s.Writer().ExecContext(ctx, `INSERT INTO images (id, kind, name) VALUES ('img_bad', 'invalid', 'bad')`); err == nil {
+		t.Fatal("expected images kind CHECK constraint to reject 'invalid'")
+	}
+	if _, err := s.Writer().ExecContext(ctx, `INSERT INTO images (id, kind, name, runtime, source_uri, format) VALUES ('img_micro', 'microvm', 'micro', 'qemu', 'oci://example/app:v1', 'qcow2')`); err != nil {
+		t.Fatalf("expected images kind CHECK to accept 'microvm': %v", err)
+	}
+
+	// Networks and network_ip_allocations CRUD + constraints via internal/db.
+	computeStore, err := db.NewStoreFromUnified(s, tmpDir)
+	if err != nil {
+		t.Fatalf("NewStoreFromUnified failed: %v", err)
+	}
+
+	net1 := &db.Network{
+		OwnerID:    "usr_m5",
+		Name:       "app-net",
+		CIDR:       "10.100.0.0/24",
+		GatewayIP:  "10.100.0.1",
+		VNI:        10001,
+		EgressMode: "nat",
+		DNSEnabled: true,
+	}
+	if err := computeStore.CreateNetwork(ctx, net1); err != nil {
+		t.Fatalf("CreateNetwork failed: %v", err)
+	}
+	// Duplicate CIDR must fail.
+	if err := computeStore.CreateNetwork(ctx, &db.Network{OwnerID: "usr_m5", Name: "dup-cidr", CIDR: "10.100.0.0/24", GatewayIP: "10.100.0.1", VNI: 10002}); err == nil {
+		t.Fatal("expected duplicate CIDR constraint failure")
+	}
+	// Duplicate VNI must fail.
+	if err := computeStore.CreateNetwork(ctx, &db.Network{OwnerID: "usr_m5", Name: "dup-vni", CIDR: "10.101.0.0/24", GatewayIP: "10.101.0.1", VNI: 10001}); err == nil {
+		t.Fatal("expected duplicate VNI constraint failure")
+	}
+	// Duplicate (owner_id, name) must fail.
+	if err := computeStore.CreateNetwork(ctx, &db.Network{OwnerID: "usr_m5", Name: "app-net", CIDR: "10.102.0.0/24", GatewayIP: "10.102.0.1", VNI: 10003}); err == nil {
+		t.Fatal("expected duplicate (owner_id, name) constraint failure")
+	}
+	// Invalid egress_mode must fail.
+	if err := computeStore.CreateNetwork(ctx, &db.Network{OwnerID: "usr_m5", Name: "bad-egress", CIDR: "10.103.0.0/24", GatewayIP: "10.103.0.1", VNI: 10004, EgressMode: "bridge"}); err == nil {
+		t.Fatal("expected egress_mode CHECK constraint failure")
+	}
+
+	gotNet, err := computeStore.GetNetwork(ctx, "usr_m5", "app-net")
+	if err != nil || gotNet == nil || gotNet.ID != net1.ID || !gotNet.DNSEnabled {
+		t.Fatalf("GetNetwork mismatch: %+v err=%v", gotNet, err)
+	}
+	gotByID, err := computeStore.GetNetworkByID(ctx, net1.ID)
+	if err != nil || gotByID == nil || gotByID.Name != "app-net" {
+		t.Fatalf("GetNetworkByID mismatch: %+v err=%v", gotByID, err)
+	}
+	nets, err := computeStore.ListNetworks(ctx, "usr_m5")
+	if err != nil || len(nets) != 1 {
+		t.Fatalf("ListNetworks expected 1, got %d err=%v", len(nets), err)
+	}
+
+	// Quota usage reads from vms and networks.
+	usage, err := s.GetUserQuotaUsage(ctx, "usr_m5")
+	if err != nil {
+		t.Fatalf("GetUserQuotaUsage failed: %v", err)
+	}
+	if usage.TotalInstances != 1 || usage.RunningInstances != 1 || usage.AllocatedVCPUs != 2 || usage.AllocatedMemory != 1024 || usage.TotalVPCs != 1 {
+		t.Fatalf("unexpected quota usage from vms/networks: %+v", usage)
+	}
+
+	// Allocate network IPs and test constraints.
+	alloc1 := &db.NetworkIPAllocation{NetworkID: net1.ID, IP: "10.100.0.10", VMID: "vm_prot_m5", MAC: "02:00:10:10:00:10", NodeID: "node-1"}
+	if err := computeStore.AllocateNetworkIP(ctx, alloc1); err != nil {
+		t.Fatalf("AllocateNetworkIP failed: %v", err)
+	}
+	// Duplicate (network_id, ip) must fail.
+	if err := computeStore.AllocateNetworkIP(ctx, &db.NetworkIPAllocation{NetworkID: net1.ID, IP: "10.100.0.10", VMID: "vm_other", MAC: "02:00:10:10:00:11"}); err == nil {
+		t.Fatal("expected duplicate (network_id, ip) failure")
+	}
+	// Duplicate vm_id must fail.
+	if err := computeStore.AllocateNetworkIP(ctx, &db.NetworkIPAllocation{NetworkID: net1.ID, IP: "10.100.0.11", VMID: "vm_prot_m5", MAC: "02:00:10:10:00:12"}); err == nil {
+		t.Fatal("expected duplicate vm_id failure")
+	}
+	// Duplicate mac must fail.
+	if err := computeStore.AllocateNetworkIP(ctx, &db.NetworkIPAllocation{NetworkID: net1.ID, IP: "10.100.0.11", VMID: "vm_other2", MAC: "02:00:10:10:00:10"}); err == nil {
+		t.Fatal("expected duplicate mac failure")
+	}
+	gotAlloc, err := computeStore.GetNetworkIPAllocationByVM(ctx, "vm_prot_m5")
+	if err != nil || gotAlloc == nil || gotAlloc.IP != "10.100.0.10" {
+		t.Fatalf("GetNetworkIPAllocationByVM mismatch: %+v err=%v", gotAlloc, err)
+	}
+	allocs, err := computeStore.ListNetworkIPAllocations(ctx, net1.ID)
+	if err != nil || len(allocs) != 1 {
+		t.Fatalf("ListNetworkIPAllocations expected 1, got %d err=%v", len(allocs), err)
+	}
+
+	// DeleteNetwork cascades to network_ip_allocations.
+	if err := computeStore.DeleteNetwork(ctx, "usr_m5", net1.ID); err != nil {
+		t.Fatalf("DeleteNetwork failed: %v", err)
+	}
+	allocs, err = computeStore.ListNetworkIPAllocations(ctx, net1.ID)
+	if err != nil || len(allocs) != 0 {
+		t.Fatalf("expected cascade delete of network_ip_allocations, got %d err=%v", len(allocs), err)
+	}
+
+	// Roundtrip VM and CustomImage runtime fields through internal/db.
+	vm := &db.VM{
+		ID:                "vm-rt-test",
+		Name:              "vm-rt-test",
+		OwnerID:           "usr_m5",
+		Status:            db.StatusCreated,
+		VCPUs:             1,
+		MemoryMB:          512,
+		IPAddress:         "10.50.0.99",
+		MACAddress:        "02:00:00:50:00:99",
+		TAPDevice:         "tap-rt",
+		Runtime:           "qemu",
+		RuntimeConfigJSON: `{"machine":"q35"}`,
+		NetworkID:         "net_abc",
+	}
+	if err := computeStore.SaveVM(ctx, vm); err != nil {
+		t.Fatalf("SaveVM failed: %v", err)
+	}
+	gotVM, err := computeStore.GetVM(ctx, "vm-rt-test")
+	if err != nil || gotVM == nil {
+		t.Fatalf("GetVM failed: %v", err)
+	}
+	if gotVM.Runtime != "qemu" || gotVM.RuntimeConfigJSON != `{"machine":"q35"}` || gotVM.NetworkID != "net_abc" {
+		t.Fatalf("unexpected VM runtime fields: runtime=%q cfg=%q network_id=%q", gotVM.Runtime, gotVM.RuntimeConfigJSON, gotVM.NetworkID)
+	}
+
+	cimg := &db.CustomImage{
+		ID:         "cimg-rt-test",
+		Name:       "cimg-rt-test",
+		OwnerID:    "usr_m5",
+		BaseImage:  "ubuntu-24.04",
+		Packages:   []string{"curl"},
+		RootfsPath: "/r",
+		KernelPath: "/k",
+		SizeMB:     1024,
+		Status:     db.ImageStatusReady,
+		Runtime:    "qemu",
+		SourceURI:  "oci://ghcr.io/example/vm:latest",
+		Format:     "qcow2",
+	}
+	if err := computeStore.SaveImage(ctx, cimg); err != nil {
+		t.Fatalf("SaveImage failed: %v", err)
+	}
+	gotImg, err := computeStore.GetImage(ctx, "cimg-rt-test")
+	if err != nil || gotImg == nil {
+		t.Fatalf("GetImage failed: %v", err)
+	}
+	if gotImg.Runtime != "qemu" || gotImg.SourceURI != "oci://ghcr.io/example/vm:latest" || gotImg.Format != "qcow2" {
+		t.Fatalf("unexpected CustomImage runtime fields: runtime=%q source_uri=%q format=%q", gotImg.Runtime, gotImg.SourceURI, gotImg.Format)
+	}
+
+	// Verify DownTo(4) / Up roundtrip of migration 0005.
+	if err := goose.DownTo(s.Writer(), ".", 4); err != nil {
+		t.Fatalf("goose.DownTo(4) failed: %v", err)
+	}
+	if err := goose.Up(s.Writer(), "."); err != nil {
+		t.Fatalf("goose.Up(0005) after DownTo(4) failed: %v", err)
+	}
+}

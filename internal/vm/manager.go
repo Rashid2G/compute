@@ -30,6 +30,7 @@ import (
 	"github.com/Rashid2G/compute/internal/image"
 	"github.com/Rashid2G/compute/internal/network"
 	jailer "github.com/Rashid2G/compute/internal/node/runtime/firecracker"
+	cruntime "github.com/Rashid2G/compute/internal/runtime"
 	"github.com/Rashid2G/compute/internal/storage"
 	"github.com/Rashid2G/compute/pkg/api"
 	"github.com/google/uuid"
@@ -838,30 +839,33 @@ func (m *Manager) SetResourceLimits(limits config.ResourceLimits) {
 }
 
 type CreateRequest struct {
-	Name             string `json:"name"`
-	OwnerID          string `json:"owner_id,omitempty"`
-	Tier             string `json:"tier,omitempty"`      // "1vcpu", "2vcpu", "4vcpu" (or "micro", "small", "medium")
-	VCPUs            int    `json:"vcpus"`               // 1, 2, or 4
-	MemoryMB         int    `json:"memory_mb,omitempty"` // Optional: default 2048, 4096, 8192
-	DiskMB           int    `json:"disk_mb,omitempty"`   // 51200 (50GB) or 102400 (100GB)
-	DiskGB           int    `json:"disk_gb,omitempty"`   // Optional convenience override in GB
-	Description      string `json:"description,omitempty"`
-	AutoStart        bool   `json:"auto_start,omitempty"`
-	Start            *bool  `json:"start,omitempty"`      // Alias for auto_start
-	Image            string `json:"image,omitempty"`      // Custom image, template, or "ubuntu-24"
-	Template         string `json:"template,omitempty"`   // VM Template name or ID to launch from
-	CloneFrom        string `json:"clone_from,omitempty"` // VM ID to clone persistent disk from
-	IPAddress        string `json:"ip_address,omitempty"`
-	MACAddress       string `json:"mac_address,omitempty"`
-	PublicIP         *bool  `json:"public_ip,omitempty"`
-	PublicIPEnabled  *bool  `json:"public_ip_enabled,omitempty"`
-	DedicatedIP      *bool  `json:"dedicated_ip,omitempty"`
-	NetworkIsolation string `json:"network_isolation,omitempty"` // "account" (default) or "isolated"
-	Isolated         *bool  `json:"isolated,omitempty"`          // Convenience boolean alias: true => "isolated", false => "account"
-	NetworkIsolated  *bool  `json:"network_isolated,omitempty"`  // Boolean alias for isolated
-	DHCP             *bool  `json:"dhcp,omitempty"`
-	SSHKeyID         string `json:"ssh_key_id,omitempty"`
-	SSHPublicKey     string `json:"ssh_public_key,omitempty"`
+	Name             string         `json:"name"`
+	OwnerID          string         `json:"owner_id,omitempty"`
+	Tier             string         `json:"tier,omitempty"`      // "1vcpu", "2vcpu", "4vcpu" (or "micro", "small", "medium")
+	VCPUs            int            `json:"vcpus"`               // 1, 2, or 4
+	MemoryMB         int            `json:"memory_mb,omitempty"` // Optional: default 2048, 4096, 8192
+	DiskMB           int            `json:"disk_mb,omitempty"`   // 51200 (50GB) or 102400 (100GB)
+	DiskGB           int            `json:"disk_gb,omitempty"`   // Optional convenience override in GB
+	Description      string         `json:"description,omitempty"`
+	AutoStart        bool           `json:"auto_start,omitempty"`
+	Start            *bool          `json:"start,omitempty"`      // Alias for auto_start
+	Image            string         `json:"image,omitempty"`      // Custom image, template, or "ubuntu-24"
+	Template         string         `json:"template,omitempty"`   // VM Template name or ID to launch from
+	CloneFrom        string         `json:"clone_from,omitempty"` // VM ID to clone persistent disk from
+	Runtime          string         `json:"runtime,omitempty"`    // "firecracker" (default), "qemu", or "podman"
+	RuntimeConfig    map[string]any `json:"runtime_config,omitempty"`
+	NetworkID        string         `json:"network_id,omitempty"` // Named shared subnet ID or name
+	IPAddress        string         `json:"ip_address,omitempty"`
+	MACAddress       string         `json:"mac_address,omitempty"`
+	PublicIP         *bool          `json:"public_ip,omitempty"`
+	PublicIPEnabled  *bool          `json:"public_ip_enabled,omitempty"`
+	DedicatedIP      *bool          `json:"dedicated_ip,omitempty"`
+	NetworkIsolation string         `json:"network_isolation,omitempty"` // "account" (default) or "isolated"
+	Isolated         *bool          `json:"isolated,omitempty"`          // Convenience boolean alias: true => "isolated", false => "account"
+	NetworkIsolated  *bool          `json:"network_isolated,omitempty"`  // Boolean alias for isolated
+	DHCP             *bool          `json:"dhcp,omitempty"`
+	SSHKeyID         string         `json:"ssh_key_id,omitempty"`
+	SSHPublicKey     string         `json:"ssh_public_key,omitempty"`
 	// SSHNoDefaultKey opts out of the caller's default account key. When a
 	// creation request names no key explicitly and this flag is false, the
 	// control plane injects the owner's default key automatically. Clients
@@ -1987,12 +1991,29 @@ func (m *Manager) CreateVM(ctx context.Context, req CreateRequest) (*db.VM, erro
 		workerID = "nod_host_local"
 	}
 
+	rtKind, rtErr := cruntime.NormalizeKind(req.Runtime)
+	if rtErr != nil {
+		m.ipAllocMu.Unlock()
+		m.storMgr.CleanupVM(internalID)
+		m.storMgr.CleanupVM(externalID)
+		return nil, fmt.Errorf("invalid runtime: %w", rtErr)
+	}
+	runtimeConfigJSON := "{}"
+	if len(req.RuntimeConfig) > 0 {
+		if b, err := json.Marshal(req.RuntimeConfig); err == nil {
+			runtimeConfigJSON = string(b)
+		}
+	}
+
 	vm := &db.VM{
 		ID:                 externalID,
 		InternalID:         internalID,
 		OwnerID:            ownerID,
 		Name:               name,
 		Status:             db.StatusCreated,
+		Runtime:            string(rtKind),
+		RuntimeConfigJSON:  runtimeConfigJSON,
+		NetworkID:          strings.TrimSpace(req.NetworkID),
 		Protected:          protected,
 		Description:        strings.TrimSpace(req.Description),
 		StartupScript:      req.StartupScript,

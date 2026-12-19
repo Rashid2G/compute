@@ -128,6 +128,35 @@ type InstanceCreate struct {
 	StartupScript      string            `json:"startup_script,omitempty"`
 	PoolID             string            `json:"pool_id,omitempty"`
 	WorkerID           string            `json:"worker_id,omitempty"`
+	Runtime            string            `json:"runtime,omitempty"`
+	RuntimeConfig      map[string]any    `json:"runtime_config,omitempty"`
+	NetworkID          string            `json:"network_id,omitempty"`
+}
+
+// RuntimeCapability describes the availability and feature flags of a sandbox
+// runtime (e.g. firecracker, qemu, podman) on a worker or across the cluster.
+type RuntimeCapability struct {
+	Kind               string          `json:"kind"`
+	Available          bool            `json:"available"`
+	Version            string          `json:"version,omitempty"`
+	RequiresKVM        bool            `json:"requires_kvm"`
+	SupportsSuspend    bool            `json:"supports_suspend"`
+	SupportsDiskExport bool            `json:"supports_disk_export"`
+	SupportsConsole    bool            `json:"supports_console"`
+	SupportsBridgeNet  bool            `json:"supports_bridge_net"`
+	ReasonUnavailable  string          `json:"reason_unavailable,omitempty"`
+	Features           map[string]bool `json:"features,omitempty"`
+}
+
+// ClusterCapabilitiesResponse reports cluster-wide runtime capabilities,
+// defaults, protocol version, and active scheduling policy.
+type ClusterCapabilitiesResponse struct {
+	DefaultRuntime   string                       `json:"default_runtime"`
+	ProtocolVersion  int                          `json:"protocol_version"`
+	Runtimes         map[string]RuntimeCapability `json:"runtimes"`
+	DefaultImages    map[string]string            `json:"default_images,omitempty"`
+	SchedulingPolicy ClusterSchedulingPolicy      `json:"scheduling_policy"`
+	Features         []string                     `json:"features,omitempty"`
 }
 
 type APIKeyCreateReq struct {

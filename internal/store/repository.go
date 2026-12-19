@@ -49,12 +49,6 @@ type Repository interface {
 	// Quotas
 	GetUserQuotaUsage(ctx context.Context, userID string) (*storeDB.QuotaUsage, error)
 
-	// VPCs & Networking
-	CreateVPC(ctx context.Context, vpc *storeDB.VPC) error
-	GetVPC(ctx context.Context, ownerID, idOrName string) (*storeDB.VPC, error)
-	ListVPCs(ctx context.Context, ownerID string) ([]*storeDB.VPC, error)
-	DeleteVPC(ctx context.Context, ownerID, idOrName string) error
-
 	// Volumes & Storage
 	CreateVolume(ctx context.Context, vol *storeDB.Volume) error
 	GetVolume(ctx context.Context, ownerID, idOrName string) (*storeDB.Volume, error)
@@ -69,12 +63,6 @@ type Repository interface {
 	CreateTemplate(ctx context.Context, tpl *storeDB.Template) error
 	GetTemplate(ctx context.Context, ownerID, idOrName string) (*storeDB.Template, error)
 	ListTemplates(ctx context.Context, ownerID string) ([]*storeDB.Template, error)
-
-	// Instances (ADR-004)
-	CreateInstance(ctx context.Context, inst *storeDB.Instance) error
-	GetInstance(ctx context.Context, ownerID, idOrName string) (*storeDB.Instance, error)
-	ListInstances(ctx context.Context, ownerID string) ([]*storeDB.Instance, error)
-	DeleteInstance(ctx context.Context, ownerID, idOrName string) error
 }
 
 // Compile-time check that Store implements Repository
@@ -184,22 +172,6 @@ func (s *Store) GetUserQuotaUsage(ctx context.Context, userID string) (*storeDB.
 	return s.ReadQueries().GetUserQuotaUsage(ctx, userID)
 }
 
-func (s *Store) CreateVPC(ctx context.Context, vpc *storeDB.VPC) error {
-	return s.Queries().CreateVPC(ctx, vpc)
-}
-
-func (s *Store) GetVPC(ctx context.Context, ownerID, idOrName string) (*storeDB.VPC, error) {
-	return s.ReadQueries().GetVPC(ctx, ownerID, idOrName)
-}
-
-func (s *Store) ListVPCs(ctx context.Context, ownerID string) ([]*storeDB.VPC, error) {
-	return s.ReadQueries().ListVPCs(ctx, ownerID)
-}
-
-func (s *Store) DeleteVPC(ctx context.Context, ownerID, idOrName string) error {
-	return s.Queries().DeleteVPC(ctx, ownerID, idOrName)
-}
-
 func (s *Store) CreateVolume(ctx context.Context, vol *storeDB.Volume) error {
 	return s.Queries().CreateVolume(ctx, vol)
 }
@@ -234,20 +206,4 @@ func (s *Store) GetTemplate(ctx context.Context, ownerID, idOrName string) (*sto
 
 func (s *Store) ListTemplates(ctx context.Context, ownerID string) ([]*storeDB.Template, error) {
 	return s.ReadQueries().ListTemplates(ctx, ownerID)
-}
-
-func (s *Store) CreateInstance(ctx context.Context, inst *storeDB.Instance) error {
-	return s.Queries().CreateInstance(ctx, inst)
-}
-
-func (s *Store) GetInstance(ctx context.Context, ownerID, idOrName string) (*storeDB.Instance, error) {
-	return s.ReadQueries().GetInstance(ctx, ownerID, idOrName)
-}
-
-func (s *Store) ListInstances(ctx context.Context, ownerID string) ([]*storeDB.Instance, error) {
-	return s.ReadQueries().ListInstances(ctx, ownerID)
-}
-
-func (s *Store) DeleteInstance(ctx context.Context, ownerID, idOrName string) error {
-	return s.Queries().DeleteInstance(ctx, ownerID, idOrName)
 }
