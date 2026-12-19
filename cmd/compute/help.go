@@ -259,30 +259,50 @@ Run flags:
 Jobs run on a connected worker node, or in a local microVM on the daemon host
 when no worker is connected (config: jobs.local_execution).`,
 
-	"worker": `Manage worker nodes and enrollment.
+	"node": `Manage cluster nodes and node invites (aliased with 'worker').
 
 Usage:
-  compute worker list
-  compute worker token create [--pool <pool>] [--name <worker-name>]
-  compute worker info <id>
-  compute worker cordon <id>
-  compute worker uncordon <id>
-  compute worker drain <id>
-  compute worker migrate <id|name> [--target-worker <id|name>] [--target-pool <id|name>] [--cordon=true|false]
-  compute worker delete <id>
+  compute node invite [--name <name>] [--pool <pool>] [--runtimes auto|firecracker,qemu,podman] [--label k=v] [--reusable] [--max-uses N] [--expires 1h] [--wait] [--wait-timeout 5m] [--json]
+  compute node invites [list|ls|revoke <id>] [--json]
+  compute node list [--json]
+  compute node info <id>
+  compute node cordon <id>
+  compute node uncordon <id>
+  compute node drain <id>
+  compute node migrate <id|name> [--target-worker <id|name>] [--target-pool <id|name>] [--cordon=true|false]
+  compute node revoke <id|name> [--json]
+  compute node delete <id>
+  compute node token create [--pool <pool>] [--name <worker-name>]
 
 Commands:
-  list, ls                 List enrolled worker nodes and statuses.
-  token create             Generate an enrollment token for a new worker node.
-                           Unnamed tokens bind to the first worker that enrolls
-                           and are accepted again when that same worker restarts;
-                           --name pins the token to one worker name.
-  info                     Display detailed worker specifications and capabilities.
-  cordon                   Mark a worker as unschedulable.
-  uncordon                 Restore a cordoned worker to ready/schedulable state.
-  drain                    Evict running jobs and cordon worker.
-  migrate                  Migrate all sandboxes off a worker (disk sync across nodes, --cordon=true|false).
-  delete, rm               Remove a worker from the cluster.`,
+  invite                   Create a node invite with a copy-paste install command.
+                           With --wait, watches /api/v1/ws until the node joins and
+                           prints its detected runtimes and hardware specs.
+  invites                  List or revoke node invites (list, ls, revoke <id>).
+  list, ls                 List connected nodes with runtimes, CPU, MEM, DISK, and ARCH (--json).
+  info                     Display detailed node specifications and capabilities.
+  cordon                   Mark a node as unschedulable.
+  uncordon                 Restore a cordoned node to ready/schedulable state.
+  drain                    Evict running jobs and cordon a node.
+  migrate                  Migrate all sandboxes off a node (disk sync across nodes, --cordon=true|false).
+  revoke                   Revoke a node's credentials and disconnect it from the cluster.
+  delete, rm               Remove a node from the cluster.
+  token create             Legacy alias to generate a worker enrollment token.
+
+Invite flags:
+  --name <name>            Pin the invite to a node name.
+  --pool <pool>            Target pool ID (default: default).
+  --runtimes <list>        auto (default) or comma-separated: firecracker,qemu,podman.
+  --label <k=v>            Attach a node label (repeatable).
+  --reusable               Allow multiple nodes to join with this invite.
+  --max-uses <n>           Maximum number of joins allowed (0 = default/unlimited if reusable).
+  --expires <duration>     Invite expiry duration, e.g. 15m, 1h, 24h, 7d (default: 1h).
+  --wait                   Wait on /api/v1/ws for node.joined and print summary.
+  --wait-timeout <dur>     Timeout when waiting for node.joined (default: 5m).
+  --json                   Output result as JSON.
+
+Aliases:
+  compute worker, compute workers, compute nodes`,
 
 	"pool": `Manage worker pools.
 
@@ -453,7 +473,9 @@ func init() {
 	commandHelp["vm"] = commandHelp["sandbox"]
 	commandHelp["containers"] = commandHelp["container"]
 	commandHelp["jobs"] = commandHelp["job"]
-	commandHelp["workers"] = commandHelp["worker"]
+	commandHelp["nodes"] = commandHelp["node"]
+	commandHelp["worker"] = commandHelp["node"]
+	commandHelp["workers"] = commandHelp["node"]
 	commandHelp["pools"] = commandHelp["pool"]
 	commandHelp["images"] = commandHelp["image"]
 	commandHelp["templates"] = commandHelp["template"]

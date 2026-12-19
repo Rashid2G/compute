@@ -15,6 +15,8 @@ type Config struct {
 	Name            string `json:"name"`
 	PoolID          string `json:"pool_id,omitempty"`
 	Token           string `json:"token,omitempty"`
+	CredentialsFile string `json:"credentials_file,omitempty"`
+	CACertPath      string `json:"ca_cert_path,omitempty"`
 	StateDir        string `json:"state_dir,omitempty"`
 	MaxVCPUs        int    `json:"max_vcpus,omitempty"`
 	MaxMemoryMB     int    `json:"max_memory_mb,omitempty"`
@@ -74,6 +76,8 @@ func LoadConfig(path string) (Config, error) {
 	env("COMPUTE_WORKER_NAME", &c.Name)
 	env("COMPUTE_POOL_ID", &c.PoolID)
 	env("COMPUTE_WORKER_TOKEN", &c.Token)
+	env("COMPUTE_CREDENTIALS_FILE", &c.CredentialsFile)
+	env("COMPUTE_CA_CERT", &c.CACertPath)
 	env("COMPUTE_WORKER_STATE_DIR", &c.StateDir)
 	env("COMPUTE_FIRECRACKER_BIN", &c.FirecrackerBin)
 	env("COMPUTE_IMAGES_DIR", &c.ImagesDir)
@@ -208,7 +212,7 @@ func LoadConfig(path string) (Config, error) {
 	if c.BootTimeout <= 0 {
 		c.BootTimeout = 90
 	}
-	if c.ControlPlaneURL == "" {
+	if c.ControlPlaneURL == "" && c.CredentialsFile == "" {
 		return c, errors.New("control plane URL is required")
 	}
 	return c, nil
@@ -239,6 +243,10 @@ func parseTOML(b []byte, c *Config) {
 			c.PoolID = v
 		case "token":
 			c.Token = v
+		case "credentials_file":
+			c.CredentialsFile = v
+		case "ca_cert_path":
+			c.CACertPath = v
 		case "state_dir":
 			c.StateDir = v
 		case "max_vcpus":

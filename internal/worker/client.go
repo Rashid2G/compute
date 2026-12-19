@@ -207,31 +207,96 @@ func (c *Client) Run(ctx context.Context) error {
 	}
 }
 
-// runOnce establishes one control-plane session. The enrollment token is
-// single-use, but the daemon accepts the same worker name reconnecting with
-// it, so a restarted worker re-enrolls instead of failing permanently.
+// runOnce establishes one control-plane session. When CredentialsFile is
+// configured (or Token holds a per-node cmpn_ credential), it authenticates
+// with Authorization: Bearer <cred> along with X-Worker-Name and X-Worker-ID.
+// Otherwise it falls back to the legacy X-Worker-Token enrollment header.
 func (c *Client) runOnce(ctx context.Context) error {
-	u, e := url.Parse(c.Config.ControlPlaneURL)
+	cpURL := strings.TrimSpace(c.Config.ControlPlaneURL)
+	workerID := strings.TrimSpace(c.Config.WorkerID)
+	workerName := strings.TrimSpace(c.Config.Name)
+	poolID := strings.TrimSpace(c.Config.PoolID)
+	token := strings.TrimSpace(c.Config.Token)
+	var bearerCred string
+	var wsURL string
+
+	if strings.HasPrefix(token, "cmpn_") {
+		bearerCred = token
+	}
+	if credsPath := strings.TrimSpace(c.Config.CredentialsFile); credsPath != "" && bearerCred == "" {
+		creds, err := LoadCredentials(credsPath)
+		if err != nil {
+			return err
+		}
+		bearerCred = creds.Credential
+		if cpURL == "" {
+			cpURL = creds.ControlPlaneURL
+			wsURL = strings.TrimSpace(creds.WSURL)
+		}
+		if workerID == "" {
+			workerID = strings.TrimSpace(creds.NodeID)
+		}
+		if workerName == "" {
+			workerName = strings.TrimSpace(creds.Name)
+		}
+		if poolID == "" {
+			poolID = strings.TrimSpace(creds.PoolID)
+		}
+	}
+
+	targetURL := cpURL
+	appendConnectPath := true
+	if wsURL != "" {
+		targetURL = wsURL
+		if parsedWS, err := url.Parse(wsURL); err == nil && strings.HasSuffix(strings.TrimRight(parsedWS.Path, "/"), "/api/v1/worker/connect") {
+			appendConnectPath = false
+		}
+	}
+	u, e := url.Parse(targetURL)
 	if e != nil {
 		return e
 	}
-	u.Path = strings.TrimRight(u.Path, "/") + "/api/v1/worker/connect"
+	if appendConnectPath {
+		u.Path = strings.TrimRight(u.Path, "/") + "/api/v1/worker/connect"
+	}
 	if u.Scheme == "https" {
 		u.Scheme = "wss"
 	} else if u.Scheme == "http" {
 		u.Scheme = "ws"
 	}
-	var dialOpts *websocket.DialOptions
-	if c.Config.Token != "" {
-		headers := http.Header{
-			"X-Worker-Token": []string{c.Config.Token},
-		}
-		if c.Config.Name != "" {
-			headers.Set("X-Worker-Name", c.Config.Name)
-		}
-		dialOpts = &websocket.DialOptions{HTTPHeader: headers}
+
+	headers := http.Header{}
+	authToken := token
+	if bearerCred != "" {
+		headers.Set("Authorization", "Bearer "+bearerCred)
+		authToken = bearerCred
+	} else if token != "" {
+		headers.Set("X-Worker-Token", token)
 	}
-	log.Printf("[worker] connecting to control plane %s (name=%s pool=%s)", u.String(), c.Config.Name, c.Config.PoolID)
+	if workerName != "" {
+		headers.Set("X-Worker-Name", workerName)
+	}
+	if workerID != "" {
+		headers.Set("X-Worker-ID", workerID)
+	}
+
+	var httpClient *http.Client
+	if strings.TrimSpace(c.Config.CACertPath) != "" {
+		hc, err := newHTTPClientWithCA(c.Config.CACertPath, 0)
+		if err != nil {
+			return err
+		}
+		httpClient = hc
+	}
+
+	var dialOpts *websocket.DialOptions
+	if len(headers) > 0 || httpClient != nil {
+		dialOpts = &websocket.DialOptions{
+			HTTPHeader: headers,
+			HTTPClient: httpClient,
+		}
+	}
+	log.Printf("[worker] connecting to control plane %s (name=%s pool=%s id=%s)", u.String(), workerName, poolID, workerID)
 	conn, _, e := websocket.Dial(ctx, u.String(), dialOpts)
 	if e != nil {
 		return e
@@ -251,10 +316,9 @@ func (c *Client) runOnce(ctx context.Context) error {
 		c.closeAllTunnels()
 		_ = conn.Close(websocket.StatusNormalClosure, "")
 	}()
-	workerID := strings.TrimSpace(c.Config.WorkerID)
 	workerMsgID := workerID
 	if workerMsgID == "" {
-		workerMsgID = c.Config.Name
+		workerMsgID = workerName
 	}
 	if workerMsgID == "" {
 		workerMsgID = "hello"
@@ -270,9 +334,9 @@ func (c *Client) runOnce(ctx context.Context) error {
 		},
 		Features:     append([]string(nil), DefaultWorkerFeatures...),
 		Runtimes:     runtimes,
-		Token:        c.Config.Token,
-		Name:         c.Config.Name,
-		PoolID:       c.Config.PoolID,
+		Token:        authToken,
+		Name:         workerName,
+		PoolID:       poolID,
 		Architecture: runtimeArch(),
 		AgentVersion: version.Version,
 		Capabilities: caps,

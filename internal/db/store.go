@@ -1600,6 +1600,48 @@ func (s *Store) DeleteWorkerPool(ctx context.Context, id string) error {
 	return err
 }
 
+const workerNodeSelectColumns = `id, name, pool_id, role, status, underlay_ip, arch, total_vcpus, total_mem_mb, total_disk_mb, allocated_vcpus, allocated_mem_mb, allocated_disk_mb, physical_vcpus, physical_mem_mb, physical_disk_mb, used_vcpus, used_mem_mb, used_disk_mb, running_vms, labels_json, capabilities_json, runtimes_json, protocol_version, features_json, credential_hash, wg_public_key, wg_endpoint, wg_mesh_ip, agent_version, fc_version, last_heartbeat, revoked_at, created_at, updated_at`
+
+func scanWorkerNode(scanner interface{ Scan(dest ...any) error }) (*WorkerNode, error) {
+	n := new(WorkerNode)
+	var rawLastHeartbeat, rawRevokedAt, rawCreated, rawUpdated any
+	if err := scanner.Scan(
+		&n.ID, &n.Name, &n.PoolID, &n.Role, &n.Status, &n.UnderlayIP, &n.Arch,
+		&n.TotalVCPUs, &n.TotalMemMB, &n.TotalDiskMB,
+		&n.AllocatedVCPUs, &n.AllocatedMemMB, &n.AllocatedDiskMB,
+		&n.PhysicalVCPUs, &n.PhysicalMemMB, &n.PhysicalDiskMB,
+		&n.UsedVCPUs, &n.UsedMemMB, &n.UsedDiskMB, &n.RunningVMs,
+		&n.LabelsJSON, &n.CapabilitiesJSON,
+		&n.RuntimesJSON, &n.ProtocolVersion, &n.FeaturesJSON, &n.CredentialHash,
+		&n.WGPublicKey, &n.WGEndpoint, &n.WGMeshIP,
+		&n.AgentVersion, &n.FCVersion, &rawLastHeartbeat, &rawRevokedAt, &rawCreated, &rawUpdated,
+	); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(n.RuntimesJSON) == "" {
+		n.RuntimesJSON = "{}"
+	}
+	if strings.TrimSpace(n.FeaturesJSON) == "" {
+		n.FeaturesJSON = "[]"
+	}
+	if n.ProtocolVersion <= 0 {
+		n.ProtocolVersion = 1
+	}
+	if rawLastHeartbeat != nil {
+		if t := parseDBTime(rawLastHeartbeat); !t.IsZero() {
+			n.LastHeartbeat = &t
+		}
+	}
+	if rawRevokedAt != nil {
+		if t := parseDBTime(rawRevokedAt); !t.IsZero() {
+			n.RevokedAt = &t
+		}
+	}
+	n.CreatedAt = parseDBTime(rawCreated)
+	n.UpdatedAt = parseDBTime(rawUpdated)
+	return n, nil
+}
+
 // SaveWorkerNode inserts or updates a worker node
 func (s *Store) SaveWorkerNode(ctx context.Context, n *WorkerNode) error {
 	s.mu.Lock()
@@ -1609,6 +1651,15 @@ func (s *Store) SaveWorkerNode(ctx context.Context, n *WorkerNode) error {
 		n.CreatedAt = now
 	}
 	n.UpdatedAt = now
+	if strings.TrimSpace(n.RuntimesJSON) == "" {
+		n.RuntimesJSON = "{}"
+	}
+	if strings.TrimSpace(n.FeaturesJSON) == "" {
+		n.FeaturesJSON = "[]"
+	}
+	if n.ProtocolVersion <= 0 {
+		n.ProtocolVersion = 1
+	}
 	query := `INSERT INTO worker_nodes (
 		id, name, pool_id, role, status, underlay_ip, arch,
 		total_vcpus, total_mem_mb, total_disk_mb,
@@ -1616,8 +1667,10 @@ func (s *Store) SaveWorkerNode(ctx context.Context, n *WorkerNode) error {
 		physical_vcpus, physical_mem_mb, physical_disk_mb,
 		used_vcpus, used_mem_mb, used_disk_mb, running_vms,
 		labels_json, capabilities_json,
-		agent_version, fc_version, last_heartbeat, created_at, updated_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		runtimes_json, protocol_version, features_json, credential_hash,
+		wg_public_key, wg_endpoint, wg_mesh_ip,
+		agent_version, fc_version, last_heartbeat, revoked_at, created_at, updated_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT(id) DO UPDATE SET
 		name = excluded.name,
 		pool_id = excluded.pool_id,
@@ -1640,9 +1693,17 @@ func (s *Store) SaveWorkerNode(ctx context.Context, n *WorkerNode) error {
 		running_vms = excluded.running_vms,
 		labels_json = excluded.labels_json,
 		capabilities_json = excluded.capabilities_json,
+		runtimes_json = excluded.runtimes_json,
+		protocol_version = excluded.protocol_version,
+		features_json = excluded.features_json,
+		credential_hash = CASE WHEN excluded.credential_hash != '' THEN excluded.credential_hash ELSE worker_nodes.credential_hash END,
+		wg_public_key = excluded.wg_public_key,
+		wg_endpoint = excluded.wg_endpoint,
+		wg_mesh_ip = excluded.wg_mesh_ip,
 		agent_version = excluded.agent_version,
 		fc_version = excluded.fc_version,
 		last_heartbeat = excluded.last_heartbeat,
+		revoked_at = COALESCE(excluded.revoked_at, worker_nodes.revoked_at),
 		updated_at = excluded.updated_at`
 	_, err := s.db.ExecContext(ctx, query,
 		n.ID, n.Name, n.PoolID, n.Role, n.Status, n.UnderlayIP, n.Arch,
@@ -1651,7 +1712,9 @@ func (s *Store) SaveWorkerNode(ctx context.Context, n *WorkerNode) error {
 		n.PhysicalVCPUs, n.PhysicalMemMB, n.PhysicalDiskMB,
 		n.UsedVCPUs, n.UsedMemMB, n.UsedDiskMB, n.RunningVMs,
 		n.LabelsJSON, n.CapabilitiesJSON,
-		n.AgentVersion, n.FCVersion, n.LastHeartbeat, n.CreatedAt, n.UpdatedAt,
+		n.RuntimesJSON, n.ProtocolVersion, n.FeaturesJSON, n.CredentialHash,
+		n.WGPublicKey, n.WGEndpoint, n.WGMeshIP,
+		n.AgentVersion, n.FCVersion, n.LastHeartbeat, n.RevokedAt, n.CreatedAt, n.UpdatedAt,
 	)
 	return err
 }
@@ -1660,16 +1723,8 @@ func (s *Store) SaveWorkerNode(ctx context.Context, n *WorkerNode) error {
 func (s *Store) GetWorkerNode(ctx context.Context, id string) (*WorkerNode, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	n := new(WorkerNode)
-	err := s.reader().QueryRowContext(ctx, `SELECT id, name, pool_id, role, status, underlay_ip, arch, total_vcpus, total_mem_mb, total_disk_mb, allocated_vcpus, allocated_mem_mb, allocated_disk_mb, physical_vcpus, physical_mem_mb, physical_disk_mb, used_vcpus, used_mem_mb, used_disk_mb, running_vms, labels_json, capabilities_json, agent_version, fc_version, last_heartbeat, created_at, updated_at FROM worker_nodes WHERE id = ? OR name = ? LIMIT 1`, id, id).Scan(
-		&n.ID, &n.Name, &n.PoolID, &n.Role, &n.Status, &n.UnderlayIP, &n.Arch,
-		&n.TotalVCPUs, &n.TotalMemMB, &n.TotalDiskMB,
-		&n.AllocatedVCPUs, &n.AllocatedMemMB, &n.AllocatedDiskMB,
-		&n.PhysicalVCPUs, &n.PhysicalMemMB, &n.PhysicalDiskMB,
-		&n.UsedVCPUs, &n.UsedMemMB, &n.UsedDiskMB, &n.RunningVMs,
-		&n.LabelsJSON, &n.CapabilitiesJSON,
-		&n.AgentVersion, &n.FCVersion, &n.LastHeartbeat, &n.CreatedAt, &n.UpdatedAt,
-	)
+	row := s.reader().QueryRowContext(ctx, `SELECT `+workerNodeSelectColumns+` FROM worker_nodes WHERE id = ? OR name = ? LIMIT 1`, id, id)
+	n, err := scanWorkerNode(row)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -1683,23 +1738,15 @@ func (s *Store) GetWorkerNode(ctx context.Context, id string) (*WorkerNode, erro
 func (s *Store) ListWorkerNodes(ctx context.Context) ([]*WorkerNode, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	rows, err := s.reader().QueryContext(ctx, `SELECT id, name, pool_id, role, status, underlay_ip, arch, total_vcpus, total_mem_mb, total_disk_mb, allocated_vcpus, allocated_mem_mb, allocated_disk_mb, physical_vcpus, physical_mem_mb, physical_disk_mb, used_vcpus, used_mem_mb, used_disk_mb, running_vms, labels_json, capabilities_json, agent_version, fc_version, last_heartbeat, created_at, updated_at FROM worker_nodes ORDER BY created_at DESC`)
+	rows, err := s.reader().QueryContext(ctx, `SELECT `+workerNodeSelectColumns+` FROM worker_nodes ORDER BY created_at DESC`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []*WorkerNode
 	for rows.Next() {
-		n := new(WorkerNode)
-		if err := rows.Scan(
-			&n.ID, &n.Name, &n.PoolID, &n.Role, &n.Status, &n.UnderlayIP, &n.Arch,
-			&n.TotalVCPUs, &n.TotalMemMB, &n.TotalDiskMB,
-			&n.AllocatedVCPUs, &n.AllocatedMemMB, &n.AllocatedDiskMB,
-			&n.PhysicalVCPUs, &n.PhysicalMemMB, &n.PhysicalDiskMB,
-			&n.UsedVCPUs, &n.UsedMemMB, &n.UsedDiskMB, &n.RunningVMs,
-			&n.LabelsJSON, &n.CapabilitiesJSON,
-			&n.AgentVersion, &n.FCVersion, &n.LastHeartbeat, &n.CreatedAt, &n.UpdatedAt,
-		); err != nil {
+		n, err := scanWorkerNode(rows)
+		if err != nil {
 			return nil, err
 		}
 		out = append(out, n)

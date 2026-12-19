@@ -302,6 +302,23 @@ type WorkerToken struct {
 	UsedAt     *time.Time `json:"used_at,omitempty"`
 	CreatedAt  time.Time  `json:"created_at"`
 }
+type NodeInvite struct {
+	ID           string     `json:"id"`
+	TokenHash    string     `json:"-"`
+	TokenPrefix  string     `json:"token_prefix"`
+	Name         string     `json:"name"`
+	PoolID       string     `json:"pool_id"`
+	LabelsJSON   string     `json:"labels_json"`
+	RuntimesJSON string     `json:"runtimes_json"`
+	Reusable     bool       `json:"reusable"`
+	MaxUses      int        `json:"max_uses"`
+	UseCount     int        `json:"use_count"`
+	CreatedBy    string     `json:"created_by"`
+	ExpiresAt    time.Time  `json:"expires_at"`
+	RevokedAt    *time.Time `json:"revoked_at,omitempty"`
+	CreatedAt    time.Time  `json:"created_at"`
+}
+
 type WorkerNode struct {
 	ID               string     `json:"id"`
 	Name             string     `json:"name"`
@@ -327,9 +344,17 @@ type WorkerNode struct {
 	AvailableDiskMB  int        `json:"available_disk_mb"`
 	LabelsJSON       string     `json:"labels_json"`
 	CapabilitiesJSON string     `json:"capabilities_json"`
+	RuntimesJSON     string     `json:"runtimes_json,omitempty"`
+	ProtocolVersion  int        `json:"protocol_version,omitempty"`
+	FeaturesJSON     string     `json:"features_json,omitempty"`
+	CredentialHash   string     `json:"-"`
+	WGPublicKey      string     `json:"wg_public_key,omitempty"`
+	WGEndpoint       string     `json:"wg_endpoint,omitempty"`
+	WGMeshIP         string     `json:"wg_mesh_ip,omitempty"`
 	AgentVersion     string     `json:"agent_version"`
 	FCVersion        string     `json:"fc_version"`
 	LastHeartbeat    *time.Time `json:"last_heartbeat,omitempty"`
+	RevokedAt        *time.Time `json:"revoked_at,omitempty"`
 	CreatedAt        time.Time  `json:"created_at"`
 	UpdatedAt        time.Time  `json:"updated_at"`
 }

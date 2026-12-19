@@ -805,7 +805,7 @@ func TestCLIErrorExplanationAndAvailableCommands(t *testing.T) {
 			name:      "unknown_worker_subcommand",
 			args:      "worker invalidsub",
 			wantError: "Error: unknown worker command 'invalidsub'.",
-			wantHelp:  "Manage worker nodes and enrollment.",
+			wantHelp:  "Manage cluster nodes and node invites (aliased with 'worker').",
 		},
 		{
 			name:      "unknown_pool_subcommand",
@@ -1676,5 +1676,349 @@ func TestNetworkCRUDAndLegacyFallbackCLI(t *testing.T) {
 	}
 	if commandHelp["net"] != commandHelp["network"] {
 		t.Errorf("expected commandHelp[net] alias to match commandHelp[network]")
+	}
+}
+
+func TestParseInviteDuration(t *testing.T) {
+	cases := []struct {
+		in   string
+		want time.Duration
+	}{
+		{"15m", 15 * time.Minute},
+		{"1h", time.Hour},
+		{"24h", 24 * time.Hour},
+		{"7d", 7 * 24 * time.Hour},
+		{"1d", 24 * time.Hour},
+	}
+	for _, tc := range cases {
+		t.Run(tc.in, func(t *testing.T) {
+			got, err := parseInviteDuration(tc.in)
+			if err != nil {
+				t.Fatalf("parseInviteDuration(%q) unexpected error: %v", tc.in, err)
+			}
+			if got != tc.want {
+				t.Fatalf("parseInviteDuration(%q) = %v, want %v", tc.in, got, tc.want)
+			}
+		})
+	}
+	for _, bad := range []string{"", "0d", "-1h", "0s", "abc"} {
+		t.Run("invalid_"+bad, func(t *testing.T) {
+			if _, err := parseInviteDuration(bad); err == nil {
+				t.Fatalf("expected error for invalid duration %q", bad)
+			}
+		})
+	}
+}
+
+func TestFormatWorkerRuntimes(t *testing.T) {
+	cases := []struct {
+		name string
+		caps string
+		want string
+	}{
+		{"all three", `{"runtimes":{"podman":{"available":true},"qemu":{"available":true},"firecracker":{"available":true}}}`, "fc,qemu,podman"},
+		{"podman only", `{"runtimes":{"firecracker":{"available":false},"podman":{"available":true}}}`, "podman"},
+		{"fc only", `{"runtimes":{"firecracker":{"available":true}}}`, "fc"},
+		{"legacy bool", `{"firecracker":true,"podman":true}`, "fc,podman"},
+		{"empty", "", "-"},
+		{"invalid", "{bad", "-"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := formatWorkerRuntimes(tc.caps); got != tc.want {
+				t.Fatalf("formatWorkerRuntimes = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNodeCLIInviteWaitListRevoke(t *testing.T) {
+	var (
+		lastInviteReq  CreateNodeInviteRequest
+		revokedInvite  string
+		revokedNode    string
+		wsSubprotocol  string
+		wsSendEnvelope bool
+	)
+
+	expiresAt := time.Date(2026, 12, 26, 19, 0, 0, 0, time.UTC)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/nodes/invites", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method {
+		case http.MethodPost:
+			var req CreateNodeInviteRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			lastInviteReq = req
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":                     "inv-123",
+				"token_prefix":           "mfi_inv123",
+				"token":                  "mfi_inv123_secret",
+				"name":                   lastInviteReq.Name,
+				"pool_id":                lastInviteReq.PoolID,
+				"labels":                 lastInviteReq.Labels,
+				"runtimes":               lastInviteReq.Runtimes,
+				"reusable":               lastInviteReq.Reusable,
+				"max_uses":               lastInviteReq.MaxUses,
+				"use_count":              0,
+				"expires_at":             expiresAt.Format(time.RFC3339),
+				"created_at":             time.Date(2026, 12, 19, 19, 0, 0, 0, time.UTC).Unix(),
+				"install_command":        "curl -fsSL https://example.com/install.sh | sudo sh -s -- --token mfi_inv123_secret",
+				"docker_compose_command": "COMPUTE_WORKER_TOKEN=mfi_inv123_secret docker compose -f docker-compose.worker.yml up -d",
+			})
+		case http.MethodGet:
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"id":           "inv-123",
+					"token_prefix": "mfi_inv123",
+					"name":         "edge-1",
+					"pool_id":      "gpu",
+					"runtimes":     []string{"firecracker", "podman"},
+					"reusable":     true,
+					"max_uses":     5,
+					"use_count":    2,
+					"expires_at":   expiresAt.Format(time.RFC3339),
+				},
+				{
+					"id":           "inv-revoked",
+					"token_prefix": "mfi_rev",
+					"pool_id":      "default",
+					"use_count":    0,
+					"expires_at":   expiresAt.Unix(),
+					"revoked_at":   time.Date(2026, 12, 19, 18, 0, 0, 0, time.UTC).Format(time.RFC3339),
+				},
+			})
+		}
+	})
+
+	mux.HandleFunc("/api/v1/nodes/invites/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodDelete {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		revokedInvite = strings.TrimPrefix(r.URL.Path, "/api/v1/nodes/invites/")
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"status":"revoked","id":%q}`, revokedInvite)
+	})
+
+	mux.HandleFunc("/api/v1/nodes/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/revoke") {
+			rest := strings.TrimPrefix(r.URL.Path, "/api/v1/nodes/")
+			revokedNode = strings.TrimSuffix(rest, "/revoke")
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"status":"revoked","id":%q}`, revokedNode)
+			return
+		}
+		http.NotFound(w, r)
+	})
+
+	mux.HandleFunc("/api/v1/workers", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintln(w, `[
+			{"id":"nod-1","name":"bare-metal","pool_id":"default","status":"ready","arch":"amd64","total_vcpus":16,"total_mem_mb":32768,"total_disk_mb":204800,"capabilities_json":"{\"runtimes\":{\"firecracker\":{\"available\":true},\"qemu\":{\"available\":true},\"podman\":{\"available\":true}}}"},
+			{"id":"nod-2","name":"container-host","pool_id":"edge","status":"ready","arch":"arm64","total_vcpus":4,"total_mem_mb":8192,"total_disk_mb":51200,"capabilities_json":"{\"runtimes\":{\"firecracker\":{\"available\":false},\"podman\":{\"available\":true}}}"}
+		]`)
+	})
+
+	mux.HandleFunc("/api/v1/ws", func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+			Subprotocols: []string{"compute.v1"},
+		})
+		if err != nil {
+			return
+		}
+		defer conn.Close(websocket.StatusNormalClosure, "")
+		wsSubprotocol = conn.Subprotocol()
+
+		ctx := r.Context()
+		// Non-matching node (different name and pool) should be skipped.
+		_ = conn.Write(ctx, websocket.MessageText, []byte(`{"type":"node.joined","id":"nod-other","name":"other-node","pool_id":"other-pool"}`))
+		time.Sleep(10 * time.Millisecond)
+
+		if wsSendEnvelope {
+			msg := `{"t":"evt","topic":"node.joined","data":{"id":"nod-env","name":"edge-env","pool_id":"default","arch":"arm64","total_vcpus":4,"total_mem_mb":8192,"total_disk_mb":51200,"runtimes":["podman"]}}`
+			_ = conn.Write(ctx, websocket.MessageText, []byte(msg))
+		} else {
+			msg := `{"type":"node.joined","id":"nod-99","name":"edge-1","pool_id":"gpu","arch":"amd64","total_vcpus":16,"total_mem_mb":32768,"total_disk_mb":512000,"capabilities_json":"{\"runtimes\":{\"firecracker\":{\"available\":true},\"qemu\":{\"available\":true},\"podman\":{\"available\":true}}}"}`
+			_ = conn.Write(ctx, websocket.MessageText, []byte(msg))
+		}
+		time.Sleep(25 * time.Millisecond)
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	runCLI := func(args ...string) (string, string, error) {
+		t.Helper()
+		cmdArgs := append([]string{"-test.run=TestCLIHelperProcess", "--"}, args...)
+		cmd := exec.Command(os.Args[0], cmdArgs...)
+		cmd.Env = append(os.Environ(), "COMPUTE_TEST_HELPER=1", "COMPUTE_DAEMON="+srv.URL)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		return stdout.String(), stderr.String(), err
+	}
+
+	// 1. node invite (non-JSON) with all flags & 7d expiry
+	stdout, stderr, err := runCLI(
+		"node", "invite",
+		"--name", "edge-1",
+		"--pool", "gpu",
+		"--runtimes", "firecracker,qemu,podman",
+		"--label", "region=us-east",
+		"--label", "tier=metal",
+		"--reusable",
+		"--max-uses", "5",
+		"--expires", "7d",
+	)
+	if err != nil {
+		t.Fatalf("node invite failed: %v\nstdout: %s\nstderr: %s", err, stdout, stderr)
+	}
+	if lastInviteReq.Name != "edge-1" || lastInviteReq.PoolID != "gpu" || !lastInviteReq.Reusable || lastInviteReq.MaxUses != 5 {
+		t.Fatalf("unexpected invite request: %+v", lastInviteReq)
+	}
+	if lastInviteReq.ExpiresInSeconds != 7*24*3600 {
+		t.Fatalf("expires_in_seconds = %d, want %d", lastInviteReq.ExpiresInSeconds, 7*24*3600)
+	}
+	if lastInviteReq.Labels["region"] != "us-east" || lastInviteReq.Labels["tier"] != "metal" {
+		t.Fatalf("unexpected labels: %+v", lastInviteReq.Labels)
+	}
+	if strings.Join(lastInviteReq.Runtimes, ",") != "firecracker,qemu,podman" {
+		t.Fatalf("unexpected runtimes: %+v", lastInviteReq.Runtimes)
+	}
+	for _, want := range []string{"inv-123", "gpu", "fc,qemu,podman", "curl -fsSL https://example.com/install.sh", "docker-compose.worker.yml", "2026-12-26T19:00:00Z"} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("node invite output missing %q:\n%s", want, stdout)
+		}
+	}
+
+	// 2. node invite --json
+	stdout, stderr, err = runCLI("node", "invite", "--name", "edge-json", "--expires", "24h", "--json")
+	if err != nil {
+		t.Fatalf("node invite --json failed: %v\nstderr: %s", err, stderr)
+	}
+	var inv NodeInviteRecord
+	if err := json.Unmarshal([]byte(stdout), &inv); err != nil {
+		t.Fatalf("invalid invite JSON: %v\n%s", err, stdout)
+	}
+	if inv.ID != "inv-123" || inv.Token != "mfi_inv123_secret" || lastInviteReq.ExpiresInSeconds != 24*3600 {
+		t.Fatalf("unexpected JSON invite: %+v req=%+v", inv, lastInviteReq)
+	}
+
+	// 3. node invite --wait (direct node.joined frame, skips non-matching name)
+	wsSendEnvelope = false
+	stdout, stderr, err = runCLI("node", "invite", "--name", "edge-1", "--pool", "gpu", "--wait", "--wait-timeout", "5s")
+	if err != nil {
+		t.Fatalf("node invite --wait failed: %v\nstdout: %s\nstderr: %s", err, stdout, stderr)
+	}
+	if wsSubprotocol != "compute.v1" {
+		t.Fatalf("ws subprotocol = %q, want compute.v1", wsSubprotocol)
+	}
+	for _, want := range []string{"Waiting for node to connect...", "Node joined!", "nod-99", "edge-1", "gpu", "fc,qemu,podman", "16", "32Gi", "500Gi", "amd64"} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("node invite --wait output missing %q:\n%s", want, stdout)
+		}
+	}
+	if strings.Contains(stdout, "other-node") {
+		t.Fatalf("node invite --wait should have ignored non-matching node:\n%s", stdout)
+	}
+
+	// 4. node invite --wait with api.Evt envelope and unset --name
+	wsSendEnvelope = true
+	stdout, stderr, err = runCLI("node", "invite", "--pool", "default", "--wait", "--wait-timeout", "5s")
+	if err != nil {
+		t.Fatalf("node invite --wait (envelope) failed: %v\nstdout: %s\nstderr: %s", err, stdout, stderr)
+	}
+	for _, want := range []string{"Waiting for node to connect...", "nod-env", "edge-env", "podman", "8Gi", "50Gi", "arm64"} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("node invite --wait (envelope) missing %q:\n%s", want, stdout)
+		}
+	}
+
+	// 5. node ls & worker ls render RUNTIMES pills
+	for _, alias := range []string{"node", "worker"} {
+		stdout, stderr, err = runCLI(alias, "ls")
+		if err != nil {
+			t.Fatalf("%s ls failed: %v\nstderr: %s", alias, err, stderr)
+		}
+		for _, want := range []string{"ID", "NAME", "POOL", "STATUS", "RUNTIMES", "CPU", "MEM", "DISK", "ARCH", "bare-metal", "fc,qemu,podman", "32Gi", "200Gi", "container-host", "podman", "8Gi", "50Gi"} {
+			if !strings.Contains(stdout, want) {
+				t.Fatalf("%s ls output missing %q:\n%s", alias, want, stdout)
+			}
+		}
+	}
+
+	// node ls --json
+	stdout, stderr, err = runCLI("node", "ls", "--json")
+	if err != nil {
+		t.Fatalf("node ls --json failed: %v\nstderr: %s", err, stderr)
+	}
+	var nodes []*db.WorkerNode
+	if err := json.Unmarshal([]byte(stdout), &nodes); err != nil {
+		t.Fatalf("invalid node ls JSON: %v\n%s", err, stdout)
+	}
+	if len(nodes) != 2 || nodes[0].ID != "nod-1" {
+		t.Fatalf("unexpected nodes JSON: %+v", nodes)
+	}
+
+	// 6. node invites list / ls (text & --json) and revoke
+	stdout, stderr, err = runCLI("node", "invites", "list")
+	if err != nil {
+		t.Fatalf("node invites list failed: %v\nstderr: %s", err, stderr)
+	}
+	for _, want := range []string{"inv-123", "edge-1", "mfi_inv123", "gpu", "fc,podman", "2/5", "active", "inv-revoked", "revoked"} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("node invites list missing %q:\n%s", want, stdout)
+		}
+	}
+	stdout, stderr, err = runCLI("node", "invites", "--json")
+	if err != nil {
+		t.Fatalf("node invites --json failed: %v\nstderr: %s", err, stderr)
+	}
+	var listedInvites []*NodeInviteRecord
+	if err := json.Unmarshal([]byte(stdout), &listedInvites); err != nil {
+		t.Fatalf("invalid invites JSON: %v\n%s", err, stdout)
+	}
+	if len(listedInvites) != 2 || listedInvites[0].ID != "inv-123" || listedInvites[1].RevokedAt == nil {
+		t.Fatalf("unexpected listed invites: %+v", listedInvites)
+	}
+
+	stdout, stderr, err = runCLI("node", "invites", "revoke", "inv-123")
+	if err != nil || revokedInvite != "inv-123" || !strings.Contains(stdout, "Invite inv-123 revoked") {
+		t.Fatalf("node invites revoke failed: err=%v revoked=%q out=%q stderr=%q", err, revokedInvite, stdout, stderr)
+	}
+
+	// 7. node revoke <id> (text & --json)
+	stdout, stderr, err = runCLI("node", "revoke", "nod-1")
+	if err != nil || revokedNode != "nod-1" || !strings.Contains(stdout, "Node nod-1 revoked") {
+		t.Fatalf("node revoke failed: err=%v revoked=%q out=%q stderr=%q", err, revokedNode, stdout, stderr)
+	}
+	stdout, stderr, err = runCLI("node", "revoke", "nod-2", "--json")
+	if err != nil || revokedNode != "nod-2" || !strings.Contains(stdout, `"status": "revoked"`) {
+		t.Fatalf("node revoke --json failed: err=%v revoked=%q out=%q stderr=%q", err, revokedNode, stdout, stderr)
+	}
+
+	// 8. parseNodeJoinedEvent handles nested {"type":"node.joined","node":{...},"runtimes":{...}} frame
+	nestedFrame := []byte(`{"type":"node.joined","node":{"id":"nod-nested","name":"metal-2","pool_id":"gpu","arch":"amd64"},"runtimes":{"firecracker":{"available":true},"qemu":{"available":true},"podman":{"available":true}}}`)
+	parsedEv, ok := parseNodeJoinedEvent(nestedFrame)
+	if !ok {
+		t.Fatalf("parseNodeJoinedEvent failed for nested node+runtimes frame")
+	}
+	if parsedEv.effectiveID() != "nod-nested" || parsedEv.Name != "metal-2" || parsedEv.effectivePool() != "gpu" || parsedEv.detectedRuntimes() != "fc,qemu,podman" {
+		t.Fatalf("unexpected parsed nested event: %+v runtimes=%s", parsedEv, parsedEv.detectedRuntimes())
+	}
+
+	// 9. Top-level node/nodes help
+	for _, cmd := range []string{"node", "nodes", "worker", "workers"} {
+		stdout, stderr, err = runCLI(cmd)
+		if err != nil || !strings.Contains(stdout, "invite") || !strings.Contains(stdout, "revoke") || !strings.Contains(stdout, "invites") {
+			t.Fatalf("%s help failed: err=%v stdout=%q stderr=%q", cmd, err, stdout, stderr)
+		}
 	}
 }

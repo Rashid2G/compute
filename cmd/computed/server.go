@@ -965,8 +965,16 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/v1/worker-tokens/", s.wrapAuth(s.handleWorkerTokens))
 	s.mux.HandleFunc("/api/v1/workers", s.wrapAuth(s.handleWorkers))
 	s.mux.HandleFunc("/api/v1/workers/", s.wrapAuth(s.handleWorkerActions))
+	s.mux.HandleFunc("/api/v1/workers/invites", s.wrapAuth(s.handleNodeInvites))
+	s.mux.HandleFunc("/api/v1/workers/invites/", s.wrapAuth(s.handleNodeInviteActions))
+	s.mux.HandleFunc("/api/v1/workers/join", s.handleNodeJoin)
 	s.mux.HandleFunc("/api/v1/nodes", s.wrapAuth(s.handleWorkers))
 	s.mux.HandleFunc("/api/v1/nodes/", s.wrapAuth(s.handleWorkerActions))
+	s.mux.HandleFunc("/api/v1/nodes/invites", s.wrapAuth(s.handleNodeInvites))
+	s.mux.HandleFunc("/api/v1/nodes/invites/", s.wrapAuth(s.handleNodeInviteActions))
+	s.mux.HandleFunc("/api/v1/nodes/join", s.handleNodeJoin)
+	s.mux.HandleFunc("/join/install.sh", s.handleJoinInstallScript)
+	s.mux.HandleFunc("/downloads/", s.handleWorkerDownloads)
 	s.mux.HandleFunc("/api/v1/pools", s.wrapAuth(s.handlePools))
 	s.mux.HandleFunc("/api/v1/pools/", s.wrapAuth(s.handlePoolActions))
 	s.mux.HandleFunc("/api/v1/jobs", s.wrapAuth(s.handleJobs))
@@ -3464,6 +3472,7 @@ func snapshotStats(vms []*db.VM, limits config.ResourceLimits) *vm.StatsResult {
 type wsClient struct {
 	authCtx  *auth.AuthContext
 	notifyCh chan struct{}
+	eventCh  chan []byte
 }
 
 func (s *Server) registerWSClient(c *wsClient) {
@@ -3579,6 +3588,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	client := &wsClient{
 		authCtx:  authCtx,
 		notifyCh: make(chan struct{}, 1),
+		eventCh:  make(chan []byte, 16),
 	}
 	s.registerWSClient(client)
 	defer s.unregisterWSClient(client)
@@ -3625,6 +3635,10 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		case <-ctx.Done():
 			_ = conn.Close(websocket.StatusNormalClosure, "")
 			return
+		case evtFrame := <-client.eventCh:
+			if err := conn.Write(ctx, websocket.MessageText, evtFrame); err != nil {
+				return
+			}
 		case <-client.notifyCh:
 			if err := writeSnapshot(); err != nil {
 				return
@@ -4992,7 +5006,15 @@ func (s *Server) handleWorkerConnect(w http.ResponseWriter, r *http.Request) {
 		workerToken = t
 	}
 
-	if s.authEnabled() {
+	var credNode *db.WorkerNode
+	if st := s.getStore(); st != nil && strings.HasPrefix(workerToken, "cmpn_") {
+		verifiedNode, credErr := st.VerifyNodeCredential(r.Context(), workerToken)
+		if credErr != nil {
+			http.Error(w, "unauthorized: "+credErr.Error(), http.StatusUnauthorized)
+			return
+		}
+		credNode = verifiedNode
+	} else if s.authEnabled() {
 		if workerToken == "" {
 			http.Error(w, "unauthorized: worker token required", http.StatusUnauthorized)
 			return
@@ -5048,9 +5070,11 @@ func (s *Server) handleWorkerConnect(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Resolve pool: token.PoolID -> hello.PoolID -> "default"
+	// Resolve pool: credential node -> token.PoolID -> hello.PoolID -> "default"
 	poolID := "default"
-	if tokenRecord != nil && strings.TrimSpace(tokenRecord.PoolID) != "" {
+	if credNode != nil && strings.TrimSpace(credNode.PoolID) != "" {
+		poolID = strings.TrimSpace(credNode.PoolID)
+	} else if tokenRecord != nil && strings.TrimSpace(tokenRecord.PoolID) != "" {
 		poolID = strings.TrimSpace(tokenRecord.PoolID)
 	} else if strings.TrimSpace(hello.PoolID) != "" {
 		poolID = strings.TrimSpace(hello.PoolID)
@@ -5071,6 +5095,14 @@ func (s *Server) handleWorkerConnect(w http.ResponseWriter, r *http.Request) {
 
 	workerName := strings.TrimSpace(hello.Name)
 	workerID := strings.TrimSpace(hello.WorkerID)
+	if credNode != nil {
+		if credNode.ID != "" {
+			workerID = credNode.ID
+		}
+		if workerName == "" && credNode.Name != "" {
+			workerName = credNode.Name
+		}
+	}
 	if workerID == "" {
 		workerID = strings.TrimSpace(hello.ID)
 	}
@@ -5177,6 +5209,23 @@ func (s *Server) handleWorkerConnect(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		runtimesJSON := "{}"
+		if len(hello.Runtimes) > 0 {
+			if b, err := json.Marshal(hello.Runtimes); err == nil {
+				runtimesJSON = string(b)
+			}
+		}
+		featuresJSON := "[]"
+		if len(hello.Features) > 0 {
+			if b, err := json.Marshal(hello.Features); err == nil {
+				featuresJSON = string(b)
+			}
+		}
+		protoVer := hello.Version
+		if protoVer <= 0 {
+			protoVer = 1
+		}
+
 		node := &db.WorkerNode{
 			ID:               workerID,
 			Name:             workerName,
@@ -5197,12 +5246,16 @@ func (s *Server) handleWorkerConnect(w http.ResponseWriter, r *http.Request) {
 			FCVersion:        workerFCVersion,
 			UnderlayIP:       workerUnderlayIP(hello.Capabilities),
 			CapabilitiesJSON: string(capJSON),
+			RuntimesJSON:     runtimesJSON,
+			ProtocolVersion:  protoVer,
+			FeaturesJSON:     featuresJSON,
 			LastHeartbeat:    &now,
 			CreatedAt:        createdAt,
 			UpdatedAt:        now,
 		}
 		s.enrichWorkerNodes([]*db.WorkerNode{node})
 		_ = st.SaveWorkerNode(ctx, node)
+		s.broadcastNodeJoined(node, hello.Runtimes)
 	}
 
 	ack := api.WorkerHelloAck{
@@ -5317,15 +5370,12 @@ func (s *Server) handleWorkerTokens(w http.ResponseWriter, r *http.Request) {
 		}
 		out := make([]api.WorkerTokenResponse, 0, len(tokens))
 		for _, t := range tokens {
-			prefix := t.Token
-			if len(prefix) > 8 {
-				prefix = prefix[:8]
-			}
+			maskID := workerTokenMaskID(t.Token)
+			prefix := maskID
 			expUnix := t.ExpiresAt.Unix()
 			out = append(out, api.WorkerTokenResponse{
-				ID:        t.Token,
+				ID:        maskID,
 				Name:      t.Name,
-				Token:     t.Token,
 				Prefix:    prefix,
 				PoolID:    t.PoolID,
 				ExpiresAt: &expUnix,
@@ -5663,6 +5713,7 @@ func (s *Server) handleWorkerActions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	path := strings.TrimPrefix(r.URL.Path, "/api/v1/workers/")
+	path = strings.TrimPrefix(path, "/api/v1/nodes/")
 	path = strings.Trim(path, "/")
 	if path == "" {
 		httpError(w, "worker id required", http.StatusBadRequest)
@@ -5758,6 +5809,9 @@ func (s *Server) handleWorkerActions(w http.ResponseWriter, r *http.Request) {
 		case http.MethodPatch, http.MethodPut:
 			s.handleWorkerUpdate(w, r, id)
 		case http.MethodDelete:
+			if s.workers != nil {
+				s.workers.Disconnect(id, "worker deleted")
+			}
 			if err := st.DeleteWorkerNode(ctx, id); err != nil {
 				httpError(w, err.Error(), http.StatusInternalServerError)
 				return
@@ -5776,6 +5830,8 @@ func (s *Server) handleWorkerActions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch action {
+	case "revoke":
+		s.handleNodeRevoke(w, r, id)
 	case "cordon":
 		var rw *scheduler.Worker
 		if s.workers != nil {

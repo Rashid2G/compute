@@ -441,3 +441,59 @@ type NetworkAllocationResponse struct {
 	NodeID    string `json:"node_id,omitempty"`
 	CreatedAt int64  `json:"created_at"`
 }
+
+// NodeInviteCreateRequest creates a short-lived, hashed worker join invite token.
+type NodeInviteCreateRequest struct {
+	Name             string            `json:"name,omitempty"`
+	PoolID           string            `json:"pool_id,omitempty"`
+	Labels           map[string]string `json:"labels,omitempty"`
+	Runtimes         []string          `json:"runtimes,omitempty"`
+	Reusable         bool              `json:"reusable,omitempty"`
+	MaxUses          int               `json:"max_uses,omitempty"`
+	ExpiresInSeconds int               `json:"expires_in_seconds,omitempty"`
+}
+
+// NodeInviteResponse describes a node join invite. Token, InstallCommand, and
+// DockerComposeCommand are populated only once on POST create and never returned
+// on subsequent GET calls.
+type NodeInviteResponse struct {
+	ID                   string            `json:"id"`
+	TokenPrefix          string            `json:"token_prefix"`
+	Token                string            `json:"token,omitempty"`
+	Name                 string            `json:"name,omitempty"`
+	PoolID               string            `json:"pool_id"`
+	Labels               map[string]string `json:"labels,omitempty"`
+	Runtimes             []string          `json:"runtimes,omitempty"`
+	Reusable             bool              `json:"reusable"`
+	MaxUses              int               `json:"max_uses"`
+	UseCount             int               `json:"use_count"`
+	CreatedBy            string            `json:"created_by,omitempty"`
+	ExpiresAt            int64             `json:"expires_at"`
+	RevokedAt            *int64            `json:"revoked_at,omitempty"`
+	CreatedAt            int64             `json:"created_at"`
+	InstallCommand       string            `json:"install_command,omitempty"`
+	DockerComposeCommand string            `json:"docker_compose_command,omitempty"`
+}
+
+// NodeJoinRequest exchanges an invite token for a unique per-node bearer credential.
+type NodeJoinRequest struct {
+	Token        string                       `json:"token"`
+	Name         string                       `json:"name,omitempty"`
+	Arch         string                       `json:"arch,omitempty"`
+	AgentVersion string                       `json:"agent_version,omitempty"`
+	Runtimes     map[string]RuntimeCapability `json:"runtimes,omitempty"`
+	Capabilities map[string]interface{}       `json:"capabilities,omitempty"`
+	WGPublicKey  string                       `json:"wg_public_key,omitempty"`
+	WGEndpoint   string                       `json:"wg_endpoint,omitempty"`
+}
+
+// NodeJoinResponse returns the one-time per-node bearer credential and control-plane endpoints.
+type NodeJoinResponse struct {
+	NodeID          string   `json:"node_id"`
+	Name            string   `json:"name"`
+	PoolID          string   `json:"pool_id"`
+	Credential      string   `json:"credential"`
+	ControlPlaneURL string   `json:"control_plane_url"`
+	WSURL           string   `json:"ws_url"`
+	Runtimes        []string `json:"runtimes,omitempty"`
+}

@@ -684,6 +684,148 @@ func (c *DaemonClient) ResourceRequest(ctx context.Context, method, path string,
 	return c.doRequest(ctx, method, path, body, result)
 }
 
+// Node Invites & Revocation types & methods
+
+// flexTime decodes JSON timestamps formatted as either RFC3339 strings or
+// Unix epoch integers (seconds or milliseconds) and marshals as RFC3339.
+type flexTime struct {
+	time.Time
+}
+
+func (ft *flexTime) UnmarshalJSON(data []byte) error {
+	s := strings.TrimSpace(string(data))
+	if s == "" || s == "null" {
+		ft.Time = time.Time{}
+		return nil
+	}
+	if strings.HasPrefix(s, `"`) {
+		var str string
+		if err := json.Unmarshal(data, &str); err != nil {
+			return err
+		}
+		str = strings.TrimSpace(str)
+		if str == "" {
+			ft.Time = time.Time{}
+			return nil
+		}
+		t, err := time.Parse(time.RFC3339Nano, str)
+		if err != nil {
+			t, err = time.Parse(time.RFC3339, str)
+		}
+		if err != nil {
+			return err
+		}
+		ft.Time = t
+		return nil
+	}
+	var n int64
+	if err := json.Unmarshal(data, &n); err != nil {
+		return err
+	}
+	if n == 0 {
+		ft.Time = time.Time{}
+		return nil
+	}
+	if n > 1e12 || n < -1e12 {
+		ft.Time = time.UnixMilli(n).UTC()
+	} else {
+		ft.Time = time.Unix(n, 0).UTC()
+	}
+	return nil
+}
+
+func (ft flexTime) MarshalJSON() ([]byte, error) {
+	if ft.Time.IsZero() {
+		return []byte("null"), nil
+	}
+	return json.Marshal(ft.Time.UTC().Format(time.RFC3339))
+}
+
+// CreateNodeInviteRequest is the request payload for POST /api/v1/nodes/invites.
+type CreateNodeInviteRequest struct {
+	Name             string            `json:"name,omitempty"`
+	PoolID           string            `json:"pool_id,omitempty"`
+	Labels           map[string]string `json:"labels,omitempty"`
+	Runtimes         []string          `json:"runtimes,omitempty"`
+	Reusable         bool              `json:"reusable,omitempty"`
+	MaxUses          int               `json:"max_uses,omitempty"`
+	ExpiresInSeconds int64             `json:"expires_in_seconds,omitempty"`
+}
+
+// NodeInviteRecord represents a node invite returned by /api/v1/nodes/invites.
+type NodeInviteRecord struct {
+	ID                   string            `json:"id"`
+	TokenPrefix          string            `json:"token_prefix,omitempty"`
+	Token                string            `json:"token,omitempty"`
+	Name                 string            `json:"name,omitempty"`
+	PoolID               string            `json:"pool_id,omitempty"`
+	Labels               map[string]string `json:"labels,omitempty"`
+	Runtimes             []string          `json:"runtimes,omitempty"`
+	Reusable             bool              `json:"reusable,omitempty"`
+	MaxUses              int               `json:"max_uses,omitempty"`
+	UseCount             int               `json:"use_count,omitempty"`
+	CreatedBy            string            `json:"created_by,omitempty"`
+	ExpiresAt            flexTime          `json:"expires_at,omitzero"`
+	RevokedAt            *flexTime         `json:"revoked_at,omitempty"`
+	CreatedAt            flexTime          `json:"created_at,omitzero"`
+	InstallCommand       string            `json:"install_command,omitempty"`
+	DockerComposeCommand string            `json:"docker_compose_command,omitempty"`
+}
+
+func (c *DaemonClient) CreateNodeInvite(ctx context.Context, req CreateNodeInviteRequest) (*NodeInviteRecord, error) {
+	var rec NodeInviteRecord
+	if err := c.doRequest(ctx, http.MethodPost, "/api/v1/nodes/invites", req, &rec); err != nil {
+		return nil, err
+	}
+	return &rec, nil
+}
+
+func (c *DaemonClient) ListNodeInvites(ctx context.Context) ([]*NodeInviteRecord, error) {
+	var raw json.RawMessage
+	if err := c.doRequest(ctx, http.MethodGet, "/api/v1/nodes/invites", nil, &raw); err != nil {
+		return nil, err
+	}
+	var invites []*NodeInviteRecord
+	if err := json.Unmarshal(raw, &invites); err == nil {
+		return invites, nil
+	}
+	var wrapped struct {
+		Invites []*NodeInviteRecord `json:"invites"`
+	}
+	if err := json.Unmarshal(raw, &wrapped); err != nil {
+		return nil, fmt.Errorf("invalid node invites response: %w", err)
+	}
+	return wrapped.Invites, nil
+}
+
+func (c *DaemonClient) RevokeNodeInvite(ctx context.Context, id string) error {
+	return c.doRequest(ctx, http.MethodDelete, "/api/v1/nodes/invites/"+url.PathEscape(id), nil, nil)
+}
+
+func (c *DaemonClient) RevokeWorkerNode(ctx context.Context, idOrName string) error {
+	return c.doRequest(ctx, http.MethodPost, "/api/v1/nodes/"+url.PathEscape(idOrName)+"/revoke", nil, nil)
+}
+
+func (c *DaemonClient) DialEventsWS(ctx context.Context) (*websocket.Conn, error) {
+	wsURL := c.wsBaseURL() + "/api/v1/ws"
+	header := make(http.Header)
+	if c.apiKey != "" {
+		header.Set("Authorization", "Bearer "+c.apiKey)
+		header.Set("X-API-Key", c.apiKey)
+	}
+	httpClient := c.streamClient
+	if httpClient == nil {
+		httpClient = c.httpClient
+	}
+	opts := &websocket.DialOptions{
+		HTTPClient:   httpClient,
+		HTTPHeader:   header,
+		Subprotocols: []string{api.Subprotocol},
+	}
+	conn, _, err := websocket.Dial(ctx, wsURL, opts)
+	return conn, err
+}
+
 // Worker, Pool, and Job client methods
 
 func (c *DaemonClient) CreateWorkerToken(ctx context.Context, req api.WorkerTokenCreateRequest) (*api.WorkerTokenResponse, error) {

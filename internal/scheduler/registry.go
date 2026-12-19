@@ -256,6 +256,27 @@ func (r *WorkerRegistry) Remove(id string, conn *websocket.Conn) {
 	}
 }
 
+// Disconnect forcibly closes the active WebSocket connection for worker id and removes it from the registry.
+func (r *WorkerRegistry) Disconnect(id, reason string) bool {
+	r.mu.Lock()
+	removed := r.workers[id]
+	if removed != nil {
+		delete(r.workers, id)
+	}
+	r.mu.Unlock()
+	if removed == nil {
+		return false
+	}
+	if reason == "" {
+		reason = "worker revoked"
+	}
+	removed.closeAll(errors.New(reason))
+	if removed.conn != nil {
+		_ = removed.conn.Close(websocket.StatusPolicyViolation, reason)
+	}
+	return true
+}
+
 func (r *WorkerRegistry) Get(id string) (*Worker, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()

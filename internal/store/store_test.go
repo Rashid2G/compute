@@ -26,7 +26,7 @@ func TestStore_OpenAndMigrations(t *testing.T) {
 		"users", "sessions", "api_keys", "nodes",
 		"sizes", "kernels", "images", "image_node_cache", "registry_credentials",
 		"templates", "user_ssh_keys", "volumes", "operations", "settings",
-		"vms", "networks", "network_ip_allocations",
+		"vms", "networks", "network_ip_allocations", "node_invites",
 	}
 
 	for _, table := range tables {

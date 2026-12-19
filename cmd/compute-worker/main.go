@@ -44,6 +44,8 @@ func main() {
 		runCheckCommand(os.Args[2:])
 	case "init-images":
 		runInitImagesCommand(os.Args[2:])
+	case "join":
+		runJoinCommand(os.Args[2:])
 	case "run":
 		runWorkerCommand(os.Args[2:])
 	default:
@@ -56,6 +58,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "Compute Worker Agent — Firecracker microVM and job executor")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Usage:")
+	fmt.Fprintln(w, "  compute-worker join [flags]         Join a cluster with a one-time token and save credentials")
 	fmt.Fprintln(w, "  compute-worker run [flags]          Connect to control plane and execute sandboxes/jobs")
 	fmt.Fprintln(w, "  compute-worker check [flags]        Run host KVM/Firecracker/network/image readiness checks")
 	fmt.Fprintln(w, "  compute-worker init-images [flags]  Bootstrap base kernel, rootfs, and SSH key")
@@ -182,11 +185,126 @@ func runInitImagesCommand(args []string) {
 	}
 }
 
+func executeJoin(ctx context.Context, opts worker.JoinOptions, credsFile, pool string, out io.Writer) (*worker.NodeCredentials, error) {
+	creds, err := worker.JoinCluster(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(pool) != "" && strings.TrimSpace(creds.PoolID) == "" {
+		creds.PoolID = strings.TrimSpace(pool)
+	}
+	if err := worker.SaveCredentials(credsFile, creds); err != nil {
+		return nil, err
+	}
+	if out != nil {
+		if creds.PoolID != "" {
+			fmt.Fprintf(out, "Joined cluster %s as node %s (id=%s pool=%s). Credentials saved to %s\n",
+				creds.ControlPlaneURL, creds.Name, creds.NodeID, creds.PoolID, credsFile)
+		} else {
+			fmt.Fprintf(out, "Joined cluster %s as node %s (id=%s). Credentials saved to %s\n",
+				creds.ControlPlaneURL, creds.Name, creds.NodeID, credsFile)
+		}
+	}
+	return creds, nil
+}
+
+func applyCredentialsToConfig(c *worker.Config, explicitName bool) error {
+	if strings.TrimSpace(c.CredentialsFile) == "" {
+		return nil
+	}
+	creds, err := worker.LoadCredentials(c.CredentialsFile)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(c.ControlPlaneURL) == "" {
+		c.ControlPlaneURL = creds.ControlPlaneURL
+	}
+	if strings.TrimSpace(c.WorkerID) == "" {
+		c.WorkerID = creds.NodeID
+	}
+	if (!explicitName || strings.TrimSpace(c.Name) == "") && strings.TrimSpace(creds.Name) != "" {
+		c.Name = creds.Name
+	}
+	if strings.TrimSpace(c.PoolID) == "" {
+		c.PoolID = creds.PoolID
+	}
+	if strings.TrimSpace(c.Token) == "" {
+		c.Token = creds.Credential
+	}
+	return nil
+}
+
+func runJoinCommand(args []string) {
+	defaultCreds := strings.TrimSpace(os.Getenv("COMPUTE_CREDENTIALS_FILE"))
+	if defaultCreds == "" {
+		defaultCreds = worker.DefaultCredentialsFile
+	}
+	f := flag.NewFlagSet("join", flag.ExitOnError)
+	cp := f.String("control-plane", os.Getenv("COMPUTE_CONTROL_PLANE"), "control plane URL")
+	token := f.String("token", os.Getenv("COMPUTE_JOIN_TOKEN"), "one-time join token (defaults to COMPUTE_JOIN_TOKEN)")
+	name := f.String("name", os.Getenv("COMPUTE_WORKER_NAME"), "worker node name")
+	pool := f.String("pool", os.Getenv("COMPUTE_POOL_ID"), "pool ID")
+	credsFile := f.String("creds-file", defaultCreds, "path to persist node credentials JSON")
+	caCert := f.String("cacert", os.Getenv("COMPUTE_CA_CERT"), "path to custom CA certificate bundle")
+	firecrackerBin := f.String("firecracker-bin", os.Getenv("COMPUTE_FIRECRACKER_BIN"), "path to firecracker binary")
+	jailer := f.Bool("jailer", false, "report jailer enabled capability")
+	wgPubKey := f.String("wg-public-key", "", "WireGuard public key (optional)")
+	wgEndpoint := f.String("wg-endpoint", "", "WireGuard endpoint host:port (optional)")
+	runAfter := f.Bool("run", false, "immediately start the worker after joining")
+	_ = f.Parse(args)
+
+	if strings.TrimSpace(*cp) == "" {
+		log.Fatal("[worker] --control-plane (or COMPUTE_CONTROL_PLANE) is required")
+	}
+	if strings.TrimSpace(*token) == "" {
+		log.Fatal("[worker] --token (or COMPUTE_JOIN_TOKEN) is required")
+	}
+
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+
+	creds, err := executeJoin(ctx, worker.JoinOptions{
+		ControlPlaneURL: *cp,
+		JoinToken:       *token,
+		Name:            *name,
+		CACertPath:      *caCert,
+		WGPublicKey:     *wgPubKey,
+		WGEndpoint:      *wgEndpoint,
+		FirecrackerBin:  *firecrackerBin,
+		JailerEnabled:   *jailer,
+	}, *credsFile, *pool, os.Stdout)
+	if err != nil {
+		log.Fatalf("[worker] join failed: %v", err)
+	}
+
+	if *runAfter {
+		runArgs := []string{"--creds-file", *credsFile}
+		if strings.TrimSpace(*caCert) != "" {
+			runArgs = append(runArgs, "--cacert", *caCert)
+		}
+		if strings.TrimSpace(creds.PoolID) != "" {
+			runArgs = append(runArgs, "--pool", creds.PoolID)
+		}
+		if strings.TrimSpace(*name) != "" {
+			runArgs = append(runArgs, "--name", *name)
+		}
+		if strings.TrimSpace(*firecrackerBin) != "" {
+			runArgs = append(runArgs, "--firecracker-bin", *firecrackerBin)
+		}
+		if *jailer {
+			runArgs = append(runArgs, "--jailer")
+		}
+		runWorkerCommand(runArgs)
+	}
+}
+
 func runWorkerCommand(args []string) {
 	f := flag.NewFlagSet("run", flag.ExitOnError)
 	configPath := f.String("config", "", "config file")
 	cp := f.String("control-plane", "", "control plane URL")
 	token := f.String("token", "", "worker token")
+	credsFile := f.String("creds-file", "", "path to persisted node credentials JSON")
+	caCert := f.String("cacert", "", "path to custom CA certificate bundle")
 	name := f.String("name", "", "worker name")
 	pool := f.String("pool", "", "pool ID")
 	maxVCPUs := f.Int("max-vcpus", 0, "maximum vCPUs to allocate on this worker")
@@ -206,6 +324,8 @@ func runWorkerCommand(args []string) {
 	bridge := f.String("bridge", "", "host sandbox bridge name")
 	networkMode := f.String("network-mode", "", "sandbox network mode (nat|bridge|nic|wired)")
 	_ = f.Parse(args)
+	healthListenSet := false
+	nameSet := strings.TrimSpace(os.Getenv("COMPUTE_WORKER_NAME")) != ""
 	f.Visit(func(fl *flag.Flag) {
 		switch fl.Name {
 		case "jailer":
@@ -213,18 +333,14 @@ func runWorkerCommand(args []string) {
 		case "auto-init-images":
 			autoInitSet = true
 		case "health-listen":
-			// handled below via Visit check
-		}
-	})
-	healthListenSet := false
-	f.Visit(func(fl *flag.Flag) {
-		if fl.Name == "health-listen" {
 			healthListenSet = true
+		case "name":
+			nameSet = true
 		}
 	})
 
 	c, e := worker.LoadConfig(*configPath)
-	if e != nil && *cp == "" {
+	if e != nil && *cp == "" && *credsFile == "" {
 		log.Fatal(e)
 	}
 	if *cp != "" {
@@ -233,11 +349,23 @@ func runWorkerCommand(args []string) {
 	if *token != "" {
 		c.Token = *token
 	}
+	if *credsFile != "" {
+		c.CredentialsFile = *credsFile
+	}
+	if *caCert != "" {
+		c.CACertPath = *caCert
+	}
 	if *name != "" {
 		c.Name = *name
 	}
 	if *pool != "" {
 		c.PoolID = *pool
+	}
+	if err := applyCredentialsToConfig(&c, nameSet); err != nil {
+		log.Fatalf("[worker] failed to load credentials: %v", err)
+	}
+	if strings.TrimSpace(c.ControlPlaneURL) == "" {
+		log.Fatal("control plane URL is required (set --control-plane, COMPUTE_CONTROL_PLANE, or --creds-file)")
 	}
 	if *maxVCPUs > 0 {
 		c.MaxVCPUs = *maxVCPUs
@@ -288,8 +416,8 @@ func runWorkerCommand(args []string) {
 		c.NetworkMode = *networkMode
 	}
 
-	if c.Token == "" && !c.AllowLocalExec {
-		log.Fatal("COMPUTE_WORKER_TOKEN is required to enroll a worker; create one with `compute worker token create --name <name>`")
+	if c.Token == "" && c.CredentialsFile == "" && !c.AllowLocalExec {
+		log.Fatal("credentials are required: run `compute-worker join` (or pass --creds-file) or set COMPUTE_WORKER_TOKEN")
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
