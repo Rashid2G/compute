@@ -497,3 +497,68 @@ type NodeJoinResponse struct {
 	WSURL           string   `json:"ws_url"`
 	Runtimes        []string `json:"runtimes,omitempty"`
 }
+
+// ProjectEnvRecord describes a cached, content-addressed project environment artifact.
+type ProjectEnvRecord struct {
+	ID          string `json:"id"`
+	OwnerID     string `json:"owner_id,omitempty"`
+	ProjectName string `json:"project_name"`
+	EnvHash     string `json:"env_hash"`
+	Runtime     string `json:"runtime"`
+	Arch        string `json:"arch"`
+	ArtifactRef string `json:"artifact_ref,omitempty"`
+	SpecJSON    string `json:"spec_json"`
+	SizeBytes   int64  `json:"size_bytes"`
+	Status      string `json:"status"`
+	LastUsedAt  string `json:"last_used_at"`
+	CreatedAt   string `json:"created_at"`
+}
+
+// ProjectEnvResolveRequest resolves a project environment cache entry and optional warm VM lease.
+type ProjectEnvResolveRequest struct {
+	ProjectName string `json:"project_name"`
+	ProjectKey  string `json:"project_key,omitempty"`
+	EnvHash     string `json:"env_hash"`
+	Runtime     string `json:"runtime,omitempty"`
+	Arch        string `json:"arch,omitempty"`
+	SpecJSON    string `json:"spec_json,omitempty"`
+	Lifecycle   string `json:"lifecycle,omitempty"`
+	Fresh       bool   `json:"fresh,omitempty"`
+}
+
+// ProjectEnvResolveResponse reports cache hit status and warm VM lease acquisition for a resolve request.
+type ProjectEnvResolveResponse struct {
+	Environment            ProjectEnvRecord `json:"environment"`
+	CacheHit               bool             `json:"cache_hit"`
+	WarmVMID               string           `json:"warm_vm_id,omitempty"`
+	LeaseAcquired          bool             `json:"lease_acquired"`
+	LeaseToken             string           `json:"lease_token,omitempty"`
+	EphemeralCloneRequired bool             `json:"ephemeral_clone_required"`
+	TargetArch             string           `json:"target_arch"`
+}
+
+// ProjectEnvReleaseLeaseRequest releases a previously acquired warm project VM lease.
+type ProjectEnvReleaseLeaseRequest struct {
+	ProjectKey string `json:"project_key"`
+	LeaseToken string `json:"lease_token"`
+}
+
+// ProjectEnvReadyRequest marks a project environment artifact as ready (or updates its status).
+type ProjectEnvReadyRequest struct {
+	ArtifactRef string `json:"artifact_ref,omitempty"`
+	SizeBytes   int64  `json:"size_bytes,omitempty"`
+	Status      string `json:"status,omitempty"`
+}
+
+// ProjectEnvPruneRequest configures TTL and LRU cache eviction for project environments.
+type ProjectEnvPruneRequest struct {
+	MaxCacheGB float64 `json:"max_cache_gb,omitempty"`
+	TTLHours   int     `json:"ttl_hours,omitempty"`
+}
+
+// ProjectEnvPruneResponse summarizes the project environments evicted by a prune operation.
+type ProjectEnvPruneResponse struct {
+	PrunedCount int      `json:"pruned_count"`
+	FreedBytes  int64    `json:"freed_bytes"`
+	PrunedIDs   []string `json:"pruned_ids"`
+}

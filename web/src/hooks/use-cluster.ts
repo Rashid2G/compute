@@ -16,6 +16,7 @@ import type {
   NodeInviteResponse,
   NodeJoinedEvent,
   PortForwardRecord,
+  ProjectEnvironmentRecord,
   QueueResult,
   StatsResult,
   Template,
@@ -48,6 +49,7 @@ export interface ClusterSnapshot {
   jobs: JobRecord[];
   volumes: VolumeRecord[];
   events: AuditEventRecord[];
+  projectEnvs: ProjectEnvironmentRecord[];
   daemonOnline: boolean;
   latency: number | null;
   isLoading: boolean;
@@ -83,6 +85,7 @@ export function useCluster(options: { enabled?: boolean } = {}): ClusterSnapshot
   const [jobs, setJobs] = useState<JobRecord[]>([]);
   const [volumes, setVolumes] = useState<VolumeRecord[]>([]);
   const [events, setEvents] = useState<AuditEventRecord[]>([]);
+  const [projectEnvs, setProjectEnvs] = useState<ProjectEnvironmentRecord[]>([]);
   const [daemonOnline, setDaemonOnline] = useState(true);
   const [latency, setLatency] = useState<number | null>(null);
   const [isLoading, setIsLoading] = useState(true);
@@ -122,6 +125,7 @@ export function useCluster(options: { enabled?: boolean } = {}): ClusterSnapshot
       jobs?: JobRecord[];
       volumes?: VolumeRecord[];
       events?: AuditEventRecord[];
+      project_envs?: ProjectEnvironmentRecord[];
       timestamp?: string;
     }) => {
       if (data.type === 'node.joined') {
@@ -151,6 +155,7 @@ export function useCluster(options: { enabled?: boolean } = {}): ClusterSnapshot
       if (data.jobs) setJobs(data.jobs);
       if (data.volumes) setVolumes(data.volumes);
       if (data.events) setEvents(data.events);
+      if (data.project_envs) setProjectEnvs(data.project_envs);
       setLastUpdated(new Date());
       setDaemonOnline(true);
       setIsLoading(false);
@@ -214,6 +219,7 @@ export function useCluster(options: { enabled?: boolean } = {}): ClusterSnapshot
               capabilitiesRes,
               networksRes,
               nodeInvitesRes,
+              projectEnvsRes,
             ] = await Promise.allSettled([
               api.health(),
               api.stats(),
@@ -236,6 +242,7 @@ export function useCluster(options: { enabled?: boolean } = {}): ClusterSnapshot
               api.getCapabilities(),
               api.listNetworks(),
               api.listNodeInvites(),
+              api.listProjectEnvs(),
             ]);
 
             if (health.status === 'fulfilled') {
@@ -266,6 +273,7 @@ export function useCluster(options: { enabled?: boolean } = {}): ClusterSnapshot
             if (capabilitiesRes.status === 'fulfilled') setCapabilities(capabilitiesRes.value);
             if (networksRes.status === 'fulfilled') setNetworks(networksRes.value);
             if (nodeInvitesRes.status === 'fulfilled') setNodeInvites(nodeInvitesRes.value);
+            if (projectEnvsRes.status === 'fulfilled') setProjectEnvs(projectEnvsRes.value);
 
             if (
               [
@@ -281,6 +289,7 @@ export function useCluster(options: { enabled?: boolean } = {}): ClusterSnapshot
                 jobsRes,
                 volumesRes,
                 eventsRes,
+                projectEnvsRes,
               ].some((result) => result.status === 'fulfilled')
             ) {
               setLastUpdated(new Date());
@@ -455,6 +464,7 @@ export function useCluster(options: { enabled?: boolean } = {}): ClusterSnapshot
     jobs,
     volumes,
     events,
+    projectEnvs,
     daemonOnline,
     latency,
     isLoading,

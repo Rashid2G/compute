@@ -1376,3 +1376,114 @@ func (c *DaemonClient) KillProcess(ctx context.Context, sandboxID string, pid in
 	}
 	return c.doRequest(ctx, http.MethodPost, "/api/v1/sandboxes/"+sandboxID+"/processes/kill", req, nil)
 }
+
+// Project environment caching API types & methods (/api/v1/project-envs)
+
+// ProjectEnvRecord represents a cached declarative project environment record.
+type ProjectEnvRecord struct {
+	ID          string   `json:"id"`
+	OwnerID     string   `json:"owner_id,omitempty"`
+	ProjectName string   `json:"project_name"`
+	EnvHash     string   `json:"env_hash"`
+	Runtime     string   `json:"runtime"`
+	Arch        string   `json:"arch"`
+	ArtifactRef string   `json:"artifact_ref,omitempty"`
+	SpecJSON    string   `json:"spec_json"`
+	SizeBytes   int64    `json:"size_bytes"`
+	Status      string   `json:"status"`
+	LastUsedAt  FlexTime `json:"last_used_at,omitzero"`
+	CreatedAt   FlexTime `json:"created_at,omitzero"`
+}
+
+// ProjectEnvResolveRequest is the request payload for POST /api/v1/project-envs/resolve.
+type ProjectEnvResolveRequest struct {
+	ProjectName string `json:"project_name"`
+	ProjectKey  string `json:"project_key"`
+	EnvHash     string `json:"env_hash"`
+	Runtime     string `json:"runtime,omitempty"`
+	Arch        string `json:"arch,omitempty"`
+	SpecJSON    string `json:"spec_json,omitempty"`
+	Lifecycle   string `json:"lifecycle,omitempty"`
+	Fresh       bool   `json:"fresh,omitempty"`
+}
+
+// ProjectEnvResolveResponse is the response payload for POST /api/v1/project-envs/resolve.
+type ProjectEnvResolveResponse struct {
+	Environment            *ProjectEnvRecord `json:"environment,omitempty"`
+	CacheHit               bool              `json:"cache_hit"`
+	WarmVMID               string            `json:"warm_vm_id,omitempty"`
+	LeaseAcquired          bool              `json:"lease_acquired"`
+	LeaseToken             string            `json:"lease_token,omitempty"`
+	EphemeralCloneRequired bool              `json:"ephemeral_clone_required"`
+	TargetArch             string            `json:"target_arch,omitempty"`
+}
+
+// ProjectEnvPruneRequest is the request payload for POST /api/v1/project-envs/prune.
+type ProjectEnvPruneRequest struct {
+	MaxCacheGB float64 `json:"max_cache_gb,omitempty"`
+	TTLHours   int     `json:"ttl_hours,omitempty"`
+}
+
+// ProjectEnvPruneResponse is the response payload for POST /api/v1/project-envs/prune.
+type ProjectEnvPruneResponse struct {
+	PrunedCount int      `json:"pruned_count"`
+	FreedBytes  int64    `json:"freed_bytes"`
+	PrunedIDs   []string `json:"pruned_ids,omitempty"`
+}
+
+func (c *DaemonClient) ListProjectEnvs(ctx context.Context) ([]*ProjectEnvRecord, error) {
+	var envs []*ProjectEnvRecord
+	if err := c.doRequest(ctx, http.MethodGet, "/api/v1/project-envs", nil, &envs); err != nil {
+		return nil, err
+	}
+	return envs, nil
+}
+
+func (c *DaemonClient) ResolveProjectEnv(ctx context.Context, req ProjectEnvResolveRequest) (*ProjectEnvResolveResponse, error) {
+	var resp ProjectEnvResolveResponse
+	if err := c.doRequest(ctx, http.MethodPost, "/api/v1/project-envs/resolve", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (c *DaemonClient) ReleaseProjectEnvLease(ctx context.Context, id, projectKey, leaseToken string) error {
+	payload := map[string]string{
+		"project_key": projectKey,
+		"lease_token": leaseToken,
+	}
+	return c.doRequest(ctx, http.MethodPost, "/api/v1/project-envs/"+url.PathEscape(id)+"/release-lease", payload, nil)
+}
+
+func (c *DaemonClient) MarkProjectEnvReady(ctx context.Context, id, artifactRef string, sizeBytes int64) (*ProjectEnvRecord, error) {
+	payload := map[string]any{
+		"artifact_ref": artifactRef,
+		"size_bytes":   sizeBytes,
+		"status":       "ready",
+	}
+	var rec ProjectEnvRecord
+	if err := c.doRequest(ctx, http.MethodPost, "/api/v1/project-envs/"+url.PathEscape(id)+"/ready", payload, &rec); err != nil {
+		return nil, err
+	}
+	return &rec, nil
+}
+
+func (c *DaemonClient) RebuildProjectEnv(ctx context.Context, id string) (*ProjectEnvRecord, error) {
+	var rec ProjectEnvRecord
+	if err := c.doRequest(ctx, http.MethodPost, "/api/v1/project-envs/"+url.PathEscape(id)+"/rebuild", nil, &rec); err != nil {
+		return nil, err
+	}
+	return &rec, nil
+}
+
+func (c *DaemonClient) DeleteProjectEnv(ctx context.Context, id string) error {
+	return c.doRequest(ctx, http.MethodDelete, "/api/v1/project-envs/"+url.PathEscape(id), nil, nil)
+}
+
+func (c *DaemonClient) PruneProjectEnvs(ctx context.Context, req ProjectEnvPruneRequest) (*ProjectEnvPruneResponse, error) {
+	var resp ProjectEnvPruneResponse
+	if err := c.doRequest(ctx, http.MethodPost, "/api/v1/project-envs/prune", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}

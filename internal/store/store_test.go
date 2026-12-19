@@ -27,6 +27,7 @@ func TestStore_OpenAndMigrations(t *testing.T) {
 		"sizes", "kernels", "images", "image_node_cache", "registry_credentials",
 		"templates", "user_ssh_keys", "volumes", "operations", "settings",
 		"vms", "networks", "network_ip_allocations", "node_invites",
+		"project_environments",
 	}
 
 	for _, table := range tables {
@@ -34,6 +35,30 @@ func TestStore_OpenAndMigrations(t *testing.T) {
 		err := s.Reader().QueryRow("SELECT name FROM sqlite_master WHERE type='table' AND name=?", table).Scan(&name)
 		if err != nil {
 			t.Errorf("table %s was not created: %v", table, err)
+		}
+	}
+
+	// Verify Migration 0007 added project_key and env_hash columns to vms
+	rows, err := s.Reader().Query("PRAGMA table_info(vms)")
+	if err != nil {
+		t.Fatalf("PRAGMA table_info(vms) failed: %v", err)
+	}
+	defer rows.Close()
+	vmCols := make(map[string]bool)
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			t.Fatalf("scan PRAGMA table_info(vms) failed: %v", err)
+		}
+		vmCols[name] = true
+	}
+	for _, col := range []string{"project_key", "env_hash"} {
+		if !vmCols[col] {
+			t.Errorf("column vms.%s was not added by migration 0007", col)
 		}
 	}
 

@@ -45,6 +45,7 @@ import type {
   PortForwardRecord,
   PrepareImageRequest,
   ProcessInfo,
+  ProjectEnvironmentRecord,
   QueueResult,
   ResourceLimitErrorDetails,
   SSHKey,
@@ -1154,6 +1155,37 @@ export const api = {
     return request<{ status: string }>(`/environments/${encodeURIComponent(name)}`, {
       method: 'DELETE',
     });
+  },
+
+  // Project Environments
+  listProjectEnvs(): Promise<ProjectEnvironmentRecord[]> {
+    return request<ProjectEnvironmentRecord[]>('/project-envs');
+  },
+
+  rebuildProjectEnv(id: string): Promise<{ status: string; id: string }> {
+    return request<{ status: string; id: string }>(
+      `/project-envs/${encodeURIComponent(id)}/rebuild`,
+      { method: 'POST' },
+    );
+  },
+
+  deleteProjectEnv(id: string): Promise<{ status: string; id: string }> {
+    return request<{ status: string; id: string }>(
+      `/project-envs/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    );
+  },
+
+  pruneProjectEnvs(
+    opts: { max_cache_gb?: number; ttl_hours?: number } = {},
+  ): Promise<{ pruned_count: number; freed_bytes: number }> {
+    return request<{ pruned_count: number; freed_bytes: number }>(
+      '/project-envs/prune',
+      {
+        method: 'POST',
+        body: JSON.stringify(opts),
+      },
+    );
   },
 
   // Authentication & Identity

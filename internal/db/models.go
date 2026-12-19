@@ -160,6 +160,8 @@ type VM struct {
 	Runtime                     string     `json:"runtime,omitempty"`
 	RuntimeConfigJSON           string     `json:"runtime_config_json,omitempty"`
 	NetworkID                   string     `json:"network_id,omitempty"`
+	ProjectKey                  string     `json:"project_key,omitempty"`
+	EnvHash                     string     `json:"env_hash,omitempty"`
 	// Hostname is transient and response-only: the DNS-safe fully qualified
 	// sandbox name "<sandbox>.<username>.<base-domain>" populated by the API
 	// layer when DNS naming is configured. It is never persisted.
@@ -578,6 +580,22 @@ func (e *EnvironmentProfile) UnmarshalJSON(data []byte) error {
 		e.BoatCredsEnabled = *aux.HasBoatCreds
 	}
 	return nil
+}
+
+// ProjectEnvironment represents a cached, content-addressed project environment artifact.
+type ProjectEnvironment struct {
+	ID          string    `json:"id"`
+	OwnerID     string    `json:"owner_id,omitempty"`
+	ProjectName string    `json:"project_name"`
+	EnvHash     string    `json:"env_hash"`
+	Runtime     string    `json:"runtime"`
+	Arch        string    `json:"arch"`
+	ArtifactRef string    `json:"artifact_ref,omitempty"`
+	SpecJSON    string    `json:"spec_json"`
+	SizeBytes   int64     `json:"size_bytes"`
+	Status      string    `json:"status"`
+	LastUsedAt  time.Time `json:"last_used_at"`
+	CreatedAt   time.Time `json:"created_at"`
 }
 
 // PortForward represents a port forwarding mapping

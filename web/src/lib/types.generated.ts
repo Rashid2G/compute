@@ -494,6 +494,71 @@ export interface NodeJoinResponse {
   runtimes?: string[];
 }
 
+// ProjectEnvRecord describes a cached, content-addressed project environment artifact.
+export interface ProjectEnvRecord {
+  id: string;
+  owner_id?: string;
+  project_name: string;
+  env_hash: string;
+  runtime: string;
+  arch: string;
+  artifact_ref?: string;
+  spec_json: string;
+  size_bytes: number;
+  status: string;
+  last_used_at: string;
+  created_at: string;
+}
+
+// ProjectEnvResolveRequest resolves a project environment cache entry and optional warm VM lease.
+export interface ProjectEnvResolveRequest {
+  project_name: string;
+  project_key?: string;
+  env_hash: string;
+  runtime?: string;
+  arch?: string;
+  spec_json?: string;
+  lifecycle?: string;
+  fresh?: boolean;
+}
+
+// ProjectEnvResolveResponse reports cache hit status and warm VM lease acquisition for a resolve request.
+export interface ProjectEnvResolveResponse {
+  environment: ProjectEnvRecord;
+  cache_hit: boolean;
+  warm_vm_id?: string;
+  lease_acquired: boolean;
+  lease_token?: string;
+  ephemeral_clone_required: boolean;
+  target_arch: string;
+}
+
+// ProjectEnvReleaseLeaseRequest releases a previously acquired warm project VM lease.
+export interface ProjectEnvReleaseLeaseRequest {
+  project_key: string;
+  lease_token: string;
+}
+
+// ProjectEnvReadyRequest marks a project environment artifact as ready (or updates its status).
+export interface ProjectEnvReadyRequest {
+  artifact_ref?: string;
+  size_bytes?: number;
+  status?: string;
+}
+
+// ProjectEnvPruneRequest configures TTL and LRU cache eviction for project environments.
+export interface ProjectEnvPruneRequest {
+  max_cache_gb?: number;
+  ttl_hours?: number;
+}
+
+// ProjectEnvPruneResponse summarizes the project environments evicted by a prune operation.
+export interface ProjectEnvPruneResponse {
+  pruned_count: number;
+  freed_bytes: number;
+  pruned_ids: string[];
+}
+
 // Source: worker_protocol.go
 
 // WorkerMessage is the common envelope for worker stream frames.

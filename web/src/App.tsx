@@ -30,6 +30,7 @@ import { ImagesPage } from '@/pages/images';
 import { ImagesTemplatesPage } from '@/pages/images-templates';
 import { InstancesPage } from '@/pages/instances';
 import { NetworkPage } from '@/pages/network';
+import { ProjectsPage } from '@/pages/projects';
 import { ResourcesPage } from '@/pages/resources';
 import { SettingsPage } from '@/pages/settings';
 import { SSHTerminalWindow } from '@/pages/ssh-terminal-window';
@@ -552,6 +553,14 @@ export default function App() {
             onBulkDelete={bulkDeleteVMs}
             onInspect={setInspectTarget}
             onConsole={openConsole}
+            onRefresh={() => void cluster.refresh(true)}
+          />
+        );
+      case 'projects':
+        return (
+          <ProjectsPage
+            projectEnvs={cluster.projectEnvs}
+            vms={visibleVMs}
             onRefresh={() => void cluster.refresh(true)}
           />
         );

@@ -854,7 +854,9 @@ type CreateRequest struct {
 	CloneFrom        string         `json:"clone_from,omitempty"` // VM ID to clone persistent disk from
 	Runtime          string         `json:"runtime,omitempty"`    // "firecracker" (default), "qemu", or "podman"
 	RuntimeConfig    map[string]any `json:"runtime_config,omitempty"`
-	NetworkID        string         `json:"network_id,omitempty"` // Named shared subnet ID or name
+	NetworkID        string         `json:"network_id,omitempty"`  // Named shared subnet ID or name
+	ProjectKey       string         `json:"project_key,omitempty"` // Declarative compute.json project key
+	EnvHash          string         `json:"env_hash,omitempty"`    // Declarative compute.json env hash
 	IPAddress        string         `json:"ip_address,omitempty"`
 	MACAddress       string         `json:"mac_address,omitempty"`
 	PublicIP         *bool          `json:"public_ip,omitempty"`
@@ -2014,6 +2016,8 @@ func (m *Manager) CreateVM(ctx context.Context, req CreateRequest) (*db.VM, erro
 		Runtime:            string(rtKind),
 		RuntimeConfigJSON:  runtimeConfigJSON,
 		NetworkID:          strings.TrimSpace(req.NetworkID),
+		ProjectKey:         strings.TrimSpace(req.ProjectKey),
+		EnvHash:            strings.TrimSpace(req.EnvHash),
 		Protected:          protected,
 		Description:        strings.TrimSpace(req.Description),
 		StartupScript:      req.StartupScript,

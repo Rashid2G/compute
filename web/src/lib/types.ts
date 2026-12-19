@@ -103,6 +103,8 @@ export interface VM {
   runtime?: string;
   runtime_config_json?: string;
   network_id?: string;
+  project_key?: string;
+  env_hash?: string;
   last_activity_at?: string | null;
   auto_hibernated?: boolean;
   hibernate_reason?: string;
@@ -1081,4 +1083,19 @@ export interface ExecStreamEvent {
   data?: string;
   error?: string;
   exit_code?: number;
+}
+
+export interface ProjectEnvironmentRecord {
+  id: string;
+  owner_id: string;
+  project_name: string;
+  env_hash: string;
+  runtime: string;
+  arch: string;
+  artifact_ref: string;
+  spec_json: string;
+  size_bytes: number;
+  status: 'building' | 'ready' | 'failed' | 'pruned' | string;
+  last_used_at: string;
+  created_at: string;
 }

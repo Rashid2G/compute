@@ -370,3 +370,168 @@ func TestDaemonClient_AuthAndErrorHandling(t *testing.T) {
 		}
 	})
 }
+
+func TestDaemonClient_ProjectEnvs(t *testing.T) {
+	var gotResolve ProjectEnvResolveRequest
+	var gotRelease map[string]string
+	var gotReady map[string]any
+	var gotPrune ProjectEnvPruneRequest
+	var rebuiltID, deletedID string
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/project-envs", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("expected GET /api/v1/project-envs, got %s", r.Method)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode([]*ProjectEnvRecord{
+			{
+				ID:          "penv_1",
+				ProjectName: "demo",
+				EnvHash:     "env_abc",
+				Runtime:     "firecracker",
+				Arch:        "amd64",
+				Status:      "ready",
+				SizeBytes:   4096,
+			},
+		})
+	})
+	mux.HandleFunc("/api/v1/project-envs/resolve", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Errorf("expected POST resolve, got %s", r.Method)
+		}
+		if err := json.NewDecoder(r.Body).Decode(&gotResolve); err != nil {
+			t.Errorf("decode resolve: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(ProjectEnvResolveResponse{
+			Environment: &ProjectEnvRecord{
+				ID:          "penv_1",
+				ProjectName: gotResolve.ProjectName,
+				EnvHash:     gotResolve.EnvHash,
+				Runtime:     gotResolve.Runtime,
+				Arch:        gotResolve.Arch,
+				Status:      "ready",
+			},
+			CacheHit:      true,
+			WarmVMID:      "vm-warm-1",
+			LeaseAcquired: true,
+			LeaseToken:    "tok_123",
+			TargetArch:    "amd64",
+		})
+	})
+	mux.HandleFunc("/api/v1/project-envs/penv_1/release-lease", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Errorf("expected POST release-lease, got %s", r.Method)
+		}
+		if err := json.NewDecoder(r.Body).Decode(&gotRelease); err != nil {
+			t.Errorf("decode release-lease: %v", err)
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/api/v1/project-envs/penv_1/ready", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Errorf("expected POST ready, got %s", r.Method)
+		}
+		if err := json.NewDecoder(r.Body).Decode(&gotReady); err != nil {
+			t.Errorf("decode ready: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(ProjectEnvRecord{
+			ID:          "penv_1",
+			ArtifactRef: "vm-warm-1",
+			SizeBytes:   2048,
+			Status:      "ready",
+		})
+	})
+	mux.HandleFunc("/api/v1/project-envs/penv_1/rebuild", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Errorf("expected POST rebuild, got %s", r.Method)
+		}
+		rebuiltID = "penv_1"
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(ProjectEnvRecord{
+			ID:     "penv_1",
+			Status: "rebuilding",
+		})
+	})
+	mux.HandleFunc("/api/v1/project-envs/penv_1", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodDelete {
+			t.Errorf("expected DELETE project env, got %s", r.Method)
+		}
+		deletedID = "penv_1"
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("/api/v1/project-envs/prune", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Errorf("expected POST prune, got %s", r.Method)
+		}
+		if err := json.NewDecoder(r.Body).Decode(&gotPrune); err != nil {
+			t.Errorf("decode prune: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(ProjectEnvPruneResponse{
+			PrunedCount: 2,
+			FreedBytes:  8192,
+			PrunedIDs:   []string{"penv_old_1", "penv_old_2"},
+		})
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	c := NewDaemonClientWithAuth(srv.URL, "mfk_test")
+	ctx := context.Background()
+
+	list, err := c.ListProjectEnvs(ctx)
+	if err != nil || len(list) != 1 || list[0].ID != "penv_1" {
+		t.Fatalf("ListProjectEnvs unexpected: %+v, err=%v", list, err)
+	}
+
+	res, err := c.ResolveProjectEnv(ctx, ProjectEnvResolveRequest{
+		ProjectName: "demo",
+		ProjectKey:  "demo-1234",
+		EnvHash:     "env_abc",
+		Runtime:     "firecracker",
+		Arch:        "amd64",
+		Lifecycle:   "warm",
+	})
+	if err != nil || !res.CacheHit || res.WarmVMID != "vm-warm-1" || !res.LeaseAcquired || res.LeaseToken != "tok_123" {
+		t.Fatalf("ResolveProjectEnv unexpected: %+v, err=%v", res, err)
+	}
+	if gotResolve.ProjectKey != "demo-1234" || gotResolve.EnvHash != "env_abc" {
+		t.Fatalf("unexpected resolve request payload: %+v", gotResolve)
+	}
+
+	if err := c.ReleaseProjectEnvLease(ctx, "penv_1", "demo-1234", "tok_123"); err != nil {
+		t.Fatalf("ReleaseProjectEnvLease failed: %v", err)
+	}
+	if gotRelease["project_key"] != "demo-1234" || gotRelease["lease_token"] != "tok_123" {
+		t.Fatalf("unexpected release payload: %+v", gotRelease)
+	}
+
+	readyRec, err := c.MarkProjectEnvReady(ctx, "penv_1", "vm-warm-1", 2048)
+	if err != nil || readyRec.Status != "ready" || readyRec.ArtifactRef != "vm-warm-1" {
+		t.Fatalf("MarkProjectEnvReady unexpected: %+v, err=%v", readyRec, err)
+	}
+	if gotReady["artifact_ref"] != "vm-warm-1" || gotReady["status"] != "ready" || gotReady["size_bytes"] != float64(2048) {
+		t.Fatalf("unexpected ready payload: %+v", gotReady)
+	}
+
+	rebuiltRec, err := c.RebuildProjectEnv(ctx, "penv_1")
+	if err != nil || rebuiltRec.Status != "rebuilding" || rebuiltID != "penv_1" {
+		t.Fatalf("RebuildProjectEnv unexpected: %+v, rebuiltID=%q, err=%v", rebuiltRec, rebuiltID, err)
+	}
+
+	if err := c.DeleteProjectEnv(ctx, "penv_1"); err != nil || deletedID != "penv_1" {
+		t.Fatalf("DeleteProjectEnv unexpected: deletedID=%q, err=%v", deletedID, err)
+	}
+
+	pruned, err := c.PruneProjectEnvs(ctx, ProjectEnvPruneRequest{MaxCacheGB: 10, TTLHours: 72})
+	if err != nil || pruned.PrunedCount != 2 || pruned.FreedBytes != 8192 {
+		t.Fatalf("PruneProjectEnvs unexpected: %+v, err=%v", pruned, err)
+	}
+	if gotPrune.MaxCacheGB != 10 || gotPrune.TTLHours != 72 {
+		t.Fatalf("unexpected prune payload: %+v", gotPrune)
+	}
+}

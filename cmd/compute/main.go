@@ -97,6 +97,14 @@ func main() {
 		handleCapabilitiesCommand(ctx, client, cmdArgs)
 		return
 
+	case "run":
+		handleRunCommand(ctx, client, cmdArgs)
+		return
+
+	case "env":
+		handleEnvCommand(ctx, client, cmdArgs)
+		return
+
 	case "ssh":
 		handleSandboxSSH(context.Background(), client, cmdArgs)
 		return
@@ -331,6 +339,24 @@ func main() {
 		return
 
 	default:
+		cwd, err := os.Getwd()
+		if err == nil {
+			action, target, hint := resolveFallbackDispatch(cmd, cmdArgs, cwd)
+			switch action {
+			case "script", "run":
+				exitCode := runProjectCommand(ctx, client, cwd, target, os.Stdout, os.Stderr)
+				if exitCode != 0 {
+					os.Exit(exitCode)
+				}
+				return
+			case "typo":
+				fmt.Fprintf(os.Stderr, "Error: Unknown command '%s'. %s\n", cmd, hint)
+				os.Exit(1)
+			case "error":
+				fmt.Fprintf(os.Stderr, "Error: %s\n", hint)
+				os.Exit(1)
+			}
+		}
 		printCommandError(fmt.Sprintf("Unknown command '%s'.", cmd), "", "")
 	}
 }
@@ -343,6 +369,8 @@ func printUsageTo(w io.Writer) {
 	fmt.Fprintln(w, "Usage: compute <command> [subcommand] [options]")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Core Commands:")
+	fmt.Fprintln(w, "  run                Run a command inside the project's cached compute.json environment")
+	fmt.Fprintln(w, "  env                Manage declarative compute.json project environments (init, status, rebuild, clean)")
 	fmt.Fprintln(w, "  auth               User accounts, authentication and API keys (login, signup, whoami, keys, logout)")
 	fmt.Fprintln(w, "  sandbox, vm        Manage isolated compute sandboxes (list, create, start, stop, exec, ssh, console, migrate, delete, info)")
 	fmt.Fprintln(w, "  container          Manage Podman container sandboxes (alias for sandbox with --runtime podman)")
@@ -375,6 +403,11 @@ func printUsageTo(w io.Writer) {
 	fmt.Fprintln(w, "Global Options:")
 	fmt.Fprintln(w, "  --json             Output JSON where supported (works before or after subcommands)")
 	fmt.Fprintln(w, "  COMPUTE_DAEMON     Daemon address (default: 127.0.0.1:18080)")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "Project Shorthand:")
+	fmt.Fprintln(w, "  Inside a directory containing compute.json, unknown commands run inside the")
+	fmt.Fprintln(w, "  project environment (matching scripts in compute.json execute via sh -c).")
+	fmt.Fprintln(w, "  Built-in commands always take precedence; distance-1 typos prompt to disambiguate.")
 }
 
 func handleCapabilitiesCommand(ctx context.Context, client *DaemonClient, args []string) {

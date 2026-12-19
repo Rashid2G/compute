@@ -1,6 +1,7 @@
 import {
   Cpu,
   Database,
+  FolderCode,
   Gauge,
   HardDrive,
   Layers,
@@ -77,6 +78,11 @@ export function Sidebar({
       label: 'Sandboxes',
       icon: List,
       count: totalVMs > 0 ? `${runningVMs}/${totalVMs}` : undefined,
+    },
+    {
+      id: 'projects',
+      label: 'Projects',
+      icon: FolderCode,
     },
     {
       id: 'image',

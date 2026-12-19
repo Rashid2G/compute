@@ -8,14 +8,18 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/Rashid2G/compute/internal/db"
+	"github.com/Rashid2G/compute/internal/project"
 	"github.com/Rashid2G/compute/internal/vm"
 	"github.com/Rashid2G/compute/pkg/api"
 )
@@ -573,4 +577,133 @@ func buildImageConfigCommand(packages []string, script string) []string {
 	sb.WriteString("echo \"==> Image configuration completed successfully.\"\n")
 
 	return []string{"bash", "-c", sb.String()}
+}
+
+// DetectProjectConfig inspects repoDir for a declarative compute.json file
+// directly inside repoDir (never walking above the repository root). It
+// returns (nil, nil) when compute.json is absent, or an error if the file
+// exists and is invalid or escapes repoDir via symlink.
+func DetectProjectConfig(repoDir string) (*project.Config, error) {
+	if strings.TrimSpace(repoDir) == "" {
+		return nil, nil
+	}
+	absDir, err := filepath.Abs(repoDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve repo dir %q: %w", repoDir, err)
+	}
+	cfgPath := filepath.Join(absDir, project.ConfigFileName)
+	info, err := os.Lstat(cfgPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("stat %s: %w", cfgPath, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("refusing symlinked %s", project.ConfigFileName)
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("%s is a directory", cfgPath)
+	}
+	return project.Load(cfgPath)
+}
+
+// ApplyProjectConfigToJob applies defaults from a detected compute.json config
+// onto job.SpecJSON for fields that the job spec did not explicitly override.
+// Supported fields: runtime, image (as image_id), resources (vcpus/memory_mb),
+// and dependencies.setup (as script). It returns true if job.SpecJSON changed.
+func ApplyProjectConfigToJob(job *db.Job, cfg *project.Config) bool {
+	if job == nil || cfg == nil {
+		return false
+	}
+
+	rawSpec := make(map[string]json.RawMessage)
+	if trimmed := strings.TrimSpace(job.SpecJSON); trimmed != "" {
+		if err := json.Unmarshal([]byte(trimmed), &rawSpec); err != nil {
+			return false
+		}
+		if rawSpec == nil {
+			rawSpec = make(map[string]json.RawMessage)
+		}
+	}
+
+	changed := false
+	setStringIfUnset := func(key, value string) {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			return
+		}
+		if isNonEmptyJSONString(rawSpec[key]) {
+			return
+		}
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			return
+		}
+		rawSpec[key] = encoded
+		changed = true
+	}
+	setIntIfUnset := func(key string, value int) {
+		if value <= 0 {
+			return
+		}
+		if isPositiveJSONNumber(rawSpec[key]) {
+			return
+		}
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			return
+		}
+		rawSpec[key] = encoded
+		changed = true
+	}
+
+	setStringIfUnset("runtime", cfg.Runtime)
+	setStringIfUnset("image_id", cfg.Image)
+	setIntIfUnset("vcpus", cfg.Resources.VCPUs)
+	setIntIfUnset("memory_mb", cfg.Resources.MemoryMB)
+
+	if len(cfg.Dependencies.Setup) > 0 {
+		setupSteps := make([]string, 0, len(cfg.Dependencies.Setup))
+		for _, step := range cfg.Dependencies.Setup {
+			if s := strings.TrimSpace(step); s != "" {
+				setupSteps = append(setupSteps, s)
+			}
+		}
+		if len(setupSteps) > 0 {
+			setStringIfUnset("script", strings.Join(setupSteps, "\n"))
+		}
+	}
+
+	if !changed {
+		return false
+	}
+	updated, err := json.Marshal(rawSpec)
+	if err != nil {
+		return false
+	}
+	job.SpecJSON = string(updated)
+	return true
+}
+
+func isNonEmptyJSONString(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return false
+	}
+	return strings.TrimSpace(s) != ""
+}
+
+func isPositiveJSONNumber(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var n float64
+	if err := json.Unmarshal(raw, &n); err != nil {
+		return false
+	}
+	return n > 0
 }

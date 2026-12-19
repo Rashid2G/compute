@@ -1,6 +1,7 @@
 import {
   Cpu,
   Database,
+  FolderCode,
   Gauge,
   HardDrive,
   Layers,
@@ -13,6 +14,7 @@ import {
 
 export type PageId =
   | 'instances'
+  | 'projects'
   | 'image'
   | 'snapshots'
   | 'storage'
@@ -57,6 +59,14 @@ export const PAGES: PageMeta[] = [
     shortLabel: 'Sandboxes',
     description: 'Provision, snapshot, and orchestrate Firecracker microVM sandboxes.',
     icon: List,
+    section: 'core',
+  },
+  {
+    id: 'projects',
+    label: 'Projects',
+    shortLabel: 'Projects',
+    description: 'Declarative compute.json cached environments and warm project sandboxes.',
+    icon: FolderCode,
     section: 'core',
   },
   {
@@ -128,6 +138,9 @@ export const PAGES: PageMeta[] = [
 
 export const ROUTE_ALIASES: Record<string, PageId> = {
   sandboxes: 'instances',
+  project: 'projects',
+  projects: 'projects',
+  'project-envs': 'projects',
   dashboard: 'instances',
   overview: 'instances',
   console: 'instances',

@@ -1009,9 +1009,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/v1/access/api-keys", s.wrapAuth(s.handleAccessAPIKeys))
 	s.mux.HandleFunc("/api/v1/access/api-keys/", s.wrapAuth(s.handleAccessAPIKeyActions))
 
-	// Environments
+	// Environments (profile settings) & Project Environments (declarative compute.json cache)
 	s.mux.HandleFunc("/api/v1/environments", s.wrapAuth(s.handleEnvironments))
 	s.mux.HandleFunc("/api/v1/environments/", s.wrapAuth(s.handleEnvironmentActions))
+	s.mux.HandleFunc("/api/v1/project-envs", s.wrapAuth(s.handleProjectEnvs))
+	s.mux.HandleFunc("/api/v1/project-envs/", s.wrapAuth(s.handleProjectEnvActions))
 
 	// Admin Resource Monitoring
 	s.mux.HandleFunc("/api/v1/admin/resources", s.wrapAuth(s.handleAdminResources))
@@ -3184,6 +3186,7 @@ type ClusterSnapshot struct {
 	NodeInvites      *[]api.NodeInviteResponse        `json:"node_invites,omitempty"`
 	Capabilities     *api.ClusterCapabilitiesResponse `json:"capabilities,omitempty"`
 	Networks         []api.NetworkResponse            `json:"networks"`
+	ProjectEnvs      []api.ProjectEnvRecord           `json:"project_envs"`
 	SchedulingPolicy *db.ClusterSchedulingPolicy      `json:"scheduling_policy,omitempty"`
 	Resources        *adminResourcesResponse          `json:"resources,omitempty"`
 	Templates        []*db.Template                   `json:"templates"`
@@ -3446,6 +3449,22 @@ func (s *Server) getClusterSnapshot(ctx context.Context, authCtx *auth.AuthConte
 		}
 	}
 
+	projectEnvsList := make([]api.ProjectEnvRecord, 0)
+	if st != nil {
+		listOwner := ""
+		if scoped && authCtx != nil && authCtx.User != nil {
+			listOwner = authCtx.User.ID
+		}
+		if pEnvs, err := st.ListProjectEnvironments(ctx, listOwner); err == nil {
+			for _, pe := range pEnvs {
+				if pe == nil {
+					continue
+				}
+				projectEnvsList = append(projectEnvsList, projectEnvToAPI(pe))
+			}
+		}
+	}
+
 	return &ClusterSnapshot{
 		Type:             "snapshot",
 		Stats:            stats,
@@ -3460,6 +3479,7 @@ func (s *Server) getClusterSnapshot(ctx context.Context, authCtx *auth.AuthConte
 		NodeInvites:      nodeInvitesPtr,
 		Capabilities:     &caps,
 		Networks:         networksList,
+		ProjectEnvs:      projectEnvsList,
 		SchedulingPolicy: policyPtr,
 		Resources:        resourcesPtr,
 		Templates:        templatesList,

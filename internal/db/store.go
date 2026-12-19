@@ -699,7 +699,7 @@ func (s *Store) saveVMWithExecutor(ctx context.Context, exec execContext, vm *VM
 		ssh_key_path = ?, ssh_key_name = ?, ssh_public_key = ?, ssh_password_enabled = ?, pid = ?, socket_path = ?, protected = ?, description = ?, startup_script = ?,
 		pool_id = ?, worker_id = ?, last_activity_at = ?, auto_hibernated = ?, hibernate_reason = ?,
 		pending_migration_worker_id = ?, pending_migration_pool_id = ?, pending_migration_requested_at = ?,
-		runtime = ?, runtime_config_json = ?, network_id = ?,
+		runtime = ?, runtime_config_json = ?, network_id = ?, project_key = ?, env_hash = ?,
 		owner_id = ?, updated_at = ?
 	WHERE internal_id = ? OR (owner_id = ? AND (id = ? OR name = ?));
 	`
@@ -712,7 +712,7 @@ func (s *Store) saveVMWithExecutor(ctx context.Context, exec execContext, vm *VM
 		vm.SSHKeyPath, vm.SSHKeyName, vm.SSHPublicKey, boolInt(vm.SSHPasswordEnabled), vm.PID, vm.SocketPath, boolInt(vm.Protected), vm.Description, vm.StartupScript,
 		vm.PoolID, vm.WorkerID, vm.LastActivityAt, boolInt(vm.AutoHibernated), vm.HibernateReason,
 		vm.PendingMigrationWorkerID, vm.PendingMigrationPoolID, vm.PendingMigrationRequestedAt,
-		vm.Runtime, vm.RuntimeConfigJSON, vm.NetworkID,
+		vm.Runtime, vm.RuntimeConfigJSON, vm.NetworkID, vm.ProjectKey, vm.EnvHash,
 		vm.OwnerID, vm.UpdatedAt,
 		vm.InternalID, vm.OwnerID, vm.ID, vm.Name,
 	)
@@ -733,8 +733,8 @@ func (s *Store) saveVMWithExecutor(ctx context.Context, exec execContext, vm *VM
 		disk_path, snapshot_path, mem_file_path, ssh_key_path, ssh_key_name, ssh_public_key, ssh_password_enabled,
 		pid, socket_path, protected, description, startup_script, pool_id, worker_id, last_activity_at, auto_hibernated, hibernate_reason,
 		pending_migration_worker_id, pending_migration_pool_id, pending_migration_requested_at,
-		runtime, runtime_config_json, network_id, created_at, updated_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+		runtime, runtime_config_json, network_id, project_key, env_hash, created_at, updated_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 	`
 	_, err = exec.ExecContext(ctx, insertQuery,
 		vm.ID, vm.InternalID, vm.OwnerID, vm.Name, string(vm.Status), boolInt(vm.DesiredRunning), vm.VCPUs, vm.MemoryMB, vm.DiskMB,
@@ -745,7 +745,7 @@ func (s *Store) saveVMWithExecutor(ctx context.Context, exec execContext, vm *VM
 		vm.SSHKeyPath, vm.SSHKeyName, vm.SSHPublicKey, boolInt(vm.SSHPasswordEnabled), vm.PID, vm.SocketPath, boolInt(vm.Protected), vm.Description, vm.StartupScript,
 		vm.PoolID, vm.WorkerID, vm.LastActivityAt, boolInt(vm.AutoHibernated), vm.HibernateReason,
 		vm.PendingMigrationWorkerID, vm.PendingMigrationPoolID, vm.PendingMigrationRequestedAt,
-		vm.Runtime, vm.RuntimeConfigJSON, vm.NetworkID, vm.CreatedAt, vm.UpdatedAt,
+		vm.Runtime, vm.RuntimeConfigJSON, vm.NetworkID, vm.ProjectKey, vm.EnvHash, vm.CreatedAt, vm.UpdatedAt,
 	)
 	return err
 }
@@ -762,39 +762,13 @@ func (s *Store) TouchVMActivity(ctx context.Context, idOrInternalID string) erro
 	return err
 }
 
-// GetVM retrieves a single VM by internal ID, external ID, or Name
-func (s *Store) GetVM(ctx context.Context, idOrName string) (*VM, error) {
-	return s.GetVMByOwner(ctx, "", idOrName)
-}
-
-// GetVMByOwner retrieves a single VM for a specific owner by internal ID, external ID, Name, IPAddress, or PublicIP
-func (s *Store) GetVMByOwner(ctx context.Context, ownerID, idOrName string) (*VM, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	query := `
-	SELECT id, internal_id, owner_id, name, status, desired_running, vcpus, memory_mb, disk_mb, ip_address, public_ip, public_ip_enabled, network_isolation, mac_address, tap_device, tailscale_enabled, tailnet_ip, tailnet_dns, tailscale_device_id,
+const vmSelectColumns = `id, internal_id, owner_id, name, status, desired_running, vcpus, memory_mb, disk_mb, ip_address, public_ip, public_ip_enabled, network_isolation, mac_address, tap_device, tailscale_enabled, tailnet_ip, tailnet_dns, tailscale_device_id,
 	       rootfs_path, kernel_path, disk_path, snapshot_path, mem_file_path, ssh_key_path, ssh_key_name, ssh_public_key, ssh_password_enabled,
 	       pid, socket_path, protected, description, startup_script, pool_id, worker_id, last_activity_at, auto_hibernated, hibernate_reason,
 	       pending_migration_worker_id, pending_migration_pool_id, pending_migration_requested_at,
-	       runtime, runtime_config_json, network_id, created_at, updated_at
-	FROM vms
-	WHERE (internal_id = ? OR id = ? OR name = ? OR ip_address = ? OR public_ip = ?)
-	  AND (? = '' OR owner_id = ? OR owner_id = '')
-	ORDER BY CASE
-		WHEN internal_id = ? THEN 1
-		WHEN id = ? THEN 2
-		WHEN name = ? THEN 3
-		WHEN public_ip = ? AND status = 'running' THEN 4
-		WHEN ip_address = ? AND status = 'running' THEN 5
-		WHEN public_ip = ? THEN 6
-		WHEN ip_address = ? THEN 7
-		ELSE 8
-	END, updated_at DESC
-	LIMIT 1;
-	`
+	       runtime, runtime_config_json, network_id, project_key, env_hash, created_at, updated_at`
 
-	row := s.reader().QueryRowContext(ctx, query, idOrName, idOrName, idOrName, idOrName, idOrName, ownerID, ownerID, idOrName, idOrName, idOrName, idOrName, idOrName, idOrName, idOrName)
+func scanVM(scanner interface{ Scan(dest ...any) error }) (*VM, error) {
 	vm := &VM{}
 	var status string
 	var pubEnabledInt int
@@ -803,7 +777,7 @@ func (s *Store) GetVMByOwner(ctx context.Context, ownerID, idOrName string) (*VM
 	var tsEnabledInt int
 	var sshPasswordEnabledInt int
 	var autoHibernatedInt int
-	err := row.Scan(
+	err := scanner.Scan(
 		&vm.ID, &vm.InternalID, &vm.OwnerID, &vm.Name, &status, &desiredRunning, &vm.VCPUs, &vm.MemoryMB, &vm.DiskMB,
 		&vm.IPAddress, &vm.PublicIP, &pubEnabledInt, &vm.NetworkIsolation, &vm.MACAddress, &vm.TAPDevice,
 		&tsEnabledInt, &vm.TailnetIP, &vm.TailnetDNS, &vm.TailscaleDeviceID, &vm.RootfsPath,
@@ -811,11 +785,8 @@ func (s *Store) GetVMByOwner(ctx context.Context, ownerID, idOrName string) (*VM
 		&vm.SSHKeyPath, &vm.SSHKeyName, &vm.SSHPublicKey, &sshPasswordEnabledInt, &vm.PID, &vm.SocketPath, &protectedInt, &vm.Description, &vm.StartupScript,
 		&vm.PoolID, &vm.WorkerID, &vm.LastActivityAt, &autoHibernatedInt, &vm.HibernateReason,
 		&vm.PendingMigrationWorkerID, &vm.PendingMigrationPoolID, &vm.PendingMigrationRequestedAt,
-		&vm.Runtime, &vm.RuntimeConfigJSON, &vm.NetworkID, &vm.CreatedAt, &vm.UpdatedAt,
+		&vm.Runtime, &vm.RuntimeConfigJSON, &vm.NetworkID, &vm.ProjectKey, &vm.EnvHash, &vm.CreatedAt, &vm.UpdatedAt,
 	)
-	if err == sql.ErrNoRows {
-		return nil, nil
-	}
 	if err != nil {
 		return nil, err
 	}
@@ -843,6 +814,45 @@ func (s *Store) GetVMByOwner(ctx context.Context, ownerID, idOrName string) (*VM
 	return vm, nil
 }
 
+// GetVM retrieves a single VM by internal ID, external ID, or Name
+func (s *Store) GetVM(ctx context.Context, idOrName string) (*VM, error) {
+	return s.GetVMByOwner(ctx, "", idOrName)
+}
+
+// GetVMByOwner retrieves a single VM for a specific owner by internal ID, external ID, Name, IPAddress, or PublicIP
+func (s *Store) GetVMByOwner(ctx context.Context, ownerID, idOrName string) (*VM, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	query := `
+	SELECT ` + vmSelectColumns + `
+	FROM vms
+	WHERE (internal_id = ? OR id = ? OR name = ? OR ip_address = ? OR public_ip = ?)
+	  AND (? = '' OR owner_id = ? OR owner_id = '')
+	ORDER BY CASE
+		WHEN internal_id = ? THEN 1
+		WHEN id = ? THEN 2
+		WHEN name = ? THEN 3
+		WHEN public_ip = ? AND status = 'running' THEN 4
+		WHEN ip_address = ? AND status = 'running' THEN 5
+		WHEN public_ip = ? THEN 6
+		WHEN ip_address = ? THEN 7
+		ELSE 8
+	END, updated_at DESC
+	LIMIT 1;
+	`
+
+	row := s.reader().QueryRowContext(ctx, query, idOrName, idOrName, idOrName, idOrName, idOrName, ownerID, ownerID, idOrName, idOrName, idOrName, idOrName, idOrName, idOrName, idOrName)
+	vm, err := scanVM(row)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return vm, nil
+}
+
 // ListVMs returns all stored VMs
 func (s *Store) ListVMs(ctx context.Context) ([]*VM, error) {
 	return s.ListVMsByOwner(ctx, "")
@@ -854,11 +864,7 @@ func (s *Store) ListVMsByOwner(ctx context.Context, ownerID string) ([]*VM, erro
 	defer s.mu.RUnlock()
 
 	query := `
-	SELECT id, internal_id, owner_id, name, status, desired_running, vcpus, memory_mb, disk_mb, ip_address, public_ip, public_ip_enabled, network_isolation, mac_address, tap_device, tailscale_enabled, tailnet_ip, tailnet_dns, tailscale_device_id,
-	       rootfs_path, kernel_path, disk_path, snapshot_path, mem_file_path, ssh_key_path, ssh_key_name, ssh_public_key, ssh_password_enabled,
-	       pid, socket_path, protected, description, startup_script, pool_id, worker_id, last_activity_at, auto_hibernated, hibernate_reason,
-	       pending_migration_worker_id, pending_migration_pool_id, pending_migration_requested_at,
-	       runtime, runtime_config_json, network_id, created_at, updated_at
+	SELECT ` + vmSelectColumns + `
 	FROM vms
 	WHERE (? = '' OR owner_id = ?)
 	ORDER BY created_at DESC;
@@ -872,47 +878,9 @@ func (s *Store) ListVMsByOwner(ctx context.Context, ownerID string) ([]*VM, erro
 
 	var vms []*VM
 	for rows.Next() {
-		vm := &VM{}
-		var status string
-		var pubEnabledInt int
-		var desiredRunning int
-		var protectedInt int
-		var tsEnabledInt int
-		var sshPasswordEnabledInt int
-		var autoHibernatedInt int
-		err := rows.Scan(
-			&vm.ID, &vm.InternalID, &vm.OwnerID, &vm.Name, &status, &desiredRunning, &vm.VCPUs, &vm.MemoryMB, &vm.DiskMB,
-			&vm.IPAddress, &vm.PublicIP, &pubEnabledInt, &vm.NetworkIsolation, &vm.MACAddress, &vm.TAPDevice,
-			&tsEnabledInt, &vm.TailnetIP, &vm.TailnetDNS, &vm.TailscaleDeviceID, &vm.RootfsPath,
-			&vm.KernelPath, &vm.DiskPath, &vm.SnapshotPath, &vm.MemFilePath,
-			&vm.SSHKeyPath, &vm.SSHKeyName, &vm.SSHPublicKey, &sshPasswordEnabledInt, &vm.PID, &vm.SocketPath, &protectedInt, &vm.Description, &vm.StartupScript,
-			&vm.PoolID, &vm.WorkerID, &vm.LastActivityAt, &autoHibernatedInt, &vm.HibernateReason,
-			&vm.PendingMigrationWorkerID, &vm.PendingMigrationPoolID, &vm.PendingMigrationRequestedAt,
-			&vm.Runtime, &vm.RuntimeConfigJSON, &vm.NetworkID, &vm.CreatedAt, &vm.UpdatedAt,
-		)
+		vm, err := scanVM(rows)
 		if err != nil {
 			return nil, err
-		}
-		vm.Status = VMStatus(status)
-		vm.DesiredRunning = desiredRunning != 0
-		vm.PublicIPEnabled = pubEnabledInt != 0
-		if norm, ok := NormalizeNetworkIsolation(vm.NetworkIsolation); ok {
-			vm.NetworkIsolation = norm
-		} else {
-			vm.NetworkIsolation = NetworkIsolationIsolated
-		}
-		vm.Protected = protectedInt != 0
-		vm.TailscaleEnabled = tsEnabledInt != 0
-		vm.SSHPasswordEnabled = sshPasswordEnabledInt != 0
-		vm.AutoHibernated = autoHibernatedInt != 0
-		if vm.Runtime == "" {
-			vm.Runtime = "firecracker"
-		}
-		if vm.RuntimeConfigJSON == "" {
-			vm.RuntimeConfigJSON = "{}"
-		}
-		if vm.PublicIPEnabled && vm.PublicIP == "" && vm.IPAddress != "" {
-			vm.PublicIP = vm.IPAddress
 		}
 		vms = append(vms, vm)
 	}
