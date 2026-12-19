@@ -10,15 +10,17 @@ import (
 
 var commandHelp = map[string]string{
 	"sandbox": `Manage isolated Firecracker sandboxes.
+Supports Firecracker microVMs, QEMU full VMs, and Podman containers.
 
 Usage:
-  compute sandbox list
+  compute sandbox list [--runtime <firecracker|qemu|podman>] [--json]
   compute sandbox create [flags]
   compute sandbox start|stop|save-state|resume|delete <name|id|pattern>...
   compute sandbox protect|unprotect <name|id>
   compute sandbox network-isolation <name|id> <account|isolated>
   compute sandbox migrate <name|id> [--worker <id|name>] [--pool <id|name>] [--start=true|false]
   compute sandbox info <name|id|hostname>
+  compute sandbox console <name|id|hostname>
   compute sandbox url [flags] <name|id|hostname>
   compute sandbox expose [flags] <name|id> <guest-port>
   compute sandbox ports <name|id>
@@ -30,8 +32,8 @@ Usage:
   compute sandbox ssh [user@]<name|id|hostname> [<command...>]
 
 Commands:
-  list, ls                 List sandboxes with their URL or SSH name.
-  create                   Create a sandbox (--name, --tier, --vcpus, --memory, --disk, --image, --template, --ssh-key <name|path>, --ssh-password, --startup-script <script|file|->, --startup-script-file <path>, --command <cmd>, --network-isolation <account|isolated>, --isolated, --protected, --start/--boot).
+  list, ls                 List sandboxes with their runtime and URL or SSH name (--runtime, --json).
+  create                   Create a sandbox (--name, --tier, --vcpus, --memory, --disk, --image, --template, --runtime <firecracker|qemu|podman>, --microvm, --full-vm, --container, --uefi, --iso <path>, --cmd <command>, --network <name>, --ssh-key <name|path>, --ssh-password, --startup-script <script|file|->, --startup-script-file <path>, --command <cmd>, --network-isolation <account|isolated>, --isolated, --protected, --start/--boot).
   start, run               Start one or more sandboxes.
   stop                     Stop one or more sandboxes.
   save-state, snapshot     Save a running sandbox snapshot.
@@ -46,13 +48,24 @@ Commands:
   file                     Interact with sandbox filesystem (read, write, list, mkdir, remove).
   cp                       Copy files between local host and sandbox.
   process, ps              Inspect and manage background processes (list, start, kill).
-  info, inspect, show      Display sandbox details, hostname, SSH command and URLs.
+  info, inspect, show      Display sandbox details, runtime, hostname, SSH command and URLs.
+  console                  Attach to a sandbox's interactive console over WebSocket (/api/v1/vms/<id>/console).
   url                      Print the best HTTP URL, or the SSH name when no URL resolves.
   expose                   Publish a sandbox port on the daemon ingress URL.
   ports                    List guest ports exposed on a sandbox.
   unexpose                 Remove a sandbox port exposure.
   exec                     Execute a command inside a sandbox, streaming output live.
-  ssh                      Open an SSH session to a sandbox.
+  ssh                      Open an SSH session to a sandbox (containers attach via console PTY unless --force-ssh).
+
+Runtime flags (create):
+  --runtime <kind>         Runtime backend: firecracker, qemu, or podman.
+  --microvm                Shorthand for --runtime firecracker.
+  --full-vm                Shorthand for --runtime qemu.
+  --container              Shorthand for --runtime podman.
+  --uefi                   Enable UEFI boot (sets runtime_config.uefi=true, QEMU full VMs).
+  --iso <path>             Attach an ISO image (sets runtime_config.iso_path, QEMU full VMs).
+  --cmd <command>          Container command override (sets runtime_config.cmd).
+  --network <name>         Attach to a named shared network (sets network_id).
 
 Exec flags (place before the sandbox target):
   --no-stream              Buffer output and print it only when the command finishes.
@@ -69,6 +82,43 @@ URL flags:
 Target patterns support shell-style matching. Quote '*' or other patterns:
   compute sandbox delete '*'
   compute sandbox stop 'dev-*'`,
+
+	"container": `Manage Podman container sandboxes (alias for 'compute sandbox' with default --runtime podman).
+
+Usage:
+  compute container list [--json]
+  compute container create [flags]
+  compute container start|stop|rm|delete <name|id|pattern>...
+  compute container exec [flags] <name|id> -- <command...>
+  compute container console <name|id|hostname>
+  compute container info <name|id|hostname>
+
+Commands:
+  list, ls                 List container sandboxes (filters to runtime=podman).
+  create                   Create a container sandbox (--name, --image, --cmd, --network, --vcpus, --memory, --start/--boot).
+  start, run               Start one or more containers.
+  stop                     Stop one or more containers.
+  delete, rm               Delete one or more containers.
+  exec                     Execute a command inside a container.
+  console                  Attach to the container's interactive console PTY over WebSocket.
+  info, inspect, show      Display container details and runtime configuration.
+
+Examples:
+  compute container create --name redis --image redis:7
+  compute container create --name app --image alpine:3.20 --cmd "sleep 3600" --network appnet
+  compute container ls
+  compute container exec redis -- redis-cli ping
+  compute container console redis
+  compute container rm redis`,
+
+	"console": `Attach to a sandbox's interactive console over WebSocket.
+
+Usage:
+  compute [vm|sandbox|container] console <name|id|hostname>
+
+Connects to /api/v1/vms/<id>/console using raw terminal mode when stdin is a
+TTY, restoring terminal state on exit. Returns a clear message if the daemon
+replies with HTTP 409 (console unavailable) or HTTP 501 (not supported).`,
 
 	"file": `Manage files and directories inside running sandboxes.
 
@@ -323,12 +373,17 @@ Commands:
 
 	"ssh": `Connect to a sandbox via SSH over WebSocket.
 
+For Podman container sandboxes (runtime=podman), interactive sessions
+transparently attach via the console PTY (/api/v1/vms/<id>/console) instead
+of requiring sshd unless --force-ssh is passed.
+
 Usage:
   compute [sandbox] ssh [options] [user@]<name|id> [-- <cmd...>]
 
 Options:
   -u, --user <username>       SSH user (default: compute)
   -p, --password <password>   SSH password
+      --force-ssh             Force SSH even for container sandboxes
   -t                          Force pseudo-terminal allocation
   -T                          Disable pseudo-terminal allocation`,
 
@@ -364,6 +419,7 @@ Without --all, a key is only embedded when you select it at creation time with
 
 func init() {
 	commandHelp["vm"] = commandHelp["sandbox"]
+	commandHelp["containers"] = commandHelp["container"]
 	commandHelp["jobs"] = commandHelp["job"]
 	commandHelp["workers"] = commandHelp["worker"]
 	commandHelp["pools"] = commandHelp["pool"]

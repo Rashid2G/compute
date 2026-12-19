@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -12,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 
 	"github.com/Rashid2G/compute/internal/db"
 )
@@ -990,5 +993,348 @@ func TestSandboxCreateStartupScriptCLI(t *testing.T) {
 	}
 	if receivedScript != fileScript {
 		t.Fatalf("daemon did not receive file script: got %q, want %q", receivedScript, fileScript)
+	}
+}
+
+func TestConsoleWSURL(t *testing.T) {
+	httpClient := NewDaemonClient("http://127.0.0.1:18080/")
+	if got, want := httpClient.ConsoleWSURL("vm-1"), "ws://127.0.0.1:18080/api/v1/vms/vm-1/console"; got != want {
+		t.Fatalf("ConsoleWSURL(http) = %q, want %q", got, want)
+	}
+	httpsClient := NewDaemonClient("https://compute.example.com")
+	if got, want := httpsClient.ConsoleWSURL("my vm/1"), "wss://compute.example.com/api/v1/vms/my%20vm%2F1/console"; got != want {
+		t.Fatalf("ConsoleWSURL(https) = %q, want %q", got, want)
+	}
+}
+
+func TestSandboxCreateRuntimeFlagsAndValidation(t *testing.T) {
+	var lastPayload map[string]any
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/vms", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.NotFound(w, r)
+			return
+		}
+		lastPayload = map[string]any{}
+		if err := json.NewDecoder(r.Body).Decode(&lastPayload); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		rt, _ := lastPayload["runtime"].(string)
+		netID, _ := lastPayload["network_id"].(string)
+		resp := map[string]any{
+			"id":         "vm-rt-test",
+			"name":       lastPayload["name"],
+			"status":     "created",
+			"vcpus":      2,
+			"memory_mb":  2048,
+			"ip_address": "172.16.0.9",
+			"runtime":    rt,
+			"network_id": netID,
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(resp)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	runCLI := func(args ...string) (string, error) {
+		t.Helper()
+		cmdArgs := append([]string{"-test.run=TestCLIHelperProcess", "--"}, args...)
+		cmd := exec.Command(os.Args[0], cmdArgs...)
+		cmd.Env = append(os.Environ(), "COMPUTE_TEST_HELPER=1", "COMPUTE_DAEMON="+srv.URL)
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	cases := []struct {
+		name        string
+		args        []string
+		wantRuntime string
+		wantNetwork string
+		wantCfg     map[string]any
+	}{
+		{
+			name:        "microvm shorthand",
+			args:        []string{"vm", "create", "--name", "m1", "--microvm"},
+			wantRuntime: "firecracker",
+		},
+		{
+			name:        "full-vm shorthand with uefi iso and network",
+			args:        []string{"vm", "create", "--name", "q1", "--full-vm", "--uefi", "--iso", "/isos/ubuntu.iso", "--network", "appnet"},
+			wantRuntime: "qemu",
+			wantNetwork: "appnet",
+			wantCfg: map[string]any{
+				"uefi":     true,
+				"iso_path": "/isos/ubuntu.iso",
+			},
+		},
+		{
+			name:        "container shorthand with cmd",
+			args:        []string{"sandbox", "create", "--name", "c1", "--container", "--image", "redis:7", "--cmd", "redis-server --appendonly yes"},
+			wantRuntime: "podman",
+			wantCfg: map[string]any{
+				"cmd": "redis-server --appendonly yes",
+			},
+		},
+		{
+			name:        "explicit runtime flag",
+			args:        []string{"vm", "create", "--name", "q2", "--runtime", "qemu"},
+			wantRuntime: "qemu",
+		},
+		{
+			name:        "compute container create alias",
+			args:        []string{"container", "create", "--name", "redis", "--image", "redis:7", "--network", "cache-net"},
+			wantRuntime: "podman",
+			wantNetwork: "cache-net",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := runCLI(tc.args...)
+			if err != nil {
+				t.Fatalf("command %v failed: %v\noutput: %s", tc.args, err, out)
+			}
+			if got, _ := lastPayload["runtime"].(string); got != tc.wantRuntime {
+				t.Fatalf("payload runtime = %q, want %q (payload=%+v)", got, tc.wantRuntime, lastPayload)
+			}
+			if tc.wantNetwork != "" {
+				if got, _ := lastPayload["network_id"].(string); got != tc.wantNetwork {
+					t.Fatalf("payload network_id = %q, want %q", got, tc.wantNetwork)
+				}
+			}
+			if tc.wantCfg != nil {
+				cfg, ok := lastPayload["runtime_config"].(map[string]any)
+				if !ok {
+					t.Fatalf("expected runtime_config map in payload, got %T (%+v)", lastPayload["runtime_config"], lastPayload)
+				}
+				for k, wantVal := range tc.wantCfg {
+					if cfg[k] != wantVal {
+						t.Fatalf("runtime_config[%q] = %#v, want %#v", k, cfg[k], wantVal)
+					}
+				}
+			}
+			if !strings.Contains(out, "Runtime="+tc.wantRuntime) {
+				t.Fatalf("expected Runtime=%s in output, got: %s", tc.wantRuntime, out)
+			}
+		})
+	}
+
+	errCases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{
+			name: "full-vm and container conflict",
+			args: []string{"vm", "create", "--name", "bad", "--full-vm", "--container"},
+			want: "mutually exclusive",
+		},
+		{
+			name: "microvm and container conflict",
+			args: []string{"vm", "create", "--name", "bad", "--microvm", "--container"},
+			want: "mutually exclusive",
+		},
+		{
+			name: "explicit runtime conflicts with shorthand",
+			args: []string{"vm", "create", "--name", "bad", "--runtime", "qemu", "--container"},
+			want: "conflicting runtime flags",
+		},
+		{
+			name: "invalid runtime value",
+			args: []string{"vm", "create", "--name", "bad", "--runtime", "xen"},
+			want: "invalid --runtime",
+		},
+	}
+
+	for _, tc := range errCases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := runCLI(tc.args...)
+			if err == nil {
+				t.Fatalf("expected error for %v, got success: %s", tc.args, out)
+			}
+			if !strings.Contains(out, tc.want) {
+				t.Fatalf("output %q does not contain %q", out, tc.want)
+			}
+		})
+	}
+}
+
+func TestVMListShowsRuntimeColumnAndContainerFilter(t *testing.T) {
+	created := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/vms", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `[
+			{"id":"vm-fc","name":"fc-box","status":"running","ip_address":"172.16.0.2","vcpus":2,"memory_mb":1024,"created_at":%q},
+			{"id":"vm-qm","name":"win-box","runtime":"qemu","status":"running","ip_address":"172.16.0.3","vcpus":4,"memory_mb":4096,"created_at":%q},
+			{"id":"vm-pd","name":"redis","runtime":"podman","status":"running","ip_address":"172.16.0.4","vcpus":1,"memory_mb":512,"created_at":%q}
+		]`, created.Format(time.RFC3339), created.Format(time.RFC3339), created.Format(time.RFC3339))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	runCLI := func(args ...string) string {
+		t.Helper()
+		cmdArgs := append([]string{"-test.run=TestCLIHelperProcess", "--"}, args...)
+		cmd := exec.Command(os.Args[0], cmdArgs...)
+		cmd.Env = append(os.Environ(), "COMPUTE_TEST_HELPER=1", "COMPUTE_DAEMON="+srv.URL)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%v failed: %v\n%s", args, err, out)
+		}
+		return string(out)
+	}
+
+	// Table output includes RUNTIME column and defaults empty to firecracker.
+	out := runCLI("vm", "ls")
+	for _, want := range []string{"RUNTIME", "fc-box", "firecracker", "win-box", "qemu", "redis", "podman"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("vm ls output missing %q:\n%s", want, out)
+		}
+	}
+
+	// --json keeps raw empty runtime clean (omitted, not mutated).
+	jsonOut := runCLI("vm", "ls", "--json")
+	var decoded []map[string]any
+	if err := json.Unmarshal([]byte(jsonOut), &decoded); err != nil {
+		t.Fatalf("vm ls --json invalid JSON: %v\n%s", err, jsonOut)
+	}
+	if len(decoded) != 3 {
+		t.Fatalf("expected 3 items in JSON output, got %d", len(decoded))
+	}
+	if _, exists := decoded[0]["runtime"]; exists {
+		t.Fatalf("expected empty runtime omitted in --json output, got %v", decoded[0]["runtime"])
+	}
+
+	// compute container ls filters to podman containers only.
+	ctrOut := runCLI("container", "ls")
+	if !strings.Contains(ctrOut, "redis") || !strings.Contains(ctrOut, "podman") {
+		t.Fatalf("container ls missing redis podman container:\n%s", ctrOut)
+	}
+	if strings.Contains(ctrOut, "fc-box") || strings.Contains(ctrOut, "win-box") {
+		t.Fatalf("container ls should not list non-container runtimes:\n%s", ctrOut)
+	}
+}
+
+func TestConsoleAndPodmanSSHBehavior(t *testing.T) {
+	var hitConsole bool
+	var hitSSH bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/vms/redis", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintln(w, `{"id":"redis","name":"redis","runtime":"podman","status":"running"}`)
+	})
+	mux.HandleFunc("/api/v1/vms/conflict-vm", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintln(w, `{"id":"conflict-vm","name":"conflict-vm","runtime":"firecracker","status":"running"}`)
+	})
+	mux.HandleFunc("/api/v1/vms/noimpl-vm", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintln(w, `{"id":"noimpl-vm","name":"noimpl-vm","runtime":"firecracker","status":"running"}`)
+	})
+	mux.HandleFunc("/api/v1/vms/redis/console", func(w http.ResponseWriter, r *http.Request) {
+		hitConsole = true
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close(websocket.StatusNormalClosure, "done")
+		_ = conn.Write(r.Context(), websocket.MessageBinary, []byte("hello from console\n"))
+		_ = conn.Write(r.Context(), websocket.MessageText, []byte(`{"type":"exit","code":0}`))
+	})
+	mux.HandleFunc("/api/v1/vms/redis/ssh", func(w http.ResponseWriter, r *http.Request) {
+		hitSSH = true
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close(websocket.StatusNormalClosure, "done")
+		_ = conn.Write(r.Context(), websocket.MessageBinary, []byte("hello from ssh\n"))
+		_ = conn.Write(r.Context(), websocket.MessageText, []byte(`{"type":"exit","code":0}`))
+	})
+	mux.HandleFunc("/api/v1/vms/conflict-vm/console", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		fmt.Fprintln(w, `{"error":"console already attached"}`)
+	})
+	mux.HandleFunc("/api/v1/vms/noimpl-vm/console", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotImplemented)
+		fmt.Fprintln(w, `{"error":"runtime does not support console"}`)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	runCLI := func(args ...string) (string, string, error) {
+		t.Helper()
+		cmdArgs := append([]string{"-test.run=TestCLIHelperProcess", "--"}, args...)
+		cmd := exec.Command(os.Args[0], cmdArgs...)
+		cmd.Env = append(os.Environ(), "COMPUTE_TEST_HELPER=1", "COMPUTE_DAEMON="+srv.URL)
+		cmd.Stdin = strings.NewReader("")
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		return stdout.String(), stderr.String(), err
+	}
+
+	// 1. compute vm console connects and streams output
+	stdout, stderr, err := runCLI("vm", "console", "redis")
+	if err != nil {
+		t.Fatalf("vm console failed: %v\nstdout: %s\nstderr: %s", err, stdout, stderr)
+	}
+	if !hitConsole || !strings.Contains(stdout, "hello from console") {
+		t.Fatalf("expected console stream, hitConsole=%v stdout=%q stderr=%q", hitConsole, stdout, stderr)
+	}
+
+	// 2. compute ssh on podman transparently routes to console PTY
+	hitConsole = false
+	hitSSH = false
+	stdout, stderr, err = runCLI("ssh", "redis")
+	if err != nil {
+		t.Fatalf("ssh redis failed: %v\nstdout: %s\nstderr: %s", err, stdout, stderr)
+	}
+	if !hitConsole || hitSSH || !strings.Contains(stdout, "hello from console") {
+		t.Fatalf("expected podman ssh to route to console, hitConsole=%v hitSSH=%v stdout=%q stderr=%q", hitConsole, hitSSH, stdout, stderr)
+	}
+
+	// 3. compute ssh --force-ssh bypasses console and hits ssh WS
+	hitConsole = false
+	hitSSH = false
+	stdout, stderr, err = runCLI("ssh", "--force-ssh", "redis")
+	if err != nil {
+		t.Fatalf("ssh --force-ssh redis failed: %v\nstdout: %s\nstderr: %s", err, stdout, stderr)
+	}
+	if hitConsole || !hitSSH || !strings.Contains(stdout, "hello from ssh") {
+		t.Fatalf("expected --force-ssh to hit ssh endpoint, hitConsole=%v hitSSH=%v stdout=%q stderr=%q", hitConsole, hitSSH, stdout, stderr)
+	}
+
+	// 4. 409 Conflict produces clear error message
+	_, stderr, err = runCLI("sandbox", "console", "conflict-vm")
+	if err == nil || !strings.Contains(stderr, "409 Conflict") || !strings.Contains(stderr, "console already attached") {
+		t.Fatalf("expected clear 409 message, err=%v stderr=%q", err, stderr)
+	}
+
+	// 5. 501 Not Implemented produces clear error message
+	_, stderr, err = runCLI("container", "console", "noimpl-vm")
+	if err == nil || !strings.Contains(stderr, "501 Not Implemented") || !strings.Contains(stderr, "runtime does not support console") {
+		t.Fatalf("expected clear 501 message, err=%v stderr=%q", err, stderr)
+	}
+}
+
+func TestHelpDocumentsRuntimesContainerAndConsole(t *testing.T) {
+	for _, want := range []string{"--runtime", "--microvm", "--full-vm", "--container", "--uefi", "--iso", "--network", "console"} {
+		if !strings.Contains(commandHelp["sandbox"], want) {
+			t.Errorf("sandbox help missing %q", want)
+		}
+	}
+	if !strings.Contains(commandHelp["container"], "podman") {
+		t.Errorf("container help missing podman description")
+	}
+	if !strings.Contains(commandHelp["ssh"], "--force-ssh") {
+		t.Errorf("ssh help missing --force-ssh")
 	}
 }

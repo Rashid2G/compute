@@ -3,6 +3,7 @@ package agent
 import (
 	"bufio"
 	"context"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -346,5 +347,122 @@ func TestAllocateGuestCID(t *testing.T) {
 	cidB := AllocateGuestCID("vm-beta")
 	if cidA == cidB {
 		t.Errorf("unexpected collision between vm-alpha (%d) and vm-beta (%d)", cidA, cidB)
+	}
+}
+
+type pipeDialer struct {
+	srv *Server
+}
+
+func (p pipeDialer) Dial(_ context.Context) (net.Conn, error) {
+	cConn, sConn := net.Pipe()
+	go p.srv.HandleConn(sConn)
+	return cConn, nil
+}
+
+func TestNewClientWithDialer(t *testing.T) {
+	srv := NewServer()
+	client := NewClientWithDialer(pipeDialer{srv: srv})
+	if client.UDSPath() != "" {
+		t.Errorf("expected empty UDSPath for custom dialer, got %q", client.UDSPath())
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	if err := client.Ping(ctx); err != nil {
+		t.Fatalf("Ping via custom dialer failed: %v", err)
+	}
+
+	res, err := client.Exec(ctx, Request{Cmd: []string{"echo", "custom-dialer-ok"}})
+	if err != nil {
+		t.Fatalf("Exec via custom dialer failed: %v", err)
+	}
+	if strings.TrimSpace(res.Stdout) != "custom-dialer-ok" {
+		t.Errorf("unexpected stdout: %q", res.Stdout)
+	}
+
+	nilClient := NewClientWithDialer(nil)
+	if _, err := nilClient.Dial(ctx); !errors.Is(err, ErrVsockConnect) {
+		t.Errorf("expected ErrVsockConnect for nil dialer, got %v", err)
+	}
+}
+
+func TestFirecrackerUDSDialer(t *testing.T) {
+	srv := NewServer()
+	sockPath, cleanup := setupMockVsock(t, srv)
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	d := FirecrackerUDSDialer{UDSPath: sockPath, Port: 0}
+	client := NewClientWithDialer(d)
+	if client.UDSPath() != sockPath {
+		t.Errorf("expected UDSPath %q, got %q", sockPath, client.UDSPath())
+	}
+	if err := client.Ping(ctx); err != nil {
+		t.Fatalf("Ping via FirecrackerUDSDialer failed: %v", err)
+	}
+
+	// Pointer receiver variant should also populate UDSPath.
+	ptrClient := NewClientWithDialer(&FirecrackerUDSDialer{UDSPath: sockPath, Port: DefaultVsockPort})
+	if ptrClient.UDSPath() != sockPath {
+		t.Errorf("expected UDSPath %q for pointer dialer, got %q", sockPath, ptrClient.UDSPath())
+	}
+
+	// Missing socket returns ErrVsockConnect.
+	missing := FirecrackerUDSDialer{UDSPath: filepath.Join(t.TempDir(), "missing.sock"), Port: DefaultVsockPort}
+	if _, err := missing.Dial(ctx); !errors.Is(err, ErrVsockConnect) {
+		t.Errorf("expected ErrVsockConnect for missing socket, got %v", err)
+	}
+
+	// Rejected handshake returns ErrHandshake.
+	rejDir, err := os.MkdirTemp("/tmp", "vsock-rej-*")
+	if err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	defer os.RemoveAll(rejDir)
+	rejSock := filepath.Join(rejDir, "rej.sock")
+	ln, err := net.Listen("unix", rejSock)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = bufio.NewReader(conn).ReadString('\n')
+		_, _ = conn.Write([]byte("ERR port refused\n"))
+	}()
+
+	rejDialer := FirecrackerUDSDialer{UDSPath: rejSock, Port: DefaultVsockPort}
+	if _, err := rejDialer.Dial(ctx); !errors.Is(err, ErrHandshake) {
+		t.Errorf("expected ErrHandshake for rejected handshake, got %v", err)
+	}
+
+	// Verify context deadline during stalled handshake.
+	stallSock := filepath.Join(rejDir, "stall.sock")
+	stallLn, err := net.Listen("unix", stallSock)
+	if err != nil {
+		t.Fatalf("listen stall: %v", err)
+	}
+	defer stallLn.Close()
+	go func() {
+		conn, err := stallLn.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		time.Sleep(500 * time.Millisecond)
+	}()
+
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer shortCancel()
+	if _, err := (FirecrackerUDSDialer{UDSPath: stallSock, Port: DefaultVsockPort}).Dial(shortCtx); !errors.Is(err, ErrHandshake) {
+		t.Errorf("expected ErrHandshake on stalled handshake timeout, got %v", err)
 	}
 }

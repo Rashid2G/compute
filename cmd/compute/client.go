@@ -779,22 +779,24 @@ func (c *DaemonClient) ingressBaseURL() string {
 	return c.BaseURL()
 }
 
-func (c *DaemonClient) SSHWebSocketURL(vmID string, query url.Values) string {
-	base := c.baseURL
-	var wsScheme string
-	var hostAndPath string
+func (c *DaemonClient) wsBaseURL() string {
+	base := strings.TrimSuffix(c.baseURL, "/")
 	if strings.HasPrefix(base, "https://") {
-		wsScheme = "wss://"
-		hostAndPath = strings.TrimPrefix(base, "https://")
-	} else {
-		wsScheme = "ws://"
-		hostAndPath = strings.TrimPrefix(base, "http://")
+		return "wss://" + strings.TrimPrefix(base, "https://")
 	}
-	u := fmt.Sprintf("%s%s/api/v1/vms/%s/ssh", wsScheme, hostAndPath, url.PathEscape(vmID))
+	return "ws://" + strings.TrimPrefix(base, "http://")
+}
+
+func (c *DaemonClient) SSHWebSocketURL(vmID string, query url.Values) string {
+	u := fmt.Sprintf("%s/api/v1/vms/%s/ssh", c.wsBaseURL(), url.PathEscape(vmID))
 	if len(query) > 0 {
 		u += "?" + query.Encode()
 	}
 	return u
+}
+
+func (c *DaemonClient) ConsoleWSURL(vmID string) string {
+	return fmt.Sprintf("%s/api/v1/vms/%s/console", c.wsBaseURL(), url.PathEscape(vmID))
 }
 
 func (c *DaemonClient) DialSSHWebSocket(ctx context.Context, vmID string, query url.Values) (*websocket.Conn, error) {
@@ -810,6 +812,27 @@ func (c *DaemonClient) DialSSHWebSocket(ctx context.Context, vmID string, query 
 	}
 	conn, _, err := websocket.Dial(ctx, wsURL, opts)
 	return conn, err
+}
+
+func (c *DaemonClient) DialConsoleWebSocket(ctx context.Context, vmID string, query url.Values) (*websocket.Conn, *http.Response, error) {
+	wsURL := c.ConsoleWSURL(vmID)
+	if len(query) > 0 {
+		wsURL += "?" + query.Encode()
+	}
+	header := make(http.Header)
+	if c.apiKey != "" {
+		header.Set("Authorization", "Bearer "+c.apiKey)
+		header.Set("X-API-Key", c.apiKey)
+	}
+	httpClient := c.streamClient
+	if httpClient == nil {
+		httpClient = c.httpClient
+	}
+	opts := &websocket.DialOptions{
+		HTTPClient: httpClient,
+		HTTPHeader: header,
+	}
+	return websocket.Dial(ctx, wsURL, opts)
 }
 
 // Auth API methods

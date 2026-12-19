@@ -36,6 +36,8 @@ import (
 	"github.com/Rashid2G/compute/internal/network"
 	cruntime "github.com/Rashid2G/compute/internal/runtime"
 	fcruntime "github.com/Rashid2G/compute/internal/runtime/firecracker"
+	podmanruntime "github.com/Rashid2G/compute/internal/runtime/podman"
+	qemuruntime "github.com/Rashid2G/compute/internal/runtime/qemu"
 	"github.com/Rashid2G/compute/internal/sandbox"
 	"github.com/Rashid2G/compute/internal/scheduler"
 	"github.com/Rashid2G/compute/internal/store"
@@ -470,7 +472,11 @@ func NewServerWithDeps(st *db.Store, vmMgr *vm.Manager, cfg config.GlobalConfig)
 			UseJailer:      cfg.Server.JailerEnabled,
 			WorkDir:        cfg.Images.VMsDir,
 		})
-		sandboxSvc = sandbox.NewService(cruntime.NewRegistry(fcDrv))
+		qemuDrv := qemuruntime.NewDriver(qemuruntime.Config{
+			WorkDir: cfg.Images.VMsDir,
+		})
+		podmanDrv := podmanruntime.New(podmanruntime.Config{})
+		sandboxSvc = sandbox.NewService(cruntime.NewRegistry(fcDrv, qemuDrv, podmanDrv))
 	}
 
 	s := &Server{
@@ -2050,6 +2056,10 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 	}
 	if action == "migrate" {
 		s.handleVMMigrate(w, r, v)
+		return
+	}
+	if action == "console" {
+		s.handleVMConsole(w, r, v)
 		return
 	}
 	if r.Method != http.MethodPost {

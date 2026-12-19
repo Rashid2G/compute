@@ -690,6 +690,10 @@ func (s *Server) handleVMMigrate(w http.ResponseWriter, r *http.Request, v *db.V
 		httpError(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if err := checkVMMigrationRuntime(v); err != nil {
+		httpError(w, err.Error(), http.StatusNotImplemented)
+		return
+	}
 	ctx := r.Context()
 	actor := getActor(r)
 
@@ -754,6 +758,11 @@ func writeMigrationError(w http.ResponseWriter, r *http.Request, err error) {
 	if writeResourceLimitError(w, r, err) {
 		return
 	}
+	var unsupportedErr *migrationUnsupportedRuntimeError
+	if errors.As(err, &unsupportedErr) {
+		httpError(w, unsupportedErr.Error(), http.StatusNotImplemented)
+		return
+	}
 	var conflictErr *migrationConflictError
 	if errors.As(err, &conflictErr) {
 		httpError(w, conflictErr.Error(), http.StatusConflict)
@@ -775,6 +784,25 @@ type migrationConflictError struct {
 }
 
 func (e *migrationConflictError) Error() string { return e.msg }
+
+type migrationUnsupportedRuntimeError struct {
+	runtime string
+}
+
+func (e *migrationUnsupportedRuntimeError) Error() string {
+	return fmt.Sprintf("cross-node migration is not yet implemented for runtime %q (supported: firecracker)", e.runtime)
+}
+
+func checkVMMigrationRuntime(v *db.VM) error {
+	if v == nil {
+		return nil
+	}
+	rt := strings.ToLower(strings.TrimSpace(v.Runtime))
+	if rt != "" && rt != "firecracker" {
+		return &migrationUnsupportedRuntimeError{runtime: rt}
+	}
+	return nil
+}
 
 func isVMRunningForMigration(status db.VMStatus) bool {
 	return status.IsActiveRunning() || status == db.StatusBooting || status == db.StatusQueued
@@ -998,6 +1026,9 @@ func (s *Server) migrateSingleVMInternal(ctx context.Context, v *db.VM, req api.
 
 	if fresh, err := s.getVMRecord(ctx, vmIdentifier(v)); err == nil && fresh != nil {
 		v = fresh
+	}
+	if err := checkVMMigrationRuntime(v); err != nil {
+		return nil, err
 	}
 	if err := s.checkVMVolumesForMigration(ctx, v); err != nil {
 		return nil, err

@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
@@ -97,6 +98,10 @@ func main() {
 
 	case "sandbox", "vm":
 		handleSandboxCommand(ctx, client, os.Args[2:])
+		return
+
+	case "container", "containers":
+		handleSandboxCommandWithDefaults(ctx, client, os.Args[2:], "podman")
 		return
 
 	case "file", "files":
@@ -303,7 +308,8 @@ func printUsageTo(w io.Writer) {
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Core Commands:")
 	fmt.Fprintln(w, "  auth               User accounts, authentication and API keys (login, signup, whoami, keys, logout)")
-	fmt.Fprintln(w, "  sandbox, vm        Manage isolated compute sandboxes (list, create, start, stop, exec, ssh, migrate, delete, info)")
+	fmt.Fprintln(w, "  sandbox, vm        Manage isolated compute sandboxes (list, create, start, stop, exec, ssh, console, migrate, delete, info)")
+	fmt.Fprintln(w, "  container          Manage Podman container sandboxes (alias for sandbox with --runtime podman)")
 	fmt.Fprintln(w, "  job, jobs          Run and monitor distributed compute jobs (run, list, info, logs, cancel)")
 	fmt.Fprintln(w, "  worker, workers    Manage worker nodes and enrollments (token create, list, info, cordon, uncordon, drain, migrate, delete)")
 	fmt.Fprintln(w, "  pool, pools        Manage worker pools (list, create, migrate, delete)")
@@ -358,23 +364,103 @@ func printQueuedHint(ctx context.Context, client *DaemonClient, v *db.VM) {
 	fmt.Printf("                 request use --memory/--vcpus, then run 'compute sandbox start %s'\n", v.Name)
 }
 
+func resolveCreateRuntime(runtimeFlag string, microvm, fullVM, container bool, defaultRuntime string) (string, error) {
+	shorthand := ""
+	shorthandCount := 0
+	if microvm {
+		shorthand = "firecracker"
+		shorthandCount++
+	}
+	if fullVM {
+		shorthand = "qemu"
+		shorthandCount++
+	}
+	if container {
+		shorthand = "podman"
+		shorthandCount++
+	}
+	if shorthandCount > 1 {
+		return "", fmt.Errorf("flags --microvm, --full-vm, and --container are mutually exclusive")
+	}
+
+	explicit := strings.ToLower(strings.TrimSpace(runtimeFlag))
+	if explicit != "" {
+		switch explicit {
+		case "firecracker", "qemu", "podman":
+		default:
+			return "", fmt.Errorf("invalid --runtime %q (expected 'firecracker', 'qemu', or 'podman')", runtimeFlag)
+		}
+	}
+	if shorthand != "" && explicit != "" && shorthand != explicit {
+		return "", fmt.Errorf("conflicting runtime flags: --runtime=%s conflicts with shorthand selecting %s", explicit, shorthand)
+	}
+	if explicit != "" {
+		return explicit, nil
+	}
+	if shorthand != "" {
+		return shorthand, nil
+	}
+	return defaultRuntime, nil
+}
+
 // Sandbox command implementation
 func handleSandboxCommand(ctx context.Context, client *DaemonClient, args []string) {
-	if printHelpIfRequested("sandbox", args) {
+	handleSandboxCommandWithDefaults(ctx, client, args, "")
+}
+
+func handleSandboxCommandWithDefaults(ctx context.Context, client *DaemonClient, args []string, defaultRuntime string) {
+	isContainer := defaultRuntime == "podman"
+	helpKey := "sandbox"
+	if isContainer {
+		helpKey = "container"
+	}
+	if printHelpIfRequested(helpKey, args) {
 		return
 	}
 	if len(args) == 0 {
-		fmt.Printf("%s\n\n", commandHelp["sandbox"])
+		fmt.Printf("%s\n\n", commandHelp[helpKey])
 		return
 	}
 	if args[0] == "list" || args[0] == "ls" {
+		listCmd := flag.NewFlagSet(helpKey+" list", flag.ContinueOnError)
+		listCmd.SetOutput(os.Stderr)
+		asJSON := listCmd.Bool("json", false, "Output list as JSON")
+		runtimeFilter := listCmd.String("runtime", defaultRuntime, "Filter by runtime (firecracker, qemu, podman)")
+		if err := listCmd.Parse(args[1:]); err != nil {
+			printCommandError("invalid list flags.", "Usage: compute "+helpKey+" list [--runtime <kind>] [--json]", helpKey)
+		}
 		vms, err := client.ListVMs(ctx)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error listing sandboxes: %v\n", err)
 			os.Exit(1)
 		}
+		if filter := strings.ToLower(strings.TrimSpace(*runtimeFilter)); filter != "" {
+			filtered := make([]*db.VM, 0, len(vms))
+			for _, v := range vms {
+				if strings.EqualFold(vmRuntimeLabel(v), filter) {
+					filtered = append(filtered, v)
+				}
+			}
+			vms = filtered
+		}
+		if *asJSON {
+			if vms == nil {
+				vms = []*db.VM{}
+			}
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			if err := enc.Encode(vms); err != nil {
+				fmt.Fprintf(os.Stderr, "Error encoding JSON: %v\n", err)
+				os.Exit(1)
+			}
+			return
+		}
 		if len(vms) == 0 {
-			fmt.Println("No sandboxes found. Create one with: compute sandbox create --name <name>")
+			if isContainer {
+				fmt.Println("No containers found. Create one with: compute container create --name <name> --image <image>")
+			} else {
+				fmt.Println("No sandboxes found. Create one with: compute sandbox create --name <name>")
+			}
 			return
 		}
 		writeSandboxList(os.Stdout, vms)
@@ -385,7 +471,7 @@ func handleSandboxCommand(ctx context.Context, client *DaemonClient, args []stri
 	subArgs := args[1:]
 	switch sub {
 	case "create":
-		createCmd := flag.NewFlagSet("sandbox create", flag.ExitOnError)
+		createCmd := flag.NewFlagSet(helpKey+" create", flag.ExitOnError)
 		name := createCmd.String("name", "", "Human-readable sandbox name")
 		tier := createCmd.String("tier", "", "VM tier ('1vcpu', '2vcpu', '4vcpu')")
 		vcpus := createCmd.Int("vcpus", 0, "Number of vCPUs: 1, 2, or 4")
@@ -394,6 +480,14 @@ func handleSandboxCommand(ctx context.Context, client *DaemonClient, args []stri
 		image := createCmd.String("image", "", "Base image name")
 		template := createCmd.String("template", "", "Template name or ID")
 		cloneFrom := createCmd.String("clone-from", "", "VM ID or name to clone persistent disk from")
+		runtimeFlag := createCmd.String("runtime", "", "Runtime backend: 'firecracker', 'qemu', or 'podman'")
+		microvmFlag := createCmd.Bool("microvm", false, "Shorthand for --runtime firecracker")
+		fullVMFlag := createCmd.Bool("full-vm", false, "Shorthand for --runtime qemu")
+		containerFlag := createCmd.Bool("container", false, "Shorthand for --runtime podman")
+		uefiFlag := createCmd.Bool("uefi", false, "Enable UEFI boot (sets runtime_config.uefi=true)")
+		isoFlag := createCmd.String("iso", "", "ISO image path (sets runtime_config.iso_path)")
+		cmdOverride := createCmd.String("cmd", "", "Container command override (sets runtime_config.cmd)")
+		networkFlag := createCmd.String("network", "", "Named shared network ID or name (sets network_id)")
 		sshKey := createCmd.String("ssh-key", "", "SSH public key name or path")
 		noSSHKey := createCmd.Bool("no-ssh-key", false, "Exclude the account's default SSH key from this sandbox")
 		sshPassword := createCmd.String("ssh-password", "", "Optional SSH password for compute/root (min 8 chars; use '-' to read from stdin)")
@@ -408,6 +502,29 @@ func handleSandboxCommand(ctx context.Context, client *DaemonClient, args []stri
 		startNow := createCmd.Bool("start", false, "Immediately boot/start the sandbox after creation")
 		bootNow := createCmd.Bool("boot", false, "Alias for --start")
 		createCmd.Parse(subArgs)
+
+		resolvedRuntime, err := resolveCreateRuntime(*runtimeFlag, *microvmFlag, *fullVMFlag, *containerFlag, defaultRuntime)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+
+		var runtimeConfig map[string]any
+		setRuntimeCfg := func(k string, val any) {
+			if runtimeConfig == nil {
+				runtimeConfig = make(map[string]any)
+			}
+			runtimeConfig[k] = val
+		}
+		if *uefiFlag {
+			setRuntimeCfg("uefi", true)
+		}
+		if iso := strings.TrimSpace(*isoFlag); iso != "" {
+			setRuntimeCfg("iso_path", iso)
+		}
+		if cmdVal := strings.TrimSpace(*cmdOverride); cmdVal != "" {
+			setRuntimeCfg("cmd", cmdVal)
+		}
 
 		isolatedSet := false
 		createCmd.Visit(func(f *flag.Flag) {
@@ -490,6 +607,9 @@ func handleSandboxCommand(ctx context.Context, client *DaemonClient, args []stri
 			Image:            *image,
 			Template:         *template,
 			CloneFrom:        *cloneFrom,
+			Runtime:          resolvedRuntime,
+			RuntimeConfig:    runtimeConfig,
+			NetworkID:        strings.TrimSpace(*networkFlag),
 			SSHKeyID:         sshKeyID,
 			SSHPublicKey:     sshPublicKey,
 			SSHNoDefaultKey:  *noSSHKey,
@@ -513,8 +633,18 @@ func handleSandboxCommand(ctx context.Context, client *DaemonClient, args []stri
 		if netMode == "" {
 			netMode = db.NetworkIsolationAccount
 		}
-		fmt.Printf("Sandbox Created: ID=%s Name=%s IP=%s Status=%s Network=%s%s (vCPUs=%d, RAM=%dMB)\n",
-			v.ID, v.Name, v.IPAddress, v.Status, netMode, protMsg, v.VCPUs, v.MemoryMB)
+		rtLabel := v.Runtime
+		if rtLabel == "" {
+			rtLabel = resolvedRuntime
+		}
+		if rtLabel == "" {
+			rtLabel = "firecracker"
+		}
+		fmt.Printf("Sandbox Created: ID=%s Name=%s Runtime=%s IP=%s Status=%s Network=%s%s (vCPUs=%d, RAM=%dMB)\n",
+			v.ID, v.Name, rtLabel, v.IPAddress, v.Status, netMode, protMsg, v.VCPUs, v.MemoryMB)
+		if v.NetworkID != "" {
+			fmt.Printf("Network ID:      %s\n", v.NetworkID)
+		}
 		if v.SSHPasswordEnabled {
 			fmt.Println("SSH auth:        password enabled for compute and root (embedded public keys also accepted)")
 		} else {
@@ -741,11 +871,14 @@ func handleSandboxCommand(ctx context.Context, client *DaemonClient, args []stri
 		handleExecCommand(ctx, client, subArgs)
 
 	case "ssh":
-		handleSandboxSSH(ctx, client, subArgs)
+		handleSandboxSSH(context.Background(), client, subArgs)
+
+	case "console":
+		handleSandboxConsole(context.Background(), client, subArgs)
 
 	case "info", "inspect", "show":
 		if len(subArgs) < 1 {
-			printCommandError("missing required sandbox name or ID.", "Usage: compute sandbox info <name|id|hostname>", "sandbox")
+			printCommandError("missing required sandbox name or ID.", "Usage: compute sandbox info <name|id|hostname>", helpKey)
 		}
 		v, err := resolveSandboxReference(ctx, client, subArgs[0])
 		if err != nil {
@@ -754,10 +887,14 @@ func handleSandboxCommand(ctx context.Context, client *DaemonClient, args []stri
 		}
 		fmt.Printf("Sandbox %s:\n", v.Name)
 		fmt.Printf("  ID:            %s\n", v.ID)
+		fmt.Printf("  Runtime:       %s\n", vmRuntimeLabel(v))
 		fmt.Printf("  Status:        %s\n", v.Status)
 		fmt.Printf("  vCPUs:         %d\n", v.VCPUs)
 		fmt.Printf("  Memory:        %d MB\n", v.MemoryMB)
 		fmt.Printf("  IP Address:    %s\n", v.IPAddress)
+		if v.NetworkID != "" {
+			fmt.Printf("  Network ID:    %s\n", v.NetworkID)
+		}
 		if v.PublicIP != "" {
 			fmt.Printf("  Public IP:     %s\n", v.PublicIP)
 		}
@@ -867,7 +1004,201 @@ func handleSandboxCommand(ctx context.Context, client *DaemonClient, args []stri
 		handleSandboxProcessCommand(ctx, client, subArgs)
 
 	default:
-		printCommandError(fmt.Sprintf("unknown sandbox command '%s'.", sub), "", "sandbox")
+		printCommandError(fmt.Sprintf("unknown %s command '%s'.", helpKey, sub), "", helpKey)
+	}
+}
+
+func printConsoleUsage() {
+	fmt.Fprintf(os.Stderr, "Usage: compute [vm|sandbox|container] console <name|id|hostname>\n\n")
+	fmt.Fprintf(os.Stderr, "Attach to a sandbox's interactive console via WebSocket (/api/v1/vms/<id>/console).\n")
+}
+
+func readWSDialError(resp *http.Response, err error) string {
+	if resp != nil && resp.Body != nil {
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		if readErr == nil && len(body) > 0 {
+			var errObj struct {
+				Error string `json:"error"`
+			}
+			if json.Unmarshal(body, &errObj) == nil && strings.TrimSpace(errObj.Error) != "" {
+				return strings.TrimSpace(errObj.Error)
+			}
+			if trimmed := strings.TrimSpace(string(body)); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	if err != nil {
+		return err.Error()
+	}
+	return "unknown error"
+}
+
+func handleSandboxConsole(ctx context.Context, client *DaemonClient, args []string) {
+	if len(args) < 1 {
+		printCommandError("missing sandbox target for console.", "Usage: compute [vm|sandbox|container] console <name|id|hostname>", "console")
+	}
+	var target string
+	for _, arg := range args {
+		if arg == "-h" || arg == "--help" || arg == "help" {
+			printConsoleUsage()
+			return
+		}
+		if strings.HasPrefix(arg, "-") {
+			printCommandError(fmt.Sprintf("unknown console flag %q.", arg), "Usage: compute [vm|sandbox|container] console <name|id|hostname>", "console")
+		}
+		if target == "" {
+			target = arg
+			continue
+		}
+		printCommandError(fmt.Sprintf("unexpected argument %q for console.", arg), "Usage: compute [vm|sandbox|container] console <name|id|hostname>", "console")
+	}
+	if target == "" {
+		printCommandError("missing sandbox target for console.", "Usage: compute [vm|sandbox|container] console <name|id|hostname>", "console")
+	}
+
+	quickCtx, quickCancel := context.WithTimeout(ctx, 10*time.Second)
+	v, err := resolveSandboxReference(quickCtx, client, target)
+	quickCancel()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error getting sandbox %s: %v\n", target, err)
+		os.Exit(1)
+	}
+	if !v.Status.IsActiveRunning() && v.Status != db.StatusPaused {
+		fmt.Fprintf(os.Stderr, "Sandbox '%s' is not running (status: %s). Start it with: compute sandbox start %s\n", v.Name, v.Status, v.Name)
+		os.Exit(1)
+	}
+
+	connectSandboxConsole(ctx, client, v)
+}
+
+func connectSandboxConsole(ctx context.Context, client *DaemonClient, v *db.VM) {
+	canonicalID := v.InternalID
+	if canonicalID == "" {
+		canonicalID = v.ID
+	}
+
+	isTerminal := term.IsTerminal(int(os.Stdin.Fd()))
+	query := url.Values{}
+	if isTerminal {
+		if w, h, err := term.GetSize(int(os.Stdout.Fd())); err == nil && w > 0 && h > 0 {
+			query.Set("cols", strconv.Itoa(w))
+			query.Set("rows", strconv.Itoa(h))
+		}
+		if termEnv := os.Getenv("TERM"); termEnv != "" {
+			query.Set("term", termEnv)
+		} else {
+			query.Set("term", "xterm-256color")
+		}
+	}
+
+	wsCtx, wsCancel := context.WithCancel(ctx)
+	defer wsCancel()
+
+	wsConn, resp, err := client.DialConsoleWebSocket(wsCtx, canonicalID, query)
+	if err != nil {
+		detail := readWSDialError(resp, err)
+		if resp != nil {
+			switch resp.StatusCode {
+			case http.StatusConflict:
+				fmt.Fprintf(os.Stderr, "Console unavailable for '%s' (HTTP 409 Conflict): %s\nTip: ensure the sandbox is running and supports console attach (or try 'compute ssh %s').\n", v.Name, detail, v.Name)
+				os.Exit(1)
+			case http.StatusNotImplemented:
+				fmt.Fprintf(os.Stderr, "Interactive console is not supported for sandbox '%s' (runtime=%s, HTTP 501 Not Implemented): %s\nTip: use 'compute ssh %s' to connect instead.\n", v.Name, vmRuntimeLabel(v), detail, v.Name)
+				os.Exit(1)
+			}
+		}
+		fmt.Fprintf(os.Stderr, "Error connecting to sandbox console via daemon: %s\n", detail)
+		os.Exit(1)
+	}
+	defer wsConn.Close(websocket.StatusNormalClosure, "client exit")
+
+	var oldState *term.State
+	if isTerminal {
+		oldState, err = term.MakeRaw(int(os.Stdin.Fd()))
+		if err == nil {
+			defer term.Restore(int(os.Stdin.Fd()), oldState)
+		}
+	}
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	defer signal.Stop(sigCh)
+	go func() {
+		select {
+		case <-sigCh:
+			if oldState != nil {
+				_ = term.Restore(int(os.Stdin.Fd()), oldState)
+			}
+			_ = wsConn.Close(websocket.StatusNormalClosure, "interrupted")
+			os.Exit(130)
+		case <-wsCtx.Done():
+		}
+	}()
+
+	if isTerminal {
+		winchCh := make(chan os.Signal, 1)
+		notifyWinch(winchCh)
+		go func() {
+			for {
+				select {
+				case <-winchCh:
+					if w, h, err := term.GetSize(int(os.Stdout.Fd())); err == nil && w > 0 && h > 0 {
+						resizeMsg, _ := json.Marshal(map[string]interface{}{
+							"type": "resize",
+							"cols": w,
+							"rows": h,
+						})
+						_ = wsConn.Write(wsCtx, websocket.MessageText, resizeMsg)
+					}
+				case <-wsCtx.Done():
+					return
+				}
+			}
+		}()
+	}
+
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, rErr := os.Stdin.Read(buf)
+			if n > 0 {
+				if wErr := wsConn.Write(wsCtx, websocket.MessageBinary, buf[:n]); wErr != nil {
+					return
+				}
+			}
+			if rErr != nil {
+				return
+			}
+		}
+	}()
+
+	exitCode := 0
+	for {
+		msgType, data, rErr := wsConn.Read(wsCtx)
+		if rErr != nil {
+			break
+		}
+		if msgType == websocket.MessageText && len(data) > 0 && data[0] == '{' {
+			var ctrl struct {
+				Type string `json:"type"`
+				Code int    `json:"code"`
+			}
+			if jErr := json.Unmarshal(data, &ctrl); jErr == nil && ctrl.Type == "exit" {
+				exitCode = ctrl.Code
+				continue
+			}
+		}
+		_, _ = os.Stdout.Write(data)
+	}
+
+	if oldState != nil {
+		_ = term.Restore(int(os.Stdin.Fd()), oldState)
+		oldState = nil
+	}
+	if exitCode != 0 {
+		os.Exit(exitCode)
 	}
 }
 
@@ -877,6 +1208,7 @@ func printSSHUsage() {
 	fmt.Fprintf(os.Stderr, "Options:\n")
 	fmt.Fprintf(os.Stderr, "  -u, --user <username>       SSH user (default: compute)\n")
 	fmt.Fprintf(os.Stderr, "      --proxy, --stdio        Run in raw stream mode bridging stdin/stdout (OpenSSH ProxyCommand)\n")
+	fmt.Fprintf(os.Stderr, "      --force-ssh             Force SSH even for Podman container sandboxes\n")
 	fmt.Fprintf(os.Stderr, "  -p, --password <password>   SSH password\n")
 	fmt.Fprintf(os.Stderr, "  -t                          Force pseudo-terminal allocation\n")
 	fmt.Fprintf(os.Stderr, "  -T                          Disable pseudo-terminal allocation\n")
@@ -892,6 +1224,7 @@ func handleSandboxSSH(ctx context.Context, client *DaemonClient, args []string) 
 	var password string
 	var forcePTY bool
 	var disablePTY bool
+	var forceSSH bool
 	var proxyMode bool
 	var command []string
 
@@ -907,6 +1240,10 @@ func handleSandboxSSH(ctx context.Context, client *DaemonClient, args []string) 
 		}
 		if arg == "--proxy" || arg == "--stdio" {
 			proxyMode = true
+			continue
+		}
+		if arg == "--force-ssh" {
+			forceSSH = true
 			continue
 		}
 		if arg == "-u" || arg == "--user" {
@@ -980,6 +1317,12 @@ func handleSandboxSSH(ctx context.Context, client *DaemonClient, args []string) 
 	if !v.Status.IsActiveRunning() && v.Status != db.StatusPaused {
 		fmt.Fprintf(os.Stderr, "Sandbox '%s' is not running (status: %s). Start it with: compute sandbox start %s\n", v.Name, v.Status, v.Name)
 		os.Exit(1)
+	}
+
+	if strings.EqualFold(strings.TrimSpace(v.Runtime), "podman") && !forceSSH && !proxyMode && len(command) == 0 {
+		fmt.Fprintf(os.Stderr, "Connecting to container %s via console PTY (use --force-ssh for SSH)...\n", v.Name)
+		connectSandboxConsole(ctx, client, v)
+		return
 	}
 
 	canonicalID := v.InternalID
