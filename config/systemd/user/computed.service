@@ -1,0 +1,21 @@
+[Unit]
+Description=Compute Daemon (User Service)
+Documentation=https://github.com/Rashid2G/compute
+After=network.target
+Wants=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.compute
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=COMPUTE_DATA_DIR=%h/.compute
+Environment=COMPUTE_ADMIN_PASSWORD=admin
+EnvironmentFile=-%h/.compute/compute.env
+ExecStart=%h/.local/bin/computed --config %h/.compute/daemon.json
+KillMode=process
+Restart=always
+RestartSec=3s
+TimeoutStopSec=30s
+
+[Install]
+WantedBy=default.target

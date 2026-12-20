@@ -5,15 +5,39 @@ Compute supports two streamlined installation paths, both of which start
 `ubuntu-24.04.ext4`, optional QEMU cloud image) and the internal SSH key
 automatically in the background after the daemon is running:
 
-1. **Single-script native install (recommended)** — installs `computed` and
-   `compute` CLI, creates `/var/lib/compute` (system/root) or `~/.compute`
-   (non-root user), installs `computed.service`, and starts the daemon:
+1. **Native systemd service (recommended — no Docker required)** — installs
+   `computed` and `compute` CLI, creates `/var/lib/compute` (system/root) or
+   `~/.compute` (non-root user), persists boot-time kernel modules/sysctls,
+   installs and enables `computed.service` to start on boot, and starts the
+   daemon immediately:
 
    ```bash
-   curl -fsSL https://raw.githubusercontent.com/Rashid2G/compute/main/scripts/install.sh | sudo bash
+   # One-command installer:
+   curl -fsSL https://raw.githubusercontent.com/Rashid2G/compute/main/scripts/install.sh | sudo bash -s -- --systemd
+
+   # Or from a local checkout:
+   make install-systemd
+
+   # Or directly from an existing `computed` binary:
+   sudo computed service install              # loopback (127.0.0.1:18080)
+   sudo computed service install --expose     # LAN/Tailscale (0.0.0.0:18080 + generated password)
+   computed service install --user-service    # non-root systemd user unit
+
+   # Inspect, follow logs, or uninstall:
+   computed service status
+   computed service logs -f
+   sudo computed service uninstall
+
+   # Verify image bootstrap and host readiness:
    compute setup status --wait
    compute doctor
    ```
+
+   Running `computed` natively under systemd uses `KillMode=process`, so running
+   Firecracker microVMs stay alive across daemon restarts and upgrades and are
+   re-adopted by PID automatically. Boot-time modules (`/etc/modules-load.d/compute.conf`)
+   and sysctls (`/etc/sysctl.d/99-compute.conf`) ensure networking is ready
+   automatically after host reboots.
 
 2. **Docker Compose** — runs `computed` (with bundled Firecracker, Jailer,
    QEMU, and Podman) via `docker compose up -d`. **No `.env` file, no host
