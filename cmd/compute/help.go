@@ -309,8 +309,9 @@ when no worker is connected (config: jobs.local_execution).`,
 	"node": `Manage cluster nodes and node invites (aliased with 'worker').
 
 Usage:
-  compute node invite [--name <name>] [--pool <pool>] [--runtimes auto|firecracker,qemu,podman] [--label k=v] [--reusable] [--max-uses N] [--expires 1h] [--wait] [--wait-timeout 5m] [--json]
+  compute node invite [--name <name>] [--pool <pool>] [--runtimes auto|firecracker,qemu,podman] [--label k=v] [--reusable] [--max-uses N] [--expires 1h] [--tailscale] [--tailscale-serve] [--tailscale-port 443] [--wait] [--wait-timeout 5m] [--json]
   compute node invites [list|ls|revoke <id>] [--json]
+  compute node tailscale [status|serve on|serve off|on|off] [--port 443] [--json]
   compute node list [--json]
   compute node info <id>
   compute node cordon <id>

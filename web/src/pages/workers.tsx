@@ -28,6 +28,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 
+import { TailscaleServePanel } from '@/components/tailscale-serve-panel';
 import { WorkerProvisionModal } from '@/components/worker-provision-modal';
 import { WorkerShellModal } from '@/components/worker-shell-modal';
 import { api, errorMessage } from '@/lib/api';
@@ -47,6 +48,7 @@ import type {
   NodeInviteResponse,
   NodeReachabilityResponse,
   RuntimeCapability,
+  TailscaleStatusResponse,
 } from '@/lib/types.generated';
 import { cn, dedupeWorkerPools } from '@/lib/utils';
 
@@ -376,6 +378,9 @@ export function WorkersPage({
   const [inviteControlPlaneURL, setInviteControlPlaneURL] = useState('');
   const [reachability, setReachability] =
     useState<NodeReachabilityResponse | null>(null);
+  const [tailscaleStatus, setTailscaleStatus] =
+    useState<TailscaleStatusResponse | null>(null);
+  const [tailscaleLoading, setTailscaleLoading] = useState(false);
   const [creatingInvite, setCreatingInvite] = useState(false);
   const [createdInvite, setCreatedInvite] = useState<NodeInviteResponse | null>(null);
   const [inviteCmdTab, setInviteCmdTab] = useState<'curl' | 'compose' | 'binary'>('curl');
@@ -813,6 +818,8 @@ export function WorkersPage({
     setInviteRuntimes(['auto']);
     setInviteControlPlaneURL('');
     setReachability(null);
+    setTailscaleStatus(null);
+    setTailscaleLoading(true);
     setCreatedInvite(null);
     setInviteCmdTab('curl');
     setCopiedInviteCmd(false);
@@ -824,12 +831,18 @@ export function WorkersPage({
       .getNodeReachability()
       .then((info) => {
         setReachability(info);
+        if (info.tailscale) {
+          setTailscaleStatus(info.tailscale);
+        }
         if (info.recommended_url) {
           setInviteControlPlaneURL(info.recommended_url);
         }
       })
       .catch(() => {
         // Non-fatal: older daemons may not expose /nodes/reachability
+      })
+      .finally(() => {
+        setTailscaleLoading(false);
       });
   }
 
@@ -2338,7 +2351,7 @@ export function WorkersPage({
                       <span>{reachability.warning}</span>
                     </div>
                     <p className="text-muted-foreground pl-5">
-                      Run{' '}
+                      Enable Tailscale Serve below, or run{' '}
                       <code className="font-mono text-foreground">
                         {reachability.remediation || 'sudo computed expose --restart'}
                       </code>{' '}
@@ -2354,6 +2367,30 @@ export function WorkersPage({
                     </p>
                   </div>
                 )}
+
+                <TailscaleServePanel
+                  status={tailscaleStatus}
+                  loading={tailscaleLoading}
+                  compact
+                  selectedURL={inviteControlPlaneURL}
+                  listenAddr={reachability?.listen_addr}
+                  loopbackOnly={reachability?.loopback_only}
+                  onSelectURL={(url) => setInviteControlPlaneURL(url)}
+                  onStatusChange={(next) => {
+                    setTailscaleStatus(next);
+                    void api
+                      .getNodeReachability()
+                      .then((info) => {
+                        setReachability(info);
+                        if (next.serve_active && next.serve_url) {
+                          setInviteControlPlaneURL(next.serve_url);
+                        } else if (info.recommended_url) {
+                          setInviteControlPlaneURL(info.recommended_url);
+                        }
+                      })
+                      .catch(() => {});
+                  }}
+                />
 
                 <div>
                   <label className="block text-[11px] text-muted-foreground mb-1">

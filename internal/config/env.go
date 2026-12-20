@@ -121,6 +121,8 @@ func ApplyEnvOverrides(cfg *GlobalConfig) error {
 	if v := env.boolValue("COMPUTE_AUTO_BOOTSTRAP"); v != nil {
 		cfg.Server.AutoBootstrap = v
 	}
+	env.boolInto("COMPUTE_TAILSCALE_SERVE", &cfg.Server.TailscaleServe)
+	env.intInto("COMPUTE_TAILSCALE_SERVE_PORT", &cfg.Server.TailscaleServePort)
 
 	// Network.
 	if v := env.str("COMPUTE_NETWORK_MODE"); v != "" {

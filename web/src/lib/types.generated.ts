@@ -506,6 +506,32 @@ export interface NodeInviteResponse {
   docker_compose_command?: string;
 }
 
+// TailscaleStatusResponse describes the host's Tailscale status and whether
+// this Compute daemon is currently exposed on the private tailnet via
+// `tailscale serve`.
+export interface TailscaleStatusResponse {
+  available: boolean;
+  running: boolean;
+  backend_state?: string;
+  dns_name?: string;
+  tailscale_ip?: string;
+  tailscale_ips?: string[];
+  serve_active: boolean;
+  serve_port?: number;
+  serve_url?: string;
+  serve_target?: string;
+  serve_conflict?: string;
+  security_block_reason?: string;
+  error?: string;
+}
+
+// TailscaleServeToggleRequest enables or disables `tailscale serve` for this
+// control plane on the private tailnet.
+export interface TailscaleServeToggleRequest {
+  enabled: boolean;
+  port?: number;
+}
+
 // NodeReachabilityResponse describes how remote worker nodes can reach this
 // control plane, including detected LAN/Tailscale candidate URLs and any
 // loopback-only binding warning.
@@ -517,6 +543,7 @@ export interface NodeReachabilityResponse {
   candidate_urls?: string[];
   warning?: string;
   remediation?: string;
+  tailscale?: TailscaleStatusResponse | null;
 }
 
 // WorkerProvisionAPIRequest requests installation/setup of runtimes or host components on a worker.

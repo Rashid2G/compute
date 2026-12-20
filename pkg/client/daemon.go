@@ -821,6 +821,26 @@ func (c *DaemonClient) GetNodeReachability(ctx context.Context) (*api.NodeReacha
 	return &resp, nil
 }
 
+func (c *DaemonClient) GetTailscaleStatus(ctx context.Context) (*api.TailscaleStatusResponse, error) {
+	var resp api.TailscaleStatusResponse
+	if err := c.doRequest(ctx, http.MethodGet, "/api/v1/nodes/tailscale", nil, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (c *DaemonClient) SetTailscaleServe(ctx context.Context, enabled bool, port int) (*api.TailscaleStatusResponse, error) {
+	req := api.TailscaleServeToggleRequest{
+		Enabled: enabled,
+		Port:    port,
+	}
+	var resp api.TailscaleStatusResponse
+	if err := c.doRequest(ctx, http.MethodPost, "/api/v1/nodes/tailscale/serve", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
 func (c *DaemonClient) CreateNodeInvite(ctx context.Context, req CreateNodeInviteRequest) (*NodeInviteRecord, error) {
 	var rec NodeInviteRecord
 	if err := c.doRequest(ctx, http.MethodPost, "/api/v1/nodes/invites", req, &rec); err != nil {

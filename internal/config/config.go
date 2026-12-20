@@ -478,6 +478,11 @@ type ServerConfig struct {
 	// images, kernel, and internal SSH keys in the background after startup.
 	// Defaults to true when nil.
 	AutoBootstrap *bool `json:"auto_bootstrap,omitempty"`
+	// TailscaleServe automatically exposes the control plane on the host's
+	// private Tailscale tailnet via `tailscale serve` (never public Funnel).
+	TailscaleServe bool `json:"tailscale_serve,omitempty"`
+	// TailscaleServePort is the HTTPS port used by `tailscale serve` (default 443).
+	TailscaleServePort int `json:"tailscale_serve_port,omitempty"`
 }
 
 // IsAutoBootstrapEnabled reports whether post-startup background image
