@@ -67,18 +67,14 @@ docker-build-master: ## Build the unprivileged master control-plane Docker image
 docker-build-worker: ## Build the standalone compute-worker Docker image
 	docker compose -f docker-compose.worker.yml build
 
-setup: ## Prepare host and build Firecracker kernel, Ubuntu 24.04 rootfs, and SSH key
+setup: ## Install Compute daemon & CLI (starts daemon; images bootstrap in background)
 	./scripts/install.sh
 
-up: ## Start Compute stack via Docker Compose (bootstraps host/images if missing)
+up: ## Start Compute stack via Docker Compose (daemon bootstraps base images automatically after startup)
 	@set -e; \
 	if [ -f .env ]; then set -a; . ./.env; set +a; fi; \
-	img_dir="$${COMPUTE_IMAGES_DIR:-$${COMPUTE_HOST_DATA_DIR:+$$COMPUTE_HOST_DATA_DIR/images}}"; \
-	img_dir="$${img_dir:-$(IMAGES_DIR)}"; \
-	if [ ! -f "$$img_dir/vmlinux" ] || [ ! -f "$$img_dir/ubuntu-24.04.ext4" ] || [ ! -f "$$img_dir/ssh/id_ed25519" ] || { [ ! -f "$$img_dir/ubuntu-24.04-cloudimg.img" ] && [ ! -f "$$img_dir/ubuntu-24.04-cloudimg.qcow2" ]; }; then \
-		echo "==> Base images or internal SSH key missing in $$img_dir; running ./scripts/install.sh..."; \
-		./scripts/install.sh; \
-	fi
+	data_dir="$${COMPUTE_HOST_DATA_DIR:-./data}"; \
+	mkdir -p "$$data_dir/data" "$$data_dir/images/ssh" "$$data_dir/vms" "$$data_dir/containers/storage"
 	docker compose up -d
 
 down: ## Stop Compute Docker Compose stack

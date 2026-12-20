@@ -1095,7 +1095,7 @@ var allBuiltinCommands = []string{
 	"config",
 	"version", "help",
 	"status", "stats", "queue",
-	"doctor", "check",
+	"doctor", "check", "setup",
 	"gui", "web", "ui",
 	"completion", "autocomplete",
 	"__complete",

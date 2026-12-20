@@ -16,6 +16,7 @@ func TestReadyEndpointReportsMissingComponents(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.Server.DBPath = filepath.Join(t.TempDir(), "data", "compute.db")
 	cfg.Images.ImagesDir = t.TempDir()
+	cfg.Images.SSHKeyPath = filepath.Join(cfg.Images.ImagesDir, "ssh", "id_ed25519")
 	s := &Server{cfg: cfg}
 
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/ready", nil)

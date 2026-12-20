@@ -7,11 +7,39 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 
 	"github.com/Rashid2G/compute/internal/network"
 )
+
+var (
+	geteuidFunc     = os.Geteuid
+	userHomeDirFunc = os.UserHomeDir
+)
+
+// SystemDataDir is the canonical data directory when running as root (systemd,
+// Docker, or system-wide installs).
+const SystemDataDir = "/var/lib/compute"
+
+// DefaultDataDir returns the default root directory for Compute daemon state,
+// base images, VM disks, and keys:
+//   - COMPUTE_DATA_DIR if explicitly set in the environment,
+//   - /var/lib/compute when running as root (euid == 0),
+//   - ~/.compute when running as a non-root user.
+func DefaultDataDir() string {
+	if envDir := strings.TrimSpace(os.Getenv("COMPUTE_DATA_DIR")); envDir != "" {
+		return envDir
+	}
+	if geteuidFunc() == 0 {
+		return SystemDataDir
+	}
+	if home, err := userHomeDirFunc(); err == nil && strings.TrimSpace(home) != "" {
+		return filepath.Join(home, ".compute")
+	}
+	return SystemDataDir
+}
 
 // Supported fixed VM tiers and limits
 const (
@@ -446,6 +474,19 @@ type ServerConfig struct {
 	RateLimitAuthBurst int     `json:"rate_limit_auth_burst,omitempty"`
 	RateLimitAPIRate   float64 `json:"rate_limit_api_rate,omitempty"`
 	RateLimitAPIBurst  int     `json:"rate_limit_api_burst,omitempty"`
+	// AutoBootstrap controls whether the daemon automatically bootstraps base
+	// images, kernel, and internal SSH keys in the background after startup.
+	// Defaults to true when nil.
+	AutoBootstrap *bool `json:"auto_bootstrap,omitempty"`
+}
+
+// IsAutoBootstrapEnabled reports whether post-startup background image
+// bootstrapping is enabled (defaults to true).
+func (c ServerConfig) IsAutoBootstrapEnabled() bool {
+	if c.AutoBootstrap != nil {
+		return *c.AutoBootstrap
+	}
+	return true
 }
 
 // IsRateLimitEnabled reports whether token-bucket rate limiting is active.
@@ -703,13 +744,14 @@ func (c GlobalConfig) EdgeListenResolved() string {
 
 // DefaultConfig returns standard out-of-the-box configuration
 func DefaultConfig() GlobalConfig {
+	dataDir := DefaultDataDir()
 	return GlobalConfig{
 		Server: ServerConfig{
 			Mode: ModeAllInOne,
 			// Bind loopback by default: a fresh install must not expose the
 			// API/GUI to the network until the operator sets COMPUTE_BIND_ADDRESS.
 			ListenAddr:     "127.0.0.1:18080",
-			DBPath:         "/var/lib/compute/data/state.db",
+			DBPath:         filepath.Join(dataDir, "data", "state.db"),
 			FirecrackerBin: "/usr/local/bin/firecracker",
 			SignupEnabled:  false,
 			AdminUsername:  "admin",
@@ -727,11 +769,11 @@ func DefaultConfig() GlobalConfig {
 			Image:      DefaultImageName,
 		},
 		Images: ImagesConfig{
-			ImagesDir:     "/var/lib/compute/images",
-			VMsDir:        "/var/lib/compute/vms",
+			ImagesDir:     filepath.Join(dataDir, "images"),
+			VMsDir:        filepath.Join(dataDir, "vms"),
 			DefaultKernel: "vmlinux",
 			DefaultRootfs: DefaultRootfsName,
-			SSHKeyPath:    "/var/lib/compute/images/ssh/id_ed25519",
+			SSHKeyPath:    filepath.Join(dataDir, "images", "ssh", "id_ed25519"),
 			Available: []AvailableImage{
 				{
 					Name:        DefaultImageName,
@@ -807,8 +849,9 @@ func LoadConfigFile(path string) (GlobalConfig, error) {
 	if cfg.Server.ListenAddr == "" {
 		cfg.Server.ListenAddr = DefaultConfig().Server.ListenAddr
 	}
+	defaultDataDir := DefaultDataDir()
 	if cfg.Server.DBPath == "" {
-		cfg.Server.DBPath = "/var/lib/compute/data/state.db"
+		cfg.Server.DBPath = filepath.Join(defaultDataDir, "data", "state.db")
 	}
 	if cfg.Server.FirecrackerBin == "" {
 		cfg.Server.FirecrackerBin = "/usr/local/bin/firecracker"
@@ -832,10 +875,13 @@ func LoadConfigFile(path string) (GlobalConfig, error) {
 		cfg.Defaults.Image = DefaultImageName
 	}
 	if cfg.Images.ImagesDir == "" {
-		cfg.Images.ImagesDir = "/var/lib/compute/images"
+		cfg.Images.ImagesDir = filepath.Join(defaultDataDir, "images")
 	}
 	if cfg.Images.VMsDir == "" {
-		cfg.Images.VMsDir = "/var/lib/compute/vms"
+		cfg.Images.VMsDir = filepath.Join(defaultDataDir, "vms")
+	}
+	if cfg.Images.SSHKeyPath == "" {
+		cfg.Images.SSHKeyPath = filepath.Join(cfg.Images.ImagesDir, "ssh", "id_ed25519")
 	}
 	if cfg.Images.DefaultKernel == "" {
 		cfg.Images.DefaultKernel = "vmlinux"
@@ -908,9 +954,20 @@ func ResolveConfig(explicitPath string) (GlobalConfig, string, error) {
 		"config/daemon.nat.json",
 		"config/compute.json",
 		"config/network.json",
+	}
+	if geteuidFunc() != 0 {
+		if home, err := userHomeDirFunc(); err == nil && strings.TrimSpace(home) != "" {
+			// Note: ~/.compute/config.json is reserved for the CLI client config,
+			// so the daemon only auto-discovers ~/.compute/daemon.json.
+			candidatePaths = append(candidatePaths,
+				filepath.Join(home, ".compute", "daemon.json"),
+			)
+		}
+	}
+	candidatePaths = append(candidatePaths,
 		"/etc/compute/config.json",
 		"/etc/compute/daemon.json",
-	}
+	)
 
 	for _, p := range candidatePaths {
 		if _, err := os.Stat(p); err == nil {

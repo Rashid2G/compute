@@ -399,7 +399,7 @@ func checkKernel(imagesDir, name string) Check {
 	path := filepath.Join(imagesDir, firstNonEmpty(name, "vmlinux"))
 	if err := validateELF(path); err != nil {
 		return fail("kernel", Critical, err.Error(),
-			"Run `./scripts/install.sh` (or `make build-images`) so the kernel is downloaded and verified.")
+			"Wait for automatic daemon bootstrap (`compute setup status --wait`), retry with `compute setup retry`, or run `computed init --images`.")
 	}
 	return ok("kernel", Critical, path)
 }
@@ -408,23 +408,23 @@ func checkRootfs(imagesDir, name string) Check {
 	path := filepath.Join(imagesDir, firstNonEmpty(name, "ubuntu-24.04.ext4"))
 	if err := validateExt4(path); err != nil {
 		return fail("rootfs", Critical, err.Error(),
-			"Run `./scripts/install.sh` (or `make build-images`) so the root filesystem is built and verified.")
+			"Wait for automatic daemon bootstrap (`compute setup status --wait`), retry with `compute setup retry`, or run `computed init --images`.")
 	}
 	return ok("rootfs", Critical, path)
 }
 
 func checkSSHKey(path string) Check {
 	if path == "" {
-		path = "/var/lib/compute/images/ssh/id_ed25519"
+		path = filepath.Join(config.DefaultDataDir(), "images", "ssh", "id_ed25519")
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return fail("ssh_key", Critical, fmt.Sprintf("read %s: %v", path, err),
-			"Run `./scripts/install.sh` (or `make build-images`) to generate the internal SSH key, or set COMPUTE_SSH_KEY_PATH to a valid key.")
+			"Wait for automatic daemon bootstrap (`compute setup status --wait`), retry with `compute setup retry`, or set COMPUTE_SSH_KEY_PATH to a valid key.")
 	}
 	if _, err := ssh.ParsePrivateKey(data); err != nil {
 		return fail("ssh_key", Critical, fmt.Sprintf("%s is not a valid private key: %v", path, err),
-			"Move the invalid key aside and re-run `./scripts/install.sh`; do not reuse a corrupted key.")
+			"Move the invalid key aside and run `compute setup retry` (or `computed init --images`); do not reuse a corrupted key.")
 	}
 	if info, err := os.Stat(path); err == nil && info.Mode().Perm()&0077 != 0 {
 		return fail("ssh_key", Warning, fmt.Sprintf("%s permissions are %o", path, info.Mode().Perm()),
