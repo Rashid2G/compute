@@ -45,9 +45,33 @@ func handleSubcommands() bool {
 	case "expose":
 		runExpose(os.Args[2:])
 		return true
+	case "service", "systemd":
+		runService(os.Args[2:])
+		return true
+	case "help":
+		printDaemonHelp()
+		return true
 	default:
 		return false
 	}
+}
+
+func printDaemonHelp() {
+	fmt.Println("Compute Daemon (computed) — Control plane & microVM runtime")
+	fmt.Println()
+	fmt.Println("Usage:")
+	fmt.Println("  computed [flags]                Run the daemon in the foreground")
+	fmt.Println("  computed <subcommand> [flags]   Run a management subcommand")
+	fmt.Println()
+	fmt.Println("Subcommands:")
+	fmt.Println("  service     Install, enable on boot, start, inspect, or uninstall systemd service")
+	fmt.Println("  expose      Expose the daemon beyond loopback with generated admin credentials")
+	fmt.Println("  init        Initialize master state/keys or bootstrap base images (--images)")
+	fmt.Println("  check       Run host KVM/Firecracker/network/image readiness checks")
+	fmt.Println("  admin       Manage users, API keys, and audit logs")
+	fmt.Println("  version     Show build version information")
+	fmt.Println()
+	fmt.Println("Run `computed -h` for daemon flags or `computed service --help` for systemd setup.")
 }
 
 func runInit(args []string) {

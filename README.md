@@ -12,20 +12,33 @@ Compute is an open-source, self-hosted platform for running hardware-isolated **
 
 ## Quickstart
 
-### Single-Script Install (Recommended)
+### Single-Script Native Install (Recommended — No Docker Required)
 
 Requires Linux (`x86_64` or `arm64`) with `/dev/kvm` (or Podman for container sandboxes).
 
-Install `computed` (daemon) and `compute` (CLI) with one command — all data, disks, and base images land in `/var/lib/compute` (system install) or `~/.compute` (non-root user install), and `computed` starts immediately while bootstrapping the kernel, Ubuntu 24.04 rootfs, and internal SSH key in the background:
+Install `computed` (daemon) and `compute` (CLI) as a native **systemd service enabled to start on boot** — all data, disks, and base images land in `/var/lib/compute` (system install) or `~/.compute` (non-root user install), and `computed` starts immediately while bootstrapping the kernel, Ubuntu 24.04 rootfs, and internal SSH key in the background:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Rashid2G/compute/main/scripts/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/Rashid2G/compute/main/scripts/install.sh | sudo bash -s -- --systemd
 ```
 
-Or from a local git checkout:
+Or from a local git checkout (build from source, install, enable on boot, and start):
 
 ```bash
-./scripts/install.sh
+sudo ./scripts/install.sh --systemd --from-source
+# or:
+make build && sudo ./bin/computed service install
+```
+
+Already have `computed` installed? Manage the systemd service directly without Docker:
+
+```bash
+sudo computed service install              # install, enable on boot, and start computed.service
+sudo computed service install --expose     # bind 0.0.0.0:18080 with generated admin password
+computed service install --user-service    # non-root systemd user service (e.g. master mode)
+computed service status                    # check boot startup, active state, and /api/v1/health
+computed service logs -f                   # tail journald logs
+sudo computed service uninstall            # stop, disable, and remove the unit (keeps data)
 ```
 
 Watch background base-image installation and verify readiness:

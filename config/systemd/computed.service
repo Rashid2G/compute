@@ -1,12 +1,15 @@
 [Unit]
 Description=Compute Daemon
-After=network.target
-Wants=network.target
+Documentation=https://github.com/Rashid2G/compute
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
 User=root
 WorkingDirectory=/var/lib/compute
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=COMPUTE_DATA_DIR=/var/lib/compute
 # Safe loopback quickstart defaults before EnvironmentFile so
 # /etc/compute/compute.env can override them:
 Environment=COMPUTE_ADMIN_PASSWORD=admin
@@ -23,7 +26,9 @@ ExecStart=/usr/local/bin/computed --config /etc/compute/daemon.json
 KillMode=process
 Restart=always
 RestartSec=3s
+TimeoutStopSec=30s
 LimitNOFILE=65536
+TasksMax=infinity
 
 [Install]
 WantedBy=multi-user.target

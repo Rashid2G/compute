@@ -1,4 +1,4 @@
-.PHONY: help all build build-ui dev-ui dev run test test-web test-coverage test-features vet docker-build docker-build-master docker-build-worker setup up down up-master down-master up-worker down-worker clean clean-hard clean-hard-all preflight host-prepare setup-host build-images validate-compose benchmark bench install systemd release-tarballs
+.PHONY: help all build build-ui dev-ui dev run test test-web test-coverage test-features vet docker-build docker-build-master docker-build-worker setup up down up-master down-master up-worker down-worker clean clean-hard clean-hard-all preflight host-prepare setup-host build-images validate-compose benchmark bench install systemd install-systemd uninstall-systemd release-tarballs
 
 VERSION ?= 0.1.0
 RELEASE_NAME ?= Compute
@@ -152,8 +152,14 @@ install: build ## Install compiled binaries, helper scripts, and default config
 systemd: ## Install systemd unit files to /etc/systemd/system
 	sudo install -d /etc/systemd/system
 	sudo install -m 644 config/systemd/computed.service /etc/systemd/system/computed.service
-	sudo install -m 644 config/systemd/user/compute-worker.service /etc/systemd/system/compute-worker.service
+	sudo install -m 644 config/systemd/compute-worker.service /etc/systemd/system/compute-worker.service
 	-sudo systemctl daemon-reload
+
+install-systemd: install ## Build, install, enable on boot, and start computed as a native systemd service (no Docker)
+	sudo /usr/local/bin/computed service install
+
+uninstall-systemd: ## Stop, disable, and remove the computed systemd service
+	sudo /usr/local/bin/computed service uninstall
 
 release-tarballs: ## Build cross-platform release tarballs and SHA-256 checksums in dist/
 	mkdir -p dist
@@ -173,4 +179,3 @@ release-tarballs: ## Build cross-platform release tarballs and SHA-256 checksums
 		tar -czf dist/compute-suite_$(VERSION)_linux_$${arch}.tar.gz -C dist/linux-$${arch} compute computed compute-worker compute-bench compute-agent; \
 	done
 	cd dist && sha256sum *.tar.gz > checksums.txt
-
