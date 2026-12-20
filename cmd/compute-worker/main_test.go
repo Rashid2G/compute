@@ -35,7 +35,7 @@ func TestWorkerHealthHandlerStates(t *testing.T) {
 		t.Fatalf("expected /readyz 503 when disconnected, got %d", rec.Code)
 	}
 
-	// Simulate authenticated control plane WS handshake and worker.drain/undrain.
+	// Simulate authenticated control plane WS handshake and worker.drain.
 	triggerDrain := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, nil)
@@ -58,7 +58,7 @@ func TestWorkerHealthHandlerStates(t *testing.T) {
 			return
 		}
 
-		// Wait until the test verifies the connected ready state before sending drain.
+		// Wait until the test has observed the healthy connected state before sending drain.
 		select {
 		case <-triggerDrain:
 		case <-r.Context().Done():
@@ -90,7 +90,7 @@ func TestWorkerHealthHandlerStates(t *testing.T) {
 
 	waitUntil := func(cond func() bool, msg string) {
 		t.Helper()
-		deadline := time.Now().Add(15 * time.Second)
+		deadline := time.Now().Add(10 * time.Second)
 		for time.Now().Before(deadline) {
 			if cond() {
 				return

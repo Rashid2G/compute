@@ -624,7 +624,15 @@ func nodeHeadroomScore(n *db.WorkerNode, policy db.ClusterSchedulingPolicy) floa
 
 	cpuHeadroom := 1.0
 	if allocVCPUs := nodeEffectiveVCPUs(n, policy); allocVCPUs > 0 {
-		cpuHeadroom = float64(allocVCPUs-n.UsedVCPUs) / float64(allocVCPUs)
+		hardRatio := policy.CPUHardOvercommitRatio
+		if hardRatio < 1.0 {
+			hardRatio = 1.0
+		}
+		effectiveCPU := float64(allocVCPUs) * hardRatio
+		cpuHeadroom = (effectiveCPU - float64(n.UsedVCPUs)) / effectiveCPU
+		if cpuHeadroom < 0 {
+			cpuHeadroom = 0
+		}
 	}
 	memHeadroom := 1.0
 	if allocMem := nodeEffectiveMemMB(n, policy); allocMem > 0 {
