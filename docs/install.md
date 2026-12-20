@@ -1,16 +1,29 @@
 # Install Compute on a fresh Linux host
 
-This is the supported installer path: a Linux host with Docker and `/dev/kvm`
-prepares host kernel modules and base images with `./scripts/install.sh`, then
-runs the control plane (`computed`) and its embedded web UI directly with
-`docker compose up -d` (or in a single command via `make up`). **No `.env` file
-and no host `firecracker` binary are required.**
+Compute supports two streamlined installation paths, both of which start
+`computed` **immediately** and bootstrap base images (`vmlinux`,
+`ubuntu-24.04.ext4`, optional QEMU cloud image) and the internal SSH key
+automatically in the background after the daemon is running:
 
-The default install runs **only the daemon** container (`computed`) on the host
-— there is no background init container. Sandboxes are Firecracker microVMs
-created and supervised by that daemon (the Firecracker and Jailer binaries are
-bundled inside the container image). Multi-host workers and a separate GUI
-container are opt-in profiles.
+1. **Single-script native install (recommended)** — installs `computed` and
+   `compute` CLI, creates `/var/lib/compute` (system/root) or `~/.compute`
+   (non-root user), installs `computed.service`, and starts the daemon:
+
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/Rashid2G/compute/main/scripts/install.sh | sudo bash
+   compute setup status --wait
+   compute doctor
+   ```
+
+2. **Docker Compose** — runs `computed` (with bundled Firecracker, Jailer,
+   QEMU, and Podman) via `docker compose up -d`. **No `.env` file, no host
+   `firecracker` binary, and no pre-start image build step are required.**
+   (If you prefer to pre-build images before starting containers, run
+   `./scripts/install.sh --docker`.)
+
+The default install runs **only the daemon** (`computed`) on the host — there
+is no separate init container. Multi-host workers and a separate GUI container
+are opt-in profiles.
 
 ## Host Dependencies
 

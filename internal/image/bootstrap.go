@@ -52,8 +52,20 @@ const (
 	defaultKernelURLARM64    = "https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/aarch64/vmlinux-" + defaultKernelVersion
 	defaultKernelSHA256ARM64 = "e3544b10603acbf3db492cb52e000d22ba202cb4b63b9add027565683e11c591"
 
+	defaultCloudImgName     = "ubuntu-24.04-cloudimg.img"
+	defaultCloudImgURLAMD64 = "https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img"
+	defaultCloudImgURLARM64 = "https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-arm64.img"
+
 	defaultRootfsSizeMB = 2048
 )
+
+// StepUpdate reports progress for one bootstrap step.
+type StepUpdate struct {
+	Step   string
+	Status string // "running", "done", "failed", "skipped"
+	Detail string
+	Err    error
+}
 
 // Manifest is the versioned image bundle descriptor published alongside the
 // kernel and rootfs release assets.
@@ -75,22 +87,34 @@ type ManifestArtifact struct {
 // BootstrapOptions controls image installation. Zero values are replaced with
 // the daemon defaults.
 type BootstrapOptions struct {
-	Mode           string
-	ManifestURL    string
-	ImagesDir      string
-	KernelName     string
-	RootfsName     string
-	SSHKeyPath     string
-	KernelSrc      string
-	KernelURL      string
-	KernelSHA256   string
-	RootfsSizeMB   int
-	BuildRootfs    func(ctx context.Context, opts BootstrapOptions, dstPath string) error
-	HTTPClient     *http.Client
-	Logf           func(format string, args ...any)
-	CurrentArch    string
-	SkipSSHKeyGen  bool
-	AllowPlainHTTP bool
+	Mode            string
+	ManifestURL     string
+	ImagesDir       string
+	KernelName      string
+	RootfsName      string
+	SSHKeyPath      string
+	KernelSrc       string
+	KernelURL       string
+	KernelSHA256    string
+	RootfsSizeMB    int
+	IncludeCloudImg bool
+	CloudImgName    string
+	CloudImgSrc     string
+	CloudImgURL     string
+	CloudImgSHA256  string
+	BuildRootfs     func(ctx context.Context, opts BootstrapOptions, dstPath string) error
+	HTTPClient      *http.Client
+	Logf            func(format string, args ...any)
+	OnStep          func(StepUpdate)
+	CurrentArch     string
+	SkipSSHKeyGen   bool
+	AllowPlainHTTP  bool
+}
+
+func (o BootstrapOptions) emitStep(step, status, detail string, err error) {
+	if o.OnStep != nil {
+		o.OnStep(StepUpdate{Step: step, Status: status, Detail: detail, Err: err})
+	}
 }
 
 // ArtifactState records one verified file for idempotency and diagnostics.
@@ -137,6 +161,9 @@ func (o *BootstrapOptions) normalize() {
 	}
 	if o.RootfsName == "" {
 		o.RootfsName = "ubuntu-24.04.ext4"
+	}
+	if o.CloudImgName == "" {
+		o.CloudImgName = defaultCloudImgName
 	}
 	if o.SSHKeyPath == "" {
 		o.SSHKeyPath = filepath.Join(o.ImagesDir, "ssh", "id_ed25519")
@@ -195,27 +222,44 @@ func Bootstrap(ctx context.Context, opts BootstrapOptions) (*Result, error) {
 
 	sshKeyEnsured := false
 	if opts.Mode == ModeAuto && !opts.SkipSSHKeyGen {
+		opts.emitStep("ssh_key", "running", "ensuring internal SSH key", nil)
 		generated, err := ensureSSHKey(opts.SSHKeyPath)
 		if err != nil {
+			opts.emitStep("ssh_key", "failed", err.Error(), err)
 			return nil, err
 		}
 		result.GeneratedKey = generated
 		sshKeyEnsured = true
+		if generated {
+			opts.emitStep("ssh_key", "done", "generated "+opts.SSHKeyPath, nil)
+		} else {
+			opts.emitStep("ssh_key", "done", "already present: "+opts.SSHKeyPath, nil)
+		}
 	}
 
 	switch {
 	case useManifest:
 		manifestOpts := opts
 		manifestOpts.Mode = ModeDownload
+		opts.emitStep("kernel", "running", "ensuring kernel "+opts.KernelName, nil)
 		kernelState, downloaded, err := ensureArtifact(ctx, manifestOpts, manifestArtifact(manifest, true), kernelPath, "kernel")
 		if err != nil {
+			opts.emitStep("kernel", "failed", err.Error(), err)
 			return nil, err
 		}
 		if downloaded {
 			result.Downloaded = append(result.Downloaded, kernelPath)
 		}
+		if err := validateKernel(kernelPath); err != nil {
+			opts.emitStep("kernel", "failed", err.Error(), err)
+			return nil, fmt.Errorf("kernel validation failed: %w", err)
+		}
+		opts.emitStep("kernel", "done", kernelPath, nil)
+
+		opts.emitStep("rootfs", "running", "ensuring rootfs "+opts.RootfsName, nil)
 		rootfsState, downloaded, err := ensureArtifact(ctx, manifestOpts, manifestArtifact(manifest, false), rootfsPath, "rootfs")
 		if err != nil {
+			opts.emitStep("rootfs", "failed", err.Error(), err)
 			return nil, err
 		}
 		if downloaded {
@@ -223,23 +267,32 @@ func Bootstrap(ctx context.Context, opts BootstrapOptions) (*Result, error) {
 		}
 		result.State.Kernel = kernelState
 		result.State.Rootfs = rootfsState
-		if err := validateKernel(kernelPath); err != nil {
-			return nil, fmt.Errorf("kernel validation failed: %w", err)
-		}
 		if err := validateRootfs(rootfsPath); err != nil {
+			opts.emitStep("rootfs", "failed", err.Error(), err)
 			return nil, fmt.Errorf("rootfs validation failed: %w", err)
 		}
 		ensureRootfsAliasSymlink(opts.ImagesDir, rootfsPath)
+		opts.emitStep("rootfs", "done", rootfsPath, nil)
 	case opts.Mode == ModeAuto:
+		opts.emitStep("kernel", "running", "ensuring Firecracker kernel "+opts.KernelName, nil)
 		kernelState, downloaded, err := ensureAutoKernel(ctx, opts, kernelPath)
 		if err != nil {
+			opts.emitStep("kernel", "failed", err.Error(), err)
 			return nil, err
 		}
 		if downloaded {
 			result.Downloaded = append(result.Downloaded, kernelPath)
 		}
+		if err := validateKernel(kernelPath); err != nil {
+			opts.emitStep("kernel", "failed", err.Error(), err)
+			return nil, fmt.Errorf("kernel validation failed: %w", err)
+		}
+		opts.emitStep("kernel", "done", kernelPath, nil)
+
+		opts.emitStep("rootfs", "running", "ensuring Ubuntu 24.04 rootfs "+opts.RootfsName, nil)
 		rootfsState, built, err := ensureAutoRootfs(ctx, opts, rootfsPath)
 		if err != nil {
+			opts.emitStep("rootfs", "failed", err.Error(), err)
 			return nil, err
 		}
 		if built {
@@ -247,24 +300,35 @@ func Bootstrap(ctx context.Context, opts BootstrapOptions) (*Result, error) {
 		}
 		result.State.Kernel = kernelState
 		result.State.Rootfs = rootfsState
-		if err := validateKernel(kernelPath); err != nil {
-			return nil, fmt.Errorf("kernel validation failed: %w", err)
-		}
 		if err := validateRootfs(rootfsPath); err != nil {
+			opts.emitStep("rootfs", "failed", err.Error(), err)
 			return nil, fmt.Errorf("rootfs validation failed: %w", err)
 		}
 		ensureRootfsAliasSymlink(opts.ImagesDir, rootfsPath)
+		opts.emitStep("rootfs", "done", rootfsPath, nil)
 	case opts.Mode != ModeNone:
+		opts.emitStep("kernel", "running", "validating kernel "+opts.KernelName, nil)
 		kernelState, downloaded, err := ensureArtifact(ctx, opts, nil, kernelPath, "kernel")
 		if err != nil {
-			return nil, annotateModeError(opts.Mode, err)
+			err = annotateModeError(opts.Mode, err)
+			opts.emitStep("kernel", "failed", err.Error(), err)
+			return nil, err
 		}
 		if downloaded {
 			result.Downloaded = append(result.Downloaded, kernelPath)
 		}
+		if err := validateKernel(kernelPath); err != nil {
+			opts.emitStep("kernel", "failed", err.Error(), err)
+			return nil, fmt.Errorf("kernel validation failed: %w", err)
+		}
+		opts.emitStep("kernel", "done", kernelPath, nil)
+
+		opts.emitStep("rootfs", "running", "validating rootfs "+opts.RootfsName, nil)
 		rootfsState, downloaded, err := ensureArtifact(ctx, opts, nil, rootfsPath, "rootfs")
 		if err != nil {
-			return nil, annotateModeError(opts.Mode, err)
+			err = annotateModeError(opts.Mode, err)
+			opts.emitStep("rootfs", "failed", err.Error(), err)
+			return nil, err
 		}
 		if downloaded {
 			result.Downloaded = append(result.Downloaded, rootfsPath)
@@ -272,22 +336,51 @@ func Bootstrap(ctx context.Context, opts BootstrapOptions) (*Result, error) {
 		result.State.Kernel = kernelState
 		result.State.Rootfs = rootfsState
 
-		if err := validateKernel(kernelPath); err != nil {
-			return nil, fmt.Errorf("kernel validation failed: %w", err)
-		}
 		if err := validateRootfs(rootfsPath); err != nil {
+			opts.emitStep("rootfs", "failed", err.Error(), err)
 			return nil, fmt.Errorf("rootfs validation failed: %w", err)
 		}
+		opts.emitStep("rootfs", "done", rootfsPath, nil)
+	default:
+		opts.emitStep("kernel", "skipped", "COMPUTE_IMAGES_MODE=none", nil)
+		opts.emitStep("rootfs", "skipped", "COMPUTE_IMAGES_MODE=none", nil)
 	}
 
 	if !opts.SkipSSHKeyGen && !sshKeyEnsured {
+		opts.emitStep("ssh_key", "running", "ensuring internal SSH key", nil)
 		generated, err := ensureSSHKey(opts.SSHKeyPath)
 		if err != nil {
+			opts.emitStep("ssh_key", "failed", err.Error(), err)
 			return nil, err
 		}
 		result.GeneratedKey = generated
+		if generated {
+			opts.emitStep("ssh_key", "done", "generated "+opts.SSHKeyPath, nil)
+		} else {
+			opts.emitStep("ssh_key", "done", "already present: "+opts.SSHKeyPath, nil)
+		}
+	} else if opts.SkipSSHKeyGen {
+		opts.emitStep("ssh_key", "skipped", "skipped by configuration", nil)
 	}
 	result.KeyPath = opts.SSHKeyPath
+
+	if opts.IncludeCloudImg && (opts.Mode == ModeAuto || opts.Mode == ModeDownload) {
+		cloudPath := filepath.Join(opts.ImagesDir, opts.CloudImgName)
+		opts.emitStep("cloudimg", "running", "ensuring QEMU cloud image "+opts.CloudImgName, nil)
+		installed, err := ensureCloudImage(ctx, opts, cloudPath)
+		if err != nil {
+			// Cloud image is optional for Firecracker microVMs; log warning and continue.
+			opts.Logf("[images] warning: optional QEMU cloud image install failed: %v", err)
+			opts.emitStep("cloudimg", "failed", err.Error(), err)
+		} else {
+			if installed {
+				result.Downloaded = append(result.Downloaded, cloudPath)
+			}
+			opts.emitStep("cloudimg", "done", cloudPath, nil)
+		}
+	} else {
+		opts.emitStep("cloudimg", "skipped", "optional QEMU cloud image not requested", nil)
+	}
 
 	result.State.SchemaVersion = 1
 	result.State.Mode = opts.Mode
@@ -510,6 +603,12 @@ func findRootfsBuilderScript() (string, error) {
 		"/usr/local/share/compute/build-rootfs-chroot.sh",
 		filepath.Join("scripts", "build-rootfs-chroot.sh"),
 	)
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		candidates = append(candidates,
+			filepath.Join(home, ".compute", "share", "build-rootfs-chroot.sh"),
+			filepath.Join(home, ".local", "share", "compute", "build-rootfs-chroot.sh"),
+		)
+	}
 	if exe, err := os.Executable(); err == nil {
 		exeDir := filepath.Dir(exe)
 		candidates = append(candidates,
@@ -764,6 +863,161 @@ func validateRootfs(path string) error {
 	}
 	if magic[0] != 0x53 || magic[1] != 0xEF {
 		return fmt.Errorf("%s is not an ext4 filesystem image (magic %#x%#x)", path, magic[1], magic[0])
+	}
+	return nil
+}
+
+// EnsureSSHKey generates an Ed25519 key pair at path if one does not exist,
+// or validates an existing private key (recreating the .pub file if missing).
+func EnsureSSHKey(path string) (bool, error) {
+	return ensureSSHKey(path)
+}
+
+func ensureCloudImage(ctx context.Context, opts BootstrapOptions, dst string) (bool, error) {
+	// Check if either .img or .qcow2 already exists and is non-empty.
+	if info, err := os.Stat(dst); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
+		if opts.CloudImgSHA256 == "" {
+			opts.Logf("[images] QEMU cloud image already present: %s", dst)
+			return false, nil
+		}
+		if sum, err := fileSHA256(dst); err == nil && strings.EqualFold(sum, opts.CloudImgSHA256) {
+			opts.Logf("[images] QEMU cloud image already present and verified: %s", dst)
+			return false, nil
+		}
+	}
+	altQcow2 := strings.TrimSuffix(dst, ".img") + ".qcow2"
+	if opts.CloudImgSrc == "" && altQcow2 != dst {
+		if info, err := os.Stat(altQcow2); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
+			opts.Logf("[images] QEMU cloud image already present: %s", altQcow2)
+			return false, nil
+		}
+	}
+
+	if src := strings.TrimSpace(opts.CloudImgSrc); src != "" {
+		opts.Logf("[images] installing QEMU cloud image from %s -> %s", src, dst)
+		if err := copyFileAtomic(src, dst, opts.CloudImgSHA256); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+
+	rawURL := strings.TrimSpace(opts.CloudImgURL)
+	if rawURL == "" {
+		switch strings.ToLower(strings.TrimSpace(opts.CurrentArch)) {
+		case "amd64", "x86_64", "x64":
+			rawURL = defaultCloudImgURLAMD64
+		case "arm64", "aarch64":
+			rawURL = defaultCloudImgURLARM64
+		default:
+			return false, fmt.Errorf("unsupported host architecture %q for QEMU cloud image", opts.CurrentArch)
+		}
+	} else {
+		if err := validateArtifactURL(rawURL, "COMPUTE_CLOUDIMG_URL", opts.AllowPlainHTTP); err != nil {
+			return false, err
+		}
+	}
+
+	if opts.CloudImgSHA256 != "" {
+		if err := validateChecksum(opts.CloudImgSHA256); err != nil {
+			return false, fmt.Errorf("COMPUTE_CLOUDIMG_SHA256: %w", err)
+		}
+	}
+
+	opts.Logf("[images] downloading Ubuntu 24.04 QEMU cloud image (%s) -> %s", opts.CurrentArch, dst)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return false, fmt.Errorf("download %s: %w", rawURL, err)
+	}
+	resp, err := opts.HTTPClient.Do(req)
+	if err != nil {
+		return false, fmt.Errorf("download %s: %w", rawURL, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false, fmt.Errorf("download %s: server returned %s", rawURL, resp.Status)
+	}
+
+	tmp := dst + ".part"
+	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
+		return false, err
+	}
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0644)
+	if err != nil {
+		return false, fmt.Errorf("create %s: %w", tmp, err)
+	}
+	hasher := sha256.New()
+	written, copyErr := io.Copy(io.MultiWriter(f, hasher), resp.Body)
+	closeErr := f.Close()
+	if copyErr != nil {
+		_ = os.Remove(tmp)
+		return false, fmt.Errorf("download %s: %w", rawURL, copyErr)
+	}
+	if closeErr != nil {
+		_ = os.Remove(tmp)
+		return false, fmt.Errorf("close %s: %w", tmp, closeErr)
+	}
+	if written == 0 {
+		_ = os.Remove(tmp)
+		return false, fmt.Errorf("download %s: empty response", rawURL)
+	}
+	if opts.CloudImgSHA256 != "" {
+		got := hex.EncodeToString(hasher.Sum(nil))
+		if !strings.EqualFold(got, opts.CloudImgSHA256) {
+			_ = os.Remove(tmp)
+			return false, fmt.Errorf("download %s: sha256 mismatch: got %s, expected %s", rawURL, got, opts.CloudImgSHA256)
+		}
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return false, fmt.Errorf("install %s: %w", dst, err)
+	}
+	return true, nil
+}
+
+func copyFileAtomic(src, dst, expectedSHA256 string) error {
+	if expectedSHA256 != "" {
+		if err := validateChecksum(expectedSHA256); err != nil {
+			return fmt.Errorf("COMPUTE_CLOUDIMG_SHA256: %w", err)
+		}
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", src, err)
+	}
+	defer in.Close()
+	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
+		return err
+	}
+	tmp := dst + ".part"
+	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0644)
+	if err != nil {
+		return fmt.Errorf("create %s: %w", tmp, err)
+	}
+	hasher := sha256.New()
+	written, copyErr := io.Copy(io.MultiWriter(out, hasher), in)
+	closeErr := out.Close()
+	if copyErr != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("copy %s: %w", src, copyErr)
+	}
+	if closeErr != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("close %s: %w", tmp, closeErr)
+	}
+	if written == 0 {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("source file %s is empty", src)
+	}
+	if expectedSHA256 != "" {
+		got := hex.EncodeToString(hasher.Sum(nil))
+		if !strings.EqualFold(got, expectedSHA256) {
+			_ = os.Remove(tmp)
+			return fmt.Errorf("checksum mismatch for %s: got %s, expected %s", src, got, expectedSHA256)
+		}
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("install %s: %w", dst, err)
 	}
 	return nil
 }

@@ -1017,6 +1017,25 @@ func (c *DaemonClient) GetReadiness(ctx context.Context) (*doctor.Report, error)
 	return &report, nil
 }
 
+// GetSetupStatus fetches the daemon's post-startup bootstrap status.
+func (c *DaemonClient) GetSetupStatus(ctx context.Context) (*api.SetupStatus, error) {
+	var status api.SetupStatus
+	if err := c.doRequest(ctx, http.MethodGet, "/api/v1/setup/status", nil, &status); err != nil {
+		return nil, err
+	}
+	return &status, nil
+}
+
+// TriggerSetupBootstrap asks the daemon to run or retry background base-image
+// bootstrapping. Requires admin credentials when auth is enabled.
+func (c *DaemonClient) TriggerSetupBootstrap(ctx context.Context) (*api.SetupStatus, error) {
+	var status api.SetupStatus
+	if err := c.doRequest(ctx, http.MethodPost, "/api/v1/setup/bootstrap", nil, &status); err != nil {
+		return nil, err
+	}
+	return &status, nil
+}
+
 func (c *DaemonClient) GetVersion(ctx context.Context) (*DaemonVersion, error) {
 	var info DaemonVersion
 	err := c.doRequest(ctx, http.MethodGet, "/api/v1/version", nil, &info)

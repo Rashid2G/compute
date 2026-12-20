@@ -112,6 +112,7 @@ type Server struct {
 	rateLimiter          *RateLimiter
 	webhookStatsMu       sync.Mutex
 	allowPrivateWebhooks bool
+	setupMgr             *SetupManager
 }
 
 type vmFeedbackTracker struct {
@@ -921,6 +922,8 @@ func (s *Server) wrapAuth(handler http.HandlerFunc) http.HandlerFunc {
 func (s *Server) routes() {
 	s.mux.HandleFunc("/api/v1/health", s.handleHealth)
 	s.mux.HandleFunc("/api/v1/ready", s.handleReady)
+	s.mux.HandleFunc("/api/v1/setup/status", s.handleSetupStatus)
+	s.mux.HandleFunc("/api/v1/setup/bootstrap", s.wrapAuth(s.handleSetupBootstrap))
 	s.mux.HandleFunc("/api/v1/version", s.handleVersion)
 	s.mux.HandleFunc("/api/v1/serve/authorize", s.wrapAuth(s.handleServeAuthorize))
 	s.mux.HandleFunc("/api/v1/stats", s.handleStats)
@@ -1046,6 +1049,10 @@ func (s *Server) routes() {
 
 func (s *Server) SetGUIHandler(h http.Handler) {
 	s.guiHandler = h
+}
+
+func (s *Server) SetSetupManager(m *SetupManager) {
+	s.setupMgr = m
 }
 
 func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
@@ -1183,12 +1190,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	json.NewEncoder(w).Encode(map[string]string{
+	resp := map[string]string{
 		"status":  "ok",
 		"mode":    s.cfg.EffectiveMode(),
 		"version": version.Version,
 		"name":    "Compute Daemon",
-	})
+	}
+	if s.setupMgr != nil {
+		resp["setup_status"] = s.setupMgr.Status().State
+	}
+	json.NewEncoder(w).Encode(resp)
 }
 
 // handleReady is the readiness probe: it verifies that the host can actually
@@ -1201,6 +1212,13 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	report := doctor.Run(s.cfg)
+	if s.setupMgr != nil && !s.cfg.IsMasterOnly() {
+		bootCheck := s.setupMgr.DoctorCheck()
+		report.Checks = append(report.Checks, bootCheck)
+		if !bootCheck.OK && bootCheck.Severity == doctor.Critical {
+			report.OK = false
+		}
+	}
 	if s.cfg.IsMasterOnly() && s.workers != nil {
 		readyWorkers := 0
 		connectedWorkers := 0
@@ -4172,7 +4190,8 @@ func authorizedKeyFromSigner(privPath string, signer ssh.Signer) string {
 // EnsureHostSSHKey auto-generates or loads the master host Ed25519 SSH key.
 func (s *Server) EnsureHostSSHKey() (ssh.Signer, string, error) {
 	explicitPath := strings.TrimSpace(s.cfg.Images.SSHKeyPath)
-	if explicitPath != "" && explicitPath != "/var/lib/compute/images/ssh/id_ed25519" {
+	defaultSSHKey := filepath.Join(config.DefaultDataDir(), "images", "ssh", "id_ed25519")
+	if explicitPath != "" && explicitPath != "/var/lib/compute/images/ssh/id_ed25519" && explicitPath != defaultSSHKey {
 		if data, err := os.ReadFile(explicitPath); err == nil {
 			if signer, err := ssh.ParsePrivateKey(data); err == nil {
 				return signer, authorizedKeyFromSigner(explicitPath, signer), nil

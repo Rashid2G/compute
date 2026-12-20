@@ -163,19 +163,34 @@ func main() {
 		log.Fatalf("%v", err)
 	}
 
-	// Fail before creating any host state if KVM, firecracker, images or the
-	// internal SSH key are missing. The readiness endpoint repeats these checks
-	// with remediation after startup.
+	// Ensure standard data directories exist (/var/lib/compute or ~/.compute)
+	// and apply best-effort Linux host prerequisites (kernel modules & sysctls)
+	// so users do not need a separate pre-start setup step.
+	if err := ensureDataDirectories(globalCfg); err != nil {
+		log.Fatalf("Failed to initialize data directories: %v", err)
+	}
+	if !globalCfg.IsMasterOnly() {
+		ensureHostPrerequisites(context.Background(), log.Printf)
+	}
+
+	autoBootstrap := shouldAutoBootstrap(globalCfg)
+
+	// Fail before creating any host state if non-bootstrappable critical
+	// prerequisites (OS/arch, host network, writable DB) are missing. When
+	// auto-bootstrap is enabled, missing kernel/rootfs/SSH key are installed
+	// automatically in the background after the daemon binds its API listener.
 	if report := doctor.Preflight(globalCfg); !report.OK && !envTruthy("COMPUTE_ALLOW_UNREADY_STARTUP") {
-		for _, c := range report.Failures() {
-			if c.Severity == doctor.Critical {
+		blocking := preflightBlockingFailures(report, autoBootstrap)
+		if len(blocking) > 0 {
+			for _, c := range blocking {
 				log.Printf("[computed] preflight failed: %s: %s", c.Name, c.Detail)
 				if c.Remediation != "" {
 					log.Printf("[computed]   fix: %s", c.Remediation)
 				}
 			}
+			log.Fatalf("Startup preflight failed. Fix the critical checks above or set COMPUTE_ALLOW_UNREADY_STARTUP=true to start in a degraded state.")
 		}
-		log.Fatalf("Startup preflight failed. Fix the critical checks above or set COMPUTE_ALLOW_UNREADY_STARTUP=true to start in a degraded state.")
+		log.Printf("[computed] Base images or SSH key not yet installed; daemon will start immediately and bootstrap them in the background.")
 	}
 
 	isMaster := globalCfg.IsMasterOnly()
@@ -322,6 +337,9 @@ func main() {
 	startEdge(server, globalCfg)
 
 	// Mount embedded Web GUI
+	setupMgr := NewSetupManager(globalCfg)
+	server.SetSetupManager(setupMgr)
+
 	daemonTarget := globalCfg.Server.ListenAddr
 	if !strings.HasPrefix(daemonTarget, "unix://") {
 		if guiHandler, err := gui.NewStaticAssetHandler(); err == nil {
@@ -373,12 +391,19 @@ func main() {
 
 	fmt.Printf("[computed] Daemon is ready and serving requests on %s\n", globalCfg.Server.ListenAddr)
 
+	bootstrapCtx, bootstrapCancel := context.WithCancel(context.Background())
+	defer bootstrapCancel()
+	if setupMgr.Start(bootstrapCtx) {
+		log.Printf("[computed] Background base-image bootstrap started (track progress via GET /api/v1/setup/status or `compute setup status --wait`)")
+	}
+
 	// Graceful shutdown
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
 	<-sigChan
 
 	log.Printf("[computed] Shutting down...")
+	bootstrapCancel()
 	// Firecracker children die with this container's PID namespace. Give
 	// running guests a moment to flush dirty pages so sandbox disks stay
 	// consistent and recent writes are not lost on restart.

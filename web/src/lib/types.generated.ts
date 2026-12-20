@@ -23,6 +23,36 @@ export interface ResourceLimitError {
   suggestion?: string;
 }
 
+// Source: setup.go
+
+// SetupStepStatus represents the state of a single post-startup setup step.
+export interface SetupStepStatus {
+  name: string;
+  status: string;
+  detail?: string;
+  error?: string;
+  started_at?: string | null;
+  completed_at?: string | null;
+}
+
+// SetupStatus describes the daemon's post-startup bootstrap status (directories,
+// host prerequisites, internal SSH key, base kernel, rootfs, and optional QEMU
+// cloud image).
+export interface SetupStatus {
+  state: string;
+  mode: string;
+  data_dir: string;
+  images_dir: string;
+  vms_dir: string;
+  db_path: string;
+  ssh_key_path?: string;
+  started_at?: string | null;
+  completed_at?: string | null;
+  error?: string;
+  steps: SetupStepStatus[];
+  logs?: string[];
+}
+
 // Source: types.go
 
 // Req represents a client-to-server RPC request.

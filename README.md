@@ -10,26 +10,48 @@ Compute is an open-source, self-hosted platform for running hardware-isolated **
 
 ---
 
-## Quickstart (Docker Compose)
+## Quickstart
+
+### Single-Script Install (Recommended)
+
+Requires Linux (`x86_64` or `arm64`) with `/dev/kvm` (or Podman for container sandboxes).
+
+Install `computed` (daemon) and `compute` (CLI) with one command — all data, disks, and base images land in `/var/lib/compute` (system install) or `~/.compute` (non-root user install), and `computed` starts immediately while bootstrapping the kernel, Ubuntu 24.04 rootfs, and internal SSH key in the background:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Rashid2G/compute/main/scripts/install.sh | sudo bash
+```
+
+Or from a local git checkout:
+
+```bash
+./scripts/install.sh
+```
+
+Watch background base-image installation and verify readiness:
+
+```bash
+compute setup status --wait
+compute doctor
+```
+
+### Docker Compose
 
 Requires Linux (`x86_64` or `arm64`) with `/dev/kvm`, cgroup v2, and rootful Docker Engine 24+ / Compose v2.20+. Firecracker and Jailer are bundled inside the daemon container.
 
-1. **Prepare the host & build base images** (loads kernel modules, verifies host readiness, downloads `vmlinux`, builds `ubuntu-24.04.ext4`, and generates `./data/images/ssh/id_ed25519` with live terminal progress):
-
-   ```bash
-   ./scripts/install.sh
-   ```
-
-2. **Start the daemon** (or run `make up`, which automatically runs `./scripts/install.sh` first if `./data/images` is not yet populated):
+1. **Start the daemon immediately** (`computed` bootstraps `vmlinux`, `ubuntu-24.04.ext4`, and the internal SSH key automatically in the background after startup):
 
    ```bash
    docker compose up -d
    ```
 
-3. **Verify readiness & open the embedded Web UI**:
+   *(To pre-build base images before starting containers, run `./scripts/install.sh --docker`.)*
+
+2. **Watch setup & verify readiness**:
 
    ```bash
    curl -fsS http://127.0.0.1:18080/api/v1/health
+   curl -fsS http://127.0.0.1:18080/api/v1/setup/status
    curl -fsS http://127.0.0.1:18080/api/v1/ready
    ```
 
