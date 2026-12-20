@@ -529,6 +529,22 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
+// stripCommentOnlyScript returns the trimmed script if it contains at least one
+// non-empty, non-comment line; otherwise it returns "".
+func stripCommentOnlyScript(script string) string {
+	trimmed := strings.TrimSpace(script)
+	if trimmed == "" {
+		return ""
+	}
+	for _, line := range strings.Split(trimmed, "\n") {
+		l := strings.TrimSpace(line)
+		if l != "" && !strings.HasPrefix(l, "#") {
+			return trimmed
+		}
+	}
+	return ""
+}
+
 func buildImageConfigCommand(packages []string, script string) []string {
 	var sb strings.Builder
 	sb.WriteString("set -euo pipefail\n")
@@ -544,7 +560,7 @@ func buildImageConfigCommand(packages []string, script string) []string {
 		}
 	}
 
-	trimmedScript := strings.TrimSpace(script)
+	trimmedScript := stripCommentOnlyScript(script)
 	totalSteps := 1
 	if len(cleanPackages) > 0 {
 		totalSteps++
@@ -555,7 +571,7 @@ func buildImageConfigCommand(packages []string, script string) []string {
 
 	step := 1
 	sb.WriteString(fmt.Sprintf("echo \"==> [%d/%d] Updating package repositories...\"\n", step, totalSteps))
-	sb.WriteString("sudo -E apt-get update -y\n")
+	sb.WriteString("sudo -E apt-get update -y -o DPkg::Lock::Timeout=120 -o Acquire::Retries=3\n")
 
 	if len(cleanPackages) > 0 {
 		step++
@@ -564,7 +580,7 @@ func buildImageConfigCommand(packages []string, script string) []string {
 		for i, p := range cleanPackages {
 			pkgArgs[i] = shellQuote(p)
 		}
-		sb.WriteString(fmt.Sprintf("sudo -E apt-get install -y --no-install-recommends %s\n", strings.Join(pkgArgs, " ")))
+		sb.WriteString(fmt.Sprintf("sudo -E apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=120 -o Acquire::Retries=3 -o Dpkg::Options::=\"--force-confdef\" -o Dpkg::Options::=\"--force-confold\" %s\n", strings.Join(pkgArgs, " ")))
 	}
 
 	if trimmedScript != "" {

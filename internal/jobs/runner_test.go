@@ -64,8 +64,11 @@ func TestBuildImageConfigCommand(t *testing.T) {
 	if !strings.Contains(script, "apt-get update -y") {
 		t.Fatalf("missing apt-get update in %s", script)
 	}
-	if !strings.Contains(script, "apt-get install -y --no-install-recommends 'curl' 'git' 'nodejs' 'npm'") {
+	if !strings.Contains(script, "apt-get install -y --no-install-recommends") || !strings.Contains(script, "'curl' 'git' 'nodejs' 'npm'") {
 		t.Fatalf("missing packages installation in %s", script)
+	}
+	if !strings.Contains(script, "DPkg::Lock::Timeout=120") || !strings.Contains(script, "Acquire::Retries=3") {
+		t.Fatalf("missing apt retry/lock hardening options in %s", script)
 	}
 	if !strings.Contains(script, "npm install -g pnpm") {
 		t.Fatalf("missing user script in %s", script)
