@@ -56,7 +56,13 @@ func (t *activeProvisionTracker) tryAcquire(workerID, opID string, op *db.Operat
 		return existing, false
 	}
 	t.byWork[workerID] = opID
-	t.ops[opID] = op
+	if op != nil {
+		stored := *op
+		stored.Status = db.OperationStatusRunning
+		t.ops[opID] = &stored
+	} else {
+		t.ops[opID] = nil
+	}
 	t.logs[opID] = nil
 	return opID, true
 }
@@ -83,10 +89,14 @@ func (t *activeProvisionTracker) appendProgress(opID string, progress int, logLi
 		}
 	}
 	op := t.ops[opID]
-	if op != nil && progress > op.Progress && progress < 100 {
-		op.Progress = progress
+	if op != nil {
+		if progress > op.Progress && progress < 100 {
+			op.Progress = progress
+		}
+		opCopy := *op
+		return &opCopy, append([]string(nil), t.logs[opID]...)
 	}
-	return op, append([]string(nil), t.logs[opID]...)
+	return nil, append([]string(nil), t.logs[opID]...)
 }
 
 func (s *Server) requireWorkerScope(w http.ResponseWriter, r *http.Request, scope string) bool {
@@ -611,13 +621,15 @@ func (s *Server) startWorkerProvision(
 		return api.WorkerProvisionAPIResponse{}, existingOpID, fmt.Errorf("provisioning already in progress for worker %s", node.ID)
 	}
 
-	req.OperationID = op.ID
+	opID := op.ID
+	initialStatus := op.Status
+	req.OperationID = opID
 	go s.runWorkerProvisionAsync(node.ID, op, req)
 
 	return api.WorkerProvisionAPIResponse{
-		OperationID: op.ID,
+		OperationID: opID,
 		WorkerID:    node.ID,
-		Status:      op.Status,
+		Status:      initialStatus,
 		Components:  components,
 	}, "", nil
 }
