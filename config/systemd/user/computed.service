@@ -9,6 +9,9 @@ Type=simple
 WorkingDirectory=%h/.compute
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment=COMPUTE_DATA_DIR=%h/.compute
+# Safe loopback-only quickstart default; %h/.compute/compute.env overrides this.
+# When exposing on a non-loopback address, remove this line and set a strong
+# password in %h/.compute/compute.env (mode 0600).
 Environment=COMPUTE_ADMIN_PASSWORD=admin
 EnvironmentFile=-%h/.compute/compute.env
 ExecStart=%h/.local/bin/computed --config %h/.compute/daemon.json

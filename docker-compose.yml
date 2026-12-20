@@ -180,7 +180,7 @@ services:
       COMPUTE_WORKER_ID: ${COMPUTE_WORKER_ID:-}
       COMPUTE_WORKER_TOKEN: ${COMPUTE_WORKER_TOKEN:-}
       COMPUTE_JOIN_TOKEN: ${COMPUTE_JOIN_TOKEN:-}
-      COMPUTE_WORKER_NAME: ${COMPUTE_WORKER_NAME:-docker-worker}
+      COMPUTE_WORKER_NAME: ${COMPUTE_WORKER_NAME:-}
       COMPUTE_POOL_ID: ${COMPUTE_POOL_ID:-${COMPUTE_POOL:-default}}
       COMPUTE_RUNTIMES: ${COMPUTE_RUNTIMES:-}
       COMPUTE_WORKER_STATE_DIR: ${COMPUTE_WORKER_STATE_DIR:-/var/lib/compute-worker}
@@ -211,7 +211,7 @@ services:
     command: ["run"]
     volumes:
       - worker-data:/var/lib/compute-worker
-      - ${COMPUTE_HOST_DATA_DIR:-./data}/images:/var/lib/compute/images:ro
+      - ${COMPUTE_HOST_DATA_DIR:-./data}/images:/var/lib/compute/images
       - /sys/fs/cgroup:/sys/fs/cgroup:rw
       - /dev/kvm:/dev/kvm
     devices:

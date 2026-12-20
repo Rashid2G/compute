@@ -3,9 +3,33 @@ set -euo pipefail
 
 export PATH="${PATH}:/usr/local/sbin:/usr/sbin:/sbin"
 
-# Compute Host Readiness & Setup Script
-# Configures host bridge networking, sysctl, firecracker prerequisites,
-# directories, and validates virtualization readiness.
+# Compute Host Readiness & Setup Script (DEPRECATED)
+# Prefer `sudo computed service install` or `sudo ./scripts/host-prepare.sh`.
+
+LEGACY_IPTABLES="${COMPUTE_LEGACY_IPTABLES:-0}"
+POSITIONAL=()
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --legacy-iptables)
+            LEGACY_IPTABLES=1
+            shift
+            ;;
+        --dry-run|--check-only)
+            DRY_RUN=1
+            shift
+            ;;
+        -h|--help)
+            echo "Usage: ./scripts/setup-host.sh [--legacy-iptables] [--dry-run] [bridge_name] [bridge_ip] [subnet] [gateway] [physical_nic]"
+            echo "Deprecated: use 'sudo computed service install' or 'sudo ./scripts/host-prepare.sh' instead."
+            exit 0
+            ;;
+        *)
+            POSITIONAL+=("$1")
+            shift
+            ;;
+    esac
+done
+set -- "${POSITIONAL[@]+"${POSITIONAL[@]}"}"
 
 BRIDGE_NAME="${1:-mft3br0}"
 BRIDGE_IP="${2:-172.16.0.1/16}"
@@ -31,6 +55,10 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 echo "==================================================================="
+echo "  [DEPRECATED] scripts/setup-host.sh is deprecated."
+echo "  Use 'sudo computed service install' (native systemd) or"
+echo "  'sudo ./scripts/host-prepare.sh' (kernel modules & sysctls)."
+echo "==================================================================="
 echo "  Compute Host Environment & Readiness Verification"
 echo "==================================================================="
 
@@ -53,10 +81,10 @@ if [ -e /dev/kvm ]; then
     if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
         echo "  [OK] Hardware Virtualization: /dev/kvm exists and is read/write accessible"
     else
-        echo "  [WARN] /dev/kvm exists but requires elevated permissions or 'kvm' group membership"
-        if [ -n "${SUDO}" ]; then
-            $SUDO chmod 666 /dev/kvm 2>/dev/null || true
-        fi
+        echo "  [WARN] /dev/kvm exists but is not read/write for $(id -un)."
+        echo "         Add your user to the kvm group instead of world-writable permissions:"
+        echo "           sudo usermod -aG kvm $(id -un) && newgrp kvm"
+        echo "         (Or run computed as a root systemd service via 'sudo computed service install'.)"
     fi
 else
     echo "  [WARN] /dev/kvm device not found. Ensure nested virtualization is enabled on host."
@@ -204,6 +232,11 @@ else
     if [ "${PHYSICAL_NIC}" = "none" ]; then
         echo "==> Skipping physical NIC attachment (requested with 'none')."
     elif [ -n "${PHYSICAL_NIC}" ] && [ "${PHYSICAL_NIC}" != "${BRIDGE_NAME}" ]; then
+        echo "  [WARN] =============================================================" >&2
+        echo "  [WARN] DANGER: Enslaving physical NIC '${PHYSICAL_NIC}' to bridge '${BRIDGE_NAME}'!" >&2
+        echo "  [WARN] If '${PHYSICAL_NIC}' carries your SSH or default route, you may lose" >&2
+        echo "  [WARN] remote host connectivity immediately. Use NAT mode unless required." >&2
+        echo "  [WARN] =============================================================" >&2
         echo "==> Linking physical NIC ${PHYSICAL_NIC} to bridge ${BRIDGE_NAME}..."
         $SUDO ip link set dev "${PHYSICAL_NIC}" master "${BRIDGE_NAME}" 2>/dev/null || true
         $SUDO ip link set dev "${PHYSICAL_NIC}" up 2>/dev/null || true
@@ -238,18 +271,24 @@ $SUDO sysctl -w net.ipv4.ip_forward=1 >/dev/null
 $SUDO sysctl -w net.bridge.bridge-nf-call-iptables=0 2>/dev/null || true
 $SUDO sysctl -w net.bridge.bridge-nf-call-arptables=0 2>/dev/null || true
 
-# 6. Configure iptables forwarding rules and NAT masquerade
-if command -v iptables >/dev/null 2>&1; then
-    echo "==> Setting up bridge forwarding and NAT masquerade rules..."
-    if ! $SUDO iptables -C FORWARD -i "${BRIDGE_NAME}" -j ACCEPT 2>/dev/null; then
-        $SUDO iptables -I FORWARD -i "${BRIDGE_NAME}" -j ACCEPT
+# 6. Legacy iptables rules (opt-in only; computed manages nftables automatically)
+if [ "${LEGACY_IPTABLES}" = "1" ]; then
+    if command -v iptables >/dev/null 2>&1; then
+        echo "==> Setting up legacy iptables bridge forwarding and NAT masquerade rules (--legacy-iptables)..."
+        if ! $SUDO iptables -C FORWARD -i "${BRIDGE_NAME}" -j ACCEPT 2>/dev/null; then
+            $SUDO iptables -I FORWARD -i "${BRIDGE_NAME}" -j ACCEPT
+        fi
+        if ! $SUDO iptables -C FORWARD -o "${BRIDGE_NAME}" -j ACCEPT 2>/dev/null; then
+            $SUDO iptables -I FORWARD -o "${BRIDGE_NAME}" -j ACCEPT
+        fi
+        if ! $SUDO iptables -t nat -C POSTROUTING -s "${SUBNET}" ! -o "${BRIDGE_NAME}" -j MASQUERADE 2>/dev/null; then
+            $SUDO iptables -t nat -A POSTROUTING -s "${SUBNET}" ! -o "${BRIDGE_NAME}" -j MASQUERADE 2>/dev/null || true
+        fi
+    else
+        echo "  [WARN] --legacy-iptables requested, but iptables is not installed." >&2
     fi
-    if ! $SUDO iptables -C FORWARD -o "${BRIDGE_NAME}" -j ACCEPT 2>/dev/null; then
-        $SUDO iptables -I FORWARD -o "${BRIDGE_NAME}" -j ACCEPT
-    fi
-    if ! $SUDO iptables -t nat -C POSTROUTING -s "${SUBNET}" ! -o "${BRIDGE_NAME}" -j MASQUERADE 2>/dev/null; then
-        $SUDO iptables -t nat -A POSTROUTING -s "${SUBNET}" ! -o "${BRIDGE_NAME}" -j MASQUERADE 2>/dev/null || true
-    fi
+else
+    echo "==> Skipping legacy iptables rules (computed manages nftables automatically; pass --legacy-iptables to opt in)."
 fi
 
 echo ""

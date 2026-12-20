@@ -74,14 +74,18 @@ func TestExecuteServiceInstall_SystemScopeAndBootPersistence(t *testing.T) {
 	tmp := t.TempDir()
 	calls := setupServiceTestHooks(t, 0, tmp)
 
-	// Start a mock health server so waitForServiceHealth succeeds.
+	// Start a mock health + readiness server so waitForServiceHealth and probeServiceReadiness succeed.
 	healthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/v1/health" {
+		switch r.URL.Path {
+		case "/api/v1/health":
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"status":"ok"}`))
-			return
+		case "/api/v1/ready":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true,"checks":[{"name":"kvm","ok":true,"severity":"critical","detail":"/dev/kvm accessible"}]}`))
+		default:
+			http.NotFound(w, r)
 		}
-		http.NotFound(w, r)
 	}))
 	defer healthSrv.Close()
 	listenAddr := strings.TrimPrefix(healthSrv.URL, "http://")
@@ -117,8 +121,9 @@ func TestExecuteServiceInstall_SystemScopeAndBootPersistence(t *testing.T) {
 	if res.Scope != "system" || res.UnitName != "computed.service" {
 		t.Fatalf("unexpected scope/unit: %+v", res)
 	}
-	if !res.Enabled || !res.Started || !res.Healthy {
-		t.Fatalf("expected enabled=true started=true healthy=true, got enabled=%v started=%v healthy=%v", res.Enabled, res.Started, res.Healthy)
+	if !res.Enabled || !res.Started || !res.Healthy || !res.Ready || res.ReadinessState != "ready" {
+		t.Fatalf("expected enabled=true started=true healthy=true ready=true state=ready, got enabled=%v started=%v healthy=%v ready=%v state=%q",
+			res.Enabled, res.Started, res.Healthy, res.Ready, res.ReadinessState)
 	}
 
 	// Verify unit file contents.
@@ -133,6 +138,8 @@ func TestExecuteServiceInstall_SystemScopeAndBootPersistence(t *testing.T) {
 		"User=root",
 		"WorkingDirectory=" + dataDir,
 		"Environment=COMPUTE_DATA_DIR=" + dataDir,
+		"# Safe loopback quickstart default; " + envPath + " overrides this.",
+		"Environment=COMPUTE_ADMIN_PASSWORD=admin",
 		"EnvironmentFile=-" + envPath,
 		"ExecStart=" + srcBin + " --config " + cfgPath,
 		"KillMode=process",
@@ -173,14 +180,21 @@ func TestExecuteServiceInstall_SystemScopeAndBootPersistence(t *testing.T) {
 		t.Fatalf("daemon.json db_path = %v", parsed["server"]["db_path"])
 	}
 
-	// Verify systemctl sequence: daemon-reload -> enable -> restart.
+	// Verify live modprobe + sysctl -p + systemctl sequence.
 	wantCalls := []string{
+		"modprobe tun",
+		"modprobe bridge",
+		"modprobe br_netfilter",
+		"modprobe vhost_net",
+		"modprobe vhost_vsock",
+		"modprobe nf_nat",
+		"sysctl -p " + serviceSysctlPath,
 		"systemctl daemon-reload",
 		"systemctl enable computed.service",
 		"systemctl restart computed.service",
 	}
 	if len(*calls) != len(wantCalls) {
-		t.Fatalf("systemctl calls = %v, want %v", *calls, wantCalls)
+		t.Fatalf("command calls = %v, want %v", *calls, wantCalls)
 	}
 	for i, want := range wantCalls {
 		got := strings.Join((*calls)[i], " ")
@@ -262,6 +276,18 @@ func TestExecuteServiceInstall_ExposeGeneratesStrongPasswordAndPreservesConfig(t
 	envData, _ := os.ReadFile(envPath)
 	if !strings.Contains(string(envData), "COMPUTE_ADMIN_PASSWORD="+res.GeneratedPassword) {
 		t.Fatalf("compute.env missing password: %s", string(envData))
+	}
+
+	// Verify hardened unit does NOT bake default admin password when --expose is set.
+	unitBytes, err := os.ReadFile(res.UnitPath)
+	if err != nil {
+		t.Fatalf("read unit: %v", err)
+	}
+	if strings.Contains(string(unitBytes), "COMPUTE_ADMIN_PASSWORD=admin") {
+		t.Fatalf("exposed unit must not bake COMPUTE_ADMIN_PASSWORD=admin:\n%s", string(unitBytes))
+	}
+	if !strings.Contains(string(unitBytes), "EnvironmentFile=-"+envPath) {
+		t.Fatalf("exposed unit missing EnvironmentFile:\n%s", string(unitBytes))
 	}
 
 	// Verify custom bridge_name was preserved in daemon.json.
@@ -465,5 +491,126 @@ func TestSystemdQuoteArg(t *testing.T) {
 	}
 	if got := systemdQuoteArg("/opt/100%/computed"); got != `"/opt/100%%/computed"` {
 		t.Fatalf("unexpected percent quote: %q", got)
+	}
+}
+
+func TestRenderSystemdUnit_EscapingAndPasswordHardening(t *testing.T) {
+	dataDir := "/opt/my compute/100%data"
+	envFile := "/etc/my compute/100%.env"
+	binPath := "/usr/local/bin/computed"
+	cfgPath := "/etc/my compute/daemon.json"
+
+	hardened := renderSystemdUnit("system", "all-in-one", "root", dataDir, envFile, binPath, cfgPath, false)
+	if strings.Contains(hardened, "COMPUTE_ADMIN_PASSWORD=admin") {
+		t.Fatalf("hardened unit must not contain default password:\n%s", hardened)
+	}
+	for _, want := range []string{
+		`WorkingDirectory="/opt/my compute/100%%data"`,
+		`Environment="COMPUTE_DATA_DIR=/opt/my compute/100%%data"`,
+		`EnvironmentFile=-"/etc/my compute/100%%.env"`,
+		`# Credentials and overrides are loaded from ` + envFile + ` (mode 0600).`,
+		`ExecStart=/usr/local/bin/computed --config "/etc/my compute/daemon.json"`,
+	} {
+		if !strings.Contains(hardened, want) {
+			t.Fatalf("hardened unit missing %q:\n%s", want, hardened)
+		}
+	}
+
+	loopback := renderSystemdUnit("user", "all-in-one", "", "/home/u/.compute", "/home/u/.compute/compute.env", "/home/u/.local/bin/computed", "/home/u/.compute/daemon.json", true)
+	if strings.Contains(loopback, "/etc/compute/compute.env") {
+		t.Fatalf("user unit comment should not hardcode /etc/compute/compute.env:\n%s", loopback)
+	}
+	if !strings.Contains(loopback, "# Safe loopback quickstart default; /home/u/.compute/compute.env overrides this.") {
+		t.Fatalf("loopback unit missing actual env path comment:\n%s", loopback)
+	}
+	if !strings.Contains(loopback, "Environment=COMPUTE_ADMIN_PASSWORD=admin") {
+		t.Fatalf("loopback unit missing default password:\n%s", loopback)
+	}
+}
+
+func TestAtomicWriteFile_PermissionsAndNoLeftovers(t *testing.T) {
+	dir := t.TempDir()
+	secretPath := filepath.Join(dir, "compute.env")
+	if err := atomicWriteFile(secretPath, []byte("COMPUTE_ADMIN_PASSWORD=s3cr3t\n"), 0600); err != nil {
+		t.Fatalf("atomicWriteFile: %v", err)
+	}
+	info, err := os.Stat(secretPath)
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	if info.Mode().Perm() != 0600 {
+		t.Fatalf("perm = %o, want 0600", info.Mode().Perm())
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("readdir: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "compute.env" {
+		t.Fatalf("unexpected files left in dir: %v", entries)
+	}
+}
+
+func TestProbeServiceReadiness(t *testing.T) {
+	cases := []struct {
+		name      string
+		status    int
+		body      string
+		wantReady bool
+		wantState string
+		wantSub   string
+	}{
+		{
+			name:      "ready clean",
+			status:    http.StatusOK,
+			body:      `{"ok":true,"checks":[{"name":"kvm","ok":true,"severity":"critical","detail":"ok"}]}`,
+			wantReady: true,
+			wantState: "ready",
+			wantSub:   "ready (/api/v1/ready OK)",
+		},
+		{
+			name:      "ready with warning",
+			status:    http.StatusOK,
+			body:      `{"ok":true,"checks":[{"name":"workers","ok":false,"severity":"warning","detail":"no workers connected"}]}`,
+			wantReady: true,
+			wantState: "degraded",
+			wantSub:   "warning(s)",
+		},
+		{
+			name:      "bootstrapping base images",
+			status:    http.StatusServiceUnavailable,
+			body:      `{"ok":false,"checks":[{"name":"bootstrap","ok":false,"severity":"critical","detail":"image bootstrap running"}]}`,
+			wantReady: false,
+			wantState: "bootstrapping",
+			wantSub:   "still bootstrapping base images",
+		},
+		{
+			name:      "unready critical failure",
+			status:    http.StatusServiceUnavailable,
+			body:      `{"ok":false,"checks":[{"name":"kvm","ok":false,"severity":"critical","detail":"/dev/kvm missing"}]}`,
+			wantReady: false,
+			wantState: "unready",
+			wantSub:   "not ready (1 critical)",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/v1/ready" {
+					http.NotFound(w, r)
+					return
+				}
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+
+			addr := strings.TrimPrefix(srv.URL, "http://")
+			ready, state, detail, _ := probeServiceReadiness(addr, false)
+			if ready != tc.wantReady || state != tc.wantState || !strings.Contains(detail, tc.wantSub) {
+				t.Fatalf("got ready=%v state=%q detail=%q; want ready=%v state=%q containing %q",
+					ready, state, detail, tc.wantReady, tc.wantState, tc.wantSub)
+			}
+		})
 	}
 }
