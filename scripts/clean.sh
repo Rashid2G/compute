@@ -3,7 +3,6 @@
 #
 # Usage:
 #   ./scripts/clean.sh [clean | clean-hard | clean-hard-all]
-#   make clean | make clean-hard | make clean-hard-all
 #
 # Targets:
 #   clean           Remove binaries and build artifacts (same as existing 'make clean')
