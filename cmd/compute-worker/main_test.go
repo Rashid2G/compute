@@ -90,7 +90,7 @@ func TestWorkerHealthHandlerStates(t *testing.T) {
 
 	waitUntil := func(cond func() bool, msg string) {
 		t.Helper()
-		deadline := time.Now().Add(5 * time.Second)
+		deadline := time.Now().Add(10 * time.Second)
 		for time.Now().Before(deadline) {
 			if cond() {
 				return

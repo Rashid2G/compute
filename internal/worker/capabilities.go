@@ -2,6 +2,7 @@ package worker
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/Rashid2G/compute/pkg/api"
 )
@@ -45,7 +47,9 @@ func defaultRuntimeProbe() runtimeProbe {
 		statFile: os.Stat,
 		lookPath: exec.LookPath,
 		execOutput: func(name string, args ...string) ([]byte, error) {
-			return exec.Command(name, args...).Output()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			return exec.CommandContext(ctx, name, args...).Output()
 		},
 		geteuid: os.Geteuid,
 	}
