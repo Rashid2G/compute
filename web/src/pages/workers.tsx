@@ -1,5 +1,6 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowRightLeft,
   Ban,
   Check,
@@ -44,6 +45,7 @@ import type {
 import type {
   NodeInviteCreateRequest,
   NodeInviteResponse,
+  NodeReachabilityResponse,
   RuntimeCapability,
 } from '@/lib/types.generated';
 import { cn, dedupeWorkerPools } from '@/lib/utils';
@@ -371,6 +373,9 @@ export function WorkersPage({
   const [inviteExpiry, setInviteExpiry] = useState(3600);
   const [inviteRuntimes, setInviteRuntimes] = useState<string[]>(['auto']);
   const [inviteAutoProvision, setInviteAutoProvision] = useState(false);
+  const [inviteControlPlaneURL, setInviteControlPlaneURL] = useState('');
+  const [reachability, setReachability] =
+    useState<NodeReachabilityResponse | null>(null);
   const [creatingInvite, setCreatingInvite] = useState(false);
   const [createdInvite, setCreatedInvite] = useState<NodeInviteResponse | null>(null);
   const [inviteCmdTab, setInviteCmdTab] = useState<'curl' | 'compose' | 'binary'>('curl');
@@ -806,6 +811,8 @@ export function WorkersPage({
     setInviteMaxUses('5');
     setInviteExpiry(3600);
     setInviteRuntimes(['auto']);
+    setInviteControlPlaneURL('');
+    setReachability(null);
     setCreatedInvite(null);
     setInviteCmdTab('curl');
     setCopiedInviteCmd(false);
@@ -813,6 +820,17 @@ export function WorkersPage({
     setJoinedConfirmation(null);
     setInviteOpen(true);
     void loadInvites(true);
+    void api
+      .getNodeReachability()
+      .then((info) => {
+        setReachability(info);
+        if (info.recommended_url) {
+          setInviteControlPlaneURL(info.recommended_url);
+        }
+      })
+      .catch(() => {
+        // Non-fatal: older daemons may not expose /nodes/reachability
+      });
   }
 
   function toggleInviteRuntime(rt: string) {
@@ -844,6 +862,7 @@ export function WorkersPage({
       reusable: inviteReusable,
       max_uses: parsedMax,
       expires_in_seconds: inviteExpiry,
+      control_plane_url: inviteControlPlaneURL.trim() || undefined,
     };
 
     setCreatingInvite(true);
@@ -2309,6 +2328,75 @@ export function WorkersPage({
 
             {inviteStep === 1 ? (
               <form onSubmit={(e) => void handleCreateInvite(e)} className="space-y-4 text-[12px]">
+                {reachability?.warning && (
+                  <div
+                    className="border border-amber-500/40 bg-amber-500/10 p-3 space-y-1.5 text-[11.5px]"
+                    role="alert"
+                  >
+                    <div className="flex items-start gap-2 text-amber-600 dark:text-amber-400 font-medium">
+                      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                      <span>{reachability.warning}</span>
+                    </div>
+                    <p className="text-muted-foreground pl-5">
+                      Run{' '}
+                      <code className="font-mono text-foreground">
+                        {reachability.remediation || 'sudo computed expose --restart'}
+                      </code>{' '}
+                      on this host (or set{' '}
+                      <code className="font-mono text-foreground">
+                        COMPUTE_BIND_ADDRESS=0.0.0.0
+                      </code>{' '}
+                      and a strong{' '}
+                      <code className="font-mono text-foreground">
+                        COMPUTE_ADMIN_PASSWORD
+                      </code>{' '}
+                      in <code className="font-mono text-foreground">.env</code> for Docker).
+                    </p>
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-[11px] text-muted-foreground mb-1">
+                    Control Plane Address (URL remote nodes will connect to)
+                  </label>
+                  <input
+                    type="text"
+                    aria-label="Control plane address"
+                    value={inviteControlPlaneURL}
+                    onChange={(e) => setInviteControlPlaneURL(e.target.value)}
+                    placeholder="e.g. http://192.168.1.50:18080 or https://compute.example.com"
+                    className="h-8 w-full border border-border bg-background px-2.5 font-mono text-[12px] text-foreground focus:border-primary focus:outline-none"
+                  />
+                  {reachability?.candidate_urls &&
+                    reachability.candidate_urls.length > 0 && (
+                      <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                        <span className="text-[10.5px] text-muted-foreground">
+                          Detected:
+                        </span>
+                        {reachability.candidate_urls.map((cand) => {
+                          const active =
+                            inviteControlPlaneURL.trim().replace(/\/+$/, '') ===
+                            cand;
+                          return (
+                            <button
+                              key={cand}
+                              type="button"
+                              onClick={() => setInviteControlPlaneURL(cand)}
+                              className={cn(
+                                'border px-2 py-0.5 font-mono text-[10.5px] transition-colors',
+                                active
+                                  ? 'border-primary bg-primary/10 text-foreground font-medium'
+                                  : 'border-border bg-background text-muted-foreground hover:text-foreground',
+                              )}
+                            >
+                              {cand}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                </div>
+
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
                     <label className="block text-[11px] text-muted-foreground mb-1">
@@ -2495,7 +2583,8 @@ export function WorkersPage({
               </form>
             ) : (
               (() => {
-                const origin = window.location.origin;
+                const origin =
+                  createdInvite?.control_plane_url || window.location.origin;
                 const rawToken = createdInvite?.token || '';
                 const pool = createdInvite?.pool_id || invitePool || 'default';
                 const name = createdInvite?.name || inviteName.trim();
@@ -2508,7 +2597,7 @@ export function WorkersPage({
                   `curl -fsSL ${origin}/join/install.sh | sudo COMPUTE_JOIN_TOKEN="${rawToken}" sh -s -- --control-plane ${shellQuote(origin)} --pool ${shellQuote(pool)}${name ? ` --name ${shellQuote(name)}` : ''} --runtimes ${shellQuote(rtCSV)}`;
                 const composeCmd =
                   createdInvite?.docker_compose_command ||
-                  `COMPUTE_JOIN_TOKEN="${rawToken}" COMPUTE_CONTROL_PLANE=${shellQuote(origin)} COMPUTE_POOL=${shellQuote(pool)} COMPUTE_RUNTIMES=${shellQuote(rtCSV)} docker compose -f docker-compose.worker.yml up -d`;
+                  `COMPUTE_JOIN_TOKEN="${rawToken}" COMPUTE_CONTROL_PLANE=${shellQuote(origin)} COMPUTE_POOL_ID=${shellQuote(pool)} COMPUTE_RUNTIMES=${shellQuote(rtCSV)} docker compose -f docker-compose.worker.yml up -d`;
                 const binaryCmd = `sudo COMPUTE_JOIN_TOKEN="${rawToken}" compute-worker join --control-plane ${shellQuote(origin)} --pool ${shellQuote(pool)}${name ? ` --name ${shellQuote(name)}` : ''} --runtimes ${shellQuote(rtCSV)}`;
                 const activeCmd =
                   inviteCmdTab === 'curl'
@@ -2519,6 +2608,15 @@ export function WorkersPage({
 
                 return (
                   <div className="space-y-4 text-[12px]">
+                    {createdInvite?.reachability_warning && (
+                      <div
+                        className="border border-amber-500/40 bg-amber-500/10 p-3 flex items-start gap-2 text-[11.5px] text-amber-600 dark:text-amber-400"
+                        role="alert"
+                      >
+                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                        <span>{createdInvite.reachability_warning}</span>
+                      </div>
+                    )}
                     {/* Live Join Status Banner */}
                     {joinedConfirmation ? (
                       <div

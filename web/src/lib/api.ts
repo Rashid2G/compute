@@ -38,6 +38,7 @@ import type {
   NetworkResponse,
   NodeInviteCreateRequest,
   NodeInviteResponse,
+  NodeReachabilityResponse,
   OTelConfigRecord,
   OperationRecord,
   PoolMigrationResponse,
@@ -634,6 +635,10 @@ export const api = {
     return request<void>(`/networks/${encodeURIComponent(idOrName)}${query}`, {
       method: 'DELETE',
     });
+  },
+
+  getNodeReachability(): Promise<NodeReachabilityResponse> {
+    return request<NodeReachabilityResponse>('/nodes/reachability');
   },
 
   listNodeInvites(): Promise<NodeInviteResponse[]> {

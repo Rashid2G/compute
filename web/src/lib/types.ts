@@ -12,6 +12,7 @@ export type {
   NetworkAllocationResponse,
   NodeInviteCreateRequest,
   NodeInviteResponse,
+  NodeReachabilityResponse,
   NodeJoinRequest,
   NodeJoinResponse,
 } from './types.generated';

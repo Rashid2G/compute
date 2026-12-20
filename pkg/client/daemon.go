@@ -787,6 +787,7 @@ type CreateNodeInviteRequest struct {
 	Reusable         bool              `json:"reusable,omitempty"`
 	MaxUses          int               `json:"max_uses,omitempty"`
 	ExpiresInSeconds int64             `json:"expires_in_seconds,omitempty"`
+	ControlPlaneURL  string            `json:"control_plane_url,omitempty"`
 }
 
 // NodeInviteRecord represents a node invite returned by /api/v1/nodes/invites.
@@ -806,8 +807,18 @@ type NodeInviteRecord struct {
 	ExpiresAt            FlexTime          `json:"expires_at,omitzero"`
 	RevokedAt            *FlexTime         `json:"revoked_at,omitempty"`
 	CreatedAt            FlexTime          `json:"created_at,omitzero"`
+	ControlPlaneURL      string            `json:"control_plane_url,omitempty"`
+	ReachabilityWarning  string            `json:"reachability_warning,omitempty"`
 	InstallCommand       string            `json:"install_command,omitempty"`
 	DockerComposeCommand string            `json:"docker_compose_command,omitempty"`
+}
+
+func (c *DaemonClient) GetNodeReachability(ctx context.Context) (*api.NodeReachabilityResponse, error) {
+	var resp api.NodeReachabilityResponse
+	if err := c.doRequest(ctx, http.MethodGet, "/api/v1/nodes/reachability", nil, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
 }
 
 func (c *DaemonClient) CreateNodeInvite(ctx context.Context, req CreateNodeInviteRequest) (*NodeInviteRecord, error) {

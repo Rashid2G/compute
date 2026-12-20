@@ -478,6 +478,7 @@ export interface NodeInviteCreateRequest {
   reusable?: boolean;
   max_uses?: number;
   expires_in_seconds?: number;
+  control_plane_url?: string;
 }
 
 // NodeInviteResponse describes a node join invite. Token, InstallCommand, and
@@ -499,8 +500,23 @@ export interface NodeInviteResponse {
   expires_at: number;
   revoked_at?: number | null;
   created_at: number;
+  control_plane_url?: string;
+  reachability_warning?: string;
   install_command?: string;
   docker_compose_command?: string;
+}
+
+// NodeReachabilityResponse describes how remote worker nodes can reach this
+// control plane, including detected LAN/Tailscale candidate URLs and any
+// loopback-only binding warning.
+export interface NodeReachabilityResponse {
+  listen_addr: string;
+  loopback_only: boolean;
+  public_url?: string;
+  recommended_url: string;
+  candidate_urls?: string[];
+  warning?: string;
+  remediation?: string;
 }
 
 // WorkerProvisionAPIRequest requests installation/setup of runtimes or host components on a worker.

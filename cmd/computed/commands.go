@@ -42,6 +42,9 @@ func handleSubcommands() bool {
 	case "admin":
 		runAdmin(os.Args[2:])
 		return true
+	case "expose":
+		runExpose(os.Args[2:])
+		return true
 	default:
 		return false
 	}
