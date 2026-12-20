@@ -529,6 +529,22 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
+// stripCommentOnlyScript returns the trimmed script if it contains at least one
+// non-empty, non-comment line; otherwise it returns "".
+func stripCommentOnlyScript(script string) string {
+	trimmed := strings.TrimSpace(script)
+	if trimmed == "" {
+		return ""
+	}
+	for _, line := range strings.Split(trimmed, "\n") {
+		l := strings.TrimSpace(line)
+		if l != "" && !strings.HasPrefix(l, "#") {
+			return trimmed
+		}
+	}
+	return ""
+}
+
 func buildImageConfigCommand(packages []string, script string) []string {
 	var sb strings.Builder
 	sb.WriteString("set -euo pipefail\n")
@@ -544,7 +560,7 @@ func buildImageConfigCommand(packages []string, script string) []string {
 		}
 	}
 
-	trimmedScript := strings.TrimSpace(script)
+	trimmedScript := stripCommentOnlyScript(script)
 	totalSteps := 1
 	if len(cleanPackages) > 0 {
 		totalSteps++
