@@ -360,6 +360,7 @@ func handleNodeInviteCommand(ctx context.Context, client *DaemonClient, args []s
 	name := fs.String("name", "", "Pin invite to a specific node name")
 	pool := fs.String("pool", "default", "Target worker pool ID")
 	runtimes := fs.String("runtimes", "auto", "Allowed runtimes: auto or comma-separated (firecracker,qemu,podman)")
+	autoProvision := fs.Bool("auto-provision", false, "Automatically install missing desired runtimes when the node enrolls")
 	var labels stringSliceFlag
 	fs.Var(&labels, "label", "Node label in key=value format (repeatable)")
 	reusable := fs.Bool("reusable", false, "Allow multiple nodes to join with this invite")
@@ -416,6 +417,7 @@ func handleNodeInviteCommand(ctx context.Context, client *DaemonClient, args []s
 		PoolID:           strings.TrimSpace(*pool),
 		Labels:           labelMap,
 		Runtimes:         parsedRuntimes,
+		AutoProvision:    *autoProvision,
 		Reusable:         *reusable,
 		MaxUses:          *maxUses,
 		ExpiresInSeconds: int64(expDur / time.Second),
@@ -713,6 +715,21 @@ func handleWorkerCommand(ctx context.Context, client *DaemonClient, args []strin
 
 	case "invites":
 		handleNodeInvitesCommand(ctx, client, args[1:])
+
+	case "ssh", "shell":
+		handleWorkerShellCommand(ctx, client, args[1:])
+
+	case "probe":
+		handleWorkerProbeCommand(ctx, client, args[1:])
+
+	case "setup", "provision":
+		handleWorkerSetupCommand(ctx, client, args[1:])
+
+	case "profile":
+		handleWorkerProfileCommand(ctx, client, args[1:])
+
+	case "converge":
+		handleWorkerConvergeCommand(ctx, client, args[1:])
 
 	case "revoke":
 		fs := flag.NewFlagSet("node revoke", flag.ContinueOnError)

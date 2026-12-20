@@ -448,6 +448,7 @@ type NodeInviteCreateRequest struct {
 	PoolID           string            `json:"pool_id,omitempty"`
 	Labels           map[string]string `json:"labels,omitempty"`
 	Runtimes         []string          `json:"runtimes,omitempty"`
+	AutoProvision    bool              `json:"auto_provision,omitempty"`
 	Reusable         bool              `json:"reusable,omitempty"`
 	MaxUses          int               `json:"max_uses,omitempty"`
 	ExpiresInSeconds int               `json:"expires_in_seconds,omitempty"`
@@ -464,6 +465,7 @@ type NodeInviteResponse struct {
 	PoolID               string            `json:"pool_id"`
 	Labels               map[string]string `json:"labels,omitempty"`
 	Runtimes             []string          `json:"runtimes,omitempty"`
+	AutoProvision        bool              `json:"auto_provision,omitempty"`
 	Reusable             bool              `json:"reusable"`
 	MaxUses              int               `json:"max_uses"`
 	UseCount             int               `json:"use_count"`
@@ -473,6 +475,38 @@ type NodeInviteResponse struct {
 	CreatedAt            int64             `json:"created_at"`
 	InstallCommand       string            `json:"install_command,omitempty"`
 	DockerComposeCommand string            `json:"docker_compose_command,omitempty"`
+}
+
+// WorkerProvisionAPIRequest requests installation/setup of runtimes or host components on a worker.
+type WorkerProvisionAPIRequest struct {
+	Components        []string `json:"components"`
+	InstallBaseImages bool     `json:"install_base_images,omitempty"`
+	ImageMode         string   `json:"image_mode,omitempty"`
+}
+
+// WorkerProvisionAPIResponse is returned when a worker provisioning operation is queued.
+type WorkerProvisionAPIResponse struct {
+	OperationID string   `json:"operation_id"`
+	WorkerID    string   `json:"worker_id"`
+	Status      string   `json:"status"`
+	Components  []string `json:"components"`
+}
+
+// WorkerProfileUpdateRequest configures desired-state runtimes and auto-provisioning on a worker.
+type WorkerProfileUpdateRequest struct {
+	DesiredRuntimes []string `json:"desired_runtimes"`
+	AutoProvision   *bool    `json:"auto_provision,omitempty"`
+	ConvergeNow     bool     `json:"converge_now,omitempty"`
+}
+
+// WorkerConvergeResponse reports the result of a desired-state convergence check on a worker.
+type WorkerConvergeResponse struct {
+	WorkerID        string   `json:"worker_id"`
+	Status          string   `json:"status"` // "converged", "provisioning", "missing_components", "skipped"
+	DesiredRuntimes []string `json:"desired_runtimes,omitempty"`
+	Missing         []string `json:"missing,omitempty"`
+	OperationID     string   `json:"operation_id,omitempty"`
+	Message         string   `json:"message,omitempty"`
 }
 
 // NodeJoinRequest exchanges an invite token for a unique per-node bearer credential.

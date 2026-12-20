@@ -278,19 +278,20 @@ func nodeInviteToResponse(inv *db.NodeInvite) api.NodeInviteResponse {
 		revokedAt = &ts
 	}
 	return api.NodeInviteResponse{
-		ID:          inv.ID,
-		TokenPrefix: inv.TokenPrefix,
-		Name:        inv.Name,
-		PoolID:      inv.PoolID,
-		Labels:      labels,
-		Runtimes:    runtimes,
-		Reusable:    inv.Reusable,
-		MaxUses:     inv.MaxUses,
-		UseCount:    inv.UseCount,
-		CreatedBy:   inv.CreatedBy,
-		ExpiresAt:   inv.ExpiresAt.UTC().Unix(),
-		RevokedAt:   revokedAt,
-		CreatedAt:   inv.CreatedAt.UTC().Unix(),
+		ID:            inv.ID,
+		TokenPrefix:   inv.TokenPrefix,
+		Name:          inv.Name,
+		PoolID:        inv.PoolID,
+		Labels:        labels,
+		Runtimes:      runtimes,
+		AutoProvision: inv.AutoProvision,
+		Reusable:      inv.Reusable,
+		MaxUses:       inv.MaxUses,
+		UseCount:      inv.UseCount,
+		CreatedBy:     inv.CreatedBy,
+		ExpiresAt:     inv.ExpiresAt.UTC().Unix(),
+		RevokedAt:     revokedAt,
+		CreatedAt:     inv.CreatedAt.UTC().Unix(),
 	}
 }
 
@@ -411,19 +412,20 @@ func (s *Server) handleNodeInvites(w http.ResponseWriter, r *http.Request) {
 		expiresAt := now.Add(time.Duration(expiresIn) * time.Second)
 		actor := getActor(r)
 		inv := &db.NodeInvite{
-			ID:           "inv_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16],
-			TokenHash:    tokenHash,
-			TokenPrefix:  tokenPrefix,
-			Name:         name,
-			PoolID:       poolID,
-			LabelsJSON:   string(labelsBytes),
-			RuntimesJSON: string(runtimesBytes),
-			Reusable:     req.Reusable,
-			MaxUses:      maxUses,
-			UseCount:     0,
-			CreatedBy:    actor,
-			ExpiresAt:    expiresAt,
-			CreatedAt:    now,
+			ID:            "inv_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16],
+			TokenHash:     tokenHash,
+			TokenPrefix:   tokenPrefix,
+			Name:          name,
+			PoolID:        poolID,
+			LabelsJSON:    string(labelsBytes),
+			RuntimesJSON:  string(runtimesBytes),
+			AutoProvision: req.AutoProvision,
+			Reusable:      req.Reusable,
+			MaxUses:       maxUses,
+			UseCount:      0,
+			CreatedBy:     actor,
+			ExpiresAt:     expiresAt,
+			CreatedAt:     now,
 		}
 		if err := st.CreateNodeInvite(ctx, inv); err != nil {
 			httpError(w, err.Error(), http.StatusInternalServerError)
@@ -649,31 +651,40 @@ func (s *Server) handleNodeJoin(w http.ResponseWriter, r *http.Request) {
 	memMB := capabilityInt(caps, "memory_mb")
 	diskMB := capabilityInt(caps, "disk_mb")
 
+	desiredRuntimesJSON := "[]"
+	if parsedDesired := parseDesiredRuntimesList(inv.RuntimesJSON); len(parsedDesired) > 0 {
+		if dbBytes, err := json.Marshal(parsedDesired); err == nil {
+			desiredRuntimesJSON = string(dbBytes)
+		}
+	}
+
 	node := &db.WorkerNode{
-		ID:               nodeID,
-		Name:             nodeName,
-		PoolID:           poolID,
-		Role:             "worker",
-		Status:           "joining",
-		UnderlayIP:       workerUnderlayIP(caps),
-		Arch:             strings.TrimSpace(req.Arch),
-		TotalVCPUs:       vcpus,
-		TotalMemMB:       memMB,
-		TotalDiskMB:      diskMB,
-		PhysicalVCPUs:    vcpus,
-		PhysicalMemMB:    memMB,
-		PhysicalDiskMB:   diskMB,
-		LabelsJSON:       labelsJSON,
-		CapabilitiesJSON: string(capsBytes),
-		RuntimesJSON:     runtimesJSON,
-		ProtocolVersion:  2,
-		FeaturesJSON:     featuresJSON,
-		CredentialHash:   credHash,
-		WGPublicKey:      strings.TrimSpace(req.WGPublicKey),
-		WGEndpoint:       strings.TrimSpace(req.WGEndpoint),
-		AgentVersion:     strings.TrimSpace(req.AgentVersion),
-		CreatedAt:        now,
-		UpdatedAt:        now,
+		ID:                  nodeID,
+		Name:                nodeName,
+		PoolID:              poolID,
+		Role:                "worker",
+		Status:              "joining",
+		UnderlayIP:          workerUnderlayIP(caps),
+		Arch:                strings.TrimSpace(req.Arch),
+		TotalVCPUs:          vcpus,
+		TotalMemMB:          memMB,
+		TotalDiskMB:         diskMB,
+		PhysicalVCPUs:       vcpus,
+		PhysicalMemMB:       memMB,
+		PhysicalDiskMB:      diskMB,
+		LabelsJSON:          labelsJSON,
+		CapabilitiesJSON:    string(capsBytes),
+		RuntimesJSON:        runtimesJSON,
+		DesiredRuntimesJSON: desiredRuntimesJSON,
+		AutoProvision:       inv.AutoProvision,
+		ProtocolVersion:     2,
+		FeaturesJSON:        featuresJSON,
+		CredentialHash:      credHash,
+		WGPublicKey:         strings.TrimSpace(req.WGPublicKey),
+		WGEndpoint:          strings.TrimSpace(req.WGEndpoint),
+		AgentVersion:        strings.TrimSpace(req.AgentVersion),
+		CreatedAt:           now,
+		UpdatedAt:           now,
 	}
 
 	if err := st.SaveWorkerNode(ctx, node); err != nil {

@@ -19,12 +19,16 @@ import {
   Search,
   Server,
   ShieldCheck,
+  Terminal,
   Trash2,
   UserPlus,
+  Wrench,
   X,
 } from 'lucide-react';
 import { toast } from 'sonner';
 
+import { WorkerProvisionModal } from '@/components/worker-provision-modal';
+import { WorkerShellModal } from '@/components/worker-shell-modal';
 import { api, errorMessage } from '@/lib/api';
 import { formatMemory, formatRelativeTime } from '@/lib/format';
 import type {
@@ -366,6 +370,7 @@ export function WorkersPage({
   const [inviteMaxUses, setInviteMaxUses] = useState('5');
   const [inviteExpiry, setInviteExpiry] = useState(3600);
   const [inviteRuntimes, setInviteRuntimes] = useState<string[]>(['auto']);
+  const [inviteAutoProvision, setInviteAutoProvision] = useState(false);
   const [creatingInvite, setCreatingInvite] = useState(false);
   const [createdInvite, setCreatedInvite] = useState<NodeInviteResponse | null>(null);
   const [inviteCmdTab, setInviteCmdTab] = useState<'curl' | 'compose' | 'binary'>('curl');
@@ -375,6 +380,8 @@ export function WorkersPage({
 
   // Revoke Worker confirmation modal state
   const [revokeNodeTarget, setRevokeNodeTarget] = useState<WorkerNodeRecord | null>(null);
+  const [shellNodeTarget, setShellNodeTarget] = useState<WorkerNodeRecord | null>(null);
+  const [provisionNodeTarget, setProvisionNodeTarget] = useState<WorkerNodeRecord | null>(null);
 
   const [createPoolOpen, setCreatePoolOpen] = useState(false);
   const [newPoolName, setNewPoolName] = useState('');
@@ -833,6 +840,7 @@ export function WorkersPage({
       pool_id: invitePool || 'default',
       labels: parseLabelPairs(inviteLabels),
       runtimes: inviteRuntimes.length > 0 ? inviteRuntimes : ['auto'],
+      auto_provision: inviteAutoProvision && !inviteRuntimes.includes('auto'),
       reusable: inviteReusable,
       max_uses: parsedMax,
       expires_in_seconds: inviteExpiry,
@@ -1528,6 +1536,29 @@ export function WorkersPage({
                               <ArrowRightLeft className="h-3 w-3" />
                               <span>Migrate</span>
                             </button>
+                          )}
+                          {node.id !== 'nod_host_local' && isAdmin && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => setShellNodeTarget(node)}
+                                disabled={node.status === 'offline'}
+                                title="Open Worker Host Shell"
+                                className="inline-flex items-center gap-1 border border-border bg-background px-2 py-1 text-[11px] text-foreground hover:border-primary disabled:opacity-40"
+                              >
+                                <Terminal className="h-3 w-3" />
+                                <span>Shell</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setProvisionNodeTarget(node)}
+                                title="Setup Runtimes & Desired-State Profile"
+                                className="inline-flex items-center gap-1 border border-border bg-background px-2 py-1 text-[11px] text-foreground hover:border-primary"
+                              >
+                                <Wrench className="h-3 w-3" />
+                                <span>Setup</span>
+                              </button>
+                            </>
                           )}
                           <button
                             type="button"
@@ -2426,6 +2457,18 @@ export function WorkersPage({
                       );
                     })}
                   </div>
+                  {!inviteRuntimes.includes('auto') && (
+                    <label className="mt-2 flex items-center gap-2 text-[11.5px] text-foreground">
+                      <input
+                        type="checkbox"
+                        checked={inviteAutoProvision}
+                        onChange={(e) => setInviteAutoProvision(e.target.checked)}
+                      />
+                      <span>
+                        Auto-provision missing selected runtimes when the worker enrolls
+                      </span>
+                    </label>
+                  )}
                 </div>
 
                 <div className="flex justify-end gap-2 border-t border-border pt-3">
@@ -3138,6 +3181,22 @@ export function WorkersPage({
             </div>
           </form>
         </div>
+      )}
+      {shellNodeTarget && (
+        <WorkerShellModal
+          node={shellNodeTarget}
+          onClose={() => setShellNodeTarget(null)}
+        />
+      )}
+      {provisionNodeTarget && (
+        <WorkerProvisionModal
+          node={provisionNodeTarget}
+          onClose={() => setProvisionNodeTarget(null)}
+          onUpdated={() => {
+            void loadData();
+            onRefresh?.();
+          }}
+        />
       )}
     </div>
   );

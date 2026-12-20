@@ -783,6 +783,7 @@ type CreateNodeInviteRequest struct {
 	PoolID           string            `json:"pool_id,omitempty"`
 	Labels           map[string]string `json:"labels,omitempty"`
 	Runtimes         []string          `json:"runtimes,omitempty"`
+	AutoProvision    bool              `json:"auto_provision,omitempty"`
 	Reusable         bool              `json:"reusable,omitempty"`
 	MaxUses          int               `json:"max_uses,omitempty"`
 	ExpiresInSeconds int64             `json:"expires_in_seconds,omitempty"`
@@ -797,6 +798,7 @@ type NodeInviteRecord struct {
 	PoolID               string            `json:"pool_id,omitempty"`
 	Labels               map[string]string `json:"labels,omitempty"`
 	Runtimes             []string          `json:"runtimes,omitempty"`
+	AutoProvision        bool              `json:"auto_provision,omitempty"`
 	Reusable             bool              `json:"reusable,omitempty"`
 	MaxUses              int               `json:"max_uses,omitempty"`
 	UseCount             int               `json:"use_count,omitempty"`
@@ -914,6 +916,92 @@ func (c *DaemonClient) MigrateWorker(ctx context.Context, id string, req api.Mig
 
 func (c *DaemonClient) DeleteWorker(ctx context.Context, id string) error {
 	return c.doRequest(ctx, http.MethodDelete, "/api/v1/workers/"+id, nil, nil)
+}
+
+func (c *DaemonClient) ProbeWorker(ctx context.Context, id string) (*api.WorkerHostProbeResult, error) {
+	var resp api.WorkerHostProbeResult
+	if err := c.doRequest(ctx, http.MethodPost, "/api/v1/workers/"+url.PathEscape(id)+"/probe", nil, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (c *DaemonClient) ProvisionWorker(ctx context.Context, id string, req api.WorkerProvisionAPIRequest) (*api.WorkerProvisionAPIResponse, error) {
+	var resp api.WorkerProvisionAPIResponse
+	if err := c.doRequest(ctx, http.MethodPost, "/api/v1/workers/"+url.PathEscape(id)+"/provision", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (c *DaemonClient) ListWorkerProvisions(ctx context.Context, id string) ([]*db.Operation, error) {
+	var ops []*db.Operation
+	if err := c.doRequest(ctx, http.MethodGet, "/api/v1/workers/"+url.PathEscape(id)+"/provisions", nil, &ops); err != nil {
+		return nil, err
+	}
+	return ops, nil
+}
+
+func (c *DaemonClient) UpdateWorkerProfile(ctx context.Context, id string, req api.WorkerProfileUpdateRequest) (*db.WorkerNode, *api.WorkerConvergeResponse, error) {
+	var resp struct {
+		Worker   *db.WorkerNode              `json:"worker"`
+		Converge *api.WorkerConvergeResponse `json:"converge"`
+	}
+	if err := c.doRequest(ctx, http.MethodPut, "/api/v1/workers/"+url.PathEscape(id)+"/profile", req, &resp); err != nil {
+		return nil, nil, err
+	}
+	return resp.Worker, resp.Converge, nil
+}
+
+func (c *DaemonClient) ConvergeWorker(ctx context.Context, id string) (*api.WorkerConvergeResponse, error) {
+	var resp api.WorkerConvergeResponse
+	if err := c.doRequest(ctx, http.MethodPost, "/api/v1/workers/"+url.PathEscape(id)+"/converge", nil, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (c *DaemonClient) GetOperation(ctx context.Context, id string) (*db.Operation, error) {
+	var op db.Operation
+	if err := c.doRequest(ctx, http.MethodGet, "/api/v1/operations/"+url.PathEscape(id), nil, &op); err != nil {
+		return nil, err
+	}
+	return &op, nil
+}
+
+func (c *DaemonClient) DialWorkerShellWS(ctx context.Context, id, shell string, rows, cols int) (*websocket.Conn, error) {
+	q := url.Values{}
+	if strings.TrimSpace(shell) != "" {
+		q.Set("shell", strings.TrimSpace(shell))
+	}
+	if rows > 0 {
+		q.Set("rows", fmt.Sprintf("%d", rows))
+	}
+	if cols > 0 {
+		q.Set("cols", fmt.Sprintf("%d", cols))
+	}
+	if termEnv := strings.TrimSpace(os.Getenv("TERM")); termEnv != "" {
+		q.Set("term", termEnv)
+	}
+	wsURL := c.wsBaseURL() + "/api/v1/workers/" + url.PathEscape(id) + "/shell"
+	if encoded := q.Encode(); encoded != "" {
+		wsURL += "?" + encoded
+	}
+	header := make(http.Header)
+	if c.apiKey != "" {
+		header.Set("Authorization", "Bearer "+c.apiKey)
+		header.Set("X-API-Key", c.apiKey)
+	}
+	httpClient := c.streamClient
+	if httpClient == nil {
+		httpClient = c.httpClient
+	}
+	opts := &websocket.DialOptions{
+		HTTPClient: httpClient,
+		HTTPHeader: header,
+	}
+	conn, _, err := websocket.Dial(ctx, wsURL, opts)
+	return conn, err
 }
 
 func (c *DaemonClient) ListPools(ctx context.Context) ([]*db.WorkerPool, error) {

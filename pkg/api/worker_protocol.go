@@ -403,3 +403,93 @@ type WorkerNetworkWGSync struct {
 	NetworkID string         `json:"network_id"`
 	Peers     []WorkerWGPeer `json:"peers,omitempty"`
 }
+
+// WorkerShellOpen asks a worker to start an interactive PTY shell session on the host
+// (type: "worker.shell.open").
+type WorkerShellOpen struct {
+	WorkerMessage
+	SessionID string            `json:"session_id"`
+	Shell     string            `json:"shell,omitempty"`
+	Rows      uint16            `json:"rows,omitempty"`
+	Cols      uint16            `json:"cols,omitempty"`
+	Env       map[string]string `json:"env,omitempty"`
+}
+
+// WorkerShellData carries base64-encoded PTY stream bytes over the worker WebSocket
+// (type: "worker.shell.data").
+type WorkerShellData struct {
+	WorkerMessage
+	SessionID string `json:"session_id"`
+	Data      string `json:"data,omitempty"`
+	EOF       bool   `json:"eof,omitempty"`
+}
+
+// WorkerShellResize updates the PTY window dimensions for an active host shell session
+// (type: "worker.shell.resize").
+type WorkerShellResize struct {
+	WorkerMessage
+	SessionID string `json:"session_id"`
+	Rows      uint16 `json:"rows"`
+	Cols      uint16 `json:"cols"`
+}
+
+// WorkerShellClose terminates a host shell session or reports process exit
+// (type: "worker.shell.close").
+type WorkerShellClose struct {
+	WorkerMessage
+	SessionID string `json:"session_id"`
+	ExitCode  int    `json:"exit_code,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
+// WorkerHostProbeResult is returned by the "host.probe" worker RPC.
+type WorkerHostProbeResult struct {
+	WorkerID        string                       `json:"worker_id,omitempty"`
+	HostControlMode string                       `json:"host_control_mode,omitempty"`
+	Features        []string                     `json:"features,omitempty"`
+	Runtimes        map[string]RuntimeCapability `json:"runtimes,omitempty"`
+	Capabilities    map[string]interface{}       `json:"capabilities,omitempty"`
+	OS              string                       `json:"os,omitempty"`
+	Distro          string                       `json:"distro,omitempty"`
+	PackageManager  string                       `json:"package_manager,omitempty"`
+	DoctorOK        bool                         `json:"doctor_ok"`
+	DoctorSummary   string                       `json:"doctor_summary,omitempty"`
+}
+
+// WorkerProvisionRequest is the payload for the "host.provision" worker RPC.
+type WorkerProvisionRequest struct {
+	OperationID       string   `json:"operation_id,omitempty"`
+	Components        []string `json:"components"`
+	InstallBaseImages bool     `json:"install_base_images,omitempty"`
+	ImageMode         string   `json:"image_mode,omitempty"`
+}
+
+// WorkerProvisionComponentResult summarizes the outcome for a single component.
+type WorkerProvisionComponentResult struct {
+	Component string `json:"component"`
+	Status    string `json:"status"` // "installed", "already_installed", "failed", "skipped"
+	Message   string `json:"message,omitempty"`
+}
+
+// WorkerProvisionProgress streams incremental step progress and logs from a worker
+// back to the master during a "host.provision" RPC (type: "worker.provision.progress").
+type WorkerProvisionProgress struct {
+	WorkerMessage
+	OperationID string `json:"operation_id"`
+	Component   string `json:"component,omitempty"`
+	Step        string `json:"step,omitempty"`
+	Status      string `json:"status,omitempty"`
+	Progress    int    `json:"progress,omitempty"`
+	LogLine     string `json:"log_line,omitempty"`
+}
+
+// WorkerProvisionResult is returned by the "host.provision" worker RPC.
+type WorkerProvisionResult struct {
+	OperationID  string                           `json:"operation_id,omitempty"`
+	Components   []WorkerProvisionComponentResult `json:"components"`
+	Runtimes     map[string]RuntimeCapability     `json:"runtimes,omitempty"`
+	Capabilities map[string]interface{}           `json:"capabilities,omitempty"`
+	Features     []string                         `json:"features,omitempty"`
+	Logs         []string                         `json:"logs,omitempty"`
+	RebootNeeded bool                             `json:"reboot_needed,omitempty"`
+}

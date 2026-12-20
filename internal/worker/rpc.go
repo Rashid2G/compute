@@ -20,6 +20,7 @@ import (
 	"github.com/Rashid2G/compute/internal/vm"
 	"github.com/Rashid2G/compute/pkg/api"
 	"github.com/google/uuid"
+	"runtime"
 )
 
 type clientTunnel struct {
@@ -319,6 +320,17 @@ func (c *Client) handleRPC(ctx context.Context, req api.WorkerRPCRequest) {
 }
 
 func (c *Client) dispatchRPC(ctx context.Context, req api.WorkerRPCRequest) (interface{}, error) {
+	switch req.Method {
+	case "host.probe":
+		return c.handleHostProbeRPC(ctx)
+	case "host.provision":
+		var payload api.WorkerProvisionRequest
+		if err := json.Unmarshal(req.Payload, &payload); err != nil {
+			return nil, fmt.Errorf("invalid host.provision payload: %w", err)
+		}
+		return c.handleHostProvisionRPC(ctx, payload)
+	}
+
 	mgr := c.getVMManager()
 	if mgr == nil {
 		return nil, fmt.Errorf("worker vm manager is not initialized")
@@ -832,4 +844,105 @@ func (c *Client) handleVMProcessesRPC(ctx context.Context, mgr *vm.Manager, payl
 	default:
 		return nil, fmt.Errorf("unsupported vm.processes action %q", payload.Action)
 	}
+}
+
+func (c *Client) getProvisioner() *HostProvisioner {
+	if c.Provisioner != nil {
+		return c.Provisioner
+	}
+	return defaultHostProvisioner()
+}
+
+func (c *Client) pushCapabilities(ctx context.Context, caps map[string]interface{}, runtimes map[string]api.RuntimeCapability) {
+	if caps == nil {
+		caps = c.buildCapabilities()
+	}
+	if runtimes == nil {
+		runtimes, _ = caps["runtimes"].(map[string]api.RuntimeCapability)
+	}
+	_ = c.send(ctx, api.WorkerCapabilities{
+		WorkerMessage: api.WorkerMessage{
+			Version:  ProtocolVersion,
+			Type:     "worker.capabilities",
+			ID:       uuid.NewString(),
+			WorkerID: c.WorkerID(),
+		},
+		Features:     c.Config.AdvertisedFeatures(),
+		Runtimes:     runtimes,
+		Capabilities: caps,
+	})
+}
+
+func (c *Client) handleHostProbeRPC(ctx context.Context) (api.WorkerHostProbeResult, error) {
+	caps := c.buildCapabilities()
+	runtimes, _ := caps["runtimes"].(map[string]api.RuntimeCapability)
+	features := c.Config.AdvertisedFeatures()
+	prov := c.getProvisioner()
+	distro, pkgMgr := prov.DetectDistroAndPkgManager()
+
+	doctorOK := false
+	var readyRuntimes []string
+	for name, rt := range runtimes {
+		if rt.Available {
+			readyRuntimes = append(readyRuntimes, name)
+			doctorOK = true
+		}
+	}
+	summary := "no runtimes available yet"
+	if len(readyRuntimes) > 0 {
+		summary = fmt.Sprintf("available runtimes: %s", strings.Join(readyRuntimes, ", "))
+	}
+
+	c.pushCapabilities(ctx, caps, runtimes)
+
+	return api.WorkerHostProbeResult{
+		WorkerID:        c.WorkerID(),
+		HostControlMode: c.Config.EffectiveHostControlMode(),
+		Features:        features,
+		Runtimes:        runtimes,
+		Capabilities:    caps,
+		OS:              runtime.GOOS,
+		Distro:          distro,
+		PackageManager:  pkgMgr,
+		DoctorOK:        doctorOK,
+		DoctorSummary:   summary,
+	}, nil
+}
+
+func (c *Client) handleHostProvisionRPC(ctx context.Context, payload api.WorkerProvisionRequest) (api.WorkerProvisionResult, error) {
+	if !c.Config.AllowsHostProvision() {
+		return api.WorkerProvisionResult{}, fmt.Errorf("host provisioning disabled by worker policy (host_control=%s)", c.Config.EffectiveHostControlMode())
+	}
+	prov := c.getProvisioner()
+	emit := func(component, step, status string, progress int, logLine string) {
+		if payload.OperationID == "" {
+			return
+		}
+		_ = c.send(ctx, api.WorkerProvisionProgress{
+			WorkerMessage: api.WorkerMessage{
+				Version:  ProtocolVersion,
+				Type:     "worker.provision.progress",
+				ID:       uuid.NewString(),
+				WorkerID: c.WorkerID(),
+			},
+			OperationID: payload.OperationID,
+			Component:   component,
+			Step:        step,
+			Status:      status,
+			Progress:    progress,
+			LogLine:     logLine,
+		})
+	}
+
+	res, provErr := prov.Provision(ctx, c.Config, payload, emit)
+	// Always re-probe capabilities after provisioning (even on partial failure)
+	// so newly installed runtimes become visible immediately.
+	caps := c.buildCapabilities()
+	runtimes, _ := caps["runtimes"].(map[string]api.RuntimeCapability)
+	res.Capabilities = caps
+	res.Runtimes = runtimes
+	res.Features = c.Config.AdvertisedFeatures()
+	c.pushCapabilities(ctx, caps, runtimes)
+
+	return res, provErr
 }
