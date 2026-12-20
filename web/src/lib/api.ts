@@ -39,6 +39,7 @@ import type {
   NetworkResponse,
   NodeInviteCreateRequest,
   NodeInviteResponse,
+  NodeReachabilityResponse,
   OTelConfigRecord,
   OperationRecord,
   PoolMigrationResponse,
@@ -69,6 +70,13 @@ import type {
   LoginResponse,
   SignupRequest,
 } from './types';
+import type {
+  WorkerConvergeResponse,
+  WorkerHostProbeResult,
+  WorkerProfileUpdateRequest,
+  WorkerProvisionAPIRequest,
+  WorkerProvisionAPIResponse,
+} from './types.generated';
 
 const BASE_PATH = '/api/v1';
 const AUTH_TOKEN_KEY = 'compute_auth_token';
@@ -630,6 +638,10 @@ export const api = {
     });
   },
 
+  getNodeReachability(): Promise<NodeReachabilityResponse> {
+    return request<NodeReachabilityResponse>('/nodes/reachability');
+  },
+
   listNodeInvites(): Promise<NodeInviteResponse[]> {
     return request<NodeInviteResponse[]>('/nodes/invites');
   },
@@ -861,6 +873,50 @@ export const api = {
     return request<WorkerNodeRecord>(`/workers/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
+    });
+  },
+
+  workerShellWSURL(id: string, cols = 80, rows = 24): string {
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const token = getStoredToken();
+    const params = new URLSearchParams({ cols: String(cols), rows: String(rows) });
+    if (token) params.set('token', token);
+    return `${protocol}//${window.location.host}${BASE_PATH}/workers/${encodeURIComponent(id)}/shell?${params.toString()}`;
+  },
+
+  probeWorker(id: string): Promise<WorkerHostProbeResult> {
+    return request<WorkerHostProbeResult>(`/workers/${encodeURIComponent(id)}/probe`, {
+      method: 'POST',
+    });
+  },
+
+  provisionWorker(id: string, payload: WorkerProvisionAPIRequest): Promise<WorkerProvisionAPIResponse> {
+    return request<WorkerProvisionAPIResponse>(`/workers/${encodeURIComponent(id)}/provision`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  listWorkerProvisions(id: string): Promise<OperationRecord[]> {
+    return request<OperationRecord[]>(`/workers/${encodeURIComponent(id)}/provisions`);
+  },
+
+  updateWorkerProfile(
+    id: string,
+    payload: WorkerProfileUpdateRequest,
+  ): Promise<{ worker: WorkerNodeRecord; converge?: WorkerConvergeResponse | null }> {
+    return request<{ worker: WorkerNodeRecord; converge?: WorkerConvergeResponse | null }>(
+      `/workers/${encodeURIComponent(id)}/profile`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+
+  convergeWorker(id: string): Promise<WorkerConvergeResponse> {
+    return request<WorkerConvergeResponse>(`/workers/${encodeURIComponent(id)}/converge`, {
+      method: 'POST',
     });
   },
 

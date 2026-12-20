@@ -1,8 +1,42 @@
-# Multi-Node Setup: Decoupled Master & KVM Workers
+# Multi-Node Setup: Exposing Compute & Inviting Worker Nodes
+
+You can invite remote worker nodes to **either** an all-in-one instance on your own machine **or** a dedicated unprivileged control plane (`compute-master`).
+
+Workers connect **outbound** to the control plane over WebSocket (`ws://` or `wss://`), so worker hosts need **zero open inbound firewall ports**.
+
+---
+
+## Quickest Path: Expose a Local Instance & Invite Nodes
+
+By default, a fresh Compute install binds to `127.0.0.1:18080` (loopback-only) with the default `admin / admin` login so nothing is exposed accidentally. To invite remote nodes on your LAN or Tailscale network:
+
+1. **Install already exposed** (fresh machine):
+
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/Rashid2G/compute/main/scripts/install.sh | sudo bash -s -- --expose
+   ```
+
+   Or **expose an existing local install** in one command:
+
+   ```bash
+   sudo computed expose --restart
+   ```
+
+   Both commands bind to `0.0.0.0:18080`, auto-detect your Tailscale or LAN IP for `public_url`, and generate a strong random `COMPUTE_ADMIN_PASSWORD` in `/etc/compute/compute.env` (`chmod 600`) if you are still on the default `admin` password.
+
+2. **Create a one-line node invite** (CLI or **Workers -> Invite Node** in the Web Dashboard):
+
+   ```bash
+   compute node invite --wait
+   ```
+
+   The generated command embeds your reachable control-plane URL (or pass `--control-plane http://<ip>:18080` to override). Paste the printed `curl ... | sudo COMPUTE_JOIN_TOKEN="..." sh ...` or `docker compose -f docker-compose.worker.yml up -d` command onto the target machine.
+
+---
+
+## Decoupled Master & KVM Workers (Docker Compose)
 
 Run an unprivileged control plane (`compute-master`) with `docker-compose.master.yml` and expand compute capacity horizontally across any number of Linux `/dev/kvm` worker machines with `docker-compose.worker.yml`.
-
-Workers connect **outbound** to the master over WebSocket (`ws://` or `wss://`), so worker hosts need **zero open inbound firewall ports**.
 
 ---
 

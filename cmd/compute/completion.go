@@ -20,7 +20,7 @@ _compute_completion() {
     fi
     local completion_command="${words[0]}"
 
-    local commands="auth sandbox vm job jobs worker workers pool pools image images template templates keys key ssh-keys file files cp scp process processes ps exec ssh url expose ports unexpose doctor check network net version gui web ui completion autocomplete help"
+    local commands="auth sandbox vm job jobs worker workers pool pools image images template templates keys key ssh-keys file files cp scp process processes ps exec ssh url expose ports unexpose doctor check setup network net version gui web ui completion autocomplete help"
 
     local auth_subcommands="login signup whoami me keys logout"
     local auth_keys_subcommands="list create revoke delete rm"
@@ -404,6 +404,7 @@ _compute() {
         'ports:List guest ports exposed on a sandbox'
         'unexpose:Remove a sandbox port exposure'
         'doctor:Print daemon readiness checks with remediation'
+        'setup:Check or retry post-startup base-image bootstrap'
         'network:Inspect daemon network allocations and bridge'
         'version:Display version, build, and release information'
         'gui:Launch Web UI dashboard'
@@ -488,7 +489,7 @@ _compute "$@"
 `
 
 const fishCompletionScript = `# fish completion for compute
-set -l commands auth sandbox vm job jobs worker workers pool pools image images template templates keys key ssh-keys file files cp scp process processes ps exec ssh url expose ports unexpose doctor check network net version gui web ui completion autocomplete help
+set -l commands auth sandbox vm job jobs worker workers pool pools image images template templates keys key ssh-keys file files cp scp process processes ps exec ssh url expose ports unexpose doctor check setup network net version gui web ui completion autocomplete help
 
 complete -c compute -n "not __fish_seen_subcommand_from $commands" -a auth -d "User accounts, authentication and API keys"
 complete -c compute -n "not __fish_seen_subcommand_from $commands" -a sandbox -d "Manage isolated compute sandboxes"
@@ -510,6 +511,7 @@ complete -c compute -n "not __fish_seen_subcommand_from $commands" -a expose -d 
 complete -c compute -n "not __fish_seen_subcommand_from $commands" -a ports -d "List guest ports exposed on sandbox"
 complete -c compute -n "not __fish_seen_subcommand_from $commands" -a unexpose -d "Remove sandbox port exposure"
 complete -c compute -n "not __fish_seen_subcommand_from $commands" -a doctor -d "Print daemon readiness checks"
+complete -c compute -n "not __fish_seen_subcommand_from $commands" -a setup -d "Check or retry post-startup base-image bootstrap"
 complete -c compute -n "not __fish_seen_subcommand_from $commands" -a network -d "Inspect daemon network"
 complete -c compute -n "not __fish_seen_subcommand_from $commands" -a version -d "Display version information"
 complete -c compute -n "not __fish_seen_subcommand_from $commands" -a gui -d "Launch Web UI dashboard"

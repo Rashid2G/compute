@@ -265,3 +265,74 @@ func TestModeEnvOverride(t *testing.T) {
 		t.Fatalf("expected error naming COMPUTE_MODE, got %v", err)
 	}
 }
+
+func TestDefaultDataDirRootVsUserAndEnv(t *testing.T) {
+	clearEnv(t)
+	origEuid := geteuidFunc
+	origHome := userHomeDirFunc
+	t.Cleanup(func() {
+		geteuidFunc = origEuid
+		userHomeDirFunc = origHome
+	})
+
+	// Root user -> /var/lib/compute
+	geteuidFunc = func() int { return 0 }
+	userHomeDirFunc = func() (string, error) { return "/root", nil }
+	if got := DefaultDataDir(); got != SystemDataDir {
+		t.Fatalf("root DefaultDataDir() = %q, want %q", got, SystemDataDir)
+	}
+	rootCfg := DefaultConfig()
+	if rootCfg.Images.ImagesDir != "/var/lib/compute/images" || rootCfg.Server.DBPath != "/var/lib/compute/data/state.db" {
+		t.Fatalf("unexpected root paths: images=%q db=%q", rootCfg.Images.ImagesDir, rootCfg.Server.DBPath)
+	}
+
+	// Non-root user -> ~/.compute
+	fakeHome := t.TempDir()
+	geteuidFunc = func() int { return 1000 }
+	userHomeDirFunc = func() (string, error) { return fakeHome, nil }
+	wantUserDir := filepath.Join(fakeHome, ".compute")
+	if got := DefaultDataDir(); got != wantUserDir {
+		t.Fatalf("user DefaultDataDir() = %q, want %q", got, wantUserDir)
+	}
+	userCfg := DefaultConfig()
+	if userCfg.Images.ImagesDir != filepath.Join(wantUserDir, "images") {
+		t.Fatalf("user ImagesDir = %q, want %q", userCfg.Images.ImagesDir, filepath.Join(wantUserDir, "images"))
+	}
+	if userCfg.Images.VMsDir != filepath.Join(wantUserDir, "vms") {
+		t.Fatalf("user VMsDir = %q, want %q", userCfg.Images.VMsDir, filepath.Join(wantUserDir, "vms"))
+	}
+	if userCfg.Server.DBPath != filepath.Join(wantUserDir, "data", "state.db") {
+		t.Fatalf("user DBPath = %q, want %q", userCfg.Server.DBPath, filepath.Join(wantUserDir, "data", "state.db"))
+	}
+
+	// Explicit COMPUTE_DATA_DIR overrides both
+	customDir := filepath.Join(t.TempDir(), "custom")
+	t.Setenv("COMPUTE_DATA_DIR", customDir)
+	if got := DefaultDataDir(); got != customDir {
+		t.Fatalf("env DefaultDataDir() = %q, want %q", got, customDir)
+	}
+}
+
+func TestAutoBootstrapEnvOverride(t *testing.T) {
+	clearEnv(t)
+	cfg := DefaultConfig()
+	if !cfg.Server.IsAutoBootstrapEnabled() {
+		t.Fatal("expected auto-bootstrap enabled by default")
+	}
+
+	t.Setenv("COMPUTE_AUTO_BOOTSTRAP", "false")
+	if err := ApplyEnvOverrides(&cfg); err != nil {
+		t.Fatalf("ApplyEnvOverrides: %v", err)
+	}
+	if cfg.Server.IsAutoBootstrapEnabled() {
+		t.Fatal("expected auto-bootstrap disabled when COMPUTE_AUTO_BOOTSTRAP=false")
+	}
+
+	t.Setenv("COMPUTE_AUTO_BOOTSTRAP", "true")
+	if err := ApplyEnvOverrides(&cfg); err != nil {
+		t.Fatalf("ApplyEnvOverrides: %v", err)
+	}
+	if !cfg.Server.IsAutoBootstrapEnabled() {
+		t.Fatal("expected auto-bootstrap enabled when COMPUTE_AUTO_BOOTSTRAP=true")
+	}
+}

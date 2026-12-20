@@ -31,16 +31,27 @@ func ApplyEnvOverrides(cfg *GlobalConfig) error {
 
 	// Compatibility root first, so explicit path variables below can win.
 	if dataDir := strings.TrimSpace(os.Getenv("COMPUTE_DATA_DIR")); dataDir != "" {
-		if cfg.Server.DBPath == "" || cfg.Server.DBPath == "/var/lib/compute/data/state.db" || cfg.Server.DBPath == "/var/lib/compute/data/compute.db" || strings.HasPrefix(cfg.Server.DBPath, "/home/") {
+		isDefaultRoot := func(p, suffix string) bool {
+			if p == "" || p == filepath.Join(SystemDataDir, suffix) || strings.HasPrefix(p, "/home/") {
+				return true
+			}
+			if home, err := userHomeDirFunc(); err == nil && strings.TrimSpace(home) != "" {
+				if p == filepath.Join(home, ".compute", suffix) {
+					return true
+				}
+			}
+			return false
+		}
+		if isDefaultRoot(cfg.Server.DBPath, filepath.Join("data", "state.db")) || cfg.Server.DBPath == filepath.Join(SystemDataDir, "data", "compute.db") {
 			cfg.Server.DBPath = filepath.Join(dataDir, "data", "state.db")
 		}
-		if cfg.Images.ImagesDir == "" || cfg.Images.ImagesDir == "/var/lib/compute/images" || strings.HasPrefix(cfg.Images.ImagesDir, "/home/") {
+		if isDefaultRoot(cfg.Images.ImagesDir, "images") {
 			cfg.Images.ImagesDir = filepath.Join(dataDir, "images")
 		}
-		if cfg.Images.VMsDir == "" || cfg.Images.VMsDir == "/var/lib/compute/vms" || strings.HasPrefix(cfg.Images.VMsDir, "/home/") {
+		if isDefaultRoot(cfg.Images.VMsDir, "vms") {
 			cfg.Images.VMsDir = filepath.Join(dataDir, "vms")
 		}
-		if cfg.Images.SSHKeyPath == "" || cfg.Images.SSHKeyPath == "/var/lib/compute/images/ssh/id_ed25519" || strings.HasPrefix(cfg.Images.SSHKeyPath, "/home/") {
+		if isDefaultRoot(cfg.Images.SSHKeyPath, filepath.Join("images", "ssh", "id_ed25519")) {
 			cfg.Images.SSHKeyPath = filepath.Join(dataDir, "images", "ssh", "id_ed25519")
 		}
 	}
@@ -106,6 +117,9 @@ func ApplyEnvOverrides(cfg *GlobalConfig) error {
 	if v := env.str("COMPUTE_RATE_LIMIT_ENABLED"); v != "" {
 		b := strings.EqualFold(v, "true") || v == "1" || strings.EqualFold(v, "yes")
 		cfg.Server.RateLimitEnabled = &b
+	}
+	if v := env.boolValue("COMPUTE_AUTO_BOOTSTRAP"); v != nil {
+		cfg.Server.AutoBootstrap = v
 	}
 
 	// Network.

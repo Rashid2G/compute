@@ -112,6 +112,7 @@ type Server struct {
 	rateLimiter          *RateLimiter
 	webhookStatsMu       sync.Mutex
 	allowPrivateWebhooks bool
+	setupMgr             *SetupManager
 }
 
 type vmFeedbackTracker struct {
@@ -921,6 +922,8 @@ func (s *Server) wrapAuth(handler http.HandlerFunc) http.HandlerFunc {
 func (s *Server) routes() {
 	s.mux.HandleFunc("/api/v1/health", s.handleHealth)
 	s.mux.HandleFunc("/api/v1/ready", s.handleReady)
+	s.mux.HandleFunc("/api/v1/setup/status", s.handleSetupStatus)
+	s.mux.HandleFunc("/api/v1/setup/bootstrap", s.wrapAuth(s.handleSetupBootstrap))
 	s.mux.HandleFunc("/api/v1/version", s.handleVersion)
 	s.mux.HandleFunc("/api/v1/serve/authorize", s.wrapAuth(s.handleServeAuthorize))
 	s.mux.HandleFunc("/api/v1/stats", s.handleStats)
@@ -985,11 +988,13 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/v1/workers/", s.wrapAuth(s.handleWorkerActions))
 	s.mux.HandleFunc("/api/v1/workers/invites", s.wrapAuth(s.handleNodeInvites))
 	s.mux.HandleFunc("/api/v1/workers/invites/", s.wrapAuth(s.handleNodeInviteActions))
+	s.mux.HandleFunc("/api/v1/workers/reachability", s.wrapAuth(s.handleNodeReachability))
 	s.mux.HandleFunc("/api/v1/workers/join", s.handleNodeJoin)
 	s.mux.HandleFunc("/api/v1/nodes", s.wrapAuth(s.handleWorkers))
 	s.mux.HandleFunc("/api/v1/nodes/", s.wrapAuth(s.handleWorkerActions))
 	s.mux.HandleFunc("/api/v1/nodes/invites", s.wrapAuth(s.handleNodeInvites))
 	s.mux.HandleFunc("/api/v1/nodes/invites/", s.wrapAuth(s.handleNodeInviteActions))
+	s.mux.HandleFunc("/api/v1/nodes/reachability", s.wrapAuth(s.handleNodeReachability))
 	s.mux.HandleFunc("/api/v1/nodes/join", s.handleNodeJoin)
 	s.mux.HandleFunc("/join/install.sh", s.handleJoinInstallScript)
 	s.mux.HandleFunc("/downloads/", s.handleWorkerDownloads)
@@ -1047,6 +1052,10 @@ func (s *Server) routes() {
 
 func (s *Server) SetGUIHandler(h http.Handler) {
 	s.guiHandler = h
+}
+
+func (s *Server) SetSetupManager(m *SetupManager) {
+	s.setupMgr = m
 }
 
 func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
@@ -1184,12 +1193,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	json.NewEncoder(w).Encode(map[string]string{
+	resp := map[string]string{
 		"status":  "ok",
 		"mode":    s.cfg.EffectiveMode(),
 		"version": version.Version,
 		"name":    "Compute Daemon",
-	})
+	}
+	if s.setupMgr != nil {
+		resp["setup_status"] = s.setupMgr.Status().State
+	}
+	json.NewEncoder(w).Encode(resp)
 }
 
 // handleReady is the readiness probe: it verifies that the host can actually
@@ -1202,6 +1215,13 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	report := doctor.Run(s.cfg)
+	if s.setupMgr != nil && !s.cfg.IsMasterOnly() {
+		bootCheck := s.setupMgr.DoctorCheck()
+		report.Checks = append(report.Checks, bootCheck)
+		if !bootCheck.OK && bootCheck.Severity == doctor.Critical {
+			report.OK = false
+		}
+	}
 	if s.cfg.IsMasterOnly() && s.workers != nil {
 		readyWorkers := 0
 		connectedWorkers := 0
@@ -4173,7 +4193,8 @@ func authorizedKeyFromSigner(privPath string, signer ssh.Signer) string {
 // EnsureHostSSHKey auto-generates or loads the master host Ed25519 SSH key.
 func (s *Server) EnsureHostSSHKey() (ssh.Signer, string, error) {
 	explicitPath := strings.TrimSpace(s.cfg.Images.SSHKeyPath)
-	if explicitPath != "" && explicitPath != "/var/lib/compute/images/ssh/id_ed25519" {
+	defaultSSHKey := filepath.Join(config.DefaultDataDir(), "images", "ssh", "id_ed25519")
+	if explicitPath != "" && explicitPath != "/var/lib/compute/images/ssh/id_ed25519" && explicitPath != defaultSSHKey {
 		if data, err := os.ReadFile(explicitPath); err == nil {
 			if signer, err := ssh.ParsePrivateKey(data); err == nil {
 				return signer, authorizedKeyFromSigner(explicitPath, signer), nil
@@ -5559,17 +5580,29 @@ func (s *Server) handleWorkerConnect(w http.ResponseWriter, r *http.Request) {
 		capabilityInt(hello.Capabilities, "disk_mb"),
 	)
 	go s.reconcileWorkerState(context.Background(), workerID)
+	go s.convergeWorker(context.Background(), workerID, "system:auto-converge", "default", false)
 	if s.scheduler != nil {
 		go func() {
 			_, _ = s.scheduler.ScheduleNext(context.Background())
 		}()
 	}
 
-	var handler func(context.Context, *scheduler.Worker, api.WorkerMessage, json.RawMessage) error
-	if s.scheduler != nil {
-		handler = func(c context.Context, wrk *scheduler.Worker, env api.WorkerMessage, raw json.RawMessage) error {
+	handler := func(c context.Context, wrk *scheduler.Worker, env api.WorkerMessage, raw json.RawMessage) error {
+		switch env.Type {
+		case "worker.provision.progress":
+			s.handleWorkerProvisionProgressFrame(wrk.ID, raw)
+			return nil
+		case "worker.capabilities":
+			var capsMsg api.WorkerCapabilities
+			if err := json.Unmarshal(raw, &capsMsg); err == nil {
+				_ = s.applyWorkerCapabilitiesUpdate(c, wrk.ID, capsMsg.Capabilities, capsMsg.Runtimes, capsMsg.Features)
+			}
+			return nil
+		}
+		if s.scheduler != nil {
 			return s.scheduler.HandleWorkerMessage(c, wrk, env, []byte(raw))
 		}
+		return nil
 	}
 
 	_ = s.workers.ServeStream(ctx, workerObj, handler)
@@ -6078,11 +6111,28 @@ func (s *Server) handleWorkerActions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	action := parts[1]
+	switch action {
+	case "shell":
+		s.handleWorkerShell(w, r, id)
+		return
+	case "provisions":
+		s.handleWorkerProvisionsList(w, r, id)
+		return
+	case "profile":
+		s.handleWorkerProfile(w, r, id)
+		return
+	}
 	if r.Method != http.MethodPost {
 		httpError(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	switch action {
+	case "probe":
+		s.handleWorkerProbe(w, r, id)
+	case "provision":
+		s.handleWorkerProvision(w, r, id)
+	case "converge":
+		s.handleWorkerConverge(w, r, id)
 	case "revoke":
 		s.handleNodeRevoke(w, r, id)
 	case "cordon":

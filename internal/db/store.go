@@ -1576,10 +1576,11 @@ func (s *Store) DeleteWorkerPool(ctx context.Context, id string) error {
 	return err
 }
 
-const workerNodeSelectColumns = `id, name, pool_id, role, status, underlay_ip, arch, total_vcpus, total_mem_mb, total_disk_mb, allocated_vcpus, allocated_mem_mb, allocated_disk_mb, physical_vcpus, physical_mem_mb, physical_disk_mb, used_vcpus, used_mem_mb, used_disk_mb, running_vms, labels_json, capabilities_json, runtimes_json, protocol_version, features_json, credential_hash, wg_public_key, wg_endpoint, wg_mesh_ip, agent_version, fc_version, last_heartbeat, revoked_at, created_at, updated_at`
+const workerNodeSelectColumns = `id, name, pool_id, role, status, underlay_ip, arch, total_vcpus, total_mem_mb, total_disk_mb, allocated_vcpus, allocated_mem_mb, allocated_disk_mb, physical_vcpus, physical_mem_mb, physical_disk_mb, used_vcpus, used_mem_mb, used_disk_mb, running_vms, labels_json, capabilities_json, runtimes_json, desired_runtimes_json, auto_provision, protocol_version, features_json, credential_hash, wg_public_key, wg_endpoint, wg_mesh_ip, agent_version, fc_version, last_heartbeat, revoked_at, created_at, updated_at`
 
 func scanWorkerNode(scanner interface{ Scan(dest ...any) error }) (*WorkerNode, error) {
 	n := new(WorkerNode)
+	var autoProvInt int
 	var rawLastHeartbeat, rawRevokedAt, rawCreated, rawUpdated any
 	if err := scanner.Scan(
 		&n.ID, &n.Name, &n.PoolID, &n.Role, &n.Status, &n.UnderlayIP, &n.Arch,
@@ -1588,14 +1589,19 @@ func scanWorkerNode(scanner interface{ Scan(dest ...any) error }) (*WorkerNode, 
 		&n.PhysicalVCPUs, &n.PhysicalMemMB, &n.PhysicalDiskMB,
 		&n.UsedVCPUs, &n.UsedMemMB, &n.UsedDiskMB, &n.RunningVMs,
 		&n.LabelsJSON, &n.CapabilitiesJSON,
-		&n.RuntimesJSON, &n.ProtocolVersion, &n.FeaturesJSON, &n.CredentialHash,
+		&n.RuntimesJSON, &n.DesiredRuntimesJSON, &autoProvInt,
+		&n.ProtocolVersion, &n.FeaturesJSON, &n.CredentialHash,
 		&n.WGPublicKey, &n.WGEndpoint, &n.WGMeshIP,
 		&n.AgentVersion, &n.FCVersion, &rawLastHeartbeat, &rawRevokedAt, &rawCreated, &rawUpdated,
 	); err != nil {
 		return nil, err
 	}
+	n.AutoProvision = autoProvInt != 0
 	if strings.TrimSpace(n.RuntimesJSON) == "" {
 		n.RuntimesJSON = "{}"
+	}
+	if strings.TrimSpace(n.DesiredRuntimesJSON) == "" {
+		n.DesiredRuntimesJSON = "[]"
 	}
 	if strings.TrimSpace(n.FeaturesJSON) == "" {
 		n.FeaturesJSON = "[]"
@@ -1636,6 +1642,11 @@ func (s *Store) SaveWorkerNode(ctx context.Context, n *WorkerNode) error {
 	if n.ProtocolVersion <= 0 {
 		n.ProtocolVersion = 1
 	}
+	desiredForInsert := strings.TrimSpace(n.DesiredRuntimesJSON)
+	if desiredForInsert == "" {
+		desiredForInsert = "[]"
+	}
+	desiredRaw := strings.TrimSpace(n.DesiredRuntimesJSON)
 	query := `INSERT INTO worker_nodes (
 		id, name, pool_id, role, status, underlay_ip, arch,
 		total_vcpus, total_mem_mb, total_disk_mb,
@@ -1643,10 +1654,10 @@ func (s *Store) SaveWorkerNode(ctx context.Context, n *WorkerNode) error {
 		physical_vcpus, physical_mem_mb, physical_disk_mb,
 		used_vcpus, used_mem_mb, used_disk_mb, running_vms,
 		labels_json, capabilities_json,
-		runtimes_json, protocol_version, features_json, credential_hash,
+		runtimes_json, desired_runtimes_json, auto_provision, protocol_version, features_json, credential_hash,
 		wg_public_key, wg_endpoint, wg_mesh_ip,
 		agent_version, fc_version, last_heartbeat, revoked_at, created_at, updated_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT(id) DO UPDATE SET
 		name = excluded.name,
 		pool_id = excluded.pool_id,
@@ -1670,6 +1681,8 @@ func (s *Store) SaveWorkerNode(ctx context.Context, n *WorkerNode) error {
 		labels_json = excluded.labels_json,
 		capabilities_json = excluded.capabilities_json,
 		runtimes_json = excluded.runtimes_json,
+		desired_runtimes_json = CASE WHEN ? != '' THEN ? ELSE worker_nodes.desired_runtimes_json END,
+		auto_provision = CASE WHEN excluded.auto_provision != 0 THEN excluded.auto_provision ELSE worker_nodes.auto_provision END,
 		protocol_version = excluded.protocol_version,
 		features_json = excluded.features_json,
 		credential_hash = CASE WHEN excluded.credential_hash != '' THEN excluded.credential_hash ELSE worker_nodes.credential_hash END,
@@ -1688,9 +1701,24 @@ func (s *Store) SaveWorkerNode(ctx context.Context, n *WorkerNode) error {
 		n.PhysicalVCPUs, n.PhysicalMemMB, n.PhysicalDiskMB,
 		n.UsedVCPUs, n.UsedMemMB, n.UsedDiskMB, n.RunningVMs,
 		n.LabelsJSON, n.CapabilitiesJSON,
-		n.RuntimesJSON, n.ProtocolVersion, n.FeaturesJSON, n.CredentialHash,
+		n.RuntimesJSON, desiredForInsert, boolInt(n.AutoProvision), n.ProtocolVersion, n.FeaturesJSON, n.CredentialHash,
 		n.WGPublicKey, n.WGEndpoint, n.WGMeshIP,
 		n.AgentVersion, n.FCVersion, n.LastHeartbeat, n.RevokedAt, n.CreatedAt, n.UpdatedAt,
+		desiredRaw, desiredRaw,
+	)
+	return err
+}
+
+// UpdateWorkerNodeProfile updates the desired-state runtimes and auto_provision flag for a worker node.
+func (s *Store) UpdateWorkerNodeProfile(ctx context.Context, id, desiredRuntimesJSON string, autoProvision bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if strings.TrimSpace(desiredRuntimesJSON) == "" {
+		desiredRuntimesJSON = "[]"
+	}
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE worker_nodes SET desired_runtimes_json = ?, auto_provision = ?, updated_at = ? WHERE id = ? OR name = ?`,
+		desiredRuntimesJSON, boolInt(autoProvision), time.Now().UTC(), id, id,
 	)
 	return err
 }

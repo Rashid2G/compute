@@ -87,6 +87,10 @@ jobs:
 
             # Archive full suite
             tar -czf "dist/compute-suite_${VERSION}_linux_${arch}.tar.gz" -C "dist/linux-${arch}" compute computed compute-worker compute-bench
+
+            # Publish raw compute-worker binary and sidecar checksum for join install.sh
+            cp "dist/linux-${arch}/compute-worker" "dist/compute-worker-linux-${arch}"
+            (cd dist && sha256sum "compute-worker-linux-${arch}" > "compute-worker-linux-${arch}.sha256")
           done
 
           # 2. Darwin compute CLI (amd64, arm64)
@@ -121,5 +125,6 @@ jobs:
           files: |
             dist/*.tar.gz
             dist/*.zip
+            dist/compute-worker-linux-*
             dist/checksums.txt
           generate_release_notes: true

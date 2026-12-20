@@ -4,6 +4,7 @@
 package doctor
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/Rashid2G/compute/internal/config"
 	"golang.org/x/crypto/ssh"
@@ -169,7 +171,11 @@ func defaultRuntimeProbes() runtimeProbes {
 		statFile: os.Stat,
 		lookPath: exec.LookPath,
 		execOutput: func(name string, args ...string) ([]byte, error) {
-			return exec.Command(name, args...).Output()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, name, args...)
+			cmd.WaitDelay = 250 * time.Millisecond
+			return cmd.Output()
 		},
 		geteuid: os.Geteuid,
 	}
@@ -231,7 +237,11 @@ func runLocalRuntimeChecksWith(p runtimeCheckParams, probes runtimeProbes) Repor
 		checkJailer(p.JailerEnabled, p.JailerBinary),
 	}
 	if p.IncludeBridge {
-		checks = append(checks, checkBridge(p.BridgeName))
+		checks = append(checks,
+			checkBridge(p.BridgeName),
+			checkIPForward(),
+			checkFirewallConflictsWith(p.BridgeName, probes),
+		)
 	}
 	return aggregateChecks(checks)
 }
@@ -389,7 +399,7 @@ func checkKernel(imagesDir, name string) Check {
 	path := filepath.Join(imagesDir, firstNonEmpty(name, "vmlinux"))
 	if err := validateELF(path); err != nil {
 		return fail("kernel", Critical, err.Error(),
-			"Run `./scripts/install.sh` (or `make build-images`) so the kernel is downloaded and verified.")
+			"Wait for automatic daemon bootstrap (`compute setup status --wait`), retry with `compute setup retry`, or run `computed init --images`.")
 	}
 	return ok("kernel", Critical, path)
 }
@@ -398,23 +408,23 @@ func checkRootfs(imagesDir, name string) Check {
 	path := filepath.Join(imagesDir, firstNonEmpty(name, "ubuntu-24.04.ext4"))
 	if err := validateExt4(path); err != nil {
 		return fail("rootfs", Critical, err.Error(),
-			"Run `./scripts/install.sh` (or `make build-images`) so the root filesystem is built and verified.")
+			"Wait for automatic daemon bootstrap (`compute setup status --wait`), retry with `compute setup retry`, or run `computed init --images`.")
 	}
 	return ok("rootfs", Critical, path)
 }
 
 func checkSSHKey(path string) Check {
 	if path == "" {
-		path = "/var/lib/compute/images/ssh/id_ed25519"
+		path = filepath.Join(config.DefaultDataDir(), "images", "ssh", "id_ed25519")
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return fail("ssh_key", Critical, fmt.Sprintf("read %s: %v", path, err),
-			"Run `./scripts/install.sh` (or `make build-images`) to generate the internal SSH key, or set COMPUTE_SSH_KEY_PATH to a valid key.")
+			"Wait for automatic daemon bootstrap (`compute setup status --wait`), retry with `compute setup retry`, or set COMPUTE_SSH_KEY_PATH to a valid key.")
 	}
 	if _, err := ssh.ParsePrivateKey(data); err != nil {
 		return fail("ssh_key", Critical, fmt.Sprintf("%s is not a valid private key: %v", path, err),
-			"Move the invalid key aside and re-run `./scripts/install.sh`; do not reuse a corrupted key.")
+			"Move the invalid key aside and run `compute setup retry` (or `computed init --images`); do not reuse a corrupted key.")
 	}
 	if info, err := os.Stat(path); err == nil && info.Mode().Perm()&0077 != 0 {
 		return fail("ssh_key", Warning, fmt.Sprintf("%s permissions are %o", path, info.Mode().Perm()),
@@ -486,6 +496,96 @@ func checkBridge(name string) Check {
 			"Run scripts/host-prepare.sh (or restart computed with NET_ADMIN and host networking); the sandbox bridge must exist on the host.")
 	}
 	return ok("bridge", Critical, name)
+}
+
+func checkIPForward() Check {
+	if runtime.GOOS != "linux" {
+		return ok("ip_forward", Info, "skipped (non-linux)")
+	}
+	data, err := os.ReadFile("/proc/sys/net/ipv4/ip_forward")
+	if err != nil {
+		return ok("ip_forward", Info, fmt.Sprintf("skipped (%v)", err))
+	}
+	if strings.TrimSpace(string(data)) != "1" {
+		return fail("ip_forward", Warning, "net.ipv4.ip_forward is disabled",
+			"Enable IPv4 forwarding on the host: sudo sysctl -w net.ipv4.ip_forward=1")
+	}
+	return ok("ip_forward", Info, "enabled (1)")
+}
+
+func checkFirewallConflictsWith(bridgeName string, probes runtimeProbes) Check {
+	if runtime.GOOS != "linux" {
+		return ok("firewall_conflicts", Info, "skipped (non-linux)")
+	}
+	if probes.execOutput == nil {
+		return ok("firewall_conflicts", Info, "skipped (no exec probe)")
+	}
+	if bridgeName == "" {
+		bridgeName = "mft3br0"
+	}
+	if _, err := probes.execOutput("nft", "list", "table", "inet", "compute"); err != nil {
+		return ok("firewall_conflicts", Info, "nftables table inet compute not active")
+	}
+
+	var conflicts []string
+	for _, chain := range []string{"FORWARD", "INPUT"} {
+		out, err := probes.execOutput("iptables", "-w", "-S", chain)
+		if err != nil {
+			// Skip cleanly when iptables is absent or caller lacks CAP_NET_ADMIN.
+			return ok("firewall_conflicts", Info, "skipped (iptables unavailable or insufficient privileges)")
+		}
+		for _, line := range strings.Split(string(out), "\n") {
+			line = strings.TrimSpace(line)
+			if isConflictingLegacyIptablesRule(line, bridgeName) {
+				conflicts = append(conflicts, line)
+			}
+		}
+	}
+
+	if len(conflicts) > 0 {
+		return fail("firewall_conflicts", Warning,
+			fmt.Sprintf("%d stale legacy iptables rule(s) conflict with nftables (e.g. %s)", len(conflicts), conflicts[0]),
+			fmt.Sprintf("Restart computed so TeardownLegacyBridgeRules cleans stale rules, or manually remove legacy iptables rules referencing %s / COMPUTE_* chains.", bridgeName))
+	}
+	return ok("firewall_conflicts", Info, "no conflicting legacy iptables rules")
+}
+
+func isConflictingLegacyIptablesRule(line, bridgeName string) bool {
+	if !strings.HasPrefix(line, "-A ") {
+		return false
+	}
+	tokens := strings.Fields(line)
+	if len(tokens) < 3 {
+		return false
+	}
+	hasBridgeOrTAP := false
+	hasDrop := false
+	for i := 2; i < len(tokens); i++ {
+		switch tokens[i] {
+		case "-j":
+			if i+1 < len(tokens) {
+				target := tokens[i+1]
+				switch target {
+				case "COMPUTE_EGRESS", "COMPUTE_HOST_IN", "COMPUTE_ISO_FWD", "COMPUTE_ISO_IN", "COMPUTE_ISO_OUT":
+					return true
+				case "DROP":
+					hasDrop = true
+				}
+				i++
+			}
+		case "-i", "-o":
+			if i+1 < len(tokens) {
+				iface := tokens[i+1]
+				if (bridgeName != "" && iface == bridgeName) ||
+					strings.HasPrefix(iface, "mftap-") ||
+					strings.HasPrefix(iface, "cmptap-") {
+					hasBridgeOrTAP = true
+				}
+				i++
+			}
+		}
+	}
+	return hasBridgeOrTAP && hasDrop
 }
 
 func checkDiskSpace(path string, minMB int64) Check {

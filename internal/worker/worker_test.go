@@ -829,7 +829,7 @@ func TestWorkerHello_ProtocolV2CapabilitiesAndFeatures(t *testing.T) {
 		if h.Version != 2 {
 			t.Fatalf("expected WorkerHello.Version=2, got %d", h.Version)
 		}
-		wantFeatures := []string{"multi_runtime", "virtual_networks", "node_dns"}
+		wantFeatures := []string{"multi_runtime", "virtual_networks", "node_dns", "host_probe", "host_provision", "host_shell"}
 		if len(h.Features) != len(wantFeatures) {
 			t.Fatalf("expected features %v, got %v", wantFeatures, h.Features)
 		}

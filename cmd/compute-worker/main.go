@@ -323,6 +323,7 @@ func runWorkerCommand(args []string) {
 	firecrackerBin := f.String("firecracker-bin", "", "path to firecracker binary")
 	bridge := f.String("bridge", "", "host sandbox bridge name")
 	networkMode := f.String("network-mode", "", "sandbox network mode (nat|bridge|nic|wired)")
+	hostControl := f.String("host-control", "", "post-enrollment host control mode (full|provision-only|off)")
 	_ = f.Parse(args)
 	healthListenSet := false
 	nameSet := strings.TrimSpace(os.Getenv("COMPUTE_WORKER_NAME")) != ""
@@ -415,13 +416,49 @@ func runWorkerCommand(args []string) {
 	if *networkMode != "" {
 		c.NetworkMode = *networkMode
 	}
-
-	if c.Token == "" && c.CredentialsFile == "" && !c.AllowLocalExec {
-		log.Fatal("credentials are required: run `compute-worker join` (or pass --creds-file) or set COMPUTE_WORKER_TOKEN")
+	if *hostControl != "" {
+		norm, err := worker.NormalizeHostControlMode(*hostControl)
+		if err != nil {
+			log.Fatalf("[worker] %v", err)
+		}
+		c.HostControlMode = norm
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+
+	// Support zero-touch Docker Compose / container startup with COMPUTE_JOIN_TOKEN:
+	// reuse persisted state-dir credentials on restart, or perform one-time join
+	// automatically on first boot.
+	if c.Token == "" && c.CredentialsFile == "" && !c.AllowLocalExec {
+		stateCreds := filepath.Join(c.StateDir, "credentials.json")
+		if _, statErr := os.Stat(stateCreds); statErr == nil {
+			c.CredentialsFile = stateCreds
+		} else if joinToken := strings.TrimSpace(os.Getenv("COMPUTE_JOIN_TOKEN")); joinToken != "" {
+			if strings.TrimSpace(c.ControlPlaneURL) == "" {
+				log.Fatal("[worker] COMPUTE_CONTROL_PLANE (or --control-plane) is required when using COMPUTE_JOIN_TOKEN")
+			}
+			creds, joinErr := executeJoin(ctx, worker.JoinOptions{
+				ControlPlaneURL: c.ControlPlaneURL,
+				JoinToken:       joinToken,
+				Name:            c.Name,
+				CACertPath:      c.CACertPath,
+				FirecrackerBin:  c.FirecrackerBin,
+				JailerEnabled:   c.JailerEnabled,
+			}, stateCreds, c.PoolID, os.Stdout)
+			if joinErr != nil {
+				log.Fatalf("[worker] auto-join with COMPUTE_JOIN_TOKEN failed: %v", joinErr)
+			}
+			c.CredentialsFile = stateCreds
+			if c.PoolID == "" && strings.TrimSpace(creds.PoolID) != "" {
+				c.PoolID = creds.PoolID
+			}
+		}
+	}
+
+	if c.Token == "" && c.CredentialsFile == "" && !c.AllowLocalExec {
+		log.Fatal("credentials are required: run `compute-worker join` (or pass --creds-file), set COMPUTE_JOIN_TOKEN, or set COMPUTE_WORKER_TOKEN")
+	}
 
 	client := &worker.Client{Config: c}
 	if c.AllowLocalExec {

@@ -225,7 +225,7 @@ func (l *RateLimiter) ExtractClientIP(r *http.Request) string {
 // isExcludedRoute checks routes that must never be rate limited.
 func isExcludedRoute(path string) bool {
 	path = strings.ToLower(path)
-	if path == "/api/v1/health" || path == "/api/v1/ready" || path == "/api/v1/metrics" {
+	if path == "/api/v1/health" || path == "/api/v1/ready" || path == "/api/v1/metrics" || path == "/api/v1/setup/status" {
 		return true
 	}
 	if path == "/api/v1/worker/connect" {

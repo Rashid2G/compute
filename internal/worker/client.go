@@ -25,6 +25,7 @@ type Client struct {
 	Config           Config
 	Supervisor       WorkloadSupervisor
 	VMManager        *vm.Manager
+	Provisioner      *HostProvisioner
 	OnNetworkDNSSync func(context.Context, api.WorkerNetworkDNSSync) error
 	OnNetworkWGSync  func(context.Context, api.WorkerNetworkWGSync) error
 	mu               sync.Mutex
@@ -36,6 +37,9 @@ type Client struct {
 	tunMu       sync.Mutex
 	tunnels     map[string]*clientTunnel
 	dialCancels map[string]context.CancelFunc
+
+	shellMu sync.Mutex
+	shells  map[string]*clientShell
 
 	cancelMu sync.Mutex
 	cancels  map[string]context.CancelFunc
@@ -314,6 +318,7 @@ func (c *Client) runOnce(ctx context.Context) error {
 		}
 		c.mu.Unlock()
 		c.closeAllTunnels()
+		c.closeAllShells()
 		_ = conn.Close(websocket.StatusNormalClosure, "")
 	}()
 	workerMsgID := workerID
@@ -332,7 +337,7 @@ func (c *Client) runOnce(ctx context.Context) error {
 			ID:       workerMsgID,
 			WorkerID: workerID,
 		},
-		Features:     append([]string(nil), DefaultWorkerFeatures...),
+		Features:     c.Config.AdvertisedFeatures(),
 		Runtimes:     runtimes,
 		Token:        authToken,
 		Name:         workerName,
@@ -434,6 +439,26 @@ func (c *Client) runOnce(ctx context.Context) error {
 			var frame api.WorkerTunnelClose
 			if err := json.Unmarshal(b, &frame); err == nil {
 				c.handleTunnelClose(frame)
+			}
+		case "worker.shell.open":
+			var open api.WorkerShellOpen
+			if err := json.Unmarshal(b, &open); err == nil {
+				go c.handleShellOpen(connCtx, open)
+			}
+		case "worker.shell.data":
+			var frame api.WorkerShellData
+			if err := json.Unmarshal(b, &frame); err == nil {
+				c.handleShellData(frame)
+			}
+		case "worker.shell.resize":
+			var frame api.WorkerShellResize
+			if err := json.Unmarshal(b, &frame); err == nil {
+				c.handleShellResize(frame)
+			}
+		case "worker.shell.close":
+			var frame api.WorkerShellClose
+			if err := json.Unmarshal(b, &frame); err == nil {
+				c.handleShellClose(frame)
 			}
 		case "network.dns.sync":
 			var msg api.WorkerNetworkDNSSync

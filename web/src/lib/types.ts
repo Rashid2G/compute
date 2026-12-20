@@ -12,6 +12,7 @@ export type {
   NetworkAllocationResponse,
   NodeInviteCreateRequest,
   NodeInviteResponse,
+  NodeReachabilityResponse,
   NodeJoinRequest,
   NodeJoinResponse,
 } from './types.generated';
@@ -404,6 +405,8 @@ export interface WorkerNodeRecord {
   labels_json: string;
   capabilities_json: string;
   runtimes_json?: string;
+  desired_runtimes_json?: string;
+  auto_provision?: boolean;
   protocol_version?: number;
   features_json?: string;
   revoked_at?: string | null;

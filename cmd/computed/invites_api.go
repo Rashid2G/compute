@@ -12,6 +12,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -40,10 +41,11 @@ const (
 )
 
 var (
-	validDownloadFileRE = regexp.MustCompile(`^compute-(worker|agent)-(linux|darwin)-(amd64|arm64)(\.sha256)?$`)
-	validPoolIDRE       = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
-	validRuntimeNameRE  = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,31}$`)
-	joinLimiters        sync.Map // *Server -> *joinRateLimiter
+	validDownloadFileRE  = regexp.MustCompile(`^compute-(worker|agent)-(linux|darwin)-(amd64|arm64)(\.sha256)?$`)
+	validPoolIDRE        = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+	validRuntimeNameRE   = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,31}$`)
+	joinLimiters         sync.Map // *Server -> *joinRateLimiter
+	hostReachableIPsFunc = detectHostReachableIPs
 )
 
 type joinRateLimiter struct {
@@ -138,11 +140,174 @@ func hasControlChars(s string) bool {
 	return false
 }
 
-func (s *Server) resolveControlPlaneBaseURL(r *http.Request) string {
-	if pub := strings.TrimRight(s.cfg.Server.NormalizedPublicURL(), "/"); pub != "" {
-		return pub
+func isLoopbackHostString(host string) bool {
+	h := strings.TrimSpace(host)
+	if h == "" {
+		return true
 	}
+	if parsedHost, _, err := net.SplitHostPort(h); err == nil {
+		h = parsedHost
+	}
+	h = strings.Trim(strings.TrimSpace(h), "[]")
+	if strings.EqualFold(h, "localhost") || strings.HasSuffix(strings.ToLower(h), ".localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+func isLoopbackURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" {
+		return isLoopbackHostString(rawURL)
+	}
+	return isLoopbackHostString(u.Host)
+}
+
+func isVirtualInterfaceName(name string) bool {
+	n := strings.ToLower(strings.TrimSpace(name))
+	for _, prefix := range []string{
+		"lo", "docker", "br-", "mft3br", "veth", "virbr",
+		"cni", "flannel", "podman", "cali", "kube", "tunl",
+	} {
+		if n == prefix || strings.HasPrefix(n, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isTailscaleIP(ip net.IP) bool {
+	ip4 := ip.To4()
+	if ip4 == nil {
+		return false
+	}
+	// 100.64.0.0/10 (RFC 6598 CGNAT, used by Tailscale)
+	return ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127
+}
+
+func detectHostReachableIPs() []string {
+	var tailscaleIPs []string
+	var primaryIPs []string
+	var otherIPs []string
+	seen := make(map[string]struct{})
+
+	addIP := func(ip net.IP, bucket *[]string) {
+		if ip == nil {
+			return
+		}
+		ip4 := ip.To4()
+		if ip4 == nil || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() || ip4.IsLinkLocalMulticast() || ip4.IsUnspecified() {
+			return
+		}
+		s := ip4.String()
+		if _, exists := seen[s]; exists {
+			return
+		}
+		seen[s] = struct{}{}
+		*bucket = append(*bucket, s)
+	}
+
+	// Primary outbound IP via kernel routing table (UDP dial sends no packets).
+	if conn, err := net.DialTimeout("udp4", "8.8.8.8:80", 200*time.Millisecond); err == nil {
+		if udpAddr, ok := conn.LocalAddr().(*net.UDPAddr); ok && udpAddr != nil {
+			if isTailscaleIP(udpAddr.IP) {
+				addIP(udpAddr.IP, &tailscaleIPs)
+			} else {
+				addIP(udpAddr.IP, &primaryIPs)
+			}
+		}
+		_ = conn.Close()
+	}
+
+	if ifaces, err := net.Interfaces(); err == nil {
+		for _, iface := range ifaces {
+			if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+				continue
+			}
+			if isVirtualInterfaceName(iface.Name) {
+				continue
+			}
+			addrs, err := iface.Addrs()
+			if err != nil {
+				continue
+			}
+			for _, addr := range addrs {
+				var ip net.IP
+				switch v := addr.(type) {
+				case *net.IPNet:
+					ip = v.IP
+				case *net.IPAddr:
+					ip = v.IP
+				}
+				if ip == nil {
+					continue
+				}
+				if isTailscaleIP(ip) {
+					addIP(ip, &tailscaleIPs)
+				} else {
+					addIP(ip, &otherIPs)
+				}
+			}
+		}
+	}
+
+	out := make([]string, 0, len(tailscaleIPs)+len(primaryIPs)+len(otherIPs))
+	out = append(out, tailscaleIPs...)
+	out = append(out, primaryIPs...)
+	out = append(out, otherIPs...)
+	return out
+}
+
+func (s *Server) listenPortString() string {
+	addr := strings.TrimSpace(s.cfg.Server.ListenAddr)
+	if addr != "" && !strings.HasPrefix(addr, "unix://") {
+		if _, port, err := net.SplitHostPort(strings.TrimPrefix(addr, "tcp://")); err == nil && port != "" {
+			return port
+		}
+	}
+	return "18080"
+}
+
+func (s *Server) normalizeControlPlaneURLOverride(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if hasControlChars(trimmed) || strings.ContainsAny(trimmed, " \t\n\r") {
+		return "", errors.New("invalid control_plane_url: must not contain whitespace or control characters")
+	}
+	if !strings.Contains(trimmed, "://") {
+		scheme := "http"
+		if s.cfg.Server.TLSCertFile != "" {
+			scheme = "https"
+		}
+		trimmed = scheme + "://" + trimmed
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("invalid control_plane_url: %w", err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return "", errors.New("invalid control_plane_url: scheme must be http or https")
+	}
+	if strings.TrimSpace(u.Host) == "" {
+		return "", errors.New("invalid control_plane_url: host is required")
+	}
+	if u.User != nil {
+		return "", errors.New("invalid control_plane_url: credentials in URL are not allowed")
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return "", errors.New("invalid control_plane_url: query and fragment are not allowed")
+	}
+	return strings.TrimRight(u.String(), "/"), nil
+}
+
+func (s *Server) requestSchemeAndHost(r *http.Request) (string, string) {
 	scheme := "http"
+	if s.cfg.Server.TLSCertFile != "" {
+		scheme = "https"
+	}
 	if r != nil && r.TLS != nil {
 		scheme = "https"
 	}
@@ -164,10 +329,91 @@ func (s *Server) resolveControlPlaneBaseURL(r *http.Request) string {
 			host = strings.TrimSpace(r.Host)
 		}
 	}
-	if host == "" {
-		host = "127.0.0.1:8080"
+	return scheme, host
+}
+
+func (s *Server) nodeReachability(r *http.Request) api.NodeReachabilityResponse {
+	listenAddr := strings.TrimSpace(s.cfg.Server.ListenAddr)
+	if listenAddr == "" {
+		listenAddr = "127.0.0.1:18080"
 	}
-	return strings.TrimRight(scheme+"://"+host, "/")
+	loopbackOnly := isLoopbackListen(listenAddr)
+	publicURL := strings.TrimRight(s.cfg.Server.NormalizedPublicURL(), "/")
+	scheme, reqHost := s.requestSchemeAndHost(r)
+	port := s.listenPortString()
+
+	candidates := make([]string, 0, 4)
+	seen := make(map[string]struct{})
+	addCandidate := func(u string) {
+		u = strings.TrimRight(strings.TrimSpace(u), "/")
+		if u == "" {
+			return
+		}
+		if _, ok := seen[u]; ok {
+			return
+		}
+		seen[u] = struct{}{}
+		candidates = append(candidates, u)
+	}
+
+	if publicURL != "" {
+		addCandidate(publicURL)
+	}
+	if reqHost != "" && !isLoopbackHostString(reqHost) {
+		addCandidate(scheme + "://" + reqHost)
+	}
+	for _, ip := range hostReachableIPsFunc() {
+		addCandidate(fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(ip, port)))
+	}
+
+	recommended := ""
+	switch {
+	case publicURL != "":
+		recommended = publicURL
+	case reqHost != "" && !isLoopbackHostString(reqHost):
+		recommended = scheme + "://" + reqHost
+	case !loopbackOnly && len(candidates) > 0:
+		recommended = candidates[0]
+	case reqHost != "":
+		recommended = scheme + "://" + reqHost
+	default:
+		recommended = fmt.Sprintf("%s://127.0.0.1:%s", scheme, port)
+	}
+
+	resp := api.NodeReachabilityResponse{
+		ListenAddr:     listenAddr,
+		LoopbackOnly:   loopbackOnly,
+		PublicURL:      publicURL,
+		RecommendedURL: strings.TrimRight(recommended, "/"),
+		CandidateURLs:  candidates,
+	}
+
+	if loopbackOnly && publicURL == "" {
+		resp.Warning = fmt.Sprintf(
+			"Control plane is listening on loopback only (%s). Remote nodes cannot connect until Compute listens on a LAN or Tailscale address.",
+			listenAddr,
+		)
+		resp.Remediation = "sudo computed expose --restart"
+	}
+	return resp
+}
+
+// handleNodeReachability serves GET /api/v1/nodes/reachability (admin-only).
+func (s *Server) handleNodeReachability(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAdminAccess(w, r) {
+		return
+	}
+	if r.Method != http.MethodGet {
+		httpError(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(s.nodeReachability(r))
+}
+
+func (s *Server) resolveControlPlaneBaseURL(r *http.Request) string {
+	return s.nodeReachability(r).RecommendedURL
 }
 
 func wsURLFromBase(baseURL string) string {
@@ -254,7 +500,7 @@ func buildJoinComposeCommand(baseURL, rawToken, poolID string, runtimes []string
 	parts := []string{
 		fmt.Sprintf(`COMPUTE_JOIN_TOKEN="%s"`, rawToken),
 		fmt.Sprintf(`COMPUTE_CONTROL_PLANE=%s`, shellQuote(baseURL)),
-		fmt.Sprintf(`COMPUTE_POOL=%s`, shellQuote(poolID)),
+		fmt.Sprintf(`COMPUTE_POOL_ID=%s`, shellQuote(poolID)),
 	}
 	if len(runtimes) > 0 {
 		parts = append(parts, fmt.Sprintf(`COMPUTE_RUNTIMES=%s`, shellQuote(strings.Join(runtimes, ","))))
@@ -278,19 +524,20 @@ func nodeInviteToResponse(inv *db.NodeInvite) api.NodeInviteResponse {
 		revokedAt = &ts
 	}
 	return api.NodeInviteResponse{
-		ID:          inv.ID,
-		TokenPrefix: inv.TokenPrefix,
-		Name:        inv.Name,
-		PoolID:      inv.PoolID,
-		Labels:      labels,
-		Runtimes:    runtimes,
-		Reusable:    inv.Reusable,
-		MaxUses:     inv.MaxUses,
-		UseCount:    inv.UseCount,
-		CreatedBy:   inv.CreatedBy,
-		ExpiresAt:   inv.ExpiresAt.UTC().Unix(),
-		RevokedAt:   revokedAt,
-		CreatedAt:   inv.CreatedAt.UTC().Unix(),
+		ID:            inv.ID,
+		TokenPrefix:   inv.TokenPrefix,
+		Name:          inv.Name,
+		PoolID:        inv.PoolID,
+		Labels:        labels,
+		Runtimes:      runtimes,
+		AutoProvision: inv.AutoProvision,
+		Reusable:      inv.Reusable,
+		MaxUses:       inv.MaxUses,
+		UseCount:      inv.UseCount,
+		CreatedBy:     inv.CreatedBy,
+		ExpiresAt:     inv.ExpiresAt.UTC().Unix(),
+		RevokedAt:     revokedAt,
+		CreatedAt:     inv.CreatedAt.UTC().Unix(),
 	}
 }
 
@@ -393,6 +640,12 @@ func (s *Server) handleNodeInvites(w http.ResponseWriter, r *http.Request) {
 			maxUses = 1
 		}
 
+		overrideURL, err := s.normalizeControlPlaneURLOverride(req.ControlPlaneURL)
+		if err != nil {
+			httpError(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+
 		rawToken, err := generateNodeSecret(nodeInviteTokenPrefix)
 		if err != nil {
 			httpError(w, "failed to generate invite token", http.StatusInternalServerError)
@@ -411,32 +664,46 @@ func (s *Server) handleNodeInvites(w http.ResponseWriter, r *http.Request) {
 		expiresAt := now.Add(time.Duration(expiresIn) * time.Second)
 		actor := getActor(r)
 		inv := &db.NodeInvite{
-			ID:           "inv_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16],
-			TokenHash:    tokenHash,
-			TokenPrefix:  tokenPrefix,
-			Name:         name,
-			PoolID:       poolID,
-			LabelsJSON:   string(labelsBytes),
-			RuntimesJSON: string(runtimesBytes),
-			Reusable:     req.Reusable,
-			MaxUses:      maxUses,
-			UseCount:     0,
-			CreatedBy:    actor,
-			ExpiresAt:    expiresAt,
-			CreatedAt:    now,
+			ID:            "inv_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16],
+			TokenHash:     tokenHash,
+			TokenPrefix:   tokenPrefix,
+			Name:          name,
+			PoolID:        poolID,
+			LabelsJSON:    string(labelsBytes),
+			RuntimesJSON:  string(runtimesBytes),
+			AutoProvision: req.AutoProvision,
+			Reusable:      req.Reusable,
+			MaxUses:       maxUses,
+			UseCount:      0,
+			CreatedBy:     actor,
+			ExpiresAt:     expiresAt,
+			CreatedAt:     now,
 		}
 		if err := st.CreateNodeInvite(ctx, inv); err != nil {
 			httpError(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
 
-		baseURL := s.resolveControlPlaneBaseURL(r)
+		reach := s.nodeReachability(r)
+		baseURL := reach.RecommendedURL
+		if overrideURL != "" {
+			baseURL = overrideURL
+		}
 		if hasControlChars(baseURL) || strings.ContainsAny(baseURL, " \t\n\r") {
-			baseURL = "http://127.0.0.1:8080"
+			baseURL = "http://127.0.0.1:18080"
 		}
 
 		resp := nodeInviteToResponse(inv)
 		resp.Token = rawToken
+		resp.ControlPlaneURL = baseURL
+		if reach.LoopbackOnly && overrideURL == "" && reach.PublicURL == "" {
+			resp.ReachabilityWarning = reach.Warning + " Run `sudo computed expose --restart` (or set COMPUTE_BIND_ADDRESS=0.0.0.0 and a strong COMPUTE_ADMIN_PASSWORD in .env for Docker)."
+		} else if isLoopbackURL(baseURL) {
+			resp.ReachabilityWarning = fmt.Sprintf(
+				"The invite command points to a loopback address (%s), which only works on this same machine. Specify a reachable LAN, Tailscale, or public control-plane URL for remote nodes.",
+				baseURL,
+			)
+		}
 		resp.InstallCommand = buildJoinInstallCommand(baseURL, rawToken, poolID, name, runtimes)
 		resp.DockerComposeCommand = buildJoinComposeCommand(baseURL, rawToken, poolID, runtimes)
 
@@ -649,31 +916,40 @@ func (s *Server) handleNodeJoin(w http.ResponseWriter, r *http.Request) {
 	memMB := capabilityInt(caps, "memory_mb")
 	diskMB := capabilityInt(caps, "disk_mb")
 
+	desiredRuntimesJSON := "[]"
+	if parsedDesired := parseDesiredRuntimesList(inv.RuntimesJSON); len(parsedDesired) > 0 {
+		if dbBytes, err := json.Marshal(parsedDesired); err == nil {
+			desiredRuntimesJSON = string(dbBytes)
+		}
+	}
+
 	node := &db.WorkerNode{
-		ID:               nodeID,
-		Name:             nodeName,
-		PoolID:           poolID,
-		Role:             "worker",
-		Status:           "joining",
-		UnderlayIP:       workerUnderlayIP(caps),
-		Arch:             strings.TrimSpace(req.Arch),
-		TotalVCPUs:       vcpus,
-		TotalMemMB:       memMB,
-		TotalDiskMB:      diskMB,
-		PhysicalVCPUs:    vcpus,
-		PhysicalMemMB:    memMB,
-		PhysicalDiskMB:   diskMB,
-		LabelsJSON:       labelsJSON,
-		CapabilitiesJSON: string(capsBytes),
-		RuntimesJSON:     runtimesJSON,
-		ProtocolVersion:  2,
-		FeaturesJSON:     featuresJSON,
-		CredentialHash:   credHash,
-		WGPublicKey:      strings.TrimSpace(req.WGPublicKey),
-		WGEndpoint:       strings.TrimSpace(req.WGEndpoint),
-		AgentVersion:     strings.TrimSpace(req.AgentVersion),
-		CreatedAt:        now,
-		UpdatedAt:        now,
+		ID:                  nodeID,
+		Name:                nodeName,
+		PoolID:              poolID,
+		Role:                "worker",
+		Status:              "joining",
+		UnderlayIP:          workerUnderlayIP(caps),
+		Arch:                strings.TrimSpace(req.Arch),
+		TotalVCPUs:          vcpus,
+		TotalMemMB:          memMB,
+		TotalDiskMB:         diskMB,
+		PhysicalVCPUs:       vcpus,
+		PhysicalMemMB:       memMB,
+		PhysicalDiskMB:      diskMB,
+		LabelsJSON:          labelsJSON,
+		CapabilitiesJSON:    string(capsBytes),
+		RuntimesJSON:        runtimesJSON,
+		DesiredRuntimesJSON: desiredRuntimesJSON,
+		AutoProvision:       inv.AutoProvision,
+		ProtocolVersion:     2,
+		FeaturesJSON:        featuresJSON,
+		CredentialHash:      credHash,
+		WGPublicKey:         strings.TrimSpace(req.WGPublicKey),
+		WGEndpoint:          strings.TrimSpace(req.WGEndpoint),
+		AgentVersion:        strings.TrimSpace(req.AgentVersion),
+		CreatedAt:           now,
+		UpdatedAt:           now,
 	}
 
 	if err := st.SaveWorkerNode(ctx, node); err != nil {

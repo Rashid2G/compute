@@ -317,3 +317,109 @@ func TestBootstrapAutoKernelSrcAndValidation(t *testing.T) {
 		t.Fatalf("expected COMPUTE_KERNEL_SHA256 error, got %v", err)
 	}
 }
+
+func TestBootstrapProgressCallbacksAndCloudImg(t *testing.T) {
+	kernel := fakeKernel()
+	cloudImg := []byte("fake-qcow2-image-content")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/vmlinux":
+			_, _ = w.Write(kernel)
+		case "/cloudimg.img":
+			_, _ = w.Write(cloudImg)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	var updates []StepUpdate
+	res, err := Bootstrap(context.Background(), BootstrapOptions{
+		Mode:            ModeAuto,
+		ImagesDir:       dir,
+		KernelURL:       srv.URL + "/vmlinux",
+		KernelSHA256:    sum(kernel),
+		IncludeCloudImg: true,
+		CloudImgURL:     srv.URL + "/cloudimg.img",
+		CloudImgSHA256:  sum(cloudImg),
+		CurrentArch:     "amd64",
+		AllowPlainHTTP:  true,
+		BuildRootfs: func(ctx context.Context, o BootstrapOptions, dstPath string) error {
+			return os.WriteFile(dstPath, fakeRootfs(), 0644)
+		},
+		OnStep: func(u StepUpdate) {
+			updates = append(updates, u)
+		},
+	})
+	if err != nil {
+		t.Fatalf("Bootstrap: %v", err)
+	}
+	if len(res.Downloaded) != 3 {
+		t.Fatalf("expected 3 installed artifacts (kernel, rootfs, cloudimg), got %v", res.Downloaded)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "ubuntu-24.04-cloudimg.img")); err != nil {
+		t.Fatalf("cloud image missing: %v", err)
+	}
+
+	doneSteps := map[string]bool{}
+	for _, u := range updates {
+		if u.Status == "done" {
+			doneSteps[u.Step] = true
+		}
+	}
+	for _, step := range []string{"ssh_key", "kernel", "rootfs", "cloudimg"} {
+		if !doneSteps[step] {
+			t.Fatalf("expected step %q to reach done; updates=%+v", step, updates)
+		}
+	}
+
+	// EnsureSSHKey idempotency
+	generated, err := EnsureSSHKey(filepath.Join(dir, "ssh", "id_ed25519"))
+	if err != nil {
+		t.Fatalf("EnsureSSHKey: %v", err)
+	}
+	if generated {
+		t.Fatal("expected existing SSH key to be reused")
+	}
+}
+
+func TestBootstrapCloudImgFailureIsNonFatal(t *testing.T) {
+	kernel := fakeKernel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/vmlinux":
+			_, _ = w.Write(kernel)
+		default:
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	var cloudFailed bool
+	_, err := Bootstrap(context.Background(), BootstrapOptions{
+		Mode:            ModeAuto,
+		ImagesDir:       dir,
+		KernelURL:       srv.URL + "/vmlinux",
+		KernelSHA256:    sum(kernel),
+		IncludeCloudImg: true,
+		CloudImgURL:     srv.URL + "/missing.img",
+		CurrentArch:     "amd64",
+		AllowPlainHTTP:  true,
+		BuildRootfs: func(ctx context.Context, o BootstrapOptions, dstPath string) error {
+			return os.WriteFile(dstPath, fakeRootfs(), 0644)
+		},
+		OnStep: func(u StepUpdate) {
+			if u.Step == "cloudimg" && u.Status == "failed" {
+				cloudFailed = true
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("expected cloudimg failure to be non-fatal, got error: %v", err)
+	}
+	if !cloudFailed {
+		t.Fatal("expected cloudimg step to report failed status")
+	}
+}

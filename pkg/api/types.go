@@ -468,9 +468,11 @@ type NodeInviteCreateRequest struct {
 	PoolID           string            `json:"pool_id,omitempty"`
 	Labels           map[string]string `json:"labels,omitempty"`
 	Runtimes         []string          `json:"runtimes,omitempty"`
+	AutoProvision    bool              `json:"auto_provision,omitempty"`
 	Reusable         bool              `json:"reusable,omitempty"`
 	MaxUses          int               `json:"max_uses,omitempty"`
 	ExpiresInSeconds int               `json:"expires_in_seconds,omitempty"`
+	ControlPlaneURL  string            `json:"control_plane_url,omitempty"`
 }
 
 // NodeInviteResponse describes a node join invite. Token, InstallCommand, and
@@ -484,6 +486,7 @@ type NodeInviteResponse struct {
 	PoolID               string            `json:"pool_id"`
 	Labels               map[string]string `json:"labels,omitempty"`
 	Runtimes             []string          `json:"runtimes,omitempty"`
+	AutoProvision        bool              `json:"auto_provision,omitempty"`
 	Reusable             bool              `json:"reusable"`
 	MaxUses              int               `json:"max_uses"`
 	UseCount             int               `json:"use_count"`
@@ -491,8 +494,55 @@ type NodeInviteResponse struct {
 	ExpiresAt            int64             `json:"expires_at"`
 	RevokedAt            *int64            `json:"revoked_at,omitempty"`
 	CreatedAt            int64             `json:"created_at"`
+	ControlPlaneURL      string            `json:"control_plane_url,omitempty"`
+	ReachabilityWarning  string            `json:"reachability_warning,omitempty"`
 	InstallCommand       string            `json:"install_command,omitempty"`
 	DockerComposeCommand string            `json:"docker_compose_command,omitempty"`
+}
+
+// NodeReachabilityResponse describes how remote worker nodes can reach this
+// control plane, including detected LAN/Tailscale candidate URLs and any
+// loopback-only binding warning.
+type NodeReachabilityResponse struct {
+	ListenAddr     string   `json:"listen_addr"`
+	LoopbackOnly   bool     `json:"loopback_only"`
+	PublicURL      string   `json:"public_url,omitempty"`
+	RecommendedURL string   `json:"recommended_url"`
+	CandidateURLs  []string `json:"candidate_urls,omitempty"`
+	Warning        string   `json:"warning,omitempty"`
+	Remediation    string   `json:"remediation,omitempty"`
+}
+
+// WorkerProvisionAPIRequest requests installation/setup of runtimes or host components on a worker.
+type WorkerProvisionAPIRequest struct {
+	Components        []string `json:"components"`
+	InstallBaseImages bool     `json:"install_base_images,omitempty"`
+	ImageMode         string   `json:"image_mode,omitempty"`
+}
+
+// WorkerProvisionAPIResponse is returned when a worker provisioning operation is queued.
+type WorkerProvisionAPIResponse struct {
+	OperationID string   `json:"operation_id"`
+	WorkerID    string   `json:"worker_id"`
+	Status      string   `json:"status"`
+	Components  []string `json:"components"`
+}
+
+// WorkerProfileUpdateRequest configures desired-state runtimes and auto-provisioning on a worker.
+type WorkerProfileUpdateRequest struct {
+	DesiredRuntimes []string `json:"desired_runtimes"`
+	AutoProvision   *bool    `json:"auto_provision,omitempty"`
+	ConvergeNow     bool     `json:"converge_now,omitempty"`
+}
+
+// WorkerConvergeResponse reports the result of a desired-state convergence check on a worker.
+type WorkerConvergeResponse struct {
+	WorkerID        string   `json:"worker_id"`
+	Status          string   `json:"status"` // "converged", "provisioning", "missing_components", "skipped"
+	DesiredRuntimes []string `json:"desired_runtimes,omitempty"`
+	Missing         []string `json:"missing,omitempty"`
+	OperationID     string   `json:"operation_id,omitempty"`
+	Message         string   `json:"message,omitempty"`
 }
 
 // NodeJoinRequest exchanges an invite token for a unique per-node bearer credential.

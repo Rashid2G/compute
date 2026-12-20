@@ -521,3 +521,96 @@ func TestEndToEndNodeInviteJoinConnectAndRevoke(t *testing.T) {
 		t.Fatalf("expected 401 for revoked credential, got %d", dialResp.StatusCode)
 	}
 }
+
+func TestNodeReachability_LoopbackWarningAndAutoDetectedIP(t *testing.T) {
+	origDetect := hostReachableIPsFunc
+	hostReachableIPsFunc = func() []string { return []string{"100.64.2.15", "192.168.1.50"} }
+	t.Cleanup(func() { hostReachableIPsFunc = origDetect })
+
+	srv, _ := newInvitesTestServer(t)
+	srv.cfg.Server.PublicURL = ""
+	srv.cfg.Server.ListenAddr = "127.0.0.1:18080"
+
+	// 1. Loopback-only daemon reports warning + remediation + candidate IPs.
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18080/api/v1/nodes/reachability", nil)
+	rec := httptest.NewRecorder()
+	srv.handleNodeReachability(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/nodes/reachability status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var reach api.NodeReachabilityResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &reach); err != nil {
+		t.Fatalf("decode reachability: %v", err)
+	}
+	if !reach.LoopbackOnly {
+		t.Fatalf("expected loopback_only=true")
+	}
+	if reach.Warning == "" || reach.Remediation == "" {
+		t.Fatalf("expected non-empty warning and remediation for loopback-only daemon: %+v", reach)
+	}
+	if len(reach.CandidateURLs) < 2 || reach.CandidateURLs[0] != "http://100.64.2.15:18080" {
+		t.Fatalf("unexpected candidate_urls: %+v", reach.CandidateURLs)
+	}
+
+	// Creating an invite on a loopback-only daemon surfaces reachability_warning.
+	invReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18080/api/v1/nodes/invites", strings.NewReader(`{"pool_id":"default"}`))
+	invRec := httptest.NewRecorder()
+	srv.handleNodeInvites(invRec, invReq)
+	if invRec.Code != http.StatusCreated {
+		t.Fatalf("POST invite status=%d body=%s", invRec.Code, invRec.Body.String())
+	}
+	var inv api.NodeInviteResponse
+	if err := json.Unmarshal(invRec.Body.Bytes(), &inv); err != nil {
+		t.Fatalf("decode invite: %v", err)
+	}
+	if inv.ReachabilityWarning == "" {
+		t.Fatalf("expected reachability_warning on loopback-only daemon")
+	}
+
+	// 2. Exposed daemon (0.0.0.0:18080) auto-substitutes detected IP even when accessed via localhost.
+	srv.cfg.Server.ListenAddr = "0.0.0.0:18080"
+	invReq2 := httptest.NewRequest(http.MethodPost, "http://localhost:18080/api/v1/nodes/invites", strings.NewReader(`{"pool_id":"default"}`))
+	invRec2 := httptest.NewRecorder()
+	srv.handleNodeInvites(invRec2, invReq2)
+	if invRec2.Code != http.StatusCreated {
+		t.Fatalf("POST invite on exposed daemon status=%d body=%s", invRec2.Code, invRec2.Body.String())
+	}
+	var inv2 api.NodeInviteResponse
+	if err := json.Unmarshal(invRec2.Body.Bytes(), &inv2); err != nil {
+		t.Fatalf("decode invite2: %v", err)
+	}
+	if inv2.ControlPlaneURL != "http://100.64.2.15:18080" {
+		t.Fatalf("expected auto-detected control_plane_url http://100.64.2.15:18080, got %q", inv2.ControlPlaneURL)
+	}
+	if inv2.ReachabilityWarning != "" {
+		t.Fatalf("expected no reachability_warning on exposed daemon, got %q", inv2.ReachabilityWarning)
+	}
+	if !strings.Contains(inv2.InstallCommand, "http://100.64.2.15:18080/join/install.sh") {
+		t.Fatalf("install command should use detected IP: %s", inv2.InstallCommand)
+	}
+	if !strings.Contains(inv2.DockerComposeCommand, "COMPUTE_POOL_ID='default'") {
+		t.Fatalf("compose command should use COMPUTE_POOL_ID: %s", inv2.DockerComposeCommand)
+	}
+
+	// 3. Explicit control_plane_url override is honored and invalid URLs are rejected.
+	overrideReq := httptest.NewRequest(http.MethodPost, "http://localhost:18080/api/v1/nodes/invites", strings.NewReader(`{"pool_id":"gpu","control_plane_url":"https://compute.tailnet.ts.net"}`))
+	overrideRec := httptest.NewRecorder()
+	srv.handleNodeInvites(overrideRec, overrideReq)
+	if overrideRec.Code != http.StatusCreated {
+		t.Fatalf("POST invite with override status=%d body=%s", overrideRec.Code, overrideRec.Body.String())
+	}
+	var inv3 api.NodeInviteResponse
+	if err := json.Unmarshal(overrideRec.Body.Bytes(), &inv3); err != nil {
+		t.Fatalf("decode invite3: %v", err)
+	}
+	if inv3.ControlPlaneURL != "https://compute.tailnet.ts.net" {
+		t.Fatalf("expected override control_plane_url, got %q", inv3.ControlPlaneURL)
+	}
+
+	badReq := httptest.NewRequest(http.MethodPost, "http://localhost:18080/api/v1/nodes/invites", strings.NewReader(`{"control_plane_url":"https://user:pass@bad.example"}`))
+	badRec := httptest.NewRecorder()
+	srv.handleNodeInvites(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for control_plane_url with credentials, got %d", badRec.Code)
+	}
+}

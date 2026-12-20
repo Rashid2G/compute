@@ -360,23 +360,26 @@ func handleNodeInviteCommand(ctx context.Context, client *DaemonClient, args []s
 	name := fs.String("name", "", "Pin invite to a specific node name")
 	pool := fs.String("pool", "default", "Target worker pool ID")
 	runtimes := fs.String("runtimes", "auto", "Allowed runtimes: auto or comma-separated (firecracker,qemu,podman)")
+	autoProvision := fs.Bool("auto-provision", false, "Automatically install missing desired runtimes when the node enrolls")
 	var labels stringSliceFlag
 	fs.Var(&labels, "label", "Node label in key=value format (repeatable)")
 	reusable := fs.Bool("reusable", false, "Allow multiple nodes to join with this invite")
 	maxUses := fs.Int("max-uses", 0, "Maximum number of joins allowed")
 	expires := fs.String("expires", "1h", "Invite expiration duration (e.g. 15m, 1h, 24h, 7d)")
+	controlPlane := fs.String("control-plane", "", "Override the control-plane URL embedded in the join command (e.g. http://192.168.1.10:18080)")
 	wait := fs.Bool("wait", false, "Wait on /api/v1/ws until the node connects")
 	waitTimeout := fs.String("wait-timeout", "5m", "Timeout for --wait (e.g. 5m, 10m)")
 	asJSON := fs.Bool("json", false, "Output result as JSON")
 
 	reordered := reorderFlagsFirst(args, map[string]bool{
-		"name":         true,
-		"pool":         true,
-		"runtimes":     true,
-		"label":        true,
-		"max-uses":     true,
-		"expires":      true,
-		"wait-timeout": true,
+		"name":          true,
+		"pool":          true,
+		"runtimes":      true,
+		"label":         true,
+		"max-uses":      true,
+		"expires":       true,
+		"control-plane": true,
+		"wait-timeout":  true,
 	})
 	if err := fs.Parse(reordered); err != nil {
 		os.Exit(1)
@@ -416,9 +419,11 @@ func handleNodeInviteCommand(ctx context.Context, client *DaemonClient, args []s
 		PoolID:           strings.TrimSpace(*pool),
 		Labels:           labelMap,
 		Runtimes:         parsedRuntimes,
+		AutoProvision:    *autoProvision,
 		Reusable:         *reusable,
 		MaxUses:          *maxUses,
 		ExpiresInSeconds: int64(expDur / time.Second),
+		ControlPlaneURL:  strings.TrimSpace(*controlPlane),
 	}
 
 	inv, err := client.CreateNodeInvite(ctx, req)
@@ -464,6 +469,13 @@ func handleNodeInviteCommand(ctx context.Context, client *DaemonClient, args []s
 		}
 		if inv.Token != "" {
 			fmt.Printf("  Token:    %s\n", inv.Token)
+		}
+		if inv.ControlPlaneURL != "" {
+			fmt.Printf("  URL:      %s\n", inv.ControlPlaneURL)
+		}
+		if inv.ReachabilityWarning != "" {
+			fmt.Println()
+			fmt.Printf("WARNING: %s\n", inv.ReachabilityWarning)
 		}
 		installCmd := inv.InstallCommand
 		if installCmd == "" && inv.Token != "" {
@@ -713,6 +725,21 @@ func handleWorkerCommand(ctx context.Context, client *DaemonClient, args []strin
 
 	case "invites":
 		handleNodeInvitesCommand(ctx, client, args[1:])
+
+	case "ssh", "shell":
+		handleWorkerShellCommand(ctx, client, args[1:])
+
+	case "probe":
+		handleWorkerProbeCommand(ctx, client, args[1:])
+
+	case "setup", "provision":
+		handleWorkerSetupCommand(ctx, client, args[1:])
+
+	case "profile":
+		handleWorkerProfileCommand(ctx, client, args[1:])
+
+	case "converge":
+		handleWorkerConvergeCommand(ctx, client, args[1:])
 
 	case "revoke":
 		fs := flag.NewFlagSet("node revoke", flag.ContinueOnError)

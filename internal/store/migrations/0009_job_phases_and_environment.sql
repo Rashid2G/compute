@@ -24,3 +24,9 @@ CREATE INDEX IF NOT EXISTS idx_job_phases_job_id ON job_phases(job_id, step_inde
 -- +goose Down
 DROP INDEX IF EXISTS idx_job_phases_job_id;
 DROP TABLE IF EXISTS job_phases;
+ALTER TABLE jobs DROP COLUMN failure_phase;
+ALTER TABLE jobs DROP COLUMN execution_duration_ms;
+ALTER TABLE jobs DROP COLUMN env_setup_duration_ms;
+ALTER TABLE jobs DROP COLUMN template_id;
+ALTER TABLE jobs DROP COLUMN base_image;
+ALTER TABLE jobs DROP COLUMN environment_json;
