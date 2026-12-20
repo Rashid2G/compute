@@ -10,15 +10,17 @@ Workers connect **outbound** to the control plane over WebSocket (`ws://` or `ws
 
 By default, a fresh Compute install binds to `127.0.0.1:18080` (loopback-only) with the default `admin / admin` login so nothing is exposed accidentally. To invite remote nodes on your LAN or Tailscale network:
 
-1. **Install already exposed** (fresh machine):
+1. **Install already exposed as a systemd service** (fresh machine — no Docker required):
 
    ```bash
-   curl -fsSL https://raw.githubusercontent.com/Rashid2G/compute/main/scripts/install.sh | sudo bash -s -- --expose
+   curl -fsSL https://raw.githubusercontent.com/Rashid2G/compute/main/scripts/install.sh | sudo bash -s -- --systemd --expose
    ```
 
-   Or **expose an existing local install** in one command:
+   Or **configure/expose an existing local install** in one command:
 
    ```bash
+   sudo computed service install --expose   # installs/enables systemd service + exposes on 0.0.0.0:18080
+   # or if computed.service is already installed:
    sudo computed expose --restart
    ```
 
@@ -34,9 +36,22 @@ By default, a fresh Compute install binds to `127.0.0.1:18080` (loopback-only) w
 
 ---
 
-## Decoupled Master & KVM Workers (Docker Compose)
+## Decoupled Master & KVM Workers (Native systemd or Docker Compose)
 
-Run an unprivileged control plane (`compute-master`) with `docker-compose.master.yml` and expand compute capacity horizontally across any number of Linux `/dev/kvm` worker machines with `docker-compose.worker.yml`.
+Run a control-plane-only master (`--mode master`, no `/dev/kvm` required) natively via systemd **or** via `docker-compose.master.yml`, and expand compute capacity horizontally across any number of Linux `/dev/kvm` worker machines.
+
+### Native systemd Master (No Docker)
+
+```bash
+# Single-script install in master mode:
+curl -fsSL https://raw.githubusercontent.com/Rashid2G/compute/main/scripts/install.sh | sudo bash -s -- --systemd --mode master --expose
+
+# Or directly from an existing computed binary (system-wide or rootless user service):
+sudo computed service install --mode master --expose
+computed service install --user-service --mode master --expose
+```
+
+### Docker Compose Master (Optional)
 
 ---
 

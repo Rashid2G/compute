@@ -13,6 +13,8 @@ export type {
   NodeInviteCreateRequest,
   NodeInviteResponse,
   NodeReachabilityResponse,
+  TailscaleServeToggleRequest,
+  TailscaleStatusResponse,
   NodeJoinRequest,
   NodeJoinResponse,
 } from './types.generated';

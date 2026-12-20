@@ -5,15 +5,39 @@ Compute supports two streamlined installation paths, both of which start
 `ubuntu-24.04.ext4`, optional QEMU cloud image) and the internal SSH key
 automatically in the background after the daemon is running:
 
-1. **Single-script native install (recommended)** — installs `computed` and
-   `compute` CLI, creates `/var/lib/compute` (system/root) or `~/.compute`
-   (non-root user), installs `computed.service`, and starts the daemon:
+1. **Native systemd service (recommended — no Docker required)** — installs
+   `computed` and `compute` CLI, creates `/var/lib/compute` (system/root) or
+   `~/.compute` (non-root user), persists boot-time kernel modules/sysctls,
+   installs and enables `computed.service` to start on boot, and starts the
+   daemon immediately:
 
    ```bash
-   curl -fsSL https://raw.githubusercontent.com/Rashid2G/compute/main/scripts/install.sh | sudo bash
+   # One-command installer:
+   curl -fsSL https://raw.githubusercontent.com/Rashid2G/compute/main/scripts/install.sh | sudo bash -s -- --systemd
+
+   # Or from a local checkout:
+   sudo ./scripts/install.sh --systemd --from-source
+
+   # Or directly from an existing `computed` binary:
+   sudo computed service install              # loopback (127.0.0.1:18080)
+   sudo computed service install --expose     # LAN/Tailscale (0.0.0.0:18080 + generated password)
+   computed service install --user-service    # non-root systemd user unit
+
+   # Inspect, follow logs, or uninstall:
+   computed service status
+   computed service logs -f
+   sudo computed service uninstall
+
+   # Verify image bootstrap and host readiness:
    compute setup status --wait
    compute doctor
    ```
+
+   Running `computed` natively under systemd uses `KillMode=process`, so running
+   Firecracker microVMs stay alive across daemon restarts and upgrades and are
+   re-adopted by PID automatically. Boot-time modules (`/etc/modules-load.d/compute.conf`)
+   and sysctls (`/etc/sysctl.d/99-compute.conf`) ensure networking is ready
+   automatically after host reboots.
 
 2. **Docker Compose** — runs `computed` (with bundled Firecracker, Jailer,
    QEMU, and Podman) via `docker compose up -d`. **No `.env` file, no host
@@ -32,11 +56,12 @@ are opt-in profiles.
 | OS | Linux, `x86_64` or `arm64` |
 | Virtualization | KVM enabled (`/dev/kvm` present; nested virtualization enabled on VM hosts) |
 | Kernel | cgroup v2 unified hierarchy (`/sys/fs/cgroup/cgroup.controllers`); `tun`, `bridge`, and `br_netfilter` modules (`vhost_net` optional) |
-| Docker | Docker Engine 24+ (**rootful**) with the Compose v2 plugin (2.20+) |
-| Firecracker | **Not required on host** — bundled inside the daemon/worker container image |
+| Systemd *(native install)* | Standard Linux systemd (`systemctl`); **Docker is not required** |
+| Docker *(optional)* | Docker Engine 24+ (**rootful**) with Compose v2.20+ — only needed if you choose the Docker Compose deployment path |
+| Firecracker | Installed automatically by `./scripts/install.sh` for native installs (or bundled inside the Docker image) |
 | Disk | 10 GB free minimum; base images plus VM disks need additional sparse/disk headroom |
 | Memory | 4 GB recommended; sandboxes default to 2 GB RAM and queue when host memory is insufficient |
-| Privileges | `computed` runs `privileged` with `network_mode: host` and `cgroup: host` |
+| Privileges | System service runs as `root` (or privileged host-network container in Docker) to manage `mft3br0`, TAP devices, and `nftables` |
 
 Verify KVM support on your host (especially inside a cloud VM, Proxmox, or VMware guest):
 
@@ -45,32 +70,99 @@ ls -l /dev/kvm
 grep -E 'vmx|svm' /proc/cpuinfo
 ```
 
-## 1. Quickstart (`./scripts/install.sh` + `docker compose up -d`)
+## 1. Native systemd Service (Recommended — No Docker)
 
-From a fresh clone:
+Run `computed` directly on Linux as a systemd service that starts automatically on boot, with zero Docker dependency.
+
+### Option A: Single-Script Installer
 
 ```bash
-# Step 1: Prepare host, download Firecracker kernel, build Ubuntu 24.04 rootfs, and generate internal SSH key
-./scripts/install.sh
+# Install binaries, Firecracker, config, boot sysctls/modules, and enable + start computed.service
+curl -fsSL https://raw.githubusercontent.com/Rashid2G/compute/main/scripts/install.sh | sudo bash -s -- --systemd
 
-# Step 2: Start the daemon container
+# Expose beyond loopback immediately (0.0.0.0:18080 + auto-detected LAN/Tailscale URL + generated admin password)
+curl -fsSL https://raw.githubusercontent.com/Rashid2G/compute/main/scripts/install.sh | sudo bash -s -- --systemd --expose
+```
+
+### Option B: Build & Install from a Local Checkout
+
+```bash
+sudo ./scripts/install.sh --systemd --from-source
+# or build and install the systemd service directly:
+make build && sudo ./bin/computed service install
+```
+
+### Option C: Configure Directly with `computed service` (or `compute setup systemd`)
+
+If you already downloaded or built the `computed` binary:
+
+```bash
+# System-wide service (runs as root, starts on boot via multi-user.target)
+sudo computed service install
+
+# System-wide service exposed on LAN/Tailscale (auto-generates mode-0600 password in /etc/compute/compute.env)
+sudo computed service install --expose
+
+# Control-plane-only master node (no /dev/kvm required)
+sudo computed service install --mode master --expose
+
+# Non-root systemd user service (~/.config/systemd/user/computed.service + loginctl enable-linger)
+computed service install --user-service --mode master
+
+# Preview rendered unit and planned files without modifying the host
+sudo computed service install --dry-run
+```
+
+`compute setup systemd` delegates directly to `computed service` (for example, `sudo compute setup systemd --expose` or `compute setup systemd status`).
+
+### What `computed service install` Configures
+
+| Artifact | System Scope (`sudo`) | User Scope (`--user-service`) |
+| --- | --- | --- |
+| Binary | `/usr/local/bin/computed` (atomically installed) | `~/.local/bin/computed` |
+| Systemd Unit | `/etc/systemd/system/computed.service` (`multi-user.target`) | `~/.config/systemd/user/computed.service` (`default.target`) |
+| Daemon Config | `/etc/compute/daemon.json` | `~/.compute/daemon.json` |
+| Environment / Secrets | `/etc/compute/compute.env` (`chmod 0600`) | `~/.compute/compute.env` (`chmod 0600`) |
+| Data Directory | `/var/lib/compute` | `~/.compute` |
+| Boot Persistence | `/etc/modules-load.d/compute.conf` & `/etc/sysctl.d/99-compute.conf` | `loginctl enable-linger <user>` |
+
+### Managing the Service
+
+```bash
+computed service status            # unit path, boot-enabled state, active state, PID, and /api/v1/health probe
+computed service logs -f           # stream journald logs
+sudo computed service restart      # restart daemon (KillMode=process keeps running microVMs alive)
+sudo computed service stop         # stop daemon
+sudo computed service disable      # disable start on boot
+sudo computed service enable       # re-enable start on boot
+sudo computed service uninstall    # stop, disable, and remove unit (preserves data; add --purge-sysctl to remove boot sysctl/modules files)
+```
+
+---
+
+## 2. Docker Compose (Optional Alternative)
+
+If you prefer containerized deployment over a native systemd service, start `computed` via Docker Compose:
+
+```bash
 docker compose up -d
 ```
 
-Or run both in one step with `make up` (which automatically runs `./scripts/install.sh` when `./data/images` is missing):
+To pre-build host base images before starting containers (or use `make up`):
 
 ```bash
-make up
+./scripts/install.sh --docker
+docker compose up -d
 ```
 
-What `./scripts/install.sh` does with live progress output:
+What `./scripts/install.sh --docker` does with live progress output:
 
 1. Loads required host kernel modules (`tun`, `bridge`, `br_netfilter`, `vhost_net`, `nf_nat`) and enables `net.ipv4.ip_forward=1` (`./scripts/host-prepare.sh`).
 2. Runs read-only host readiness checks (`./scripts/preflight.sh`).
 3. Downloads and SHA-256-verifies the pinned Firecracker CI kernel (`./data/images/vmlinux`) via `./scripts/build-kernel.sh`.
 4. Generates the internal Ed25519 SSH key at `./data/images/ssh/id_ed25519` and builds the Ubuntu 24.04 ext4 root filesystem (`./data/images/ubuntu-24.04.ext4`) via `./scripts/build-rootfs.sh`.
 
-Then `docker compose up -d` builds/starts `computed` on `127.0.0.1:18080`, configures the `mft3br0` bridge and NAT/forwarding rules, and mounts the **embedded Web Dashboard** on the same `:18080` port.
+Then `docker compose up -d` starts `computed` on `127.0.0.1:18080`, configures the `mft3br0` bridge and NAT/forwarding rules, and mounts the **embedded Web Dashboard** on the same `:18080` port.
 
 Watch daemon logs:
 
@@ -86,7 +178,7 @@ docker compose logs -f computed
 
 ### Default Credentials & Post-Installation Access
 
-Right after quick installation (`./scripts/install.sh` and `docker compose up -d`), Compute initializes with the following default credentials, accounts, and endpoints:
+Right after installation (native systemd or Docker Compose), Compute initializes with the following default credentials, accounts, and endpoints:
 
 | Component | Default Value | Description / Usage |
 | --- | --- | --- |
@@ -97,7 +189,7 @@ Right after quick installation (`./scripts/install.sh` and `docker compose up -d
 | **CLI Login** | `compute auth login --username admin --password admin` | Authenticates against `http://127.0.0.1:18080` |
 | **Sandbox Guest User** | `compute` | Default guest user (UID 1000) with passwordless `sudo` rights |
 | **Sandbox Root User** | `root` | Root account (UID 0); switch via `sudo su -` or `sudo -i` |
-| **Sandbox SSH Key** | `./data/images/ssh/id_ed25519` | Key pair generated during install; used by `compute sandbox ssh` |
+| **Sandbox SSH Key** | `/var/lib/compute/images/ssh/id_ed25519` (or `./data/images/ssh/id_ed25519`) | Key pair generated during install; used by `compute sandbox ssh` |
 | **Sandbox SSH Password** | *Disabled by default* | Opt-in per sandbox via `--ssh-password <secret>` on creation |
 | **Default Guest Image** | `ubuntu-24` | Ubuntu 24.04 LTS (`./data/images/ubuntu-24.04.ext4`) |
 | **Default Guest Kernel** | `vmlinux` | Firecracker CI kernel (`./data/images/vmlinux`) |
@@ -108,19 +200,17 @@ Right after quick installation (`./scripts/install.sh` and `docker compose up -d
 > **Security Guardrail**: The default credentials (`admin` / `admin`) are permitted **only on loopback addresses** (`127.0.0.1` / `localhost`). If you expose Compute over LAN, Tailscale, or the public internet (`COMPUTE_BIND_ADDRESS=0.0.0.0`), `computed` **refuses to start** until you set a secure `COMPUTE_ADMIN_PASSWORD` (or `COMPUTE_ADMIN_SECRET`) in `.env`.
 
 
-## 2. Preflight & `.env` Configuration (Required for Non-Loopback)
+## 3. Configuration & Non-Loopback Access
 
-If you want to run individual setup steps manually before starting:
+For **native systemd** installs, expose the daemon beyond loopback in one command:
 
 ```bash
-./scripts/preflight.sh
-sudo ./scripts/host-prepare.sh
-make build-images
+sudo computed service install --expose
+# or, on an already-installed service:
+sudo computed expose --restart
 ```
 
-Out of the box, no `.env` file is needed. The daemon binds to loopback
-(`127.0.0.1:18080`) with default administrator credentials (`admin` / `admin`).
-To customize settings or expose the API beyond loopback, create `.env`:
+For **Docker Compose** installs, out of the box no `.env` file is needed. The daemon binds to loopback (`127.0.0.1:18080`) with default administrator credentials (`admin` / `admin`). To customize settings or expose the API beyond loopback, create `.env`:
 
 ```bash
 cp .env.example .env
@@ -179,7 +269,7 @@ On an air-gapped host, supply a local uncompressed ELF kernel with
 `docker compose up -d`. The bootstrap is idempotent and reuses existing verified
 artifacts.
 
-## 3. Verify
+## 4. Verify
 
 ```bash
 curl -fsS http://127.0.0.1:18080/api/v1/health
@@ -200,7 +290,7 @@ docker compose exec computed /usr/local/bin/compute doctor
 
 Open the embedded Web Dashboard at <http://127.0.0.1:18080/>.
 
-## 4. First Sandbox
+## 5. First Sandbox
 
 Point the CLI at the daemon and log in (if you deployed via Docker Compose without building `./bin/compute` on the host, run `alias compute="docker compose exec computed /usr/local/bin/compute"` first):
 
@@ -222,7 +312,7 @@ or free host memory and run `compute sandbox start demo`.
 The host should show `mft3br0` and, while a sandbox runs, `mftap-*` devices.
 Sandbox guests receive addresses from the configured NAT subnet.
 
-## 5. Multi-Node Workers, Load Balancing & Live Migration
+## 6. Multi-Node Workers, Load Balancing & Live Migration
 
 Single-host installs run sandboxes and jobs locally on `nod_host_local` without needing remote workers. To scale across multiple Linux KVM hosts, enroll `compute-worker` nodes over outbound WebSockets.
 
@@ -340,6 +430,25 @@ sha256sum --check --ignore-missing checksums.txt
 
 ## Upgrade
 
+### Native systemd Install
+
+From source:
+
+```bash
+git pull
+make build-ui && make build && sudo ./bin/computed service install
+```
+
+Or re-run the single-script installer:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Rashid2G/compute/main/scripts/install.sh | sudo bash -s -- --systemd
+```
+
+Existing `/etc/compute/daemon.json`, `/etc/compute/compute.env`, and `/var/lib/compute` data are preserved. The binary is replaced atomically and `computed.service` runs with `KillMode=process`, so running Firecracker microVMs stay alive across daemon upgrades and are re-adopted by PID when `computed` restarts.
+
+### Docker Compose Install
+
 Source installs build the image locally:
 
 ```bash
@@ -357,25 +466,23 @@ Firecracker processes die with the daemon: on startup the control plane marks
 those sandboxes `stopped` and restarts the ones with `desired_running=true`.
 Before exiting, the daemon asks running guests to `sync` their disks so writes
 are not lost and the filesystems stay consistent. Expect running sandboxes to
-reboot once; their disks and data survive. (The legacy systemd install keeps the
-daemon process separate from Firecracker, so there it re-adopts running VMs by
-PID instead.)
-
-If you run the legacy systemd units instead of Compose, add
-`COMPUTE_ADMIN_PASSWORD` (or `COMPUTE_ADMIN_SECRET`) to the daemon's
-`EnvironmentFile` before upgrading: authentication is now enabled by default
-and `computed` refuses to start without a credential.
+reboot once; their disks and data survive.
 
 ## Backup
 
 Stop the daemon and sandboxes first so the SQLite database and VM disks are
-consistent, then archive the data directory. The daemon writes as root inside
-the container (database, `images/ssh` private key, VM disks), so the archive
-command needs `sudo`. VM disks are sparse 50 GB files: `--sparse` keeps the
-archive small instead of copying tens of gigabytes of holes.
+consistent, then archive the data directory. VM disks are sparse 50 GB files:
+`--sparse` keeps the archive small instead of copying tens of gigabytes of holes.
 
 ```bash
-./bin/compute sandbox stop '*' || true   # quoted: the CLI expands the glob
+# Native systemd install:
+compute sandbox stop '*' || true   # quoted: the CLI expands the glob
+sudo computed service stop
+sudo tar --sparse -C /var/lib/compute -czf compute-backup-$(date +%F).tar.gz .
+sudo computed service start
+
+# Docker Compose install:
+./bin/compute sandbox stop '*' || true
 docker compose stop computed
 sudo tar --sparse -C ./data -czf compute-backup-$(date +%F).tar.gz .
 docker compose start computed
@@ -387,9 +494,24 @@ On a typical host, a full archive of a small install is roughly 500 MB and takes
 several minutes, mostly gzip on the multi-gigabyte images.
 
 If you only need the control-plane state (no VM disks), back up
-`data/data/state.db`, `data/data/master.key`, and `data/images/ssh/` (or `<master-data>/data/` in master mode) instead.
+`/var/lib/compute/data/state.db`, `/var/lib/compute/data/master.key`, and `/var/lib/compute/images/ssh/` (or `./data/...` in Compose).
 
 ## Uninstall
+
+### Native systemd Install
+
+```bash
+# Stop, disable on boot, and remove computed.service (preserves /var/lib/compute and /etc/compute)
+sudo computed service uninstall --purge-sysctl
+
+# Optionally remove binaries, config, and data (irreversible)
+sudo rm -f /usr/local/bin/computed /usr/local/bin/compute /usr/local/bin/compute-worker /usr/local/bin/compute-agent
+sudo rm -rf /etc/compute /var/lib/compute
+```
+
+For a user-scope service: `computed service uninstall --user-service`.
+
+### Docker Compose Install
 
 ```bash
 docker compose --profile gui --profile worker down
@@ -399,8 +521,7 @@ docker compose down -v
 sudo rm -rf ./data
 ```
 
-The host prep changes (`sysctl net.ipv4.ip_forward=1`, loaded modules, the
-`mft3br0` bridge) are not reverted automatically.
+The host bridge (`mft3br0`) and currently loaded kernel modules are not torn down automatically.
 
 ## Troubleshooting
 

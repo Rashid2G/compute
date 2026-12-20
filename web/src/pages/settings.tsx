@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import {
   Activity,
   KeyRound,
@@ -10,6 +11,8 @@ import {
   Sun,
 } from 'lucide-react';
 
+import { TailscaleServePanel } from '@/components/tailscale-serve-panel';
+import { api } from '@/lib/api';
 import { formatMemory } from '@/lib/format';
 import type { PageId, SettingsTabId } from '@/lib/navigation';
 import type {
@@ -21,6 +24,7 @@ import type {
   NetworkConfig,
   PortForwardRecord,
   StatsResult,
+  TailscaleStatusResponse,
   Template,
   VM,
   VolumeRecord,
@@ -97,6 +101,34 @@ export function SettingsPage({
   const selectTab = (tab: SettingsTabId) => {
     onTabChange?.(tab);
   };
+
+  const isAdmin =
+    !currentUser ||
+    currentUser.role === 'admin' ||
+    currentUser.role === 'superadmin';
+  const [tailscaleStatus, setTailscaleStatus] =
+    useState<TailscaleStatusResponse | null>(null);
+  const [tailscaleLoading, setTailscaleLoading] = useState(false);
+
+  useEffect(() => {
+    if (activeTab !== 'general' || !isAdmin || !daemonOnline) return;
+    let cancelled = false;
+    setTailscaleLoading(true);
+    void api
+      .getTailscaleStatus()
+      .then((st) => {
+        if (!cancelled) setTailscaleStatus(st);
+      })
+      .catch(() => {
+        // Older daemon or non-admin
+      })
+      .finally(() => {
+        if (!cancelled) setTailscaleLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, isAdmin, daemonOnline]);
 
   const totalVolumeGB = volumes.reduce((acc, v) => acc + (v.size_gb || 0), 0);
 
@@ -288,6 +320,15 @@ export function SettingsPage({
               </div>
             </div>
           </div>
+
+          {isAdmin && (
+            <TailscaleServePanel
+              status={tailscaleStatus}
+              loading={tailscaleLoading}
+              listenAddr={config?.server?.listen}
+              onStatusChange={(next) => setTailscaleStatus(next)}
+            />
+          )}
         </div>
       )}
 

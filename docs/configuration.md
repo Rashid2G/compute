@@ -3,14 +3,15 @@
 Compute reads configuration from four layers, highest precedence last:
 
 1. built-in defaults (`internal/config.DefaultConfig`),
-2. an optional JSON config file (`--config`, `config/daemon.json`, or the image's `/etc/compute/daemon.json`),
-3. `COMPUTE_*` environment variables (the installer writes these to `.env`),
+2. an optional JSON config file (`--config`, `config/daemon.json`, `~/.compute/daemon.json`, or `/etc/compute/daemon.json`),
+3. `COMPUTE_*` environment variables (loaded from `/etc/compute/compute.env` or `~/.compute/compute.env` for native systemd installs, or `.env` for Docker Compose),
 4. command-line flags (`--listen`, `--db-path`, `--images-dir`, and so on).
 
-Environment variables apply even when no JSON config file exists, so a Docker
-Compose install needs no JSON editing. Malformed values fail fast and name the
-offending variable. Boolean variables accept `true/false`, `1/0`, `yes/no`, and
-`on/off`.
+Environment variables apply even when no JSON config file exists, so both
+systemd (`EnvironmentFile=-/etc/compute/compute.env`) and Docker Compose
+installs can override any setting without editing JSON. Malformed values fail
+fast and name the offending variable. Boolean variables accept `true/false`,
+`1/0`, `yes/no`, and `on/off`.
 
 The default install mounts only the data volume; `./config` is **not** mounted.
 Use `.env` for normal configuration, or add an override file that mounts a JSON
@@ -63,7 +64,7 @@ REST and WebSocket (`/api/v1/ws`) APIs; the `compute-gui` container (`:8080`,
 
 ### Default Quickstart Credentials and Accounts
 
-After running `./scripts/install.sh` and `docker compose up -d`, the following default accounts and credentials are initialized:
+After installing via native systemd (`./scripts/install.sh --systemd` or `sudo computed service install`) or Docker Compose (`docker compose up -d`), the following default accounts and credentials are initialized:
 
 - **Web UI & Control Plane**:
   - **URL**: `http://127.0.0.1:18080/` (or `http://localhost:18080/`)
@@ -121,7 +122,7 @@ rules for the sandbox subnet.
 | `COMPUTE_KERNEL_URL` | — | Custom kernel HTTPS URL (must pair with `COMPUTE_KERNEL_SHA256`). |
 | `COMPUTE_KERNEL_SHA256` | — | Expected SHA-256 hex digest for `COMPUTE_KERNEL_URL` or `COMPUTE_KERNEL_SRC`. |
 
-Host image bootstrap is performed by `./scripts/install.sh` (or `make build-images` / `make up`), which downloads and SHA-256-verifies the pinned Firecracker CI kernel (`vmlinux`), generates the internal Ed25519 SSH key (`./data/images/ssh/id_ed25519`), and builds the Ubuntu 24.04 rootfs (`ubuntu-24.04.ext4`) under `COMPUTE_HOST_DATA_DIR/images` (`./data/images`) before starting `computed`. Standalone CLI deployments can also run `computed init --images` (`COMPUTE_IMAGES_MODE=auto|download|prebuilt|build|none`).
+Base-image bootstrap runs automatically in the background after `computed` starts (`auto_bootstrap: true`; monitor with `compute setup status --wait` or trigger manually with `computed init --images`). For Docker Compose installs that prefer pre-building images before starting containers, run `./scripts/install.sh --docker` (or `make build-images`), which downloads and SHA-256-verifies the pinned Firecracker CI kernel (`vmlinux`), generates the internal Ed25519 SSH key, and builds the Ubuntu 24.04 rootfs (`ubuntu-24.04.ext4`).
 
 ## DNS
 

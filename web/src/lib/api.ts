@@ -40,6 +40,8 @@ import type {
   NodeInviteCreateRequest,
   NodeInviteResponse,
   NodeReachabilityResponse,
+  TailscaleServeToggleRequest,
+  TailscaleStatusResponse,
   OTelConfigRecord,
   OperationRecord,
   PoolMigrationResponse,
@@ -640,6 +642,19 @@ export const api = {
 
   getNodeReachability(): Promise<NodeReachabilityResponse> {
     return request<NodeReachabilityResponse>('/nodes/reachability');
+  },
+
+  getTailscaleStatus(): Promise<TailscaleStatusResponse> {
+    return request<TailscaleStatusResponse>('/nodes/tailscale');
+  },
+
+  setTailscaleServe(
+    req: TailscaleServeToggleRequest,
+  ): Promise<TailscaleStatusResponse> {
+    return request<TailscaleStatusResponse>('/nodes/tailscale/serve', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    });
   },
 
   listNodeInvites(): Promise<NodeInviteResponse[]> {

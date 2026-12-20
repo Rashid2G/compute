@@ -77,7 +77,8 @@ Compute (`on-demand-vms`) is a Go-based platform for managing isolated microVM a
 
 ## Local deployment & verification
 
-- **Docker Compose**: `./scripts/install.sh` prepares host kernel modules and builds base images (`vmlinux`, `ubuntu-24.04.ext4`, and internal SSH key) under `./data/images`, and `make up` (`docker compose up -d`) runs `./scripts/install.sh` automatically when images are missing; optionally copy `.env.example` to `.env` to customize settings and run `./scripts/preflight.sh`. Verify `GET /api/v1/health` and `GET /api/v1/ready`.
+- **Native systemd (recommended, no Docker)**: `sudo ./scripts/install.sh --systemd` or `sudo computed service install` (and `computed service install --user-service` for rootless user units) installs `computed`, enables automatic startup on boot, persists `/etc/modules-load.d/compute.conf` and `/etc/sysctl.d/99-compute.conf`, starts `computed.service`, and probes `/api/v1/health`. Manage with `computed service status|logs|restart|uninstall` or `compute setup systemd`.
+- **Docker Compose (optional)**: `make up` (`docker compose up -d`) starts `computed`, which bootstraps base images (`vmlinux`, `ubuntu-24.04.ext4`, and internal SSH key) in the background (or pre-build with `./scripts/install.sh --docker`); optionally copy `.env.example` to `.env` to customize settings and run `./scripts/preflight.sh`. Verify `GET /api/v1/health` and `GET /api/v1/ready`.
 - **DNS/edge (optional)**: authoritative DNS responder on port 53 (UDP+TCP) and HTTP edge listener on port 80 when `COMPUTE_DNS_ENABLED=true` and `COMPUTE_DNS_BASE_DOMAIN` is set (`docker-compose.yml` also falls back to `COMPUTE_DOMAIN` from `.env`). Sandbox hostnames are `<sandbox>.<username>.<domain>`; `api`/`gui`/`www` and the zone apex route to the daemon (see `docs/dns-ssh.md`).
 
 ## Agent delegation

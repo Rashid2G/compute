@@ -367,19 +367,23 @@ func handleNodeInviteCommand(ctx context.Context, client *DaemonClient, args []s
 	maxUses := fs.Int("max-uses", 0, "Maximum number of joins allowed")
 	expires := fs.String("expires", "1h", "Invite expiration duration (e.g. 15m, 1h, 24h, 7d)")
 	controlPlane := fs.String("control-plane", "", "Override the control-plane URL embedded in the join command (e.g. http://192.168.1.10:18080)")
+	useTailscale := fs.Bool("tailscale", false, "Use the host's Tailscale domain (when served) or Tailscale IP as the control-plane URL")
+	enableTailscaleServe := fs.Bool("tailscale-serve", false, "Enable Tailscale Serve on the control plane before creating the invite")
+	tailscalePort := fs.Int("tailscale-port", 0, "HTTPS port for --tailscale-serve (default 443)")
 	wait := fs.Bool("wait", false, "Wait on /api/v1/ws until the node connects")
 	waitTimeout := fs.String("wait-timeout", "5m", "Timeout for --wait (e.g. 5m, 10m)")
 	asJSON := fs.Bool("json", false, "Output result as JSON")
 
 	reordered := reorderFlagsFirst(args, map[string]bool{
-		"name":          true,
-		"pool":          true,
-		"runtimes":      true,
-		"label":         true,
-		"max-uses":      true,
-		"expires":       true,
-		"control-plane": true,
-		"wait-timeout":  true,
+		"name":           true,
+		"pool":           true,
+		"runtimes":       true,
+		"label":          true,
+		"max-uses":       true,
+		"expires":        true,
+		"control-plane":  true,
+		"tailscale-port": true,
+		"wait-timeout":   true,
 	})
 	if err := fs.Parse(reordered); err != nil {
 		os.Exit(1)
@@ -414,6 +418,40 @@ func handleNodeInviteCommand(ctx context.Context, client *DaemonClient, args []s
 		}
 	}
 
+	resolvedControlPlane := strings.TrimSpace(*controlPlane)
+	if *enableTailscaleServe {
+		tsResp, err := client.SetTailscaleServe(ctx, true, *tailscalePort)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error enabling Tailscale Serve: %v\n", err)
+			os.Exit(1)
+		}
+		if resolvedControlPlane == "" && tsResp.ServeURL != "" {
+			resolvedControlPlane = tsResp.ServeURL
+		}
+	} else if *useTailscale && resolvedControlPlane == "" {
+		reach, err := client.GetNodeReachability(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error inspecting Tailscale reachability: %v\n", err)
+			os.Exit(1)
+		}
+		if reach.Tailscale != nil && reach.Tailscale.ServeActive && reach.Tailscale.ServeURL != "" {
+			resolvedControlPlane = reach.Tailscale.ServeURL
+		} else if reach.Tailscale != nil && reach.Tailscale.TailscaleIP != "" {
+			for _, cand := range reach.CandidateURLs {
+				if strings.Contains(cand, reach.Tailscale.TailscaleIP) {
+					resolvedControlPlane = cand
+					break
+				}
+			}
+			if resolvedControlPlane == "" {
+				resolvedControlPlane = fmt.Sprintf("http://%s:18080", reach.Tailscale.TailscaleIP)
+			}
+		} else {
+			fmt.Fprintf(os.Stderr, "Error: Tailscale is not active on the control plane. Run `compute node tailscale serve on` or pass --tailscale-serve.\n")
+			os.Exit(1)
+		}
+	}
+
 	req := CreateNodeInviteRequest{
 		Name:             strings.TrimSpace(*name),
 		PoolID:           strings.TrimSpace(*pool),
@@ -423,7 +461,7 @@ func handleNodeInviteCommand(ctx context.Context, client *DaemonClient, args []s
 		Reusable:         *reusable,
 		MaxUses:          *maxUses,
 		ExpiresInSeconds: int64(expDur / time.Second),
-		ControlPlaneURL:  strings.TrimSpace(*controlPlane),
+		ControlPlaneURL:  resolvedControlPlane,
 	}
 
 	inv, err := client.CreateNodeInvite(ctx, req)
@@ -663,6 +701,80 @@ func handleNodeInvitesCommand(ctx context.Context, client *DaemonClient, args []
 	}
 }
 
+func handleNodeTailscaleCommand(ctx context.Context, client *DaemonClient, args []string) {
+	action := "status"
+	rest := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		action = strings.ToLower(strings.TrimSpace(args[0]))
+		rest = args[1:]
+		if action == "serve" && len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
+			action = strings.ToLower(strings.TrimSpace(rest[0]))
+			rest = rest[1:]
+		}
+	}
+
+	fs := flag.NewFlagSet("node tailscale", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	port := fs.Int("port", 0, "HTTPS port for Tailscale Serve (default 443)")
+	asJSON := fs.Bool("json", false, "Output result as JSON")
+	if err := fs.Parse(reorderFlagsFirst(rest, map[string]bool{"port": true})); err != nil {
+		os.Exit(1)
+	}
+
+	var (
+		st  *api.TailscaleStatusResponse
+		err error
+	)
+	switch action {
+	case "status":
+		st, err = client.GetTailscaleStatus(ctx)
+	case "on", "enable", "start":
+		st, err = client.SetTailscaleServe(ctx, true, *port)
+	case "off", "disable", "stop":
+		st, err = client.SetTailscaleServe(ctx, false, *port)
+	default:
+		printCommandError(fmt.Sprintf("unknown tailscale action '%s'.", action), "Usage: compute node tailscale [status|serve on|serve off|on|off] [--port 443] [--json]", "node")
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
+	}
+
+	if shouldJSON(*asJSON) {
+		data, _ := json.MarshalIndent(st, "", "  ")
+		fmt.Println(string(data))
+		return
+	}
+
+	fmt.Println("Tailscale Control-Plane Status:")
+	fmt.Printf("  Installed:  %t\n", st.Available)
+	fmt.Printf("  Running:    %t", st.Running)
+	if st.BackendState != "" {
+		fmt.Printf(" (%s)", st.BackendState)
+	}
+	fmt.Println()
+	if st.DNSName != "" {
+		fmt.Printf("  Domain:     %s\n", st.DNSName)
+	}
+	if st.TailscaleIP != "" {
+		fmt.Printf("  IP:         %s\n", st.TailscaleIP)
+	}
+	if st.ServeActive {
+		fmt.Printf("  Serve:      ACTIVE (%s -> %s)\n", st.ServeURL, st.ServeTarget)
+	} else {
+		fmt.Printf("  Serve:      INACTIVE (port %d -> %s)\n", st.ServePort, st.ServeTarget)
+	}
+	if st.ServeConflict != "" {
+		fmt.Printf("  Conflict:   %s\n", st.ServeConflict)
+	}
+	if st.SecurityBlockReason != "" {
+		fmt.Printf("  Security:   BLOCKED - %s\n", st.SecurityBlockReason)
+	}
+	if st.Error != "" {
+		fmt.Printf("  Error:      %s\n", st.Error)
+	}
+}
+
 func handleWorkerCommand(ctx context.Context, client *DaemonClient, args []string) {
 	args, found, jsonVal := extractLeadingJSONFlag(args)
 	if found {
@@ -725,6 +837,9 @@ func handleWorkerCommand(ctx context.Context, client *DaemonClient, args []strin
 
 	case "invites":
 		handleNodeInvitesCommand(ctx, client, args[1:])
+
+	case "tailscale":
+		handleNodeTailscaleCommand(ctx, client, args[1:])
 
 	case "ssh", "shell":
 		handleWorkerShellCommand(ctx, client, args[1:])

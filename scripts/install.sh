@@ -13,7 +13,10 @@
 #
 # Options:
 #   --system              Force system-wide install (/usr/local/bin, /var/lib/compute, /etc/compute)
-#   --user                Install for current user (~/.local/bin, ~/.compute) without root/systemd
+#   --user                Install for current user (~/.local/bin, ~/.compute) without root
+#   --systemd             Configure, enable on boot, and start computed as a systemd service (system or --user)
+#   --no-systemd          Install binaries and config without setting up a systemd service
+#   --mode <mode>         Daemon mode: all-in-one (default) or master (control-plane only)
 #   --version <ver>       Release version to download (default: 0.1.0)
 #   --from-source         Build binaries from the current git checkout using Go
 #   --binary-dir <dir>    Install pre-built binaries from a local directory
@@ -26,7 +29,7 @@
 #   --listen <addr>       Override daemon listen address (default: 127.0.0.1:18080, or 0.0.0.0:18080 with --expose)
 #   --public-url <url>    Set externally reachable control-plane URL for worker invites & previews
 #   --admin-password <pw> Set initial administrator password (auto-generated when --expose is used)
-#   --no-start            Install files and unit, but do not start computed
+#   --no-start            Install files and enable systemd unit on boot, but do not start computed now
 #   --wait                Wait for background image bootstrap to complete after starting
 #   --docker              Legacy Docker Compose bootstrap mode (prepare host/images in ./data)
 #   --worker              Prepare host & images for a standalone compute-worker node
@@ -59,6 +62,8 @@ FIRECRACKER_SHA256_X86_64="06094a1108ae9e82aa4c23a775aa92758f53f1175d422270d9d61
 FIRECRACKER_SHA256_AARCH64="e351ebe4f7a16b5873bbd51005d2e6767103cff4d5ebc829df2d3f95a93e2256"
 
 INSTALL_SCOPE="auto" # auto | system | user
+INSTALL_SYSTEMD="auto" # auto | 1 | 0
+DAEMON_MODE="${COMPUTE_MODE:-all-in-one}"
 FROM_SOURCE=0
 BINARY_DIR=""
 BIN_DIR=""
@@ -93,6 +98,18 @@ while [ $# -gt 0 ]; do
         --user)
             INSTALL_SCOPE="user"
             shift
+            ;;
+        --systemd)
+            INSTALL_SYSTEMD="1"
+            shift
+            ;;
+        --no-systemd)
+            INSTALL_SYSTEMD="0"
+            shift
+            ;;
+        --mode)
+            DAEMON_MODE="${2:?--mode requires a value (all-in-one or master)}"
+            shift 2
             ;;
         --version)
             VERSION="${2:?--version requires a value}"
@@ -187,7 +204,7 @@ while [ $# -gt 0 ]; do
             shift
             ;;
         -h|--help)
-            sed -n '2,40p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+            awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "${BASH_SOURCE[0]}"
             exit 0
             ;;
         *)
@@ -562,6 +579,7 @@ else
     cat > "${DAEMON_CONFIG}" <<EOF
 {
   "server": {
+    "mode": "${DAEMON_MODE}",
     "listen": "${LISTEN_ADDR}",
 ${PUBLIC_URL_JSON_LINE}
     "db_path": "${DATA_DIR}/data/state.db",
@@ -610,44 +628,126 @@ fi
 echo ""
 echo "==> [5/5] Configuring & starting Compute daemon..."
 STARTED_DAEMON=0
-if [ "${INSTALL_SCOPE}" = "system" ] && command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-    UNIT_PATH="/etc/systemd/system/computed.service"
-    cat > "${UNIT_PATH}" <<EOF
+SHOULD_SETUP_SYSTEMD=0
+if [ "${INSTALL_SYSTEMD}" = "1" ]; then
+    SHOULD_SETUP_SYSTEMD=1
+elif [ "${INSTALL_SYSTEMD}" = "auto" ] && [ "${INSTALL_SCOPE}" = "system" ]; then
+    SHOULD_SETUP_SYSTEMD=1
+fi
+
+if [ "${SHOULD_SETUP_SYSTEMD}" -eq 1 ]; then
+    if ! command -v systemctl >/dev/null 2>&1 || [ ! -d /run/systemd/system ]; then
+        if [ "${INSTALL_SYSTEMD}" = "1" ]; then
+            echo "Error: --systemd was requested, but systemd is not active on this host." >&2
+            exit 1
+        fi
+        echo "  systemd not active; start the daemon with:"
+        echo "    COMPUTE_ADMIN_PASSWORD=admin ${BIN_DIR}/computed --config ${DAEMON_CONFIG}"
+    elif "${BIN_DIR}/computed" service --help >/dev/null 2>&1; then
+        SVC_ARGS=(
+            service install
+            --scope "${INSTALL_SCOPE}"
+            --binary "${BIN_DIR}/computed"
+            --config "${DAEMON_CONFIG}"
+            --env-file "${ENV_FILE}"
+            --data-dir "${DATA_DIR}"
+            --mode "${DAEMON_MODE}"
+            --preserve-config
+        )
+        if [ "${NO_START}" -eq 1 ]; then
+            SVC_ARGS+=(--no-start)
+        fi
+        "${BIN_DIR}/computed" "${SVC_ARGS[@]}"
+        if [ "${NO_START}" -eq 0 ]; then
+            STARTED_DAEMON=1
+        fi
+    else
+        # Fallback for older pre-built binaries without `computed service install`.
+        if [ "${INSTALL_SCOPE}" = "system" ]; then
+            UNIT_PATH="/etc/systemd/system/computed.service"
+            cat > "${UNIT_PATH}" <<EOF
 [Unit]
 Description=Compute Daemon
-After=network.target
-Wants=network.target
+Documentation=https://github.com/Rashid2G/compute
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
 User=root
 WorkingDirectory=${DATA_DIR}
-Environment=COMPUTE_ADMIN_PASSWORD=admin
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment=COMPUTE_DATA_DIR=${DATA_DIR}
-EnvironmentFile=-${CONFIG_DIR}/compute.env
+Environment=COMPUTE_ADMIN_PASSWORD=admin
+EnvironmentFile=-${ENV_FILE}
 ExecStart=${BIN_DIR}/computed --config ${DAEMON_CONFIG}
 KillMode=process
 Restart=always
 RestartSec=3s
+TimeoutStopSec=30s
 LimitNOFILE=65536
+TasksMax=infinity
 
 [Install]
 WantedBy=multi-user.target
 EOF
-    chmod 0644 "${UNIT_PATH}"
-    systemctl daemon-reload
-    if [ "${NO_START}" -eq 0 ]; then
-        systemctl enable --now computed.service
-        STARTED_DAEMON=1
-        echo "  started systemd service computed.service"
-    else
-        echo "  installed ${UNIT_PATH} (--no-start set; start with: sudo systemctl enable --now computed)"
+            chmod 0644 "${UNIT_PATH}"
+            systemctl daemon-reload
+            systemctl enable computed.service
+            if [ "${NO_START}" -eq 0 ]; then
+                systemctl restart computed.service
+                STARTED_DAEMON=1
+                echo "  enabled and started systemd service computed.service"
+            else
+                echo "  installed and enabled ${UNIT_PATH} (--no-start set; start with: sudo systemctl start computed)"
+            fi
+        else
+            USER_UNIT_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/systemd/user"
+            mkdir -p "${USER_UNIT_DIR}"
+            UNIT_PATH="${USER_UNIT_DIR}/computed.service"
+            cat > "${UNIT_PATH}" <<EOF
+[Unit]
+Description=Compute Daemon
+Documentation=https://github.com/Rashid2G/compute
+After=network.target
+Wants=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=${DATA_DIR}
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=COMPUTE_DATA_DIR=${DATA_DIR}
+Environment=COMPUTE_ADMIN_PASSWORD=admin
+EnvironmentFile=-${ENV_FILE}
+ExecStart=${BIN_DIR}/computed --config ${DAEMON_CONFIG}
+KillMode=process
+Restart=always
+RestartSec=3s
+TimeoutStopSec=30s
+
+[Install]
+WantedBy=default.target
+EOF
+            chmod 0644 "${UNIT_PATH}"
+            systemctl --user daemon-reload
+            systemctl --user enable computed.service
+            if [ "${NO_START}" -eq 0 ]; then
+                systemctl --user restart computed.service
+                STARTED_DAEMON=1
+                echo "  enabled and started user systemd service computed.service"
+            else
+                echo "  installed and enabled ${UNIT_PATH} (--no-start set; start with: systemctl --user start computed)"
+            fi
+        fi
     fi
 else
-    if [ "${NO_START}" -eq 1 ]; then
-        echo "  --no-start set; skipping daemon start."
+    if [ "${NO_START}" -eq 1 ] || [ "${INSTALL_SYSTEMD}" = "0" ]; then
+        echo "  skipping systemd setup; start the daemon with:"
+        echo "    COMPUTE_ADMIN_PASSWORD=admin ${BIN_DIR}/computed --config ${DAEMON_CONFIG}"
     else
-        echo "  systemd not active (or user install); start the daemon with:"
+        echo "  user install without --systemd; start manually or enable as a user service:"
+        echo "    ${BIN_DIR}/computed service install --user-service"
+        echo "    # or run in foreground:"
         echo "    COMPUTE_ADMIN_PASSWORD=admin ${BIN_DIR}/computed --config ${DAEMON_CONFIG}"
     fi
 fi

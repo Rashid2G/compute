@@ -500,17 +500,44 @@ type NodeInviteResponse struct {
 	DockerComposeCommand string            `json:"docker_compose_command,omitempty"`
 }
 
+// TailscaleStatusResponse describes the host's Tailscale status and whether
+// this Compute daemon is currently exposed on the private tailnet via
+// `tailscale serve`.
+type TailscaleStatusResponse struct {
+	Available           bool     `json:"available"`
+	Running             bool     `json:"running"`
+	BackendState        string   `json:"backend_state,omitempty"`
+	DNSName             string   `json:"dns_name,omitempty"`
+	TailscaleIP         string   `json:"tailscale_ip,omitempty"`
+	TailscaleIPs        []string `json:"tailscale_ips,omitempty"`
+	ServeActive         bool     `json:"serve_active"`
+	ServePort           int      `json:"serve_port,omitempty"`
+	ServeURL            string   `json:"serve_url,omitempty"`
+	ServeTarget         string   `json:"serve_target,omitempty"`
+	ServeConflict       string   `json:"serve_conflict,omitempty"`
+	SecurityBlockReason string   `json:"security_block_reason,omitempty"`
+	Error               string   `json:"error,omitempty"`
+}
+
+// TailscaleServeToggleRequest enables or disables `tailscale serve` for this
+// control plane on the private tailnet.
+type TailscaleServeToggleRequest struct {
+	Enabled bool `json:"enabled"`
+	Port    int  `json:"port,omitempty"`
+}
+
 // NodeReachabilityResponse describes how remote worker nodes can reach this
 // control plane, including detected LAN/Tailscale candidate URLs and any
 // loopback-only binding warning.
 type NodeReachabilityResponse struct {
-	ListenAddr     string   `json:"listen_addr"`
-	LoopbackOnly   bool     `json:"loopback_only"`
-	PublicURL      string   `json:"public_url,omitempty"`
-	RecommendedURL string   `json:"recommended_url"`
-	CandidateURLs  []string `json:"candidate_urls,omitempty"`
-	Warning        string   `json:"warning,omitempty"`
-	Remediation    string   `json:"remediation,omitempty"`
+	ListenAddr     string                   `json:"listen_addr"`
+	LoopbackOnly   bool                     `json:"loopback_only"`
+	PublicURL      string                   `json:"public_url,omitempty"`
+	RecommendedURL string                   `json:"recommended_url"`
+	CandidateURLs  []string                 `json:"candidate_urls,omitempty"`
+	Warning        string                   `json:"warning,omitempty"`
+	Remediation    string                   `json:"remediation,omitempty"`
+	Tailscale      *TailscaleStatusResponse `json:"tailscale,omitempty"`
 }
 
 // WorkerProvisionAPIRequest requests installation/setup of runtimes or host components on a worker.

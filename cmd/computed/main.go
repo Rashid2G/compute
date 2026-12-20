@@ -50,6 +50,8 @@ func main() {
 	jailerBinFlag := flag.String("jailer-bin", "", "Path to jailer executable")
 	jailerDirFlag := flag.String("jailer-dir", "", "Base directory for jailer chroot environments")
 	cgroupEnforceFlag := flag.Bool("cgroup-enforce", true, "Fail-closed enforcement of Cgroups v2 resource limits")
+	tailscaleServeFlag := flag.Bool("tailscale-serve", false, "Expose control plane on your private Tailscale tailnet via `tailscale serve` (requires auth with non-default password)")
+	tailscaleServePortFlag := flag.Int("tailscale-serve-port", 0, "HTTPS port for Tailscale Serve (default 443)")
 	versionFlag := flag.Bool("version", false, "Display version information and exit")
 	flag.BoolVar(versionFlag, "v", false, "Display version information and exit")
 	flag.Parse()
@@ -153,6 +155,10 @@ func main() {
 			globalCfg.Server.JailerBaseDir = *jailerDirFlag
 		case "cgroup-enforce":
 			globalCfg.Server.CgroupEnforce = *cgroupEnforceFlag
+		case "tailscale-serve":
+			globalCfg.Server.TailscaleServe = *tailscaleServeFlag
+		case "tailscale-serve-port":
+			globalCfg.Server.TailscaleServePort = *tailscaleServePortFlag
 		}
 	})
 
@@ -391,6 +397,17 @@ func main() {
 
 	fmt.Printf("[computed] Daemon is ready and serving requests on %s\n", globalCfg.Server.ListenAddr)
 
+	if globalCfg.Server.TailscaleServe {
+		tsCtx, tsCancel := context.WithTimeout(context.Background(), 20*time.Second)
+		tsStatus, tsErr := server.setTailscaleServe(tsCtx, true, globalCfg.Server.TailscaleServePort)
+		tsCancel()
+		if tsErr != nil {
+			log.Printf("[computed] Warning: failed to enable Tailscale Serve: %v", tsErr)
+		} else if tsStatus.ServeURL != "" {
+			log.Printf("[computed] Tailscale Serve active on tailnet: %s -> %s", tsStatus.ServeURL, tsStatus.ServeTarget)
+		}
+	}
+
 	bootstrapCtx, bootstrapCancel := context.WithCancel(context.Background())
 	defer bootstrapCancel()
 	if setupMgr.Start(bootstrapCtx) {
@@ -429,6 +446,29 @@ func validateStartupConfig(cfg config.GlobalConfig) error {
 	}
 	if (cfg.Server.TLSCertFile == "") != (cfg.Server.TLSKeyFile == "") {
 		return fmt.Errorf("COMPUTE_TLS_CERT_FILE and COMPUTE_TLS_KEY_FILE must both be set (or both be empty).")
+	}
+	if cfg.Server.TailscaleServe {
+		if err := validateTailscaleServeSecurity(cfg); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateTailscaleServeSecurity enforces that exposing the control plane over
+// Tailscale Serve never exposes an unauthenticated or default-password daemon.
+func validateTailscaleServeSecurity(cfg config.GlobalConfig) error {
+	if !cfg.Server.AuthEnabled {
+		return fmt.Errorf("refusing to enable Tailscale Serve while authentication is disabled (set COMPUTE_AUTH_ENABLED=true and configure a strong COMPUTE_ADMIN_PASSWORD or COMPUTE_ADMIN_SECRET)")
+	}
+	if cfg.Server.AdminPassword == "" && cfg.Server.AdminSecret == "" {
+		return fmt.Errorf("refusing to enable Tailscale Serve without an admin credential configured (set COMPUTE_ADMIN_PASSWORD or COMPUTE_ADMIN_SECRET)")
+	}
+	if cfg.Server.AdminPassword == "admin" {
+		return fmt.Errorf("refusing to enable Tailscale Serve with default admin password \"admin\"; set COMPUTE_ADMIN_PASSWORD to a strong random value first")
+	}
+	if cfg.Server.TailscaleServePort < 0 || cfg.Server.TailscaleServePort > 65535 {
+		return fmt.Errorf("invalid tailscale_serve_port %d: must be between 1 and 65535", cfg.Server.TailscaleServePort)
 	}
 	return nil
 }

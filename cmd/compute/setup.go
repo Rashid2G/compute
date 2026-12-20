@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -27,6 +29,8 @@ func handleSetupCommand(ctx context.Context, c *client.DaemonClient, args []stri
 		runSetupStatus(ctx, c, subArgs, os.Stdout, os.Stderr)
 	case "retry", "run", "bootstrap":
 		runSetupRetry(ctx, c, subArgs, os.Stdout, os.Stderr)
+	case "systemd", "service":
+		runSetupSystemd(subArgs, os.Stdout, os.Stderr)
 	case "help", "-h", "--help":
 		printSetupUsage(os.Stdout)
 	default:
@@ -40,8 +44,54 @@ func printSetupUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage: compute setup <command> [options]")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Commands:")
-	fmt.Fprintln(w, "  status [--wait] [--json]   Show post-startup image bootstrap status")
-	fmt.Fprintln(w, "  retry  [--wait] [--json]   Retry or trigger background base-image bootstrap")
+	fmt.Fprintln(w, "  status  [--wait] [--json]   Show post-startup image bootstrap status")
+	fmt.Fprintln(w, "  retry   [--wait] [--json]   Retry or trigger background base-image bootstrap")
+	fmt.Fprintln(w, "  systemd [install|status|uninstall|...]  Configure computed as a native systemd service")
+}
+
+func runSetupSystemd(args []string, stdout, stderr io.Writer) {
+	computedBin, err := findLocalComputedBinary()
+	if err != nil {
+		fmt.Fprintf(stderr, "Error: could not locate the `computed` daemon binary: %v\n", err)
+		fmt.Fprintln(stderr, "Install computed first (e.g. `sudo ./scripts/install.sh --systemd`), or run `sudo computed service install` directly.")
+		os.Exit(1)
+	}
+
+	serviceArgs := []string{"service"}
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		serviceArgs = append(serviceArgs, "install")
+		serviceArgs = append(serviceArgs, args...)
+	} else {
+		serviceArgs = append(serviceArgs, args...)
+	}
+
+	cmd := exec.Command(computedBin, serviceArgs...)
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	cmd.Stdin = os.Stdin
+	if err := cmd.Run(); err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			os.Exit(exitErr.ExitCode())
+		}
+		fmt.Fprintf(stderr, "Error running %s: %v\n", computedBin, err)
+		os.Exit(1)
+	}
+}
+
+func findLocalComputedBinary() (string, error) {
+	if exe, err := os.Executable(); err == nil {
+		sibling := filepath.Join(filepath.Dir(exe), "computed")
+		if info, statErr := os.Stat(sibling); statErr == nil && info.Mode().IsRegular() && info.Mode().Perm()&0111 != 0 {
+			return sibling, nil
+		}
+	}
+	if found, err := exec.LookPath("computed"); err == nil {
+		return found, nil
+	}
+	if info, err := os.Stat("/usr/local/bin/computed"); err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0111 != 0 {
+		return "/usr/local/bin/computed", nil
+	}
+	return "", fmt.Errorf("not found next to `compute`, in PATH, or at /usr/local/bin/computed")
 }
 
 func runSetupStatus(ctx context.Context, c *client.DaemonClient, args []string, stdout, stderr io.Writer) {

@@ -405,7 +405,7 @@ func printUsageTo(w io.Writer) {
 	fmt.Fprintln(w, "  unexpose           Remove a sandbox port exposure")
 	fmt.Fprintln(w, "  capabilities       Display cluster default runtime, available runtimes, default images, and scheduling policy (--json)")
 	fmt.Fprintln(w, "  doctor, check      Print daemon readiness checks with remediation for failures")
-	fmt.Fprintln(w, "  setup              Check or retry post-startup base-image bootstrap (status, retry)")
+	fmt.Fprintln(w, "  setup              Manage daemon bootstrap and native systemd service (status, retry, systemd)")
 	fmt.Fprintln(w, "  version, -v        Display version, build, and release information (--client, --short, --json)")
 	fmt.Fprintln(w, "  gui, web, ui       Launch the Web UI dashboard (--port, --addr, --daemon)")
 	fmt.Fprintln(w, "  completion         Generate shell autocompletion script (bash, zsh, fish)")
