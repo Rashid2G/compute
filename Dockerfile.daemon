@@ -21,10 +21,12 @@ FROM alpine:3.21
 
 # e2fsprogs provides mkfs.ext4/e2fsck/resize2fs, e2fsprogs-extra provides
 # debugfs, mount/losetup provide the loop mount fallback, xfsprogs provides
-# mkfs.xfs for XFS volumes, and Alpine's iptables package bundles arptables and
-# ebtables for ARP anti-spoofing and L2 bridge filtering; together they
-# bootstrap rootfs, format disks, and secure VM networking.
-RUN apk add --no-cache ca-certificates curl iproute2 iptables ebtables xfsprogs openssh-client bash socat tar gzip e2fsprogs e2fsprogs-extra mount losetup
+# mkfs.xfs for XFS volumes, nftables + wireguard-tools provide Phase 3 atomic
+# firewalling and L3 mesh networking, and iptables/ebtables provide legacy
+# fallback. For full-VM (QEMU) or container (Podman) runtimes, run `computed`
+# or `compute-worker` on a host with qemu-system-x86_64/qemu-img/podman or
+# install them in a derived image.
+RUN apk add --no-cache ca-certificates curl iproute2 nftables wireguard-tools iptables ebtables xfsprogs openssh-client bash socat tar gzip e2fsprogs e2fsprogs-extra mount losetup
 
 # Install Firecracker & Jailer static binaries with pinned SHA-256 verification
 ARG FIRECRACKER_VERSION=v1.17.0
