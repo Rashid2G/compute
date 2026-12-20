@@ -15,6 +15,14 @@ COPY . .
 RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /bin/computed ./cmd/computed
 RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /bin/compute ./cmd/compute
 
+# Build worker binaries and SHA-256 checksums for /downloads/ mirror
+RUN mkdir -p /opt/compute/downloads && \
+    for arch in amd64 arm64; do \
+      GOOS=linux GOARCH=${arch} CGO_ENABLED=0 go build -ldflags="-s -w" \
+        -o "/opt/compute/downloads/compute-worker-linux-${arch}" ./cmd/compute-worker && \
+      (cd /opt/compute/downloads && sha256sum "compute-worker-linux-${arch}" > "compute-worker-linux-${arch}.sha256"); \
+    done
+
 # Minimal unprivileged runtime image (SQLite WAL + HTTPS/WebSocket API + embedded Web UI)
 FROM alpine:3.21
 
@@ -29,13 +37,16 @@ RUN mkdir -p /var/lib/compute/data /var/lib/compute/data/ssh /etc/compute && \
 
 COPY --from=builder /bin/computed /usr/local/bin/computed
 COPY --from=builder /bin/compute /usr/local/bin/compute
+COPY --from=builder /opt/compute/downloads /opt/compute/downloads
 COPY config/daemon.json /etc/compute/daemon.json
-RUN chown compute:compute /etc/compute/daemon.json
+RUN chown compute:compute /etc/compute/daemon.json && \
+    chown -R compute:compute /opt/compute/downloads
 
 USER compute
 
 ENV COMPUTE_MODE=master \
-    COMPUTE_DATA_DIR=/var/lib/compute
+    COMPUTE_DATA_DIR=/var/lib/compute \
+    COMPUTE_DOWNLOADS_DIR=/opt/compute/downloads
 
 EXPOSE 18080
 
