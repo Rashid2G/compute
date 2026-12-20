@@ -246,7 +246,7 @@ curl -fsS http://127.0.0.1:18080/api/v1/ready | python3 -m json.tool</code></pre
               <pre><code>cp .env.example .env &amp;&amp; chmod 600 .env
 ./scripts/preflight.sh
 sudo ./scripts/host-prepare.sh
-make build-images          # builds vmlinux + ubuntu-24.04.ext4 into ./data/images</code></pre>
+./scripts/install.sh --images-only  # builds vmlinux + ubuntu-24.04.ext4 into ./data/images</code></pre>
             </div>
           </div>
 
@@ -271,7 +271,7 @@ sha256sum --check --ignore-missing checksums.txt</code></pre>
               <pre><code>cd web &amp;&amp; npm ci &amp;&amp; cd ..
 make build-ui              # embeds Web UI assets into computed &amp; compute gui
 make build                 # outputs compute, computed, compute-worker, compute-bench in ./bin/
-make build-images
+./scripts/install.sh --images-only
 COMPUTE_ADMIN_PASSWORD=dev-only-secret ./bin/computed</code></pre>
             </div>
           </div>

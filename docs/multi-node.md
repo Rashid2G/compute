@@ -66,8 +66,6 @@ cp .env.example .env && chmod 600 .env
 # COMPUTE_PUBLIC_URL=https://compute.example.com
 mkdir -p ./data/master/data/ssh
 docker compose -f docker-compose.master.yml up -d
-# Or via Makefile:
-make up-master
 ```
 
 Verify control-plane readiness:
@@ -121,8 +119,6 @@ On every KVM host (`x86_64` or `arm64`):
 
    ```bash
    docker compose -f docker-compose.worker.yml up -d
-   # Or:
-   make up-worker
    ```
 
 4. **Verify worker health and cluster registration**:
