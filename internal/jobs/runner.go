@@ -571,7 +571,7 @@ func buildImageConfigCommand(packages []string, script string) []string {
 
 	step := 1
 	sb.WriteString(fmt.Sprintf("echo \"==> [%d/%d] Updating package repositories...\"\n", step, totalSteps))
-	sb.WriteString("sudo -E apt-get update -y\n")
+	sb.WriteString("sudo -E apt-get update -y -o DPkg::Lock::Timeout=120 -o Acquire::Retries=3\n")
 
 	if len(cleanPackages) > 0 {
 		step++
@@ -580,7 +580,7 @@ func buildImageConfigCommand(packages []string, script string) []string {
 		for i, p := range cleanPackages {
 			pkgArgs[i] = shellQuote(p)
 		}
-		sb.WriteString(fmt.Sprintf("sudo -E apt-get install -y --no-install-recommends %s\n", strings.Join(pkgArgs, " ")))
+		sb.WriteString(fmt.Sprintf("sudo -E apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=120 -o Acquire::Retries=3 -o Dpkg::Options::=\"--force-confdef\" -o Dpkg::Options::=\"--force-confold\" %s\n", strings.Join(pkgArgs, " ")))
 	}
 
 	if trimmedScript != "" {

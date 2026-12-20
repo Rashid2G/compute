@@ -307,11 +307,10 @@ export function ImagesPage({
     setLaunching(true);
     try {
       const name = launchName.trim() || `${launchTpl.name}-${Date.now().toString(36).slice(-4)}`;
-      await api.createVM({
+      await api.launchTemplate(launchTpl.id || launchTpl.name, {
         name,
-        template: launchTpl.name,
-        start: launchAutoStart,
-      } as any);
+        auto_start: launchAutoStart,
+      });
       toast.success(`Sandbox "${name}" created from ${launchTpl.name}`);
       setLaunchTpl(null);
       setLaunchName('');
