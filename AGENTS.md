@@ -34,6 +34,7 @@ Compute (`on-demand-vms`) is a Go-based platform for managing isolated microVM a
 - Keep API request/response changes consistent across server, `pkg/api`, CLI/client, web UI, and SDKs. When changing exported types in `pkg/api`, regenerate `web/src/lib/types.generated.ts` (`go run ./cmd/compute-typegen -in pkg/api -out web/src/lib/types.generated.ts`). Handle malformed input and authorization at the boundary.
 - For database changes, add a new numbered Goose SQL migration under `internal/store/migrations/`; do not rewrite migrations that may have shipped.
 - VM, filesystem, network, and process operations need explicit cleanup on errors and safe retry/reconciliation behavior. Avoid shell interpolation of user-controlled values.
+- **Upgrade & cutover safety**: When replacing or modifying host-state subsystems (firewall/networking, storage, runtimes, DB schema, auth, config), inventory every artifact the previous implementation could have left on an already-running host (e.g., per-VM/per-bridge `iptables` rules, old chains, stale bridges, pre-migration DB rows). Add a dirty-state upgrade test that seeds realistic legacy state and asserts clean cutover without touching unrelated host rules (such as Docker or Tailscale), and surface conflicting legacy state in `internal/doctor` when automatic cleanup cannot cover every case.
 - UI changes should preserve the existing design system, keyboard operation, accessible labels/focus behavior, and loading/empty/error states. When editing `web/`, regenerate and commit `internal/gui/assets/` (`cd web && npm run build`).
 - Add or update focused tests for behavior changes. Do not claim a feature works from compilation alone.
 - Do not add unrelated dependencies or change generated/build artifacts unless the task requires it. Do not commit secrets, local state, VM disks, screenshots, or binaries unintentionally.
@@ -48,6 +49,7 @@ Compute (`on-demand-vms`) is a Go-based platform for managing isolated microVM a
 - Web tests: `make test-web`
 - Compose & script validation: `make validate-compose` (CI also runs `shellcheck -S error scripts/*.sh`)
 - Full integration suite: `make test-features` (requires running daemon + Linux `/dev/kvm` host).
+- Post-deploy live smoke check: `./scripts/smoke-deploy.sh` (verifies `/api/v1/health`, `/api/v1/ready`, sandbox boot, exec, DNS + internet egress, metadata isolation, and file round-trip on a live KVM host; run after deploying major changes or host-state migrations).
 - Distinguish checks actually run from checks not run (including when `/dev/kvm` or a running daemon is unavailable).
 
 ## Standard development workflow
@@ -69,7 +71,7 @@ Compute (`on-demand-vms`) is a Go-based platform for managing isolated microVM a
    - Use scoped commits (`feat: ...`, `fix: ...`, `docs: ...`); do not amend or force-push without explicit direction. Clean up the worktree (`git worktree remove`) after merge.
 3. **Test & verify**: Add/update focused tests and run the checks matching what you changed and CI (`.github/workflows/ci.yml`): `gofmt -l ./cmd ./internal ./pkg`, `make vet`, `make test` (and `-race` for Go changes when practical), `make test-web`, `cd web && npm run typecheck && npm run build` (installing `node_modules` via `npm ci` in a fresh worktree if absent, and staging rebuilt `internal/gui/assets/`), `make validate-compose` / `shellcheck -S error scripts/*.sh` for compose or script changes, and `git diff --check`.
 4. **Capture evidence**: Record verified command output or UI screenshots (keep screenshots out of commits unless requested).
-5. **Open PR targeting `dev`**: Commit your verified changes, push (`git push -u origin <branch>`), and open the PR (`gh pr create --base dev`).
+5. **Open PR targeting `dev`**: Commit your verified changes, push (`git push -u origin <branch>`), and open the PR (`gh pr create --base dev`). Fill out the PR template (`.github/pull_request_template.md`), including **Upgrade & Host-State Impact** whenever changing networking, storage, runtimes, migrations, or host scripts.
    - **Issue linking**: Use `Closes #<n>` when the PR fully satisfies the issue's acceptance criteria; otherwise use `Refs #<n>` and post a progress comment on the issue (`gh issue comment <n> ...`) keeping it open. Never close an issue without a linked commit/PR or written reason.
    - Persist any out-of-scope bug or follow-up as a GitHub issue (see the `github-issues` skill).
 

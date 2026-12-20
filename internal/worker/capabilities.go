@@ -49,7 +49,19 @@ func defaultRuntimeProbe() runtimeProbe {
 		execOutput: func(name string, args ...string) ([]byte, error) {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
-			return exec.CommandContext(ctx, name, args...).Output()
+			cmd := exec.CommandContext(ctx, name, args...)
+			// Kill the entire process group on timeout and bound pipe draining so
+			// descendant processes (e.g., podman's catatonit) cannot hold stdout open
+			// and stall the worker handshake past the context deadline.
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			cmd.Cancel = func() error {
+				if cmd.Process == nil {
+					return nil
+				}
+				return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			}
+			cmd.WaitDelay = 250 * time.Millisecond
+			return cmd.Output()
 		},
 		geteuid: os.Geteuid,
 	}

@@ -860,6 +860,107 @@ func (f *Firewall) Flush() error {
 	return f.conn.Flush()
 }
 
+// TeardownLegacyBridgeRules removes legacy Compute iptables rules that reference
+// bridgeName, Compute TAP interfaces (mftap-*, cmptap-*), or legacy Compute chains
+// (COMPUTE_EGRESS, COMPUTE_HOST_IN, COMPUTE_ISO_*) from filter INPUT/FORWARD and
+// nat POSTROUTING, then flushes and deletes all legacy Compute chains.
+// Unrelated host rules (such as Docker or Tailscale) are preserved.
+func TeardownLegacyBridgeRules(bridgeName string, runner func(name string, args ...string) ([]byte, error)) error {
+	if runner == nil {
+		runner = func(name string, args ...string) ([]byte, error) {
+			return exec.Command(name, args...).CombinedOutput()
+		}
+	}
+
+	bridgeName = strings.TrimSpace(bridgeName)
+
+	type chainSpec struct {
+		table string
+		chain string
+	}
+	specs := []chainSpec{
+		{table: "filter", chain: "INPUT"},
+		{table: "filter", chain: "FORWARD"},
+		{table: "nat", chain: "POSTROUTING"},
+	}
+
+	for _, spec := range specs {
+		listArgs := []string{"-w", "-S", spec.chain}
+		if spec.table != "filter" {
+			listArgs = []string{"-w", "-t", spec.table, "-S", spec.chain}
+		}
+		out, err := runner("iptables", listArgs...)
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(out), "\n") {
+			line = strings.TrimSpace(line)
+			if !strings.HasPrefix(line, "-A ") {
+				continue
+			}
+			tokens := strings.Fields(line)
+			if len(tokens) < 3 || tokens[1] != spec.chain {
+				continue
+			}
+			if !shouldRemoveLegacyIptablesRule(spec.table, spec.chain, tokens, bridgeName) {
+				continue
+			}
+			delArgs := make([]string, 0, len(tokens)+3)
+			delArgs = append(delArgs, "-w")
+			if spec.table != "filter" {
+				delArgs = append(delArgs, "-t", spec.table)
+			}
+			delArgs = append(delArgs, "-D")
+			delArgs = append(delArgs, tokens[1:]...)
+			_, _ = runner("iptables", delArgs...)
+		}
+	}
+
+	return TeardownLegacyRules(func(name string, args ...string) error {
+		_, err := runner(name, args...)
+		return err
+	})
+}
+
+func shouldRemoveLegacyIptablesRule(table, chain string, tokens []string, bridgeName string) bool {
+	hasBridgeIface := false
+	hasComputeTAP := false
+	hasLegacyChainJump := false
+	hasMasquerade := false
+
+	for i := 2; i < len(tokens); i++ {
+		switch tokens[i] {
+		case "-j":
+			if i+1 < len(tokens) {
+				target := tokens[i+1]
+				switch target {
+				case "COMPUTE_EGRESS", "COMPUTE_HOST_IN", "COMPUTE_ISO_FWD", "COMPUTE_ISO_IN", "COMPUTE_ISO_OUT":
+					hasLegacyChainJump = true
+				case "MASQUERADE":
+					hasMasquerade = true
+				}
+				i++
+			}
+		case "-i", "-o":
+			if i+1 < len(tokens) {
+				iface := tokens[i+1]
+				if bridgeName != "" && iface == bridgeName {
+					hasBridgeIface = true
+				}
+				if strings.HasPrefix(iface, "mftap-") || strings.HasPrefix(iface, TAPPrefix) {
+					hasComputeTAP = true
+				}
+				i++
+			}
+		}
+	}
+
+	if table == "nat" {
+		return chain == "POSTROUTING" && hasMasquerade && hasBridgeIface
+	}
+	return hasLegacyChainJump || hasBridgeIface || hasComputeTAP
+}
+
 // TeardownLegacyRules removes legacy iptables/ebtables/arptables chains and jump rules
 // (COMPUTE_EGRESS, COMPUTE_HOST_IN, COMPUTE_ISO_*) during cutover to atomic nftables.
 // Missing binaries, chains, or rules are ignored so startup succeeds on clean hosts.
