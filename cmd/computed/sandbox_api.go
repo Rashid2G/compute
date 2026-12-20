@@ -117,9 +117,9 @@ func (s *Server) handleVMFiles(w http.ResponseWriter, r *http.Request, vmID stri
 			data = []byte(req.Content)
 		}
 
-		// Use ExecVMInput to stream data into file cleanly via stdin
+		// Stream data into file cleanly via stdin (routes through Firecracker, Podman, or QEMU)
 		writeCmd := fmt.Sprintf("sh -c 'mkdir -p \"$(dirname \"$1\")\" && cat > \"$1\"' _ %q", req.Path)
-		res, err := s.vmMgr.ExecVMInput(ctx, vmID, vm.ExecRequest{
+		res, err := s.execOnVM(ctx, v, vm.ExecRequest{
 			Command: writeCmd,
 			Timeout: 30,
 		}, bytes.NewReader(data))
@@ -150,10 +150,10 @@ func (s *Server) handleVMFiles(w http.ResponseWriter, r *http.Request, vmID stri
 		}
 
 		mkdirCmd := fmt.Sprintf("mkdir -p %q", req.Path)
-		res, err := s.vmMgr.ExecVM(ctx, vmID, vm.ExecRequest{
+		res, err := s.execOnVM(ctx, v, vm.ExecRequest{
 			Command: mkdirCmd,
 			Timeout: 10,
-		})
+		}, nil)
 		if err != nil {
 			httpError(w, "failed to create directory: "+err.Error(), http.StatusInternalServerError)
 			return
@@ -185,10 +185,10 @@ func (s *Server) handleVMFiles(w http.ResponseWriter, r *http.Request, vmID stri
 		}
 
 		rmCmd := fmt.Sprintf("rm -rf %q", path)
-		res, err := s.vmMgr.ExecVM(ctx, vmID, vm.ExecRequest{
+		res, err := s.execOnVM(ctx, v, vm.ExecRequest{
 			Command: rmCmd,
 			Timeout: 15,
-		})
+		}, nil)
 		if err != nil {
 			httpError(w, "failed to delete: "+err.Error(), http.StatusInternalServerError)
 			return
@@ -212,10 +212,10 @@ func (s *Server) handleVMFiles(w http.ResponseWriter, r *http.Request, vmID stri
 		}
 
 		pyCmd := fmt.Sprintf(`python3 -c "import os, sys, json; p = sys.argv[1]; res = []; [res.append({'name': e, 'path': os.path.join(p, e), 'is_dir': os.path.isdir(os.path.join(p, e)), 'size': os.path.getsize(os.path.join(p, e)) if not os.path.islink(os.path.join(p, e)) and os.path.exists(os.path.join(p, e)) else 0}) for e in sorted(os.listdir(p))]; print(json.dumps(res))" %q`, path)
-		res, err := s.vmMgr.ExecVM(ctx, vmID, vm.ExecRequest{
+		res, err := s.execOnVM(ctx, v, vm.ExecRequest{
 			Command: pyCmd,
 			Timeout: 15,
-		})
+		}, nil)
 		if err == nil && res.ExitCode == 0 {
 			var entries []FileEntry
 			if jsonErr := json.Unmarshal([]byte(strings.TrimSpace(res.Stdout)), &entries); jsonErr == nil {
@@ -230,7 +230,7 @@ func (s *Server) handleVMFiles(w http.ResponseWriter, r *http.Request, vmID stri
 
 		// Fallback listing using ls
 		fallbackCmd := fmt.Sprintf("ls -1p %q", path)
-		fbRes, fbErr := s.vmMgr.ExecVM(ctx, vmID, vm.ExecRequest{Command: fallbackCmd, Timeout: 10})
+		fbRes, fbErr := s.execOnVM(ctx, v, vm.ExecRequest{Command: fallbackCmd, Timeout: 10}, nil)
 		if fbErr != nil || fbRes.ExitCode != 0 {
 			httpError(w, "failed to list directory: "+res.Stderr, http.StatusBadRequest)
 			return
@@ -266,10 +266,10 @@ func (s *Server) handleVMFiles(w http.ResponseWriter, r *http.Request, vmID stri
 		reqFormat := strings.ToLower(r.URL.Query().Get("format"))
 
 		readCmd := fmt.Sprintf("base64 %q", path)
-		res, err := s.vmMgr.ExecVM(ctx, vmID, vm.ExecRequest{
+		res, err := s.execOnVM(ctx, v, vm.ExecRequest{
 			Command: readCmd,
 			Timeout: 20,
-		})
+		}, nil)
 		if err != nil {
 			httpError(w, "failed to read file: "+err.Error(), http.StatusInternalServerError)
 			return
@@ -341,10 +341,10 @@ func (s *Server) handleVMProcesses(w http.ResponseWriter, r *http.Request, vmID 
 	// List processes: GET /api/v1/sandboxes/:id/processes
 	case r.Method == http.MethodGet:
 		psCmd := "ps -eo pid,ppid,user,%cpu,%mem,stat,comm,args --no-headers"
-		res, err := s.vmMgr.ExecVM(ctx, vmID, vm.ExecRequest{
+		res, err := s.execOnVM(ctx, v, vm.ExecRequest{
 			Command: psCmd,
 			Timeout: 10,
-		})
+		}, nil)
 		if err != nil {
 			httpError(w, "failed to inspect processes: "+err.Error(), http.StatusInternalServerError)
 			return
@@ -393,15 +393,16 @@ func (s *Server) handleVMProcesses(w http.ResponseWriter, r *http.Request, vmID 
 			httpError(w, "invalid process kill request", http.StatusBadRequest)
 			return
 		}
-		sig := req.Signal
-		if sig == "" {
-			sig = "SIGTERM"
+		sig, sigErr := vm.NormalizeKillSignal(req.Signal)
+		if sigErr != nil {
+			httpError(w, sigErr.Error(), http.StatusBadRequest)
+			return
 		}
 		killCmd := fmt.Sprintf("kill -s %s %d", sig, req.PID)
-		res, err := s.vmMgr.ExecVM(ctx, vmID, vm.ExecRequest{
+		res, err := s.execOnVM(ctx, v, vm.ExecRequest{
 			Command: killCmd,
 			Timeout: 10,
-		})
+		}, nil)
 		if err != nil {
 			httpError(w, "failed to send signal: "+err.Error(), http.StatusInternalServerError)
 			return
@@ -438,10 +439,10 @@ func (s *Server) handleVMProcesses(w http.ResponseWriter, r *http.Request, vmID 
 		shellCmd := fmt.Sprintf("%s%snohup %s > /tmp/bg-proc.log 2>&1 & echo $!", cdPrefix, envPrefix, req.Command)
 		escaped := strings.ReplaceAll(shellCmd, "'", `'\''`)
 		startCmd := fmt.Sprintf("sh -c '%s'", escaped)
-		res, err := s.vmMgr.ExecVM(ctx, vmID, vm.ExecRequest{
+		res, err := s.execOnVM(ctx, v, vm.ExecRequest{
 			Command: startCmd,
 			Timeout: 10,
-		})
+		}, nil)
 		if err != nil {
 			httpError(w, "failed to start process: "+err.Error(), http.StatusInternalServerError)
 			return

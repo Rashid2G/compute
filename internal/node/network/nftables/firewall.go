@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"os/exec"
+	"strings"
 
 	"github.com/google/nftables"
 	"github.com/google/nftables/binaryutil"
@@ -57,10 +58,14 @@ var DefaultEgressDenyCIDRs = []string{
 
 // NetworkPolicy describes per-network L3 policy on a Compute bridge.
 type NetworkPolicy struct {
-	BridgeName string
-	GatewayIP  string
-	Airgapped  bool
-	AllowPeers bool
+	BridgeName             string
+	GatewayIP              string
+	SubnetCIDR             string
+	NATEnabled             bool
+	Airgapped              bool
+	AllowPeers             bool
+	EgressFirewallDisabled bool
+	BlockHostBridgePorts   *bool
 }
 
 // GuestRule describes a sandbox host-side interface (cmptap-* or cmpveth-*)
@@ -74,11 +79,13 @@ type GuestRule struct {
 
 // FirewallConfig is the complete desired ruleset state for atomic nftables reconciliation.
 type FirewallConfig struct {
-	Networks        []NetworkPolicy
-	Guests          []GuestRule
-	EgressDenyCIDRs []string
-	WGInterface     string
-	TCPMSS          uint16
+	Networks         []NetworkPolicy
+	Guests           []GuestRule
+	EgressAllowCIDRs []string
+	EgressDenyCIDRs  []string
+	BlockedPublicIPs []string
+	WGInterface      string
+	TCPMSS           uint16
 }
 
 func (c FirewallConfig) effectiveEgressDenyCIDRs() []string {
@@ -150,6 +157,50 @@ func ifNamePrefixExprs(key expr.MetaKey, prefix string) []expr.Any {
 			Xor:            make([]byte, ifNameSize),
 		},
 		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: data},
+	}
+}
+
+func ipSrcCIDRExprs(cidr string) ([]expr.Any, bool) {
+	_, ipNet, err := net.ParseCIDR(cidr)
+	if err != nil {
+		return nil, false
+	}
+	ip4 := ipNet.IP.To4()
+	if ip4 == nil || len(ipNet.Mask) != 4 {
+		return nil, false
+	}
+	masked := make([]byte, 4)
+	for i := 0; i < 4; i++ {
+		masked[i] = ip4[i] & ipNet.Mask[i]
+	}
+	return []expr.Any{
+		&expr.Meta{Key: expr.MetaKeyNFPROTO, Register: 1},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.NFPROTO_IPV4}},
+		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: 12, Len: 4},
+		&expr.Bitwise{
+			SourceRegister: 1,
+			DestRegister:   1,
+			Len:            4,
+			Mask:           []byte(ipNet.Mask),
+			Xor:            make([]byte, 4),
+		},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: masked},
+	}, true
+}
+
+func ctStateEstablishedRelatedExprs() []expr.Any {
+	mask := binaryutil.NativeEndian.PutUint32(expr.CtStateBitESTABLISHED | expr.CtStateBitRELATED)
+	zero := binaryutil.NativeEndian.PutUint32(0)
+	return []expr.Any{
+		&expr.Ct{Register: 1, SourceRegister: false, Key: expr.CtKeySTATE},
+		&expr.Bitwise{
+			SourceRegister: 1,
+			DestRegister:   1,
+			Len:            4,
+			Mask:           mask,
+			Xor:            zero,
+		},
+		&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: zero},
 	}
 }
 
@@ -295,6 +346,16 @@ func BuildInetForwardRules(table *nftables.Table, chain *nftables.Chain, cfg Fir
 	rules = append(rules, &nftables.Rule{Table: table, Chain: chain, Exprs: crossExprs})
 
 	// 6. Default egress deny CIDRs for outbound internet traffic from cmpbr-*.
+	for _, cidr := range cfg.EgressAllowCIDRs {
+		cidrExprs, ok := ipDestCIDRExprs(cidr)
+		if !ok {
+			continue
+		}
+		exprs := append([]expr.Any{}, ifNamePrefixExprs(expr.MetaKeyIIFNAME, BridgePrefix)...)
+		exprs = append(exprs, cidrExprs...)
+		exprs = append(exprs, &expr.Verdict{Kind: expr.VerdictAccept})
+		rules = append(rules, &nftables.Rule{Table: table, Chain: chain, Exprs: exprs})
+	}
 	for _, cidr := range cfg.effectiveEgressDenyCIDRs() {
 		cidrExprs, ok := ipDestCIDRExprs(cidr)
 		if !ok {
@@ -306,14 +367,84 @@ func BuildInetForwardRules(table *nftables.Table, chain *nftables.Chain, cfg Fir
 		rules = append(rules, &nftables.Rule{Table: table, Chain: chain, Exprs: exprs})
 	}
 
+	// 7. Custom (non-cmpbr-*) bridges managed by Compute (e.g. mft3br0, ce2ebr0).
+	for _, nw := range cfg.Networks {
+		if nw.BridgeName == "" || strings.HasPrefix(nw.BridgeName, BridgePrefix) {
+			continue
+		}
+		// Allow established/related return traffic back onto the bridge.
+		retExprs := append([]expr.Any{}, ifNameExactExprs(expr.MetaKeyOIFNAME, nw.BridgeName)...)
+		retExprs = append(retExprs, ctStateEstablishedRelatedExprs()...)
+		retExprs = append(retExprs, &expr.Verdict{Kind: expr.VerdictAccept})
+		rules = append(rules, &nftables.Rule{Table: table, Chain: chain, Exprs: retExprs})
+
+		// Per-VM public IP blocks (public_ip=false): drop off-bridge egress/ingress.
+		for _, blocked := range cfg.BlockedPublicIPs {
+			ip4 := net.ParseIP(strings.TrimSpace(blocked)).To4()
+			if ip4 == nil {
+				continue
+			}
+			outDrop := append([]expr.Any{}, ifNameNotExactExprs(expr.MetaKeyOIFNAME, nw.BridgeName)...)
+			outDrop = append(outDrop,
+				&expr.Meta{Key: expr.MetaKeyNFPROTO, Register: 1},
+				&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.NFPROTO_IPV4}},
+				&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: 12, Len: 4},
+				&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: ip4},
+				&expr.Verdict{Kind: expr.VerdictDrop},
+			)
+			rules = append(rules, &nftables.Rule{Table: table, Chain: chain, Exprs: outDrop})
+
+			inDrop := append([]expr.Any{}, ifNameNotExactExprs(expr.MetaKeyIIFNAME, nw.BridgeName)...)
+			inDrop = append(inDrop,
+				&expr.Meta{Key: expr.MetaKeyNFPROTO, Register: 1},
+				&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.NFPROTO_IPV4}},
+				&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: 16, Len: 4},
+				&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: ip4},
+				&expr.Verdict{Kind: expr.VerdictDrop},
+			)
+			rules = append(rules, &nftables.Rule{Table: table, Chain: chain, Exprs: inDrop})
+		}
+
+		if !nw.EgressFirewallDisabled && !nw.Airgapped {
+			for _, cidr := range cfg.EgressAllowCIDRs {
+				cidrExprs, ok := ipDestCIDRExprs(cidr)
+				if !ok {
+					continue
+				}
+				exprs := append([]expr.Any{}, ifNameExactExprs(expr.MetaKeyIIFNAME, nw.BridgeName)...)
+				exprs = append(exprs, ifNameNotExactExprs(expr.MetaKeyOIFNAME, nw.BridgeName)...)
+				exprs = append(exprs, cidrExprs...)
+				exprs = append(exprs, &expr.Verdict{Kind: expr.VerdictAccept})
+				rules = append(rules, &nftables.Rule{Table: table, Chain: chain, Exprs: exprs})
+			}
+			for _, cidr := range cfg.effectiveEgressDenyCIDRs() {
+				cidrExprs, ok := ipDestCIDRExprs(cidr)
+				if !ok {
+					continue
+				}
+				exprs := append([]expr.Any{}, ifNameExactExprs(expr.MetaKeyIIFNAME, nw.BridgeName)...)
+				exprs = append(exprs, ifNameNotExactExprs(expr.MetaKeyOIFNAME, nw.BridgeName)...)
+				exprs = append(exprs, cidrExprs...)
+				exprs = append(exprs, &expr.Verdict{Kind: expr.VerdictDrop})
+				rules = append(rules, &nftables.Rule{Table: table, Chain: chain, Exprs: exprs})
+			}
+		}
+	}
+
 	return rules
 }
 
 // BuildInetInputRules builds the host input guard chain rules for table inet compute:
-// from cmpbr-* bridges, allow ONLY DHCP (UDP 67/68), DNS (UDP/TCP 53) to bridge gateway,
-// and ICMP echo-request to bridge gateway; drop all other guest-to-host packets.
+// from cmpbr-* bridges (and managed custom bridges), allow established/related replies,
+// DHCP (UDP 67/68), DNS (UDP/TCP 53) to bridge gateway, and ICMP echo-request to bridge
+// gateway; drop all other guest-to-host packets.
 func BuildInetInputRules(table *nftables.Table, chain *nftables.Chain, cfg FirewallConfig) []*nftables.Rule {
 	var rules []*nftables.Rule
+
+	// Allow return traffic for host-initiated connections (e.g. host SSH/HTTP to guests).
+	estExprs := append([]expr.Any{}, ctStateEstablishedRelatedExprs()...)
+	estExprs = append(estExprs, &expr.Verdict{Kind: expr.VerdictAccept})
+	rules = append(rules, &nftables.Rule{Table: table, Chain: chain, Exprs: estExprs})
 
 	// Allow DHCP client traffic (UDP dport 67/68) from cmpbr-*.
 	for _, port := range []uint16{67, 68} {
@@ -333,6 +464,19 @@ func BuildInetInputRules(table *nftables.Table, chain *nftables.Chain, cfg Firew
 		gw := net.ParseIP(nw.GatewayIP).To4()
 		if nw.BridgeName == "" || gw == nil {
 			continue
+		}
+		if !strings.HasPrefix(nw.BridgeName, BridgePrefix) {
+			for _, port := range []uint16{67, 68} {
+				exprs := append([]expr.Any{}, ifNameExactExprs(expr.MetaKeyIIFNAME, nw.BridgeName)...)
+				exprs = append(exprs,
+					&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
+					&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.IPPROTO_UDP}},
+					&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseTransportHeader, Offset: 2, Len: 2},
+					&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binaryutil.BigEndian.PutUint16(port)},
+					&expr.Verdict{Kind: expr.VerdictAccept},
+				)
+				rules = append(rules, &nftables.Rule{Table: table, Chain: chain, Exprs: exprs})
+			}
 		}
 		for _, proto := range []byte{unix.IPPROTO_UDP, unix.IPPROTO_TCP} {
 			exprs := append([]expr.Any{}, ifNameExactExprs(expr.MetaKeyIIFNAME, nw.BridgeName)...)
@@ -363,6 +507,13 @@ func BuildInetInputRules(table *nftables.Table, chain *nftables.Chain, cfg Firew
 			&expr.Verdict{Kind: expr.VerdictAccept},
 		)
 		rules = append(rules, &nftables.Rule{Table: table, Chain: chain, Exprs: icmpExprs})
+
+		blockHost := nw.BlockHostBridgePorts == nil || *nw.BlockHostBridgePorts
+		if !strings.HasPrefix(nw.BridgeName, BridgePrefix) && blockHost {
+			customDrop := append([]expr.Any{}, ifNameExactExprs(expr.MetaKeyIIFNAME, nw.BridgeName)...)
+			customDrop = append(customDrop, &expr.Verdict{Kind: expr.VerdictDrop})
+			rules = append(rules, &nftables.Rule{Table: table, Chain: chain, Exprs: customDrop})
+		}
 	}
 
 	// Default drop all other guest-to-host packets from cmpbr-*.
@@ -370,6 +521,25 @@ func BuildInetInputRules(table *nftables.Table, chain *nftables.Chain, cfg Firew
 	dropExprs = append(dropExprs, &expr.Verdict{Kind: expr.VerdictDrop})
 	rules = append(rules, &nftables.Rule{Table: table, Chain: chain, Exprs: dropExprs})
 
+	return rules
+}
+
+// BuildInetPostroutingRules builds NAT masquerade rules for networks with NATEnabled=true.
+func BuildInetPostroutingRules(table *nftables.Table, chain *nftables.Chain, cfg FirewallConfig) []*nftables.Rule {
+	var rules []*nftables.Rule
+	for _, nw := range cfg.Networks {
+		if !nw.NATEnabled || nw.Airgapped || nw.BridgeName == "" || nw.SubnetCIDR == "" {
+			continue
+		}
+		srcExprs, ok := ipSrcCIDRExprs(nw.SubnetCIDR)
+		if !ok {
+			continue
+		}
+		exprs := append([]expr.Any{}, srcExprs...)
+		exprs = append(exprs, ifNameNotExactExprs(expr.MetaKeyOIFNAME, nw.BridgeName)...)
+		exprs = append(exprs, &expr.Masq{})
+		rules = append(rules, &nftables.Rule{Table: table, Chain: chain, Exprs: exprs})
+	}
 	return rules
 }
 
@@ -554,6 +724,21 @@ func (f *Firewall) ApplyAtomic(cfg FirewallConfig) error {
 		f.conn.AddRule(r)
 	}
 
+	natRules := BuildInetPostroutingRules(tableInet, nil, cfg)
+	if len(natRules) > 0 {
+		inetPostrouting := f.conn.AddChain(&nftables.Chain{
+			Name:     "postrouting",
+			Table:    tableInet,
+			Type:     nftables.ChainTypeNAT,
+			Hooknum:  nftables.ChainHookPostrouting,
+			Priority: nftables.ChainPriorityNATSource,
+		})
+		for _, r := range natRules {
+			r.Chain = inetPostrouting
+			f.conn.AddRule(r)
+		}
+	}
+
 	f.conn.AddTable(tableBridge)
 	f.conn.DelTable(tableBridge)
 	f.conn.AddTable(tableBridge)
@@ -564,6 +749,31 @@ func (f *Firewall) ApplyAtomic(cfg FirewallConfig) error {
 	}
 
 	return f.conn.Flush()
+}
+
+// Probe verifies kernel nftables netlink support is available and usable.
+func (f *Firewall) Probe() error {
+	_, err := f.conn.ListTables()
+	return err
+}
+
+// HasDropForwardPolicy reports whether another table (such as Docker's ip filter FORWARD)
+// enforces a default DROP policy on the IPv4 forward hook.
+func (f *Firewall) HasDropForwardPolicy() bool {
+	chains, err := f.conn.ListChainsOfTableFamily(nftables.TableFamilyIPv4)
+	if err != nil {
+		return false
+	}
+	for _, ch := range chains {
+		if ch == nil || ch.Table == nil || ch.Table.Name == InetTableName {
+			continue
+		}
+		if ch.Hooknum != nil && *ch.Hooknum == *nftables.ChainHookForward &&
+			ch.Policy != nil && *ch.Policy == nftables.ChainPolicyDrop {
+			return true
+		}
+	}
+	return false
 }
 
 // EnsureBaseChains provisions the compute inet table and standard filter chains.

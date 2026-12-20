@@ -107,7 +107,7 @@ func newMultiTenantServer(t *testing.T) *multiTenantEnv {
 	t.Cleanup(func() { _ = metaStore.Close() })
 
 	authMgr := auth.NewManager(storeDB.New(metaStore.Writer()), mk, 24*time.Hour, multiTenantAdminSecret)
-	vmMgr := vm.NewManager(vm.Config{}, dbStore, netMgr, storMgr)
+	vmMgr := vm.NewManager(vm.Config{Resources: cfg.Resources}, dbStore, netMgr, storMgr)
 	serverObj := NewServer(vmMgr, cfg)
 	serverObj.SetAuthManager(authMgr)
 

@@ -917,9 +917,13 @@ func connectSandboxConsole(ctx context.Context, client *DaemonClient, v *db.VM) 
 	}()
 
 	exitCode := 0
+	gotExit := false
 	for {
 		msgType, data, rErr := wsConn.Read(wsCtx)
 		if rErr != nil {
+			if !gotExit && websocket.CloseStatus(rErr) != websocket.StatusNormalClosure {
+				exitCode = 255
+			}
 			break
 		}
 		if msgType == websocket.MessageText && len(data) > 0 && data[0] == '{' {
@@ -929,6 +933,7 @@ func connectSandboxConsole(ctx context.Context, client *DaemonClient, v *db.VM) 
 			}
 			if jErr := json.Unmarshal(data, &ctrl); jErr == nil && ctrl.Type == "exit" {
 				exitCode = ctrl.Code
+				gotExit = true
 				continue
 			}
 		}
@@ -1244,9 +1249,13 @@ func handleSandboxSSH(ctx context.Context, client *DaemonClient, args []string) 
 	}()
 
 	exitCode := 0
+	gotExit := false
 	for {
 		msgType, data, rErr := wsConn.Read(wsCtx)
 		if rErr != nil {
+			if !gotExit && websocket.CloseStatus(rErr) != websocket.StatusNormalClosure {
+				exitCode = 255
+			}
 			break
 		}
 		if msgType == websocket.MessageText && len(data) > 0 && data[0] == '{' {
@@ -1256,6 +1265,7 @@ func handleSandboxSSH(ctx context.Context, client *DaemonClient, args []string) 
 			}
 			if jErr := json.Unmarshal(data, &ctrl); jErr == nil && ctrl.Type == "exit" {
 				exitCode = ctrl.Code
+				gotExit = true
 				continue
 			}
 		}

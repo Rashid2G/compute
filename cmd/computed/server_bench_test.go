@@ -34,7 +34,10 @@ func newBenchServer(b *testing.B) (*Server, *db.Store) {
 		b.Fatal(err)
 	}
 	vmMgr := vm.NewManager(vm.Config{}, store, netMgr, storMgr)
-	return NewServer(vmMgr, config.DefaultConfig()), store
+	cfg := config.DefaultConfig()
+	rlOff := false
+	cfg.Server.RateLimitEnabled = &rlOff
+	return NewServer(vmMgr, cfg), store
 }
 
 func seedBenchVMs(b *testing.B, store *db.Store, n int) {

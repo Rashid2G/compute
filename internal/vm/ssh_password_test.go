@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"golang.org/x/crypto/bcrypt"
 )
 
 func TestValidateSSHPassword(t *testing.T) {
@@ -150,6 +152,28 @@ func TestSSHPassword_OptInAuthAndLockOnCloneAndTemplate(t *testing.T) {
 	}
 	if loadedClone.SSHPasswordEnabled {
 		t.Fatalf("loadedClone.SSHPasswordEnabled = true, want false")
+	}
+
+	// Defense in depth: the source VM's password hash must be wiped and rotated on clone
+	// so the original password no longer matches /etc/shadow.
+	shadowSrc := readGuestFileForTest(t, srcVM.DiskPath, "/etc/shadow")
+	shadowClone := readGuestFileForTest(t, clonedVM.DiskPath, "/etc/shadow")
+	extractShadowHash := func(content, user string) string {
+		for _, line := range strings.Split(content, "\n") {
+			fields := strings.Split(line, ":")
+			if len(fields) >= 2 && fields[0] == user {
+				return fields[1]
+			}
+		}
+		return ""
+	}
+	srcHash := extractShadowHash(shadowSrc, "compute")
+	cloneHash := extractShadowHash(shadowClone, "compute")
+	if srcHash == "" || cloneHash == "" || srcHash == cloneHash {
+		t.Fatalf("expected clone compute password hash to be rotated (src=%q clone=%q)", srcHash, cloneHash)
+	}
+	if err := bcrypt.CompareHashAndPassword([]byte(cloneHash), []byte("Password123!")); err == nil {
+		t.Fatalf("cloned VM /etc/shadow still accepts source password!")
 	}
 
 	// 4. Lock-on-template: Create template from srcVM

@@ -3,6 +3,7 @@ package vm
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -228,6 +229,18 @@ func (m *Manager) getVMLock(vmID string) *sync.RWMutex {
 // IsRemoteVM reports whether a VM runs on a remote worker node rather than the local host.
 func IsRemoteVM(v *db.VM) bool {
 	return v != nil && v.WorkerID != "" && v.WorkerID != "nod_host_local"
+}
+
+func isFirecrackerRuntime(v *db.VM) bool {
+	if v == nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(v.Runtime)) {
+	case "", "firecracker", "microvm":
+		return true
+	default:
+		return false
+	}
 }
 
 // WithDiskLock executes fn while holding the manager's serialized disk operation lock.
@@ -3586,7 +3599,7 @@ func (m *Manager) stopVMUnlocked(ctx context.Context, vmID string, skipReconcile
 
 	// Clean up TAP interface, public IP isolation rules, and socket
 	_ = m.netMgr.RemoveTAP(ctx, vm.TAPDevice)
-	_ = m.netMgr.ConfigureVMPublicIP(ctx, vm.IPAddress, vm.TAPDevice, false)
+	_ = m.netMgr.CleanupVMPublicIP(ctx, vm.IPAddress, vm.TAPDevice)
 	if vm.SocketPath != "" {
 		_ = os.Remove(vm.SocketPath)
 	}
@@ -3682,7 +3695,7 @@ func (m *Manager) deleteVMInternal(ctx context.Context, vmID string, deferred bo
 		return fmt.Errorf("item %s is protected against deletion", displayName)
 	}
 	if vm != nil {
-		_ = m.netMgr.ConfigureVMPublicIP(ctx, vm.IPAddress, vm.TAPDevice, false)
+		_ = m.netMgr.CleanupVMPublicIP(ctx, vm.IPAddress, vm.TAPDevice)
 	}
 
 	// Always stop using the exact record we resolved. Internal IDs are unique
@@ -3792,7 +3805,7 @@ func (m *Manager) CleanupLocalVMFiles(ctx context.Context, vmID string) error {
 		}
 		if isLocalOwner {
 			if m.netMgr != nil {
-				_ = m.netMgr.ConfigureVMPublicIP(ctx, vm.IPAddress, vm.TAPDevice, false)
+				_ = m.netMgr.CleanupVMPublicIP(ctx, vm.IPAddress, vm.TAPDevice)
 				if vm.TAPDevice != "" {
 					_ = m.netMgr.RemoveTAP(ctx, vm.TAPDevice)
 				}
@@ -3877,7 +3890,7 @@ func (m *Manager) ReconcileAndPrune(ctx context.Context) ([]string, error) {
 	}
 	reconcileOwners := make(map[string]bool)
 	for _, v := range vms {
-		if IsRemoteVM(v) {
+		if IsRemoteVM(v) || !isFirecrackerRuntime(v) {
 			continue
 		}
 		if v.TAPDevice != "" {
@@ -4017,7 +4030,7 @@ func (m *Manager) StartDesiredVMs(ctx context.Context) {
 		return
 	}
 	for _, vm := range vms {
-		if IsRemoteVM(vm) {
+		if IsRemoteVM(vm) || !isFirecrackerRuntime(vm) {
 			continue
 		}
 		if !vm.DesiredRunning {
@@ -4496,12 +4509,21 @@ func (m *Manager) ExecVMInput(ctx context.Context, vmID string, req ExecRequest,
 
 	if vm != nil {
 		if client, ok := m.tryAgent(ctx, vm); ok {
-			var stdinStr string
+			var b []byte
 			if stdin != nil {
-				b, _ := io.ReadAll(stdin)
-				stdinStr = string(b)
+				b, _ = io.ReadAll(stdin)
 			}
-			cmdArgs := []string{"sh", "-c", req.Command}
+			// JSON string fields replace invalid UTF-8 bytes with U+FFFD, which
+			// corrupts binary streams (gzip archives, binary files). Wrap binary
+			// stdin in pure ASCII base64 so any guest compute-agent version receives
+			// the exact original bytes.
+			stdinStr := string(b)
+			cmdStr := req.Command
+			if len(b) > 0 && !utf8.Valid(b) {
+				stdinStr = base64.StdEncoding.EncodeToString(b)
+				cmdStr = fmt.Sprintf("base64 -d | sh -c %s", shellQuoteVM(req.Command))
+			}
+			cmdArgs := []string{"sh", "-c", cmdStr}
 			res, err := client.Exec(ctx, agent.Request{
 				Cmd:        cmdArgs,
 				User:       req.User,
@@ -4557,6 +4579,10 @@ func (m *Manager) ExecVMInput(ctx context.Context, vmID string, req ExecRequest,
 		ExitCode:   exitCode,
 		DurationMs: durationMs,
 	}, nil
+}
+
+func shellQuoteVM(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // ExecVMStream executes a remote command inside a running VM and emits output
@@ -5078,7 +5104,7 @@ func (m *Manager) GetVM(ctx context.Context, vmID string) (*db.VM, error) {
 		m.mu.RUnlock()
 	}
 
-	if v != nil && !IsRemoteVM(v) && v.Status.IsActiveRunning() && v.PID > 0 && !m.isAlive(v.PID) {
+	if v != nil && !IsRemoteVM(v) && isFirecrackerRuntime(v) && v.Status.IsActiveRunning() && v.PID > 0 && !m.isAlive(v.PID) {
 		m.handleProcessExit(v.ID, v.PID)
 		// Reload updated state
 		if m.store != nil {
@@ -5096,7 +5122,7 @@ func (m *Manager) ListVMs(ctx context.Context) ([]*db.VM, error) {
 		return nil, err
 	}
 	for _, v := range vms {
-		if !IsRemoteVM(v) && v.Status.IsActiveRunning() && v.PID > 0 && !m.isAlive(v.PID) {
+		if !IsRemoteVM(v) && isFirecrackerRuntime(v) && v.Status.IsActiveRunning() && v.PID > 0 && !m.isAlive(v.PID) {
 			m.handleProcessExit(v.ID, v.PID)
 			v.Status = db.StatusStopped
 			v.PID = 0
@@ -5134,7 +5160,7 @@ func (m *Manager) handleProcessExit(vmID string, pid int) {
 
 	ctx := context.Background()
 	vm, err := m.getVMUnsafe(ctx, vmID)
-	if err != nil || vm == nil || IsRemoteVM(vm) {
+	if err != nil || vm == nil || IsRemoteVM(vm) || !isFirecrackerRuntime(vm) {
 		return
 	}
 
@@ -5148,8 +5174,8 @@ func (m *Manager) handleProcessExit(vmID string, pid int) {
 		if vm.TAPDevice != "" {
 			_ = m.netMgr.RemoveTAP(ctx, vm.TAPDevice)
 		}
-		if vm.PublicIPEnabled && vm.IPAddress != "" {
-			_ = m.netMgr.ConfigureVMPublicIP(ctx, vm.IPAddress, vm.TAPDevice, false)
+		if vm.IPAddress != "" || vm.TAPDevice != "" {
+			_ = m.netMgr.CleanupVMPublicIP(ctx, vm.IPAddress, vm.TAPDevice)
 		}
 		if jProc := m.removeJailerProcess(vmID); jProc != nil {
 			_ = jProc.Cleanup()

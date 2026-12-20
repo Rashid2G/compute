@@ -475,9 +475,12 @@ func NewServerWithDeps(st *db.Store, vmMgr *vm.Manager, cfg config.GlobalConfig)
 			WorkDir:        cfg.Images.VMsDir,
 		})
 		qemuDrv := qemuruntime.NewDriver(qemuruntime.Config{
+			WorkDir:         cfg.Images.VMsDir,
+			AgentBinaryPath: findComputeAgentBinary(),
+		})
+		podmanDrv := podmanruntime.New(podmanruntime.Config{
 			WorkDir: cfg.Images.VMsDir,
 		})
-		podmanDrv := podmanruntime.New(podmanruntime.Config{})
 		sandboxSvc = sandbox.NewService(cruntime.NewRegistry(fcDrv, qemuDrv, podmanDrv))
 	}
 
@@ -739,19 +742,34 @@ func (s *Server) mountAttachedVolumes(ctx context.Context, v *db.VM) {
 		if device == "" {
 			device = fmt.Sprintf("/dev/vd%c", 'b'+rune(index))
 		}
-		mountPoint := "/mnt/data"
-		if index > 0 {
-			mountPoint = fmt.Sprintf("/mnt/data-%d", index+1)
+		mountPoint := strings.TrimSpace(vol.MountPoint)
+		if mountPoint == "" {
+			mountPoint = "/mnt/data"
+			if index > 0 {
+				mountPoint = fmt.Sprintf("/mnt/data-%d", index+1)
+			}
 		}
 		index++
 		cmd := fmt.Sprintf("sudo mkdir -p %s && (mountpoint -q %s || sudo mount %s %s) && sudo chown 1000:1000 %s", mountPoint, mountPoint, device, mountPoint, mountPoint)
-		res, err := s.execOnVM(ctx, v, vm.ExecRequest{Command: cmd, Timeout: 30}, nil)
-		if err != nil || res.ExitCode != 0 {
+		var res *vm.ExecResponse
+		var execErr error
+		for attempt := 0; attempt < 5; attempt++ {
+			res, execErr = s.execOnVM(ctx, v, vm.ExecRequest{Command: cmd, Timeout: 30}, nil)
+			if execErr == nil && res != nil && res.ExitCode == 0 {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(500 * time.Millisecond):
+			}
+		}
+		if execErr != nil || res == nil || res.ExitCode != 0 {
 			detail := ""
 			if res != nil {
 				detail = res.Stderr
 			}
-			log.Printf("[computed] could not mount volume %s at %s on %s: %v %s", vol.Name, mountPoint, v.Name, err, detail)
+			log.Printf("[computed] could not mount volume %s at %s on %s: %v %s", vol.Name, mountPoint, v.Name, execErr, detail)
 			continue
 		}
 		if vol.MountPoint != mountPoint {
@@ -1485,7 +1503,55 @@ func (s *Server) waitGuestSSH(ctx context.Context, v *db.VM, timeout time.Durati
 	}
 }
 
-func (s *Server) needsPostBootSSHSetup(ctx context.Context, v *db.VM) bool {
+// waitGuestReady waits until either the guest's vsock compute-agent responds
+// or TCP port 22 accepts connections.
+func (s *Server) waitGuestReady(ctx context.Context, v *db.VM, timeout time.Duration) {
+	if v == nil {
+		return
+	}
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if !vm.IsRemoteVM(v) && s.vmMgr != nil {
+			probeCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+			res, err := s.vmMgr.ExecVM(probeCtx, vmIdentifier(v), vm.ExecRequest{Command: "true", Timeout: 2})
+			cancel()
+			if err == nil && res != nil && res.ExitCode == 0 {
+				return
+			}
+		}
+		if v.IPAddress != "" && v.IPAddress != "dhcp" {
+			dialCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+			conn, err := s.dialVMAddress(dialCtx, v, "tcp", net.JoinHostPort(v.IPAddress, "22"))
+			cancel()
+			if err == nil {
+				_ = conn.Close()
+				return
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+}
+
+func (s *Server) hasAttachedVolumes(ctx context.Context, v *db.VM) bool {
+	st := s.getStore()
+	if st == nil || v == nil {
+		return false
+	}
+	if vols, err := st.ListVolumes(ctx); err == nil {
+		for _, vol := range vols {
+			if vol.Path != "" && volumeAttachedToVM(vol, v) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *Server) hasPostBootEnvironment(ctx context.Context, v *db.VM) bool {
 	st := s.getStore()
 	if st == nil || v == nil {
 		return false
@@ -1498,34 +1564,57 @@ func (s *Server) needsPostBootSSHSetup(ctx context.Context, v *db.VM) bool {
 			}
 		}
 	}
-	if vols, err := st.ListVolumes(ctx); err == nil {
-		for _, vol := range vols {
-			if vol.Path != "" && volumeAttachedToVM(vol, v) {
-				return true
-			}
-		}
-	}
 	return false
 }
 
-// schedulePostBootSetup applies host-side port forwards immediately and runs
-// guest SSH volume mounting / environment injection in the background only
-// when there are attached volumes or environment profiles to apply.
+func (s *Server) needsPostBootSSHSetup(ctx context.Context, v *db.VM) bool {
+	return s.hasAttachedVolumes(ctx, v) || s.hasPostBootEnvironment(ctx, v)
+}
+
+// schedulePostBootSetup applies host-side port forwards immediately, mounts any
+// attached ext4/xfs data volumes synchronously before boot completion returns so
+// callers never race an unmounted /mnt/data, and injects environment profiles.
 func (s *Server) schedulePostBootSetup(ctx context.Context, v *db.VM) {
 	if v == nil {
 		return
 	}
 	s.applyPortForwardsForVM(ctx, v)
-	if !s.needsPostBootSSHSetup(ctx, v) {
+	hasVols := s.hasAttachedVolumes(ctx, v)
+	hasEnv := s.hasPostBootEnvironment(ctx, v)
+	if !hasVols && !hasEnv {
 		return
 	}
+
+	// Mount attached volumes synchronously for live VMs so /mnt/data is mounted
+	// before start/create returns "running".
+	if hasVols && (vm.IsRemoteVM(v) || (v.PID > 0 && v.SocketPath != "")) {
+		mountCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
+		s.waitGuestReady(mountCtx, v, 25*time.Second)
+		s.mountAttachedVolumes(mountCtx, v)
+		cancel()
+		if !hasEnv {
+			return
+		}
+		vmCopy := *v
+		go func() {
+			bgCtx, bgCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer bgCancel()
+			s.applyEnvironment(bgCtx, &vmCopy)
+		}()
+		return
+	}
+
 	vmCopy := *v
 	go func() {
 		bgCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer cancel()
 		s.waitGuestSSH(bgCtx, &vmCopy, 30*time.Second)
-		s.mountAttachedVolumes(bgCtx, &vmCopy)
-		s.applyEnvironment(bgCtx, &vmCopy)
+		if hasVols {
+			s.mountAttachedVolumes(bgCtx, &vmCopy)
+		}
+		if hasEnv {
+			s.applyEnvironment(bgCtx, &vmCopy)
+		}
 	}()
 }
 
@@ -2390,6 +2479,9 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 			httpError(w, "invalid request payload: "+err.Error(), http.StatusBadRequest)
 			return
 		}
+		if strings.TrimSpace(req.User) == "" && !strings.EqualFold(strings.TrimSpace(v.Runtime), "podman") {
+			req.User = "compute"
+		}
 		res, err := s.execOnVM(ctx, v, req, nil)
 		if err != nil {
 			writeDetachedError(w, r, err)
@@ -2409,6 +2501,9 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 			return
 		} else {
 			v = cur
+		}
+		if strings.TrimSpace(req.User) == "" && !strings.EqualFold(strings.TrimSpace(v.Runtime), "podman") {
+			req.User = "compute"
 		}
 		if !vm.IsRemoteVM(v) && !s.hasLocalRuntime() {
 			httpError(w, s.errLocalRuntimeUnavailable().Error(), http.StatusNotImplemented)
@@ -2440,6 +2535,20 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 		var streamErr error
 		if vm.IsRemoteVM(v) {
 			streamErr = s.execRemoteVMStream(r.Context(), v, req, send)
+		} else if isDriverManagedVM(v) {
+			res, execErr := s.execLocalDriverSandbox(r.Context(), v, req, nil)
+			if execErr != nil {
+				streamErr = execErr
+			} else {
+				if res.Stdout != "" {
+					_ = send(vm.ExecStreamEvent{Stream: "stdout", Data: res.Stdout})
+				}
+				if res.Stderr != "" {
+					_ = send(vm.ExecStreamEvent{Stream: "stderr", Data: res.Stderr})
+				}
+				code := res.ExitCode
+				_ = send(vm.ExecStreamEvent{ExitCode: &code, DurationMs: res.DurationMs})
+			}
 		} else {
 			streamErr = s.vmMgr.ExecVMStream(r.Context(), vmID, req, send)
 		}
@@ -4564,14 +4673,28 @@ func (s *Server) handleVMSSH(w http.ResponseWriter, r *http.Request, vmID string
 		termType = "xterm-256color"
 	}
 
-	authMethods := s.resolveSSHKey(v.SSHKeyPath, v.SSHPublicKey, v.SSHKeyName)
+	sendExit := func(code int) {
+		exitMsg, _ := json.Marshal(map[string]interface{}{
+			"type": "exit",
+			"code": code,
+		})
+		_ = safeWrite(websocket.MessageText, exitMsg)
+	}
+
+	// When the caller explicitly supplies a password (-p), restrict SSH auth to
+	// password-only so a disabled/wrong password never silently falls back to
+	// host public-key authentication.
+	var authMethods []ssh.AuthMethod
 	if pwd := r.URL.Query().Get("password"); pwd != "" {
-		authMethods = append(authMethods, ssh.Password(pwd))
+		authMethods = []ssh.AuthMethod{ssh.Password(pwd)}
+	} else {
+		authMethods = s.resolveSSHKey(v.SSHKeyPath, v.SSHPublicKey, v.SSHKeyName)
 	}
 
 	if len(authMethods) == 0 {
 		errMsg := "\r\n\x1b[31;1m[Compute SSH Error]\x1b[0m No usable SSH private key found on host to authenticate into VM.\r\n"
 		_ = safeWrite(websocket.MessageText, []byte(errMsg))
+		sendExit(255)
 		return
 	}
 
@@ -4597,6 +4720,7 @@ func (s *Server) handleVMSSH(w http.ResponseWriter, r *http.Request, vmID string
 	if err != nil {
 		errMsg := fmt.Sprintf("\r\n\x1b[31;1m[Compute SSH Connection Failed]\x1b[0m %v\r\n\r\n\x1b[33mEnsure the VM guest SSH service has finished initializing.\x1b[0m\r\n", err)
 		_ = safeWrite(websocket.MessageText, []byte(errMsg))
+		sendExit(255)
 		return
 	}
 	defer sshClient.Close()
@@ -4605,6 +4729,7 @@ func (s *Server) handleVMSSH(w http.ResponseWriter, r *http.Request, vmID string
 	if err != nil {
 		errMsg := fmt.Sprintf("\r\n\x1b[31;1m[Compute SSH Session Failed]\x1b[0m %v\r\n", err)
 		_ = safeWrite(websocket.MessageText, []byte(errMsg))
+		sendExit(255)
 		return
 	}
 	defer session.Close()
