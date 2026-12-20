@@ -90,7 +90,7 @@ func (s *Server) handleVMConsole(w http.ResponseWriter, r *http.Request, v *db.V
 		Cols:        parseConsoleDimension(r.URL.Query().Get("cols"), defaultConsoleCols),
 		AttachStdin: true,
 	}
-	inst := buildConsoleSandboxInstance(v, kind)
+	inst := s.buildDriverSandboxInstance(v, kind)
 
 	stream, err := s.sandboxSvc.OpenConsole(r.Context(), inst, opts)
 	if err != nil {

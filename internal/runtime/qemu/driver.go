@@ -213,7 +213,12 @@ func (p *execProcessHandle) Stderr() string {
 type defaultProcessStarter struct{}
 
 func (defaultProcessStarter) Start(ctx context.Context, req LaunchRequest) (ProcessHandle, error) {
-	cmd := exec.CommandContext(ctx, req.Binary, req.Args...)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// Do not bind the long-lived QEMU VM process to the startup request context;
+	// ctx only bounds startup readiness wait.
+	cmd := exec.Command(req.Binary, req.Args...)
 	cmd.ExtraFiles = req.ExtraFiles
 
 	var stderrBuf bytes.Buffer
@@ -594,12 +599,20 @@ func (d *Driver) Start(ctx context.Context, prep *runtime.PreparedSandbox, netCf
 	var lastErr error
 	for attempt := 0; attempt < defaultCIDRetries; attempt++ {
 		var vhostFile *os.File
-		if d.cfg.OpenVhostVsockFn != nil {
+		if d.cfg.OpenVhostVsockFn != nil && cid >= MinGuestCID {
 			vf, vErr := d.cfg.OpenVhostVsockFn()
 			if vErr != nil {
-				return runtime.RuntimeHandle{}, fmt.Errorf("open /dev/vhost-vsock: %w", vErr)
+				if errors.Is(vErr, os.ErrNotExist) || errors.Is(vErr, syscall.ENOENT) || errors.Is(vErr, syscall.ENODEV) {
+					// Host kernel lacks /dev/vhost-vsock; continue booting QEMU without
+					// vhost-vsock (QMP, serial console, and TAP/SSH remain available).
+					d.cids.Release(prep.ID)
+					cid = 0
+				} else {
+					return runtime.RuntimeHandle{}, fmt.Errorf("open /dev/vhost-vsock: %w", vErr)
+				}
+			} else {
+				vhostFile = vf
 			}
-			vhostFile = vf
 		}
 
 		extraFiles := make([]*os.File, 0, 2)
@@ -1071,6 +1084,7 @@ func (d *Driver) Exec(ctx context.Context, inst *runtime.SandboxInstance, req ru
 	start := time.Now()
 	resp, err := ac.Exec(execCtx, agent.Request{
 		Cmd:        req.Command,
+		User:       req.User,
 		Env:        req.Env,
 		WorkDir:    req.WorkDir,
 		Stdin:      string(req.Stdin),

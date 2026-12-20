@@ -225,6 +225,7 @@ type ReconcileEvent struct {
 // ExecRequest specifies a command to run inside a sandbox.
 type ExecRequest struct {
 	Command []string          `json:"command"`
+	User    string            `json:"user,omitempty"`
 	Env     map[string]string `json:"env,omitempty"`
 	WorkDir string            `json:"work_dir,omitempty"`
 	Stdin   []byte            `json:"stdin,omitempty"`

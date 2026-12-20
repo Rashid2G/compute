@@ -659,6 +659,35 @@ func (d *Driver) Start(ctx context.Context, prep *runtime.PreparedSandbox, netCf
 		Args: args,
 	})
 	if err != nil || res.ExitCode != 0 {
+		// If the Compute-managed container already exists (e.g. stopped and restarted),
+		// resume it with `podman start` so container filesystem state is preserved.
+		stderrLower := strings.ToLower(string(res.Stderr))
+		if strings.Contains(stderrLower, "already in use") || strings.Contains(stderrLower, "already exists") {
+			if info, mErr := d.requireManaged(ctx, &runtime.SandboxInstance{ID: prep.ID, Kind: runtime.KindPodman}, containerName); mErr == nil {
+				if !info.State.Running {
+					startRes, startErr := d.cfg.Runner.Run(ctx, CommandSpec{
+						Name: d.cfg.PodmanBin,
+						Args: []string{"start", containerName},
+					})
+					if startErr != nil || startRes.ExitCode != 0 {
+						cleanupNetNSOnErr()
+						return runtime.RuntimeHandle{}, fmt.Errorf("podman start existing container %q: %s", containerName, commandFailureDetail(startRes, startErr))
+					}
+					if refreshed, iErr := d.inspectContainer(ctx, containerName); iErr == nil {
+						info = refreshed
+					}
+				}
+				rtID := strings.TrimSpace(info.ID)
+				if rtID == "" {
+					rtID = containerName
+				}
+				return runtime.RuntimeHandle{
+					RuntimeID:   rtID,
+					PID:         info.State.Pid,
+					ConsolePath: containerName,
+				}, nil
+			}
+		}
 		cleanupNetNSOnErr()
 		return runtime.RuntimeHandle{}, fmt.Errorf("podman run for sandbox %q: %s", prep.ID, commandFailureDetail(res, err))
 	}
@@ -899,6 +928,9 @@ func (d *Driver) Exec(ctx context.Context, inst *runtime.SandboxInstance, req ru
 	if err := validateWorkDir(req.WorkDir); err != nil {
 		return runtime.ExecResult{}, err
 	}
+	if err := validateUser(req.User); err != nil {
+		return runtime.ExecResult{}, err
+	}
 	if err := validateEnv(req.Env); err != nil {
 		return runtime.ExecResult{}, err
 	}
@@ -919,6 +951,9 @@ func (d *Driver) Exec(ctx context.Context, inst *runtime.SandboxInstance, req ru
 	if len(req.Stdin) > 0 {
 		args = append(args, "-i")
 		stdin = bytes.NewReader(req.Stdin)
+	}
+	if strings.TrimSpace(req.User) != "" {
+		args = append(args, "-u", strings.TrimSpace(req.User))
 	}
 	if req.WorkDir != "" {
 		args = append(args, "-w", req.WorkDir)

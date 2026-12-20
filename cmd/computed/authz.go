@@ -654,6 +654,16 @@ func (s *Server) estimateRequestResources(ctx context.Context, req vm.CreateRequ
 			}
 		}
 	}
+	rt := strings.ToLower(strings.TrimSpace(req.Runtime))
+	if rt != "" && rt != "firecracker" && rt != "microvm" {
+		if diskMB <= 0 && req.DiskGB > 0 {
+			diskMB = req.DiskGB * 1024
+		}
+		if normalizedVCPUs, normalizedMem, normalizedDisk, err := config.ValidateAndNormalizeSpecsForRuntime(rt, vcpus, memoryMB, diskMB); err == nil {
+			return normalizedVCPUs, normalizedMem, normalizedDisk
+		}
+	}
+
 	if vcpus <= 0 {
 		vcpus = defaults.VCPUs
 		if vcpus <= 0 {

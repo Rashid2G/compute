@@ -88,4 +88,22 @@ func TestNetworksAPI_CRUDAndClusterWideCIDROverlapRejection(t *testing.T) {
 	if recDel.Code != http.StatusOK {
 		t.Fatalf("DELETE /api/v1/networks/lab-net status=%d body=%s", recDel.Code, recDel.Body.String())
 	}
+
+	// 7. Unknown network ID must return 404 Not Found (never nil-pointer panic)
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/api/v1/networks/does-not-exist"},
+		{http.MethodGet, "/api/v1/networks/does-not-exist/allocations"},
+		{http.MethodGet, "/api/v1/networks/does-not-exist/dns"},
+		{http.MethodDelete, "/api/v1/networks/does-not-exist"},
+	} {
+		reqMissing := httptest.NewRequest(tc.method, tc.path, nil)
+		recMissing := httptest.NewRecorder()
+		srv.ServeHTTP(recMissing, reqMissing)
+		if recMissing.Code != http.StatusNotFound {
+			t.Fatalf("%s %s expected 404, got %d body=%s", tc.method, tc.path, recMissing.Code, recMissing.Body.String())
+		}
+	}
 }

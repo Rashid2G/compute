@@ -4,7 +4,6 @@
 package jobs
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -233,8 +232,11 @@ func (r *Runner) run(ctx context.Context, job *db.Job, spec api.JobSpec) {
 			r.finish(job.ID, "failed", map[string]interface{}{"error": failure, "sandbox_id": vmID, "vm_id": vmID, "worker_id": job.WorkerID})
 			return
 		}
-		cmd := fmt.Sprintf("tar -xzf - -C %s", shellQuote(cwd))
-		res, err := r.mgr.ExecVMInput(ctx, vmID, vm.ExecRequest{Command: cmd, User: "compute", Timeout: 120}, bytes.NewReader(archive))
+		// Pipe ASCII base64 rather than raw gzip bytes so JSON-based guest agent
+		// transports never mangle non-UTF-8 bytes into U+FFFD.
+		encoded := base64.StdEncoding.EncodeToString(archive)
+		cmd := fmt.Sprintf("base64 -d | tar -xzf - -C %s", shellQuote(cwd))
+		res, err := r.mgr.ExecVMInput(ctx, vmID, vm.ExecRequest{Command: cmd, User: "compute", Timeout: 120}, strings.NewReader(encoded))
 		if err != nil || res.ExitCode != 0 {
 			failure := "failed to sync job files"
 			if err != nil {

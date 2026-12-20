@@ -124,6 +124,10 @@ func (s *Server) handleNetworkActions(w http.ResponseWriter, r *http.Request) {
 		httpError(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	if netRec == nil {
+		httpError(w, fmt.Sprintf("network %q not found", netRef), http.StatusNotFound)
+		return
+	}
 
 	if len(parts) == 1 {
 		switch r.Method {

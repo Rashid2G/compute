@@ -15,6 +15,7 @@ import (
 	"github.com/Rashid2G/compute/internal/config"
 	"github.com/Rashid2G/compute/internal/db"
 	"github.com/Rashid2G/compute/internal/network"
+	cruntime "github.com/Rashid2G/compute/internal/runtime"
 	"github.com/Rashid2G/compute/internal/vm"
 	"github.com/Rashid2G/compute/pkg/api"
 )
@@ -379,6 +380,9 @@ type localNodeExecutor struct {
 }
 
 func (e *localNodeExecutor) StartVM(ctx context.Context, v *db.VM) (*db.VM, error) {
+	if isDriverManagedVM(v) {
+		return e.s.startLocalDriverSandbox(ctx, v)
+	}
 	id := vmIdentifier(v)
 	if err := e.s.vmMgr.RunVM(ctx, id); err != nil {
 		return nil, err
@@ -387,6 +391,9 @@ func (e *localNodeExecutor) StartVM(ctx context.Context, v *db.VM) (*db.VM, erro
 }
 
 func (e *localNodeExecutor) StopVM(ctx context.Context, isAdmin bool, v *db.VM) (*db.VM, error) {
+	if isDriverManagedVM(v) {
+		return e.s.stopLocalDriverSandbox(ctx, v)
+	}
 	id := vmIdentifier(v)
 	if isAdmin {
 		if err := e.s.vmMgr.StopVM(ctx, id); err != nil {
@@ -401,6 +408,12 @@ func (e *localNodeExecutor) StopVM(ctx context.Context, isAdmin bool, v *db.VM) 
 }
 
 func (e *localNodeExecutor) SaveState(ctx context.Context, v *db.VM) (*db.VM, error) {
+	if isDriverManagedVM(v) {
+		return nil, &httpStatusError{
+			code: http.StatusNotImplemented,
+			err:  fmt.Errorf("%w: save-state/suspend is not supported for %s sandboxes", cruntime.ErrUnsupported, v.Runtime),
+		}
+	}
 	id := vmIdentifier(v)
 	if err := e.s.vmMgr.SaveState(ctx, id); err != nil {
 		return nil, err
@@ -409,6 +422,12 @@ func (e *localNodeExecutor) SaveState(ctx context.Context, v *db.VM) (*db.VM, er
 }
 
 func (e *localNodeExecutor) ResumeVM(ctx context.Context, v *db.VM) (*db.VM, error) {
+	if isDriverManagedVM(v) {
+		return nil, &httpStatusError{
+			code: http.StatusNotImplemented,
+			err:  fmt.Errorf("%w: resume is not supported for %s sandboxes", cruntime.ErrUnsupported, v.Runtime),
+		}
+	}
 	id := vmIdentifier(v)
 	if err := e.s.vmMgr.ResumeVM(ctx, id); err != nil {
 		return nil, err
@@ -417,6 +436,9 @@ func (e *localNodeExecutor) ResumeVM(ctx context.Context, v *db.VM) (*db.VM, err
 }
 
 func (e *localNodeExecutor) DeleteVM(ctx context.Context, isAdmin, deferred bool, v *db.VM) error {
+	if isDriverManagedVM(v) {
+		return e.s.deleteLocalDriverSandbox(ctx, v)
+	}
 	id := vmIdentifier(v)
 	if deferred {
 		return e.s.vmMgr.DeleteVMDeferred(ctx, id)
@@ -436,10 +458,16 @@ func (e *localNodeExecutor) CloneVM(ctx context.Context, src *db.VM, req vm.Crea
 }
 
 func (e *localNodeExecutor) SyncSSHKeys(ctx context.Context, v *db.VM) error {
+	if isDriverManagedVM(v) {
+		return nil
+	}
 	return e.s.vmMgr.SyncSSHKeysForVM(ctx, v.ID)
 }
 
 func (e *localNodeExecutor) Exec(ctx context.Context, v *db.VM, req vm.ExecRequest, stdin io.Reader) (*vm.ExecResponse, error) {
+	if isDriverManagedVM(v) {
+		return e.s.execLocalDriverSandbox(ctx, v, req, stdin)
+	}
 	if stdin != nil {
 		return e.s.vmMgr.ExecVMInput(ctx, v.ID, req, stdin)
 	}

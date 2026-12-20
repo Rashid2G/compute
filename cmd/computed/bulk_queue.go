@@ -12,7 +12,9 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/Rashid2G/compute/internal/config"
 	"github.com/Rashid2G/compute/internal/db"
+	cruntime "github.com/Rashid2G/compute/internal/runtime"
 	"github.com/Rashid2G/compute/internal/scheduler"
 	"github.com/Rashid2G/compute/internal/vm"
 	"github.com/Rashid2G/compute/pkg/api"
@@ -293,7 +295,35 @@ func (s *Server) validateCreateItem(ctx context.Context, r *http.Request, ownerI
 		}
 		req.Template = templateIdentifier(tpl)
 	}
-	if req.Image != "" {
+	rtKind, rtErr := cruntime.NormalizeKind(req.Runtime)
+	if rtErr != nil {
+		return &httpStatusError{code: http.StatusBadRequest, err: rtErr}
+	}
+	req.Runtime = string(rtKind)
+
+	if rtKind == cruntime.KindPodman {
+		normalizedImg, imgErr := config.ValidateImageForRuntime(string(rtKind), req.Image)
+		if imgErr != nil {
+			return &httpStatusError{code: http.StatusBadRequest, err: imgErr}
+		}
+		req.Image = normalizedImg
+	} else if rtKind == cruntime.KindQEMU {
+		if req.Image != "" {
+			if img, err := s.resolveAccessibleImage(ctx, r, req.Image); err == nil && img != nil {
+				req.Image = imageIdentifier(img)
+			} else if tpl, tplErr := s.resolveAccessibleTemplate(ctx, r, req.Image); tplErr == nil && tpl != nil {
+				req.Image = templateIdentifier(tpl)
+			} else {
+				normalizedImg, imgErr := config.ValidateImageForRuntime(string(rtKind), req.Image)
+				if imgErr != nil {
+					return &httpStatusError{code: http.StatusBadRequest, err: imgErr}
+				}
+				req.Image = normalizedImg
+			}
+		} else {
+			req.Image = config.DefaultQEMUImageName
+		}
+	} else if req.Image != "" {
 		img, err := s.resolveAccessibleImage(ctx, r, req.Image)
 		if err != nil {
 			return &httpStatusError{code: http.StatusInternalServerError, err: err}
@@ -450,7 +480,7 @@ func (s *Server) executeCreateVM(ctx context.Context, isAdmin bool, req vm.Creat
 			lookupOwner = ""
 		}
 		netRec, netErr := s.ipamCtrl.GetNetwork(ctx, lookupOwner, netRef)
-		if netErr != nil {
+		if netErr != nil || netRec == nil {
 			return nil, &httpStatusError{code: http.StatusNotFound, err: fmt.Errorf("network %q not found", netRef)}
 		}
 		req.NetworkID = netRec.ID
@@ -490,7 +520,15 @@ func (s *Server) executeCreateVM(ctx context.Context, isAdmin bool, req vm.Creat
 				req.PoolID = selectedNode.PoolID
 			}
 		}
-		created, err = s.vmMgr.CreateVM(ctx, req)
+		rtKind, rtErr := cruntime.NormalizeKind(req.Runtime)
+		if rtErr != nil {
+			return nil, &httpStatusError{code: http.StatusBadRequest, err: rtErr}
+		}
+		if isDriverManagedRuntimeKind(rtKind) {
+			created, err = s.createLocalDriverSandbox(ctx, req, rtKind)
+		} else {
+			created, err = s.vmMgr.CreateVM(ctx, req)
+		}
 	} else {
 		return nil, &httpStatusError{
 			code: http.StatusServiceUnavailable,

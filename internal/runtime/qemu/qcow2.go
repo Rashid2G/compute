@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
@@ -68,8 +69,21 @@ func validateImgPath(label, p string) (string, error) {
 }
 
 func detectBackingFormat(basePath string) string {
+	// Prefer inspecting magic bytes on disk: Ubuntu cloud images frequently use
+	// the ".img" extension while actually being QCOW2 ("QFI\xfb").
+	if f, err := os.Open(basePath); err == nil {
+		var magic [4]byte
+		n, _ := f.Read(magic[:])
+		_ = f.Close()
+		if n == 4 && magic[0] == 'Q' && magic[1] == 'F' && magic[2] == 'I' && magic[3] == 0xfb {
+			return "qcow2"
+		}
+		if n > 0 {
+			return "raw"
+		}
+	}
 	switch strings.ToLower(filepath.Ext(basePath)) {
-	case ".raw", ".img":
+	case ".raw", ".img", ".ext4":
 		return "raw"
 	default:
 		return "qcow2"
