@@ -97,7 +97,7 @@ The host must be Linux with KVM and the Firecracker binary. Bootstrap the kernel
 internal SSH key before the first boot:
 
 ```bash
-./scripts/install.sh
+./scripts/install.sh       # or: make setup
 # Air-gapped/standalone alternative:
 ./bin/computed init --images --images-mode auto
 ```
@@ -107,7 +107,7 @@ internal SSH key before the first boot:
 ```bash
 cp .env.example .env       # optional; customize COMPUTE_* settings
 make up                    # docker compose up -d; installs images if missing
-./scripts/validate-compose.sh
+make validate-compose
 curl -fsS http://127.0.0.1:18080/api/v1/health
 curl -fsS http://127.0.0.1:18080/api/v1/ready
 ```
