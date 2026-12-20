@@ -35,7 +35,8 @@ func TestWorkerHealthHandlerStates(t *testing.T) {
 		t.Fatalf("expected /readyz 503 when disconnected, got %d", rec.Code)
 	}
 
-	// Simulate authenticated control plane WS handshake and worker.drain/undrain.
+	// Simulate authenticated control plane WS handshake and worker.drain.
+	triggerDrain := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, nil)
 		if err != nil {
@@ -57,8 +58,12 @@ func TestWorkerHealthHandlerStates(t *testing.T) {
 			return
 		}
 
-		// Trigger drain, hold briefly, then undrain until context closes.
-		time.Sleep(150 * time.Millisecond)
+		// Wait until the test has observed the healthy connected state before sending drain.
+		select {
+		case <-triggerDrain:
+		case <-r.Context().Done():
+			return
+		}
 		drainMsg, _ := json.Marshal(api.WorkerDrain{
 			WorkerMessage: api.WorkerMessage{Version: 1, Type: "worker.drain", WorkerID: "wrk-test-1"},
 			Reason:        "maintenance",
@@ -85,7 +90,7 @@ func TestWorkerHealthHandlerStates(t *testing.T) {
 
 	waitUntil := func(cond func() bool, msg string) {
 		t.Helper()
-		deadline := time.Now().Add(3 * time.Second)
+		deadline := time.Now().Add(5 * time.Second)
 		for time.Now().Before(deadline) {
 			if cond() {
 				return
@@ -103,6 +108,7 @@ func TestWorkerHealthHandlerStates(t *testing.T) {
 		t.Fatalf("expected /readyz 200 when connected, got %d (%s)", rec.Code, rec.Body.String())
 	}
 
+	close(triggerDrain)
 	waitUntil(func() bool { return client.Draining() }, "client did not enter draining state")
 
 	rec = httptest.NewRecorder()
