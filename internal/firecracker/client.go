@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"time"
 )
 
@@ -88,6 +89,11 @@ func (c *Client) AttachNetworkInterface(ctx context.Context, iface NetworkInterf
 	return c.request(ctx, http.MethodPut, "/network-interfaces/"+iface.IfaceID, iface)
 }
 
+// SetVsock configures the virtio-vsock device
+func (c *Client) SetVsock(ctx context.Context, vsock VsockConfig) error {
+	return c.request(ctx, http.MethodPut, "/vsock", vsock)
+}
+
 // StartInstance sends the InstanceStart action
 func (c *Client) StartInstance(ctx context.Context) error {
 	return c.request(ctx, http.MethodPut, "/actions", Action{ActionType: "InstanceStart"})
@@ -115,11 +121,15 @@ func (c *Client) CreateSnapshot(ctx context.Context, snapshotPath, memFilePath s
 
 // LoadSnapshot loads a microVM from snapshot files
 func (c *Client) LoadSnapshot(ctx context.Context, snapshotPath, memFilePath string, resume bool) error {
-	params := SnapshotLoadParams{
+	return c.LoadSnapshotWithOptions(ctx, SnapshotLoadParams{
 		SnapshotPath: snapshotPath,
 		MemFilePath:  memFilePath,
 		ResumeVM:     resume,
-	}
+	})
+}
+
+// LoadSnapshotWithOptions loads a microVM snapshot with optional device overrides (TAP/vsock).
+func (c *Client) LoadSnapshotWithOptions(ctx context.Context, params SnapshotLoadParams) error {
 	return c.request(ctx, http.MethodPut, "/snapshot/load", params)
 }
 
@@ -152,7 +162,23 @@ func LaunchProcess(binaryPath, socketPath, vmID, logPath string) (*exec.Cmd, err
 		"--id", vmID,
 	}
 
-	cmd := exec.Command(binaryPath, args...)
+	resolvedBin := binaryPath
+	if filepath.IsAbs(socketPath) && !filepath.IsAbs(binaryPath) {
+		if lookedUp, err := exec.LookPath(binaryPath); err == nil {
+			if absBin, absErr := filepath.Abs(lookedUp); absErr == nil {
+				resolvedBin = absBin
+			} else {
+				resolvedBin = lookedUp
+			}
+		}
+	}
+
+	cmd := exec.Command(resolvedBin, args...)
+	if filepath.IsAbs(socketPath) {
+		// Run in the VM directory so relative drive/vsock paths baked into snapshots
+		// remain portable across worker hosts with different --vms-dir roots.
+		cmd.Dir = filepath.Dir(socketPath)
+	}
 
 	if logPath != "" {
 		logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)

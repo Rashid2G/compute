@@ -20,11 +20,12 @@ config explicitly.
 
 | Variable | Default | Description |
 | --- | --- | --- |
+| `COMPUTE_MODE` | `all-in-one` | `all-in-one` (control plane + local KVM) or `master` (unprivileged control plane only; all microVMs run on remote workers). |
 | `COMPUTE_LISTEN` | `127.0.0.1:18080` | Full listen address; wins over bind/port. |
 | `COMPUTE_BIND_ADDRESS` | `127.0.0.1` | Bind host when `COMPUTE_LISTEN` is unset. |
 | `COMPUTE_API_PORT` | `18080` | API/embedded-GUI port. |
 | `COMPUTE_HEALTHCHECK_HOST` | `127.0.0.1` | Host the Compose healthcheck calls; set it to `COMPUTE_BIND_ADDRESS` when binding a specific non-loopback address. |
-| `COMPUTE_DB_PATH` | `<data>/data/compute.db` | SQLite database path. |
+| `COMPUTE_DB_PATH` | `<data>/data/state.db` | Unified SQLite WAL database path (automatically migrates legacy `compute.db` / `auth.db`). |
 | `COMPUTE_DATA_DIR` | `/var/lib/compute` | Compatibility root for DB, images, VMs, and the SSH key. Explicit path variables win. |
 | `COMPUTE_FIRECRACKER_BIN` | `/usr/local/bin/firecracker` | Firecracker binary. |
 | `COMPUTE_AUTH_ENABLED` | `true` | Require authentication. |
@@ -155,7 +156,12 @@ inbound ports required on worker hosts) and are configured through:
 | `COMPUTE_WORKER_TOKEN` | — | Enrollment token (required unless local exec is enabled). |
 | `COMPUTE_WORKER_NAME` | `compute-worker` | Stable name; the same name reconnects with the same token. |
 | `COMPUTE_POOL_ID` | `default` | Scheduling pool (`--pool`); overridden when token specifies `pool_id`. |
-| `COMPUTE_WORKER_STATE_DIR` | `/var/lib/compute-worker` | Worker-local database and VM state. |
+| `COMPUTE_WORKER_STATE_DIR` | `/var/lib/compute-worker` | Worker-local database (`worker.db`) and VM state (`vms/`). |
+| `COMPUTE_WORKER_HEALTH_LISTEN` | `127.0.0.1:18081` | Worker HTTP probe listener serving `/healthz` and `/readyz` (`-` disables). |
+| `COMPUTE_WORKER_AUTO_INIT_IMAGES` | `false` | Bootstrap missing kernel, rootfs, and SSH key automatically on worker startup. |
+| `COMPUTE_JAILER_ENABLED` | `false` | Run Firecracker under Jailer chroot on this worker. |
+| `COMPUTE_JAILER_BIN` | `/usr/local/bin/jailer` | Path to the Jailer binary on the worker. |
+| `COMPUTE_JAILER_DIR` | `/srv/jailer` | Jailer chroot base directory on the worker. |
 | `COMPUTE_WORKER_MAX_VCPUS` | `0` (host total) | Maximum vCPUs allocated on this worker (`--max-vcpus`). |
 | `COMPUTE_WORKER_MAX_MEMORY_MB` | `0` (host total) | Maximum RAM (MB) allocated on this worker (`--max-memory-mb`). |
 | `COMPUTE_WORKER_MAX_DISK_MB` | `0` (host total) | Maximum disk (MB) allocated on this worker (`--max-disk-mb`). |
@@ -206,16 +212,15 @@ Each microVM sandbox has a dedicated directory indexed by its sandbox ID (`ins_.
 | `snapshot.state` | Serialized hypervisor CPU and device architecture state. | Inspected when debugging sandbox pause, resume, or idle auto-hibernation failures. |
 | `snapshot.mem` | Guest RAM memory dump accompanying `snapshot.state`. | Full memory image corresponding to the saved execution state. |
 
-### 2. Databases & Control-Plane State (`/var/lib/compute/data/` and `master/`)
+### 2. Databases & Control-Plane State (`<db_dir>` and `<worker_state_dir>`)
 
 | Path | Purpose | Investigation Guidance |
 | --- | --- | --- |
-| `/var/lib/compute/data/compute.db` | Primary SQLite database (`COMPUTE_DB_PATH`). | Stores sandbox metadata, status, IPAM assignments, user accounts, and API keys. Query with `sqlite3 compute.db "SELECT id, name, status, ip_address, error FROM vms;"` to inspect state. |
-| `/var/lib/compute/master/state.db` | Cluster control-plane state database. | Worker node registry, pool topology, and distributed job records in multi-node setups. |
-| `/var/lib/compute/master/auth.db` | Dedicated authentication database (`COMPUTE_AUTH_DB_PATH`). | User credentials, password hashes, and RBAC permissions. |
-| `/var/lib/compute/master/audit.db` | Immutable cryptographic audit log. | Contains tamper-evident operation records. |
-| `/var/lib/compute/master/master.key` | Root cryptographic key. | Permissions must remain `0600`. Required to decrypt stored secrets and sign tokens. |
-| `/var/lib/compute/master/ca.crt` & `ca.key` | Internal mTLS Root CA. | Used for mutual TLS worker-control plane communication. |
+| `/var/lib/compute/data/state.db` | Unified primary SQLite WAL database (`COMPUTE_DB_PATH`). | Stores sandbox metadata, IPAM assignments, user accounts, RBAC, API keys, worker registry, pool topology, and jobs. Auto-migrates legacy `compute.db`/`auth.db`. Inspect with `sqlite3 state.db "SELECT id, name, status, ip_address, error FROM vms;"`. |
+| `<db_dir>/master.key` | Root AES-256-GCM encryption key. | Created next to `state.db` (`0600`). Required to decrypt stored secrets and sign tokens. |
+| `<db_dir>/ssh/id_ed25519` | Master-mode internal Ed25519 SSH key (`0600`). | Used in `COMPUTE_MODE=master` (overridable via `COMPUTE_SSH_KEY_PATH`); public key is injected into remote worker VMs on creation and SSH sync. |
+| `<master_dir>/audit.db` | Optional tamper-evident SQLite audit log (legacy/split installs). | Unified installs also log audit events inside `state.db`. |
+| `/var/lib/compute-worker/worker.db` | Worker-local SQLite state (`COMPUTE_WORKER_STATE_DIR`). | Independent per worker; tracks local microVMs and allows re-adoption/restart reconciliation without sharing the master database. |
 
 ### 3. Base Images & SSH Keys (`/var/lib/compute/images/`)
 

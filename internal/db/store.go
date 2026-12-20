@@ -5,13 +5,13 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/Rashid2G/compute/internal/master/pki"
+	"github.com/Rashid2G/compute/internal/store"
 	"github.com/google/uuid"
 	_ "modernc.org/sqlite"
 )
@@ -23,69 +23,165 @@ func boolInt(v bool) int {
 	return 0
 }
 
-// Store handles persistence of VM metadata
-type Store struct {
-	db        *sql.DB
-	dbPath    string
-	masterKey *pki.MasterKey
-	mu        sync.RWMutex
+func parseDBTime(v any) time.Time {
+	switch t := v.(type) {
+	case time.Time:
+		return t
+	case *time.Time:
+		if t != nil {
+			return *t
+		}
+	case int64:
+		return time.Unix(t, 0).UTC()
+	case float64:
+		return time.Unix(int64(t), 0).UTC()
+	case string:
+		for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02 15:04:05", "2006-01-02 15:04:05.999999999", "2006-01-02T15:04:05"} {
+			if pt, err := time.Parse(layout, t); err == nil {
+				return pt.UTC()
+			}
+		}
+	case []byte:
+		return parseDBTime(string(t))
+	}
+	return time.Time{}
 }
 
-// NewStore opens or creates the SQLite database at dbPath
-func NewStore(dbPath string) (*Store, error) {
-	isMem := isMemoryDB(dbPath)
-	if !isMem {
-		dir := filepath.Dir(dbPath)
-		if err := os.MkdirAll(dir, 0700); err != nil {
-			return nil, fmt.Errorf("failed to create db directory: %w", err)
+type execContext interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// Store handles persistence of VM metadata
+type Store struct {
+	db          *sql.DB      // writerDB
+	readerDB    *sql.DB      // readerDB
+	unified     *store.Store // unified store
+	ownsUnified bool
+	dbPath      string
+	masterKey   *pki.MasterKey
+	mu          sync.RWMutex
+}
+
+func (s *Store) reader() *sql.DB {
+	if s.readerDB != nil {
+		return s.readerDB
+	}
+	return s.db
+}
+
+func (s *Store) writer() *sql.DB {
+	return s.db
+}
+
+// UnifiedStore returns the underlying unified store, if any.
+func (s *Store) UnifiedStore() *store.Store {
+	return s.unified
+}
+
+// DB returns the writer *sql.DB handle.
+func (s *Store) DB() *sql.DB {
+	return s.db
+}
+
+// ReaderDB returns the reader *sql.DB handle.
+func (s *Store) ReaderDB() *sql.DB {
+	return s.reader()
+}
+
+// NewStoreFromUnified creates a Store backed by an existing unified *store.Store.
+func NewStoreFromUnified(unifiedStore *store.Store, masterKeyDir string) (*Store, error) {
+	if unifiedStore == nil {
+		return nil, fmt.Errorf("unified store cannot be nil")
+	}
+
+	var mk *pki.MasterKey
+	var err error
+	if masterKeyDir != "" {
+		masterKeyPath := filepath.Join(masterKeyDir, "master.key")
+		mk, err = pki.LoadOrCreateMasterKey(masterKeyPath)
+		if err != nil {
+			mk, _ = resolveMasterKey(unifiedStore.Path())
 		}
-		_ = os.Chmod(dir, 0700)
+	} else {
+		mk, err = resolveMasterKey(unifiedStore.Path())
 	}
-
-	dsn := fmt.Sprintf("%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)", dbPath)
-	db, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		return nil, fmt.Errorf("failed to open sqlite database: %w", err)
-	}
-
-	mk, err := resolveMasterKey(dbPath)
-	if err != nil {
-		db.Close()
+	if err != nil && mk == nil {
 		return nil, fmt.Errorf("failed to resolve master key: %w", err)
 	}
 
-	store := &Store{db: db, dbPath: dbPath, masterKey: mk}
-	if err := store.initSchema(); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("failed to initialize schema: %w", err)
+	s := &Store{
+		db:          unifiedStore.Writer(),
+		readerDB:    unifiedStore.Reader(),
+		unified:     unifiedStore,
+		ownsUnified: false,
+		dbPath:      unifiedStore.Path(),
+		masterKey:   mk,
 	}
 
-	if err := store.migrateSecretsAndTokens(context.Background()); err != nil {
-		db.Close()
+	if err := s.migrateSecretsAndTokens(context.Background()); err != nil {
 		return nil, fmt.Errorf("failed to migrate secrets and tokens: %w", err)
 	}
 
-	if !isMem {
-		_ = os.Chmod(dbPath, 0600)
-		for _, suffix := range []string{"-wal", "-shm"} {
-			if _, err := os.Stat(dbPath + suffix); err == nil {
-				_ = os.Chmod(dbPath+suffix, 0600)
-			}
-		}
-	}
-
-	return store, nil
+	return s, nil
 }
 
-// Close closes the database handle
+// NewStore opens or creates the SQLite database at dbPath backed by a unified *store.Store.
+func NewStore(dbPath string) (*Store, error) {
+	unifiedStore, err := store.Open(dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open unified store: %w", err)
+	}
+
+	masterDir := filepath.Dir(dbPath)
+	if isMemoryDB(dbPath) {
+		masterDir = ""
+	}
+	s, err := NewStoreFromUnified(unifiedStore, masterDir)
+	if err != nil {
+		_ = unifiedStore.Close()
+		return nil, err
+	}
+	s.ownsUnified = true
+	return s, nil
+}
+
+// Close closes the database handle.
 func (s *Store) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.db.Close()
+	if s.ownsUnified && s.unified != nil {
+		return s.unified.Close()
+	}
+	if s.db != nil && s.unified == nil {
+		return s.db.Close()
+	}
+	return nil
+}
+
+// WithTx executes fn inside an immediate writer transaction.
+func (s *Store) WithTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	if s.unified != nil {
+		return s.unified.WithTx(ctx, fn)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := fn(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // SaveWorkerPool persists a pool.
 func (s *Store) SaveWorkerPool(ctx context.Context, p *WorkerPool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	now := time.Now().UTC()
 	if p.ID == "" {
 		p.ID = uuid.NewString()
@@ -94,11 +190,131 @@ func (s *Store) SaveWorkerPool(ctx context.Context, p *WorkerPool) error {
 		p.CreatedAt = now
 	}
 	p.UpdatedAt = now
-	_, e := s.db.ExecContext(ctx, `INSERT INTO worker_pools VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,labels_json=excluded.labels_json,policy_json=excluded.policy_json,updated_at=excluded.updated_at`, p.ID, p.Name, p.LabelsJSON, p.PolicyJSON, p.CreatedAt, p.UpdatedAt)
+	_, e := s.db.ExecContext(ctx, `INSERT INTO worker_pools (id,name,labels_json,policy_json,created_at,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,labels_json=excluded.labels_json,policy_json=excluded.policy_json,updated_at=excluded.updated_at`, p.ID, p.Name, p.LabelsJSON, p.PolicyJSON, p.CreatedAt, p.UpdatedAt)
 	return e
 }
+
+// EnsureDefaultWorkerPool guarantees a single canonical "default" pool row
+// exists and consolidates legacy migration seed "pool_default" (and any
+// duplicate "default"-named rows) into it without violating foreign keys.
+func (s *Store) EnsureDefaultWorkerPool(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, labels_json, policy_json, created_at
+		FROM worker_pools
+		WHERE id IN ('default', 'pool_default') OR LOWER(TRIM(name)) = 'default'
+	`)
+	if err != nil {
+		return err
+	}
+
+	labelsJSON := `{"tier":"kvm-baremetal","region":"local"}`
+	policyJSON := `{}`
+	now := time.Now().UTC()
+	var createdAt time.Time
+	hasCanonicalLabels := false
+	hasCanonicalPolicy := false
+	dupSet := map[string]struct{}{
+		"pool_default": {},
+	}
+
+	for rows.Next() {
+		var id, labels, policy string
+		var rawCreated any
+		if scanErr := rows.Scan(&id, &labels, &policy, &rawCreated); scanErr != nil {
+			_ = rows.Close()
+			return scanErr
+		}
+		parsedCreated := parseDBTime(rawCreated)
+		if id == "default" {
+			if strings.TrimSpace(labels) != "" {
+				labelsJSON = labels
+				hasCanonicalLabels = true
+			}
+			if strings.TrimSpace(policy) != "" {
+				policyJSON = policy
+				hasCanonicalPolicy = true
+			}
+			if !parsedCreated.IsZero() {
+				createdAt = parsedCreated
+			}
+			continue
+		}
+		dupSet[id] = struct{}{}
+		if !hasCanonicalLabels && strings.TrimSpace(labels) != "" && strings.TrimSpace(labels) != "{}" {
+			labelsJSON = labels
+		}
+		if !hasCanonicalPolicy && strings.TrimSpace(policy) != "" && strings.TrimSpace(policy) != "{}" {
+			policyJSON = policy
+		}
+		if createdAt.IsZero() && !parsedCreated.IsZero() {
+			createdAt = parsedCreated
+		}
+	}
+	if rowsErr := rows.Err(); rowsErr != nil {
+		_ = rows.Close()
+		return rowsErr
+	}
+	_ = rows.Close()
+
+	if createdAt.IsZero() {
+		createdAt = now
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO worker_pools (id, name, labels_json, policy_json, created_at, updated_at)
+		VALUES ('default', 'default', ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			name = 'default',
+			labels_json = excluded.labels_json,
+			policy_json = excluded.policy_json,
+			updated_at = excluded.updated_at
+	`, labelsJSON, policyJSON, createdAt, now); err != nil {
+		return err
+	}
+
+	repointQueries := []string{
+		`UPDATE nodes SET pool_id = 'default' WHERE pool_id = ?`,
+		`UPDATE worker_nodes SET pool_id = 'default' WHERE pool_id = ?`,
+		`UPDATE vms SET pool_id = 'default' WHERE pool_id = ?`,
+		`UPDATE vms SET pending_migration_pool_id = 'default' WHERE pending_migration_pool_id = ?`,
+		`UPDATE worker_tokens SET pool_id = 'default' WHERE pool_id = ?`,
+		`UPDATE jobs SET pool_id = 'default' WHERE pool_id = ?`,
+	}
+	for dupID := range dupSet {
+		if dupID == "" || dupID == "default" {
+			continue
+		}
+		for _, q := range repointQueries {
+			if _, err := tx.ExecContext(ctx, q, dupID); err != nil {
+				msg := strings.ToLower(err.Error())
+				if strings.Contains(msg, "no such table") || strings.Contains(msg, "no such column") {
+					continue
+				}
+				return err
+			}
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM worker_pools
+		WHERE id != 'default' AND (id = 'pool_default' OR LOWER(TRIM(name)) = 'default')
+	`); err != nil {
+		return err
+	}
+
+	return tx.Commit()
+}
 func (s *Store) ListWorkerPools(ctx context.Context) ([]*WorkerPool, error) {
-	rows, e := s.db.QueryContext(ctx, `SELECT id,name,labels_json,policy_json,created_at,updated_at FROM worker_pools ORDER BY name`)
+	rows, e := s.reader().QueryContext(ctx, `SELECT id,name,labels_json,policy_json,created_at,updated_at FROM worker_pools ORDER BY name`)
 	if e != nil {
 		return nil, e
 	}
@@ -106,9 +322,12 @@ func (s *Store) ListWorkerPools(ctx context.Context) ([]*WorkerPool, error) {
 	out := []*WorkerPool{}
 	for rows.Next() {
 		p := new(WorkerPool)
-		if e = rows.Scan(&p.ID, &p.Name, &p.LabelsJSON, &p.PolicyJSON, &p.CreatedAt, &p.UpdatedAt); e != nil {
+		var rawCreated, rawUpdated any
+		if e = rows.Scan(&p.ID, &p.Name, &p.LabelsJSON, &p.PolicyJSON, &rawCreated, &rawUpdated); e != nil {
 			return nil, e
 		}
+		p.CreatedAt = parseDBTime(rawCreated)
+		p.UpdatedAt = parseDBTime(rawUpdated)
 		out = append(out, p)
 	}
 	return out, rows.Err()
@@ -249,7 +468,7 @@ func (s *Store) GetWorkerToken(ctx context.Context, token string) (*WorkerToken,
 	defer s.mu.RUnlock()
 	hashed := HashToken(token)
 	t := new(WorkerToken)
-	err := s.db.QueryRowContext(ctx, `SELECT token,name,pool_id,labels_json,expires_at,used_at,created_at FROM worker_tokens WHERE token=? OR token=?`, hashed, token).
+	err := s.reader().QueryRowContext(ctx, `SELECT token,name,pool_id,labels_json,expires_at,used_at,created_at FROM worker_tokens WHERE token=? OR token=?`, hashed, token).
 		Scan(&t.Token, &t.Name, &t.PoolID, &t.LabelsJSON, &t.ExpiresAt, &t.UsedAt, &t.CreatedAt)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -267,7 +486,7 @@ func (s *Store) GetWorkerToken(ctx context.Context, token string) (*WorkerToken,
 func (s *Store) ListWorkerTokens(ctx context.Context) ([]*WorkerToken, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	rows, e := s.db.QueryContext(ctx, `SELECT token,name,pool_id,labels_json,expires_at,used_at,created_at FROM worker_tokens ORDER BY created_at DESC`)
+	rows, e := s.reader().QueryContext(ctx, `SELECT token,name,pool_id,labels_json,expires_at,used_at,created_at FROM worker_tokens ORDER BY created_at DESC`)
 	if e != nil {
 		return nil, e
 	}
@@ -336,7 +555,7 @@ func (s *Store) SaveJob(ctx context.Context, j *Job) error {
 	return e
 }
 func (s *Store) ListQueuedJobs(ctx context.Context) ([]*Job, error) {
-	rows, e := s.db.QueryContext(ctx, `SELECT id,owner_id,pool_id,type,state,priority,spec_json,result_json,repo_id,repo_url,repo_name,branch,commit_sha,source,vm_id,worker_id,environment_json,base_image,template_id,env_setup_duration_ms,execution_duration_ms,failure_phase,queued_at,started_at,finished_at,deadline_at,created_at,updated_at FROM jobs WHERE state='queued' ORDER BY priority DESC,queued_at`)
+	rows, e := s.reader().QueryContext(ctx, `SELECT id,owner_id,pool_id,type,state,priority,spec_json,result_json,repo_id,repo_url,repo_name,branch,commit_sha,source,vm_id,worker_id,environment_json,base_image,template_id,env_setup_duration_ms,execution_duration_ms,failure_phase,queued_at,started_at,finished_at,deadline_at,created_at,updated_at FROM jobs WHERE state='queued' ORDER BY priority DESC,queued_at`)
 	if e != nil {
 		return nil, e
 	}
@@ -352,483 +571,86 @@ func (s *Store) ListQueuedJobs(ctx context.Context) ([]*Job, error) {
 	return out, rows.Err()
 }
 
-func (s *Store) initSchema() error {
-	schema := `
-	CREATE TABLE IF NOT EXISTS vms (
-		id TEXT NOT NULL,
-		internal_id TEXT NOT NULL DEFAULT '',
-		owner_id TEXT NOT NULL DEFAULT 'default',
-		name TEXT NOT NULL,
-		status TEXT NOT NULL,
-		desired_running INTEGER NOT NULL DEFAULT 0,
-		vcpus INTEGER NOT NULL,
-		memory_mb INTEGER NOT NULL,
-		disk_mb INTEGER NOT NULL DEFAULT 0,
-		ip_address TEXT NOT NULL,
-		public_ip TEXT NOT NULL DEFAULT '',
-		public_ip_enabled INTEGER NOT NULL DEFAULT 1,
-		network_isolation TEXT NOT NULL DEFAULT 'account',
-		mac_address TEXT NOT NULL,
-		tap_device TEXT NOT NULL,
-		tailscale_enabled INTEGER NOT NULL DEFAULT 0,
-		tailnet_ip TEXT NOT NULL DEFAULT '',
-		tailnet_dns TEXT NOT NULL DEFAULT '',
-		tailscale_device_id TEXT NOT NULL DEFAULT '',
-		rootfs_path TEXT NOT NULL,
-		kernel_path TEXT NOT NULL,
-		disk_path TEXT NOT NULL,
-		snapshot_path TEXT DEFAULT '',
-		mem_file_path TEXT DEFAULT '',
-		ssh_key_path TEXT DEFAULT '',
-		ssh_key_name TEXT DEFAULT '',
-		ssh_public_key TEXT DEFAULT '',
-		ssh_password_enabled INTEGER NOT NULL DEFAULT 0,
-		pid INTEGER DEFAULT 0,
-		socket_path TEXT DEFAULT '',
-		protected INTEGER NOT NULL DEFAULT 0,
-		description TEXT NOT NULL DEFAULT '',
-		startup_script TEXT NOT NULL DEFAULT '',
-		pool_id TEXT NOT NULL DEFAULT '',
-		worker_id TEXT NOT NULL DEFAULT '',
-		last_activity_at TIMESTAMP,
-		auto_hibernated INTEGER NOT NULL DEFAULT 0,
-		hibernate_reason TEXT NOT NULL DEFAULT '',
-		created_at TIMESTAMP NOT NULL,
-		updated_at TIMESTAMP NOT NULL
-	);
+// CreateVMWithQuotaCheck atomically checks quota limits and persists a new VM in a single writer transaction.
+func (s *Store) CreateVMWithQuotaCheck(ctx context.Context, vm *VM, limits QuotaLimits) error {
+	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		ownerID := vm.OwnerID
+		if ownerID == "" {
+			ownerID = "default"
+		}
+		if ownerID != "" && (limits.Instances > 0 || limits.VCPUs > 0 || limits.MemoryMB > 0 || limits.DiskGB > 0) {
+			var currentInstances, currentVCPUs, currentMem, currentDiskMB int
+			err := tx.QueryRowContext(ctx, `
+				SELECT
+					COUNT(*),
+					COALESCE(SUM(vcpus), 0),
+					COALESCE(SUM(memory_mb), 0),
+					COALESCE(SUM(disk_mb), 0)
+				FROM vms
+				WHERE owner_id = ?
+			`, ownerID).Scan(&currentInstances, &currentVCPUs, &currentMem, &currentDiskMB)
+			if err != nil {
+				return fmt.Errorf("failed to check tenant VM usage: %w", err)
+			}
 
-	CREATE TABLE IF NOT EXISTS images (
-		id TEXT NOT NULL,
-		internal_id TEXT NOT NULL DEFAULT '',
-		owner_id TEXT NOT NULL DEFAULT 'default',
-		name TEXT NOT NULL,
-		description TEXT DEFAULT '',
-		base_image TEXT NOT NULL,
-		packages TEXT NOT NULL,
-		rootfs_path TEXT NOT NULL,
-		kernel_path TEXT NOT NULL,
-		size_mb INTEGER NOT NULL,
-		status TEXT NOT NULL,
-		error_message TEXT DEFAULT '',
-		created_at TIMESTAMP NOT NULL,
-		updated_at TIMESTAMP NOT NULL
-	);
+			var currentVolDiskMB int
+			_ = tx.QueryRowContext(ctx, `
+				SELECT COALESCE(SUM(size_gb * 1024), 0)
+				FROM volumes
+				WHERE owner_id = ? AND id NOT LIKE 'vol_root_%'
+			`, ownerID).Scan(&currentVolDiskMB)
+			totalDiskMB := currentDiskMB + currentVolDiskMB
 
-	CREATE TABLE IF NOT EXISTS templates (
-		id TEXT NOT NULL,
-		internal_id TEXT NOT NULL DEFAULT '',
-		owner_id TEXT NOT NULL DEFAULT 'default',
-		name TEXT NOT NULL,
-		description TEXT DEFAULT '',
-		source_vm_id TEXT DEFAULT '',
-		disk_path TEXT NOT NULL,
-		kernel_path TEXT NOT NULL,
-		vcpus INTEGER NOT NULL,
-		memory_mb INTEGER NOT NULL,
-		disk_mb INTEGER NOT NULL,
-		created_at TIMESTAMP NOT NULL,
-		updated_at TIMESTAMP NOT NULL
-	);
-
-	CREATE TABLE IF NOT EXISTS ssh_keys (
-		id TEXT PRIMARY KEY,
-		owner_id TEXT NOT NULL DEFAULT 'default',
-		name TEXT NOT NULL,
-		public_key TEXT NOT NULL,
-		fingerprint TEXT NOT NULL,
-		all_sandboxes INTEGER NOT NULL DEFAULT 0,
-		is_default INTEGER NOT NULL DEFAULT 0,
-		created_at TIMESTAMP NOT NULL
-	);
-	CREATE TABLE IF NOT EXISTS worker_pools(id TEXT PRIMARY KEY,name TEXT NOT NULL,labels_json TEXT NOT NULL DEFAULT '{}',policy_json TEXT NOT NULL DEFAULT '{}',created_at TIMESTAMP NOT NULL,updated_at TIMESTAMP NOT NULL);
-	CREATE TABLE IF NOT EXISTS worker_tokens(token TEXT PRIMARY KEY,name TEXT NOT NULL DEFAULT '',pool_id TEXT NOT NULL,labels_json TEXT NOT NULL DEFAULT '{}',expires_at TIMESTAMP NOT NULL,used_at TIMESTAMP,created_at TIMESTAMP NOT NULL);
-	CREATE TABLE IF NOT EXISTS worker_nodes(id TEXT PRIMARY KEY,name TEXT NOT NULL,pool_id TEXT NOT NULL,role TEXT NOT NULL DEFAULT 'worker',status TEXT NOT NULL,underlay_ip TEXT NOT NULL DEFAULT '',arch TEXT NOT NULL DEFAULT '',total_vcpus INTEGER NOT NULL DEFAULT 0,total_mem_mb INTEGER NOT NULL DEFAULT 0,total_disk_mb INTEGER NOT NULL DEFAULT 0,allocated_vcpus INTEGER NOT NULL DEFAULT 0,allocated_mem_mb INTEGER NOT NULL DEFAULT 0,allocated_disk_mb INTEGER NOT NULL DEFAULT 0,physical_vcpus INTEGER NOT NULL DEFAULT 0,physical_mem_mb INTEGER NOT NULL DEFAULT 0,physical_disk_mb INTEGER NOT NULL DEFAULT 0,labels_json TEXT NOT NULL DEFAULT '{}',capabilities_json TEXT NOT NULL DEFAULT '{}',agent_version TEXT NOT NULL DEFAULT '',fc_version TEXT NOT NULL DEFAULT '',last_heartbeat TIMESTAMP,created_at TIMESTAMP NOT NULL,updated_at TIMESTAMP NOT NULL);
-	CREATE TABLE IF NOT EXISTS cluster_settings(key TEXT PRIMARY KEY,value_json TEXT NOT NULL,updated_at TIMESTAMP NOT NULL);
-	CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,owner_id TEXT NOT NULL DEFAULT '',pool_id TEXT NOT NULL DEFAULT '',type TEXT NOT NULL,state TEXT NOT NULL,priority INTEGER NOT NULL DEFAULT 0,spec_json TEXT NOT NULL,result_json TEXT NOT NULL DEFAULT '',repo_id TEXT NOT NULL DEFAULT '',repo_url TEXT NOT NULL DEFAULT '',repo_name TEXT NOT NULL DEFAULT '',branch TEXT NOT NULL DEFAULT '',commit_sha TEXT NOT NULL DEFAULT '',source TEXT NOT NULL DEFAULT 'cli',vm_id TEXT NOT NULL DEFAULT '',worker_id TEXT NOT NULL DEFAULT '',environment_json TEXT NOT NULL DEFAULT '',base_image TEXT NOT NULL DEFAULT '',template_id TEXT NOT NULL DEFAULT '',env_setup_duration_ms INTEGER NOT NULL DEFAULT 0,execution_duration_ms INTEGER NOT NULL DEFAULT 0,failure_phase TEXT NOT NULL DEFAULT '',queued_at TIMESTAMP NOT NULL,started_at TIMESTAMP,finished_at TIMESTAMP,deadline_at TIMESTAMP,created_at TIMESTAMP NOT NULL,updated_at TIMESTAMP NOT NULL);
-	CREATE TABLE IF NOT EXISTS job_phases(
-		id TEXT PRIMARY KEY,
-		job_id TEXT NOT NULL,
-		phase TEXT NOT NULL,
-		step_index INTEGER NOT NULL DEFAULT 0,
-		status TEXT NOT NULL,
-		exit_code INTEGER NOT NULL DEFAULT 0,
-		duration_ms INTEGER NOT NULL DEFAULT 0,
-		error TEXT NOT NULL DEFAULT '',
-		created_at TIMESTAMP NOT NULL,
-		completed_at TIMESTAMP
-	);
-	CREATE INDEX IF NOT EXISTS idx_job_phases_job_id ON job_phases(job_id, step_index);
-	CREATE TABLE IF NOT EXISTS github_connections (
-		id TEXT PRIMARY KEY,
-		owner_id TEXT NOT NULL DEFAULT 'default',
-		name TEXT NOT NULL,
-		repo_url TEXT NOT NULL,
-		default_branch TEXT NOT NULL DEFAULT 'main',
-		github_token TEXT NOT NULL DEFAULT '',
-		webhook_secret TEXT NOT NULL DEFAULT '',
-		default_command TEXT NOT NULL DEFAULT '',
-		vcpus INTEGER NOT NULL DEFAULT 2,
-		memory_mb INTEGER NOT NULL DEFAULT 2048,
-		timeout_sec INTEGER NOT NULL DEFAULT 600,
-		status TEXT NOT NULL DEFAULT 'connected',
-		last_triggered_at TIMESTAMP,
-		created_at TIMESTAMP NOT NULL
-	);
-	CREATE TABLE IF NOT EXISTS job_attempts(id TEXT PRIMARY KEY,job_id TEXT NOT NULL,worker_id TEXT NOT NULL,state TEXT NOT NULL,created_at TIMESTAMP NOT NULL);
-	CREATE TABLE IF NOT EXISTS worker_leases(id TEXT PRIMARY KEY,job_id TEXT NOT NULL,attempt_id TEXT NOT NULL,worker_id TEXT NOT NULL,expires_at TIMESTAMP NOT NULL,state TEXT NOT NULL);
-	CREATE TABLE IF NOT EXISTS job_logs(id TEXT PRIMARY KEY,job_id TEXT NOT NULL,attempt_id TEXT NOT NULL,stream TEXT NOT NULL,seq INTEGER NOT NULL,data TEXT NOT NULL,created_at TIMESTAMP NOT NULL);
-
-	CREATE TABLE IF NOT EXISTS volumes (
-		id TEXT PRIMARY KEY,
-		owner_id TEXT NOT NULL DEFAULT 'default',
-		name TEXT NOT NULL,
-		pool TEXT NOT NULL DEFAULT 'default',
-		size_gb INTEGER NOT NULL,
-		used_gb REAL NOT NULL DEFAULT 0,
-		status TEXT NOT NULL DEFAULT 'available',
-		attached_vm TEXT NOT NULL DEFAULT '',
-		device_path TEXT NOT NULL DEFAULT '',
-		mount_point TEXT NOT NULL DEFAULT '',
-		filesystem TEXT NOT NULL DEFAULT 'ext4',
-		iops INTEGER NOT NULL DEFAULT 0,
-		throughput TEXT NOT NULL DEFAULT '',
-		snapshots INTEGER NOT NULL DEFAULT 0,
-		created_at TIMESTAMP NOT NULL,
-		updated_at TIMESTAMP NOT NULL
-	);
-
-	CREATE TABLE IF NOT EXISTS webhooks (
-		id TEXT PRIMARY KEY,
-		url TEXT NOT NULL,
-		description TEXT NOT NULL DEFAULT '',
-		secret TEXT NOT NULL DEFAULT '',
-		events TEXT NOT NULL DEFAULT '[]',
-		active INTEGER NOT NULL DEFAULT 1,
-		last_delivery TEXT NOT NULL DEFAULT '',
-		success_rate TEXT NOT NULL DEFAULT '100%',
-		deliveries_count INTEGER NOT NULL DEFAULT 0,
-		created_at TIMESTAMP NOT NULL,
-		updated_at TIMESTAMP NOT NULL
-	);
-
-	CREATE TABLE IF NOT EXISTS otel_config (
-		id INTEGER PRIMARY KEY CHECK (id = 1),
-		enabled INTEGER NOT NULL DEFAULT 0,
-		endpoint TEXT NOT NULL DEFAULT '',
-		protocol TEXT NOT NULL DEFAULT 'http/protobuf',
-		auth_header TEXT NOT NULL DEFAULT '',
-		service_name TEXT NOT NULL DEFAULT 'on-demand-vms',
-		sample_rate TEXT NOT NULL DEFAULT '1.0',
-		export_interval TEXT NOT NULL DEFAULT '10s',
-		metrics_enabled INTEGER NOT NULL DEFAULT 1,
-		traces_enabled INTEGER NOT NULL DEFAULT 1,
-		logs_enabled INTEGER NOT NULL DEFAULT 1,
-		spans_exported INTEGER NOT NULL DEFAULT 0,
-		last_export_at TEXT NOT NULL DEFAULT ''
-	);
-
-	CREATE TABLE IF NOT EXISTS audit_events (
-		id TEXT PRIMARY KEY,
-		timestamp TIMESTAMP NOT NULL,
-		event TEXT NOT NULL,
-		actor TEXT NOT NULL,
-		target TEXT NOT NULL,
-		status TEXT NOT NULL,
-		duration_ms INTEGER NOT NULL DEFAULT 0,
-		payload TEXT NOT NULL DEFAULT '{}'
-	);
-
-	CREATE TABLE IF NOT EXISTS operations (
-		id TEXT PRIMARY KEY,
-		owner_id TEXT NOT NULL DEFAULT 'default',
-		kind TEXT NOT NULL,
-		target_id TEXT NOT NULL DEFAULT '',
-		target_name TEXT NOT NULL DEFAULT '',
-		status TEXT NOT NULL DEFAULT 'queued',
-		progress INTEGER NOT NULL DEFAULT 0,
-		request_json TEXT NOT NULL DEFAULT '{}',
-		result_json TEXT NOT NULL DEFAULT '',
-		error_msg TEXT NOT NULL DEFAULT '',
-		task_id TEXT NOT NULL DEFAULT '',
-		actor TEXT NOT NULL DEFAULT '',
-		trace_id TEXT NOT NULL DEFAULT '',
-		created_at TIMESTAMP NOT NULL,
-		started_at TIMESTAMP,
-		updated_at TIMESTAMP NOT NULL,
-		finished_at TIMESTAMP
-	);
-
-	CREATE TABLE IF NOT EXISTS task_records (
-		id TEXT PRIMARY KEY,
-		owner_id TEXT NOT NULL DEFAULT 'default',
-		action TEXT NOT NULL DEFAULT '',
-		status TEXT NOT NULL DEFAULT 'queued',
-		requested INTEGER NOT NULL DEFAULT 0,
-		queued INTEGER NOT NULL DEFAULT 0,
-		succeeded_json TEXT NOT NULL DEFAULT '[]',
-		failed_json TEXT NOT NULL DEFAULT '[]',
-		warnings_json TEXT NOT NULL DEFAULT '[]',
-		created_at TIMESTAMP NOT NULL,
-		updated_at TIMESTAMP NOT NULL
-	);
-
-	CREATE TABLE IF NOT EXISTS access_api_keys (
-		id TEXT PRIMARY KEY,
-		name TEXT NOT NULL,
-		prefix TEXT NOT NULL,
-		token TEXT NOT NULL DEFAULT '',
-		scope TEXT NOT NULL DEFAULT '',
-		last_used TEXT NOT NULL DEFAULT 'Never',
-		expires_at TEXT NOT NULL DEFAULT '',
-		created_by TEXT NOT NULL DEFAULT 'admin',
-		created_at TIMESTAMP NOT NULL
-	);
-
-	CREATE TABLE IF NOT EXISTS agent_profiles (
-		id TEXT PRIMARY KEY,
-		name TEXT NOT NULL,
-		provider TEXT NOT NULL,
-		upstream_url TEXT NOT NULL DEFAULT '',
-		inject_header TEXT NOT NULL DEFAULT '',
-		secret_ref TEXT NOT NULL DEFAULT '',
-		sandboxes_linked INTEGER NOT NULL DEFAULT 0,
-		status TEXT NOT NULL DEFAULT 'active',
-		created_at TIMESTAMP NOT NULL,
-		updated_at TIMESTAMP NOT NULL
-	);
-
-	CREATE TABLE IF NOT EXISTS environments (
-		owner_id TEXT NOT NULL DEFAULT '',
-		name TEXT NOT NULL,
-		is_default INTEGER NOT NULL DEFAULT 0,
-		safe_for_third_party INTEGER NOT NULL DEFAULT 0,
-		github_repos_enabled INTEGER NOT NULL DEFAULT 0,
-		github_repos TEXT NOT NULL DEFAULT '[]',
-		secrets_enabled INTEGER NOT NULL DEFAULT 0,
-		secrets TEXT NOT NULL DEFAULT '',
-		boat_creds_enabled INTEGER NOT NULL DEFAULT 0,
-		agent_creds_enabled INTEGER NOT NULL DEFAULT 0,
-		credential_profile TEXT NOT NULL DEFAULT '',
-		version INTEGER NOT NULL DEFAULT 1,
-		updated_at TIMESTAMP NOT NULL,
-		PRIMARY KEY (owner_id, name)
-	);
-
-	CREATE TABLE IF NOT EXISTS port_forwards (
-		id TEXT PRIMARY KEY,
-		owner_id TEXT NOT NULL DEFAULT 'default',
-		host_port INTEGER NOT NULL,
-		vm_id TEXT NOT NULL,
-		vm_name TEXT NOT NULL DEFAULT '',
-		guest_port INTEGER NOT NULL,
-		protocol TEXT NOT NULL DEFAULT 'tcp',
-		subdomain TEXT NOT NULL DEFAULT '',
-		public_url TEXT NOT NULL DEFAULT '',
-		status TEXT NOT NULL DEFAULT 'active',
-		public INTEGER NOT NULL DEFAULT 0,
-		created_at TIMESTAMP NOT NULL
-	);
-	`
-	if _, err := s.db.Exec(schema); err != nil {
-		return err
-	}
-	_, _ = s.db.Exec("ALTER TABLE vms ADD COLUMN ssh_key_name TEXT DEFAULT ''")
-	_, _ = s.db.Exec("ALTER TABLE vms ADD COLUMN ssh_public_key TEXT DEFAULT ''")
-	_, _ = s.db.Exec("ALTER TABLE volumes ADD COLUMN path TEXT NOT NULL DEFAULT ''")
-	_, _ = s.db.Exec("ALTER TABLE vms ADD COLUMN desired_running INTEGER NOT NULL DEFAULT 0")
-	_, _ = s.db.Exec("ALTER TABLE vms ADD COLUMN disk_mb INTEGER NOT NULL DEFAULT 0")
-	_, _ = s.db.Exec("ALTER TABLE worker_tokens ADD COLUMN name TEXT DEFAULT ''")
-	_, _ = s.db.Exec("ALTER TABLE ssh_keys ADD COLUMN all_sandboxes INTEGER NOT NULL DEFAULT 0")
-	_, _ = s.db.Exec("ALTER TABLE ssh_keys ADD COLUMN is_default INTEGER NOT NULL DEFAULT 0")
-	_, _ = s.db.Exec("ALTER TABLE vms ADD COLUMN description TEXT NOT NULL DEFAULT ''")
-	_, _ = s.db.Exec("ALTER TABLE jobs ADD COLUMN repo_id TEXT NOT NULL DEFAULT ''")
-	_, _ = s.db.Exec("ALTER TABLE jobs ADD COLUMN repo_url TEXT NOT NULL DEFAULT ''")
-	_, _ = s.db.Exec("ALTER TABLE jobs ADD COLUMN repo_name TEXT NOT NULL DEFAULT ''")
-	_, _ = s.db.Exec("ALTER TABLE jobs ADD COLUMN branch TEXT NOT NULL DEFAULT ''")
-	_, _ = s.db.Exec("ALTER TABLE jobs ADD COLUMN commit_sha TEXT NOT NULL DEFAULT ''")
-	_, _ = s.db.Exec("ALTER TABLE jobs ADD COLUMN source TEXT NOT NULL DEFAULT 'cli'")
-	_, _ = s.db.Exec("ALTER TABLE jobs ADD COLUMN vm_id TEXT NOT NULL DEFAULT ''")
-	_, _ = s.db.Exec("ALTER TABLE jobs ADD COLUMN worker_id TEXT NOT NULL DEFAULT ''")
-	_, _ = s.db.Exec("ALTER TABLE jobs ADD COLUMN environment_json TEXT NOT NULL DEFAULT ''")
-	_, _ = s.db.Exec("ALTER TABLE jobs ADD COLUMN base_image TEXT NOT NULL DEFAULT ''")
-	_, _ = s.db.Exec("ALTER TABLE jobs ADD COLUMN template_id TEXT NOT NULL DEFAULT ''")
-	_, _ = s.db.Exec("ALTER TABLE jobs ADD COLUMN env_setup_duration_ms INTEGER NOT NULL DEFAULT 0")
-	_, _ = s.db.Exec("ALTER TABLE jobs ADD COLUMN execution_duration_ms INTEGER NOT NULL DEFAULT 0")
-	_, _ = s.db.Exec("ALTER TABLE jobs ADD COLUMN failure_phase TEXT NOT NULL DEFAULT ''")
-	_, _ = s.db.Exec("ALTER TABLE vms ADD COLUMN pool_id TEXT NOT NULL DEFAULT ''")
-	_, _ = s.db.Exec("ALTER TABLE vms ADD COLUMN worker_id TEXT NOT NULL DEFAULT ''")
-	_, _ = s.db.Exec("ALTER TABLE vms ADD COLUMN last_activity_at TIMESTAMP")
-	_, _ = s.db.Exec("ALTER TABLE vms ADD COLUMN auto_hibernated INTEGER NOT NULL DEFAULT 0")
-	_, _ = s.db.Exec("ALTER TABLE vms ADD COLUMN hibernate_reason TEXT NOT NULL DEFAULT ''")
-	_, _ = s.db.Exec("ALTER TABLE vms ADD COLUMN startup_script TEXT NOT NULL DEFAULT ''")
-	_, _ = s.db.Exec("ALTER TABLE worker_nodes ADD COLUMN allocated_vcpus INTEGER NOT NULL DEFAULT 0")
-	_, _ = s.db.Exec("ALTER TABLE worker_nodes ADD COLUMN allocated_mem_mb INTEGER NOT NULL DEFAULT 0")
-	_, _ = s.db.Exec("ALTER TABLE worker_nodes ADD COLUMN allocated_disk_mb INTEGER NOT NULL DEFAULT 0")
-	_, _ = s.db.Exec("ALTER TABLE worker_nodes ADD COLUMN physical_vcpus INTEGER NOT NULL DEFAULT 0")
-	_, _ = s.db.Exec("ALTER TABLE worker_nodes ADD COLUMN physical_mem_mb INTEGER NOT NULL DEFAULT 0")
-	_, _ = s.db.Exec("ALTER TABLE worker_nodes ADD COLUMN physical_disk_mb INTEGER NOT NULL DEFAULT 0")
-	_, _ = s.db.Exec("ALTER TABLE worker_nodes ADD COLUMN used_vcpus INTEGER NOT NULL DEFAULT 0")
-	_, _ = s.db.Exec("ALTER TABLE worker_nodes ADD COLUMN used_mem_mb INTEGER NOT NULL DEFAULT 0")
-	_, _ = s.db.Exec("ALTER TABLE worker_nodes ADD COLUMN used_disk_mb INTEGER NOT NULL DEFAULT 0")
-	_, _ = s.db.Exec("ALTER TABLE worker_nodes ADD COLUMN running_vms INTEGER NOT NULL DEFAULT 0")
-
-	// Migrate environments to ensure owner_id exists and composite primary key (owner_id, name)
-	_, _ = s.db.Exec("ALTER TABLE environments ADD COLUMN owner_id TEXT NOT NULL DEFAULT ''")
-	var envPKCount int
-	if rows, err := s.db.Query("PRAGMA table_info(environments);"); err == nil {
-		for rows.Next() {
-			var cid int
-			var name, ctype string
-			var notnull, pk int
-			var dfltValue interface{}
-			if err := rows.Scan(&cid, &name, &ctype, &notnull, &dfltValue, &pk); err == nil && pk > 0 {
-				envPKCount++
+			if limits.Instances > 0 && currentInstances+1 > limits.Instances {
+				return &ErrQuotaExceeded{
+					Resource:  "instance",
+					Limit:     int64(limits.Instances),
+					Current:   int64(currentInstances),
+					Requested: 1,
+					Message:   fmt.Sprintf("quota exceeded: instance limit is %d (currently %d)", limits.Instances, currentInstances),
+				}
+			}
+			if limits.VCPUs > 0 && currentVCPUs+vm.VCPUs > limits.VCPUs {
+				return &ErrQuotaExceeded{
+					Resource:  "vcpu",
+					Limit:     int64(limits.VCPUs),
+					Current:   int64(currentVCPUs),
+					Requested: int64(vm.VCPUs),
+					Message:   fmt.Sprintf("quota exceeded: vcpu limit is %d (currently %d, requested %d)", limits.VCPUs, currentVCPUs, vm.VCPUs),
+				}
+			}
+			if limits.MemoryMB > 0 && currentMem+vm.MemoryMB > limits.MemoryMB {
+				return &ErrQuotaExceeded{
+					Resource:  "memory",
+					Limit:     int64(limits.MemoryMB),
+					Current:   int64(currentMem),
+					Requested: int64(vm.MemoryMB),
+					Message:   fmt.Sprintf("quota exceeded: memory limit is %d MB (currently %d MB, requested %d MB)", limits.MemoryMB, currentMem, vm.MemoryMB),
+				}
+			}
+			if limits.DiskGB > 0 && totalDiskMB+vm.DiskMB > limits.DiskGB*1024 {
+				return &ErrQuotaExceeded{
+					Resource:  "disk",
+					Limit:     int64(limits.DiskGB),
+					Current:   int64(totalDiskMB),
+					Requested: int64(vm.DiskMB),
+					Message:   fmt.Sprintf("quota exceeded: disk limit is %d GB (currently %d MB, requested %d MB)", limits.DiskGB, totalDiskMB, vm.DiskMB),
+				}
 			}
 		}
-		rows.Close()
-	}
-	if envPKCount == 1 {
-		_, _ = s.db.Exec(`
-			CREATE TABLE IF NOT EXISTS environments_v2 (
-				owner_id TEXT NOT NULL DEFAULT '',
-				name TEXT NOT NULL,
-				is_default INTEGER NOT NULL DEFAULT 0,
-				safe_for_third_party INTEGER NOT NULL DEFAULT 0,
-				github_repos_enabled INTEGER NOT NULL DEFAULT 0,
-				github_repos TEXT NOT NULL DEFAULT '[]',
-				secrets_enabled INTEGER NOT NULL DEFAULT 0,
-				secrets TEXT NOT NULL DEFAULT '',
-				boat_creds_enabled INTEGER NOT NULL DEFAULT 0,
-				agent_creds_enabled INTEGER NOT NULL DEFAULT 0,
-				credential_profile TEXT NOT NULL DEFAULT '',
-				version INTEGER NOT NULL DEFAULT 1,
-				updated_at TIMESTAMP NOT NULL,
-				PRIMARY KEY (owner_id, name)
-			);
-			INSERT OR IGNORE INTO environments_v2 (owner_id, name, is_default, safe_for_third_party, github_repos_enabled, github_repos, secrets_enabled, secrets, boat_creds_enabled, agent_creds_enabled, credential_profile, version, updated_at)
-			SELECT COALESCE(owner_id, ''), name, is_default, safe_for_third_party, github_repos_enabled, github_repos, secrets_enabled, secrets, boat_creds_enabled, agent_creds_enabled, credential_profile, version, updated_at FROM environments;
-			DROP TABLE environments;
-			ALTER TABLE environments_v2 RENAME TO environments;
-		`)
-	}
 
-	// Migrate existing tables to ensure internal_id, owner_id, public_ip, public_ip_enabled, network_isolation, and protected columns exist
-	_ = s.migrateTableColumns("vms", []string{"internal_id", "owner_id", "public_ip", "public_ip_enabled", "network_isolation", "protected", "tailscale_enabled", "tailnet_ip", "tailnet_dns", "tailscale_device_id", "ssh_password_enabled", "startup_script"})
-	_ = s.migrateTableColumns("images", []string{"internal_id", "owner_id"})
-	_ = s.migrateTableColumns("templates", []string{"internal_id", "owner_id"})
-	_ = s.migrateTableColumns("volumes", []string{"owner_id"})
-	_ = s.migrateTableColumns("port_forwards", []string{"owner_id", "public"})
-
-	// Migrate idx_port_forwards_host_port to a partial unique index (WHERE host_port > 0)
-	// so ingress-only port exposures (host_port = 0) do not collide on host_port.
-	var pfIdxSQL string
-	_ = s.db.QueryRow(`SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_port_forwards_host_port'`).Scan(&pfIdxSQL)
-	if pfIdxSQL != "" && !strings.Contains(strings.ToLower(pfIdxSQL), "where") {
-		_, _ = s.db.Exec(`DROP INDEX IF EXISTS idx_port_forwards_host_port`)
-	}
-
-	indexes := `
-	CREATE INDEX IF NOT EXISTS idx_vms_internal_id ON vms(internal_id);
-	CREATE INDEX IF NOT EXISTS idx_vms_id ON vms(id);
-	CREATE INDEX IF NOT EXISTS idx_vms_name ON vms(name);
-	CREATE INDEX IF NOT EXISTS idx_vms_owner ON vms(owner_id);
-	CREATE INDEX IF NOT EXISTS idx_vms_owner_name ON vms(owner_id, name);
-	CREATE INDEX IF NOT EXISTS idx_vms_status ON vms(status);
-	CREATE INDEX IF NOT EXISTS idx_vms_ip ON vms(ip_address);
-	CREATE INDEX IF NOT EXISTS idx_vms_public_ip ON vms(public_ip);
-	CREATE INDEX IF NOT EXISTS idx_vms_protected ON vms(protected);
-
-	CREATE TRIGGER IF NOT EXISTS trg_prevent_protected_vm_delete
-	BEFORE DELETE ON vms
-	FOR EACH ROW
-	WHEN OLD.protected = 1
-	BEGIN
-		SELECT RAISE(ABORT, 'item is protected against deletion');
-	END;
-
-	CREATE INDEX IF NOT EXISTS idx_images_internal_id ON images(internal_id);
-	CREATE INDEX IF NOT EXISTS idx_images_id ON images(id);
-	CREATE INDEX IF NOT EXISTS idx_images_name ON images(name);
-	CREATE INDEX IF NOT EXISTS idx_images_owner ON images(owner_id);
-
-	CREATE INDEX IF NOT EXISTS idx_templates_internal_id ON templates(internal_id);
-	CREATE INDEX IF NOT EXISTS idx_templates_id ON templates(id);
-	CREATE INDEX IF NOT EXISTS idx_templates_name ON templates(name);
-	CREATE INDEX IF NOT EXISTS idx_templates_owner ON templates(owner_id);
-	CREATE INDEX IF NOT EXISTS idx_jobs_queue ON jobs(state,priority,queued_at);
-	CREATE INDEX IF NOT EXISTS idx_github_connections_owner ON github_connections(owner_id);
-	CREATE INDEX IF NOT EXISTS idx_github_connections_repo_url ON github_connections(repo_url);
-	CREATE INDEX IF NOT EXISTS idx_workers_pool_status ON worker_nodes(pool_id,status);
-	CREATE INDEX IF NOT EXISTS idx_job_logs_job_seq ON job_logs(job_id,seq);
-	CREATE INDEX IF NOT EXISTS idx_volumes_status ON volumes(status);
-	CREATE INDEX IF NOT EXISTS idx_volumes_owner ON volumes(owner_id);
-	CREATE INDEX IF NOT EXISTS idx_audit_events_ts ON audit_events(timestamp DESC);
-	CREATE INDEX IF NOT EXISTS idx_operations_owner_created ON operations(owner_id, created_at DESC);
-	CREATE INDEX IF NOT EXISTS idx_operations_status ON operations(status);
-	CREATE INDEX IF NOT EXISTS idx_operations_task ON operations(task_id);
-	CREATE INDEX IF NOT EXISTS idx_operations_target ON operations(target_id);
-	CREATE INDEX IF NOT EXISTS idx_task_records_owner ON task_records(owner_id, updated_at DESC);
-	CREATE INDEX IF NOT EXISTS idx_port_forwards_vm ON port_forwards(vm_id);
-	CREATE INDEX IF NOT EXISTS idx_port_forwards_owner ON port_forwards(owner_id);
-	CREATE UNIQUE INDEX IF NOT EXISTS idx_port_forwards_host_port ON port_forwards(host_port) WHERE host_port > 0;
-	CREATE INDEX IF NOT EXISTS idx_environments_owner ON environments(owner_id);
-	CREATE INDEX IF NOT EXISTS idx_environments_owner_name ON environments(owner_id, name);
-	`
-	_, err := s.db.Exec(indexes)
-	return err
-}
-
-func (s *Store) migrateTableColumns(tableName string, cols []string) error {
-	rows, err := s.db.Query(fmt.Sprintf("PRAGMA table_info(%s);", tableName))
-	if err != nil {
-		return err
-	}
-	existing := make(map[string]bool)
-	for rows.Next() {
-		var cid int
-		var name, ctype string
-		var notnull, pk int
-		var dfltValue interface{}
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dfltValue, &pk); err == nil {
-			existing[name] = true
-		}
-	}
-	rows.Close()
-
-	for _, col := range cols {
-		if !existing[col] {
-			if col == "owner_id" {
-				_, _ = s.db.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s TEXT NOT NULL DEFAULT 'default';", tableName, col))
-			} else if col == "network_isolation" {
-				_, _ = s.db.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s TEXT NOT NULL DEFAULT 'account';", tableName, col))
-			} else if col == "public_ip_enabled" {
-				_, _ = s.db.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s INTEGER NOT NULL DEFAULT 1;", tableName, col))
-			} else if col == "protected" {
-				_, _ = s.db.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s INTEGER NOT NULL DEFAULT 0;", tableName, col))
-			} else if col == "public" {
-				_, _ = s.db.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s INTEGER NOT NULL DEFAULT 0;", tableName, col))
-			} else if col == "tailscale_enabled" || col == "ssh_password_enabled" {
-				_, _ = s.db.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s INTEGER NOT NULL DEFAULT 0;", tableName, col))
-			} else if col == "tailnet_ip" || col == "tailnet_dns" || col == "tailscale_device_id" {
-				// Address columns start empty; never backfill from the id.
-				_, _ = s.db.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s TEXT NOT NULL DEFAULT '';", tableName, col))
-			} else if col == "public_ip" {
-				_, _ = s.db.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s TEXT NOT NULL DEFAULT '';", tableName, col))
-				_, _ = s.db.Exec(fmt.Sprintf("UPDATE %s SET %s = ip_address WHERE %s = '' OR %s IS NULL;", tableName, col, col, col))
-			} else {
-				_, _ = s.db.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s TEXT NOT NULL DEFAULT '';", tableName, col))
-				_, _ = s.db.Exec(fmt.Sprintf("UPDATE %s SET %s = id WHERE %s = '' OR %s IS NULL;", tableName, col, col, col))
-			}
-		}
-	}
-	return nil
+		return s.saveVMWithExecutor(ctx, tx, vm)
+	})
 }
 
 // SaveVM inserts or updates a VM record
 func (s *Store) SaveVM(ctx context.Context, vm *VM) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.saveVMWithExecutor(ctx, s.writer(), vm)
+}
 
+func (s *Store) saveVMWithExecutor(ctx context.Context, exec execContext, vm *VM) error {
 	now := time.Now().UTC()
 	if vm.CreatedAt.IsZero() {
 		vm.CreatedAt = now
@@ -864,9 +686,16 @@ func (s *Store) SaveVM(ctx context.Context, vm *VM) error {
 	}
 	netIsolation, ok := NormalizeNetworkIsolation(vm.NetworkIsolation)
 	if !ok {
-		netIsolation = NetworkIsolationAccount
+		netIsolation = NetworkIsolationIsolated
 	}
 	vm.NetworkIsolation = netIsolation
+
+	if vm.Runtime == "" {
+		vm.Runtime = "firecracker"
+	}
+	if vm.RuntimeConfigJSON == "" {
+		vm.RuntimeConfigJSON = "{}"
+	}
 
 	updateQuery := `
 	UPDATE vms SET
@@ -876,17 +705,23 @@ func (s *Store) SaveVM(ctx context.Context, vm *VM) error {
 		rootfs_path = ?,
 		kernel_path = ?, disk_path = ?, snapshot_path = ?, mem_file_path = ?,
 		ssh_key_path = ?, ssh_key_name = ?, ssh_public_key = ?, ssh_password_enabled = ?, pid = ?, socket_path = ?, protected = ?, description = ?, startup_script = ?,
-		pool_id = ?, worker_id = ?, last_activity_at = ?, auto_hibernated = ?, hibernate_reason = ?, owner_id = ?, updated_at = ?
+		pool_id = ?, worker_id = ?, last_activity_at = ?, auto_hibernated = ?, hibernate_reason = ?,
+		pending_migration_worker_id = ?, pending_migration_pool_id = ?, pending_migration_requested_at = ?,
+		runtime = ?, runtime_config_json = ?, network_id = ?, project_key = ?, env_hash = ?,
+		owner_id = ?, updated_at = ?
 	WHERE internal_id = ? OR (owner_id = ? AND (id = ? OR name = ?));
 	`
-	res, err := s.db.ExecContext(ctx, updateQuery,
+	res, err := exec.ExecContext(ctx, updateQuery,
 		vm.ID, vm.Name, string(vm.Status), boolInt(vm.DesiredRunning), vm.VCPUs, vm.MemoryMB, vm.DiskMB,
 		vm.IPAddress, vm.PublicIP, pubEnabledInt, netIsolation,
 		vm.MACAddress, vm.TAPDevice, boolInt(vm.TailscaleEnabled), vm.TailnetIP, vm.TailnetDNS, vm.TailscaleDeviceID,
 		vm.RootfsPath,
 		vm.KernelPath, vm.DiskPath, vm.SnapshotPath, vm.MemFilePath,
 		vm.SSHKeyPath, vm.SSHKeyName, vm.SSHPublicKey, boolInt(vm.SSHPasswordEnabled), vm.PID, vm.SocketPath, boolInt(vm.Protected), vm.Description, vm.StartupScript,
-		vm.PoolID, vm.WorkerID, vm.LastActivityAt, boolInt(vm.AutoHibernated), vm.HibernateReason, vm.OwnerID, vm.UpdatedAt,
+		vm.PoolID, vm.WorkerID, vm.LastActivityAt, boolInt(vm.AutoHibernated), vm.HibernateReason,
+		vm.PendingMigrationWorkerID, vm.PendingMigrationPoolID, vm.PendingMigrationRequestedAt,
+		vm.Runtime, vm.RuntimeConfigJSON, vm.NetworkID, vm.ProjectKey, vm.EnvHash,
+		vm.OwnerID, vm.UpdatedAt,
 		vm.InternalID, vm.OwnerID, vm.ID, vm.Name,
 	)
 	if err != nil {
@@ -904,17 +739,21 @@ func (s *Store) SaveVM(ctx context.Context, vm *VM) error {
 		tailscale_enabled, tailnet_ip, tailnet_dns, tailscale_device_id,
 		rootfs_path, kernel_path,
 		disk_path, snapshot_path, mem_file_path, ssh_key_path, ssh_key_name, ssh_public_key, ssh_password_enabled,
-		pid, socket_path, protected, description, startup_script, pool_id, worker_id, last_activity_at, auto_hibernated, hibernate_reason, created_at, updated_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+		pid, socket_path, protected, description, startup_script, pool_id, worker_id, last_activity_at, auto_hibernated, hibernate_reason,
+		pending_migration_worker_id, pending_migration_pool_id, pending_migration_requested_at,
+		runtime, runtime_config_json, network_id, project_key, env_hash, created_at, updated_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 	`
-	_, err = s.db.ExecContext(ctx, insertQuery,
+	_, err = exec.ExecContext(ctx, insertQuery,
 		vm.ID, vm.InternalID, vm.OwnerID, vm.Name, string(vm.Status), boolInt(vm.DesiredRunning), vm.VCPUs, vm.MemoryMB, vm.DiskMB,
 		vm.IPAddress, vm.PublicIP, pubEnabledInt, netIsolation, vm.MACAddress, vm.TAPDevice,
 		boolInt(vm.TailscaleEnabled), vm.TailnetIP, vm.TailnetDNS, vm.TailscaleDeviceID,
 		vm.RootfsPath,
 		vm.KernelPath, vm.DiskPath, vm.SnapshotPath, vm.MemFilePath,
 		vm.SSHKeyPath, vm.SSHKeyName, vm.SSHPublicKey, boolInt(vm.SSHPasswordEnabled), vm.PID, vm.SocketPath, boolInt(vm.Protected), vm.Description, vm.StartupScript,
-		vm.PoolID, vm.WorkerID, vm.LastActivityAt, boolInt(vm.AutoHibernated), vm.HibernateReason, vm.CreatedAt, vm.UpdatedAt,
+		vm.PoolID, vm.WorkerID, vm.LastActivityAt, boolInt(vm.AutoHibernated), vm.HibernateReason,
+		vm.PendingMigrationWorkerID, vm.PendingMigrationPoolID, vm.PendingMigrationRequestedAt,
+		vm.Runtime, vm.RuntimeConfigJSON, vm.NetworkID, vm.ProjectKey, vm.EnvHash, vm.CreatedAt, vm.UpdatedAt,
 	)
 	return err
 }
@@ -931,6 +770,58 @@ func (s *Store) TouchVMActivity(ctx context.Context, idOrInternalID string) erro
 	return err
 }
 
+const vmSelectColumns = `id, internal_id, owner_id, name, status, desired_running, vcpus, memory_mb, disk_mb, ip_address, public_ip, public_ip_enabled, network_isolation, mac_address, tap_device, tailscale_enabled, tailnet_ip, tailnet_dns, tailscale_device_id,
+	       rootfs_path, kernel_path, disk_path, snapshot_path, mem_file_path, ssh_key_path, ssh_key_name, ssh_public_key, ssh_password_enabled,
+	       pid, socket_path, protected, description, startup_script, pool_id, worker_id, last_activity_at, auto_hibernated, hibernate_reason,
+	       pending_migration_worker_id, pending_migration_pool_id, pending_migration_requested_at,
+	       runtime, runtime_config_json, network_id, project_key, env_hash, created_at, updated_at`
+
+func scanVM(scanner interface{ Scan(dest ...any) error }) (*VM, error) {
+	vm := &VM{}
+	var status string
+	var pubEnabledInt int
+	var desiredRunning int
+	var protectedInt int
+	var tsEnabledInt int
+	var sshPasswordEnabledInt int
+	var autoHibernatedInt int
+	err := scanner.Scan(
+		&vm.ID, &vm.InternalID, &vm.OwnerID, &vm.Name, &status, &desiredRunning, &vm.VCPUs, &vm.MemoryMB, &vm.DiskMB,
+		&vm.IPAddress, &vm.PublicIP, &pubEnabledInt, &vm.NetworkIsolation, &vm.MACAddress, &vm.TAPDevice,
+		&tsEnabledInt, &vm.TailnetIP, &vm.TailnetDNS, &vm.TailscaleDeviceID, &vm.RootfsPath,
+		&vm.KernelPath, &vm.DiskPath, &vm.SnapshotPath, &vm.MemFilePath,
+		&vm.SSHKeyPath, &vm.SSHKeyName, &vm.SSHPublicKey, &sshPasswordEnabledInt, &vm.PID, &vm.SocketPath, &protectedInt, &vm.Description, &vm.StartupScript,
+		&vm.PoolID, &vm.WorkerID, &vm.LastActivityAt, &autoHibernatedInt, &vm.HibernateReason,
+		&vm.PendingMigrationWorkerID, &vm.PendingMigrationPoolID, &vm.PendingMigrationRequestedAt,
+		&vm.Runtime, &vm.RuntimeConfigJSON, &vm.NetworkID, &vm.ProjectKey, &vm.EnvHash, &vm.CreatedAt, &vm.UpdatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	vm.Status = VMStatus(status)
+	vm.DesiredRunning = desiredRunning != 0
+	vm.PublicIPEnabled = pubEnabledInt != 0
+	if norm, ok := NormalizeNetworkIsolation(vm.NetworkIsolation); ok {
+		vm.NetworkIsolation = norm
+	} else {
+		vm.NetworkIsolation = NetworkIsolationIsolated
+	}
+	vm.Protected = protectedInt != 0
+	vm.TailscaleEnabled = tsEnabledInt != 0
+	vm.SSHPasswordEnabled = sshPasswordEnabledInt != 0
+	vm.AutoHibernated = autoHibernatedInt != 0
+	if vm.Runtime == "" {
+		vm.Runtime = "firecracker"
+	}
+	if vm.RuntimeConfigJSON == "" {
+		vm.RuntimeConfigJSON = "{}"
+	}
+	if vm.PublicIPEnabled && vm.PublicIP == "" && vm.IPAddress != "" {
+		vm.PublicIP = vm.IPAddress
+	}
+	return vm, nil
+}
+
 // GetVM retrieves a single VM by internal ID, external ID, or Name
 func (s *Store) GetVM(ctx context.Context, idOrName string) (*VM, error) {
 	return s.GetVMByOwner(ctx, "", idOrName)
@@ -942,9 +833,7 @@ func (s *Store) GetVMByOwner(ctx context.Context, ownerID, idOrName string) (*VM
 	defer s.mu.RUnlock()
 
 	query := `
-	SELECT id, internal_id, owner_id, name, status, desired_running, vcpus, memory_mb, disk_mb, ip_address, public_ip, public_ip_enabled, network_isolation, mac_address, tap_device, tailscale_enabled, tailnet_ip, tailnet_dns, tailscale_device_id,
-	       rootfs_path, kernel_path, disk_path, snapshot_path, mem_file_path, ssh_key_path, ssh_key_name, ssh_public_key, ssh_password_enabled,
-	       pid, socket_path, protected, description, startup_script, pool_id, worker_id, last_activity_at, auto_hibernated, hibernate_reason, created_at, updated_at
+	SELECT ` + vmSelectColumns + `
 	FROM vms
 	WHERE (internal_id = ? OR id = ? OR name = ? OR ip_address = ? OR public_ip = ?)
 	  AND (? = '' OR owner_id = ? OR owner_id = '')
@@ -961,43 +850,13 @@ func (s *Store) GetVMByOwner(ctx context.Context, ownerID, idOrName string) (*VM
 	LIMIT 1;
 	`
 
-	row := s.db.QueryRowContext(ctx, query, idOrName, idOrName, idOrName, idOrName, idOrName, ownerID, ownerID, idOrName, idOrName, idOrName, idOrName, idOrName, idOrName, idOrName)
-	vm := &VM{}
-	var status string
-	var pubEnabledInt int
-	var desiredRunning int
-	var protectedInt int
-	var tsEnabledInt int
-	var sshPasswordEnabledInt int
-	var autoHibernatedInt int
-	err := row.Scan(
-		&vm.ID, &vm.InternalID, &vm.OwnerID, &vm.Name, &status, &desiredRunning, &vm.VCPUs, &vm.MemoryMB, &vm.DiskMB,
-		&vm.IPAddress, &vm.PublicIP, &pubEnabledInt, &vm.NetworkIsolation, &vm.MACAddress, &vm.TAPDevice,
-		&tsEnabledInt, &vm.TailnetIP, &vm.TailnetDNS, &vm.TailscaleDeviceID, &vm.RootfsPath,
-		&vm.KernelPath, &vm.DiskPath, &vm.SnapshotPath, &vm.MemFilePath,
-		&vm.SSHKeyPath, &vm.SSHKeyName, &vm.SSHPublicKey, &sshPasswordEnabledInt, &vm.PID, &vm.SocketPath, &protectedInt, &vm.Description, &vm.StartupScript,
-		&vm.PoolID, &vm.WorkerID, &vm.LastActivityAt, &autoHibernatedInt, &vm.HibernateReason, &vm.CreatedAt, &vm.UpdatedAt,
-	)
+	row := s.reader().QueryRowContext(ctx, query, idOrName, idOrName, idOrName, idOrName, idOrName, ownerID, ownerID, idOrName, idOrName, idOrName, idOrName, idOrName, idOrName, idOrName)
+	vm, err := scanVM(row)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
-	}
-	vm.Status = VMStatus(status)
-	vm.DesiredRunning = desiredRunning != 0
-	vm.PublicIPEnabled = pubEnabledInt != 0
-	if norm, ok := NormalizeNetworkIsolation(vm.NetworkIsolation); ok {
-		vm.NetworkIsolation = norm
-	} else {
-		vm.NetworkIsolation = NetworkIsolationAccount
-	}
-	vm.Protected = protectedInt != 0
-	vm.TailscaleEnabled = tsEnabledInt != 0
-	vm.SSHPasswordEnabled = sshPasswordEnabledInt != 0
-	vm.AutoHibernated = autoHibernatedInt != 0
-	if vm.PublicIPEnabled && vm.PublicIP == "" && vm.IPAddress != "" {
-		vm.PublicIP = vm.IPAddress
 	}
 	return vm, nil
 }
@@ -1013,15 +872,13 @@ func (s *Store) ListVMsByOwner(ctx context.Context, ownerID string) ([]*VM, erro
 	defer s.mu.RUnlock()
 
 	query := `
-	SELECT id, internal_id, owner_id, name, status, desired_running, vcpus, memory_mb, disk_mb, ip_address, public_ip, public_ip_enabled, network_isolation, mac_address, tap_device, tailscale_enabled, tailnet_ip, tailnet_dns, tailscale_device_id,
-	       rootfs_path, kernel_path, disk_path, snapshot_path, mem_file_path, ssh_key_path, ssh_key_name, ssh_public_key, ssh_password_enabled,
-	       pid, socket_path, protected, description, startup_script, pool_id, worker_id, last_activity_at, auto_hibernated, hibernate_reason, created_at, updated_at
+	SELECT ` + vmSelectColumns + `
 	FROM vms
 	WHERE (? = '' OR owner_id = ?)
 	ORDER BY created_at DESC;
 	`
 
-	rows, err := s.db.QueryContext(ctx, query, ownerID, ownerID)
+	rows, err := s.reader().QueryContext(ctx, query, ownerID, ownerID)
 	if err != nil {
 		return nil, err
 	}
@@ -1029,39 +886,9 @@ func (s *Store) ListVMsByOwner(ctx context.Context, ownerID string) ([]*VM, erro
 
 	var vms []*VM
 	for rows.Next() {
-		vm := &VM{}
-		var status string
-		var pubEnabledInt int
-		var desiredRunning int
-		var protectedInt int
-		var tsEnabledInt int
-		var sshPasswordEnabledInt int
-		var autoHibernatedInt int
-		err := rows.Scan(
-			&vm.ID, &vm.InternalID, &vm.OwnerID, &vm.Name, &status, &desiredRunning, &vm.VCPUs, &vm.MemoryMB, &vm.DiskMB,
-			&vm.IPAddress, &vm.PublicIP, &pubEnabledInt, &vm.NetworkIsolation, &vm.MACAddress, &vm.TAPDevice,
-			&tsEnabledInt, &vm.TailnetIP, &vm.TailnetDNS, &vm.TailscaleDeviceID, &vm.RootfsPath,
-			&vm.KernelPath, &vm.DiskPath, &vm.SnapshotPath, &vm.MemFilePath,
-			&vm.SSHKeyPath, &vm.SSHKeyName, &vm.SSHPublicKey, &sshPasswordEnabledInt, &vm.PID, &vm.SocketPath, &protectedInt, &vm.Description, &vm.StartupScript,
-			&vm.PoolID, &vm.WorkerID, &vm.LastActivityAt, &autoHibernatedInt, &vm.HibernateReason, &vm.CreatedAt, &vm.UpdatedAt,
-		)
+		vm, err := scanVM(rows)
 		if err != nil {
 			return nil, err
-		}
-		vm.Status = VMStatus(status)
-		vm.DesiredRunning = desiredRunning != 0
-		vm.PublicIPEnabled = pubEnabledInt != 0
-		if norm, ok := NormalizeNetworkIsolation(vm.NetworkIsolation); ok {
-			vm.NetworkIsolation = norm
-		} else {
-			vm.NetworkIsolation = NetworkIsolationAccount
-		}
-		vm.Protected = protectedInt != 0
-		vm.TailscaleEnabled = tsEnabledInt != 0
-		vm.SSHPasswordEnabled = sshPasswordEnabledInt != 0
-		vm.AutoHibernated = autoHibernatedInt != 0
-		if vm.PublicIPEnabled && vm.PublicIP == "" && vm.IPAddress != "" {
-			vm.PublicIP = vm.IPAddress
 		}
 		vms = append(vms, vm)
 	}
@@ -1082,7 +909,7 @@ func (s *Store) DeleteVMByOwner(ctx context.Context, ownerID, idOrName string) e
 	var name string
 	var protected int
 	checkQuery := `SELECT name, protected FROM vms WHERE (internal_id = ? OR id = ? OR name = ?) AND (? = '' OR owner_id = ?) LIMIT 1;`
-	if err := s.db.QueryRowContext(ctx, checkQuery, idOrName, idOrName, idOrName, ownerID, ownerID).Scan(&name, &protected); err == nil && protected != 0 {
+	if err := s.reader().QueryRowContext(ctx, checkQuery, idOrName, idOrName, idOrName, ownerID, ownerID).Scan(&name, &protected); err == nil && protected != 0 {
 		displayName := name
 		if displayName == "" {
 			displayName = idOrName
@@ -1107,7 +934,7 @@ func (s *Store) DeleteVMByInternalID(ctx context.Context, internalID string) err
 	var name string
 	var protected int
 	checkQuery := `SELECT name, protected FROM vms WHERE internal_id = ? LIMIT 1;`
-	if err := s.db.QueryRowContext(ctx, checkQuery, internalID).Scan(&name, &protected); err == nil && protected != 0 {
+	if err := s.reader().QueryRowContext(ctx, checkQuery, internalID).Scan(&name, &protected); err == nil && protected != 0 {
 		displayName := name
 		if displayName == "" {
 			displayName = internalID
@@ -1124,7 +951,7 @@ func (s *Store) GetAllocatedIPs(ctx context.Context) (map[string]bool, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	rows, err := s.db.QueryContext(ctx, "SELECT ip_address FROM vms WHERE ip_address != ''")
+	rows, err := s.reader().QueryContext(ctx, "SELECT ip_address FROM vms WHERE ip_address != ''")
 	if err != nil {
 		return nil, err
 	}
@@ -1149,7 +976,7 @@ func (s *Store) GetNetworkAllocations(ctx context.Context) ([]*NetworkAllocation
 	SELECT id, name, owner_id, status, ip_address, public_ip, public_ip_enabled, network_isolation, mac_address, tap_device, updated_at
 	FROM vms WHERE ip_address != '' ORDER BY ip_address ASC;
 	`
-	rows, err := s.db.QueryContext(ctx, query)
+	rows, err := s.reader().QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}
@@ -1166,7 +993,7 @@ func (s *Store) GetNetworkAllocations(ctx context.Context) ([]*NetworkAllocation
 			if norm, ok := NormalizeNetworkIsolation(a.NetworkIsolation); ok {
 				a.NetworkIsolation = norm
 			} else {
-				a.NetworkIsolation = NetworkIsolationAccount
+				a.NetworkIsolation = NetworkIsolationIsolated
 			}
 			if a.PublicIPEnabled && a.PublicIP == "" && a.IPAddress != "" {
 				a.PublicIP = a.IPAddress
@@ -1186,7 +1013,7 @@ func (s *Store) GetNetworkAllocation(ctx context.Context, tapOrID string) (*Netw
 	SELECT id, name, owner_id, status, ip_address, public_ip, public_ip_enabled, network_isolation, mac_address, tap_device, updated_at
 	FROM vms WHERE tap_device = ? OR id = ? OR name = ? LIMIT 1;
 	`
-	row := s.db.QueryRowContext(ctx, query, tapOrID, tapOrID, tapOrID)
+	row := s.reader().QueryRowContext(ctx, query, tapOrID, tapOrID, tapOrID)
 	var a NetworkAllocation
 	var status string
 	var pubEnabledInt int
@@ -1202,7 +1029,7 @@ func (s *Store) GetNetworkAllocation(ctx context.Context, tapOrID string) (*Netw
 	if norm, ok := NormalizeNetworkIsolation(a.NetworkIsolation); ok {
 		a.NetworkIsolation = norm
 	} else {
-		a.NetworkIsolation = NetworkIsolationAccount
+		a.NetworkIsolation = NetworkIsolationIsolated
 	}
 	if a.PublicIPEnabled && a.PublicIP == "" && a.IPAddress != "" {
 		a.PublicIP = a.IPAddress
@@ -1238,6 +1065,12 @@ func (s *Store) SaveImage(ctx context.Context, img *CustomImage) error {
 	if img.OwnerID == "" {
 		img.OwnerID = "default"
 	}
+	if img.Runtime == "" {
+		img.Runtime = "firecracker"
+	}
+	if img.Format == "" {
+		img.Format = "ext4"
+	}
 
 	pkgsJSON, err := json.Marshal(img.Packages)
 	if err != nil {
@@ -1248,13 +1081,13 @@ func (s *Store) SaveImage(ctx context.Context, img *CustomImage) error {
 	UPDATE images SET
 		id = ?, name = ?, description = ?, base_image = ?, packages = ?,
 		rootfs_path = ?, kernel_path = ?, size_mb = ?, status = ?,
-		error_message = ?, owner_id = ?, updated_at = ?
+		error_message = ?, owner_id = ?, runtime = ?, source_uri = ?, format = ?, updated_at = ?
 	WHERE internal_id = ? OR (owner_id = ? AND (id = ? OR name = ?));
 	`
 	res, err := s.db.ExecContext(ctx, updateQuery,
 		img.ID, img.Name, img.Description, img.BaseImage, string(pkgsJSON),
 		img.RootfsPath, img.KernelPath, img.SizeMB, string(img.Status),
-		img.ErrorMessage, img.OwnerID, img.UpdatedAt,
+		img.ErrorMessage, img.OwnerID, img.Runtime, img.SourceURI, img.Format, img.UpdatedAt,
 		img.InternalID, img.OwnerID, img.ID, img.Name,
 	)
 	if err != nil {
@@ -1268,13 +1101,13 @@ func (s *Store) SaveImage(ctx context.Context, img *CustomImage) error {
 	insertQuery := `
 	INSERT INTO images (
 		id, internal_id, owner_id, name, description, base_image, packages,
-		rootfs_path, kernel_path, size_mb, status, error_message, created_at, updated_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+		rootfs_path, kernel_path, size_mb, status, error_message, runtime, source_uri, format, created_at, updated_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 	`
 	_, err = s.db.ExecContext(ctx, insertQuery,
 		img.ID, img.InternalID, img.OwnerID, img.Name, img.Description, img.BaseImage, string(pkgsJSON),
 		img.RootfsPath, img.KernelPath, img.SizeMB, string(img.Status),
-		img.ErrorMessage, img.CreatedAt, img.UpdatedAt,
+		img.ErrorMessage, img.Runtime, img.SourceURI, img.Format, img.CreatedAt, img.UpdatedAt,
 	)
 	return err
 }
@@ -1292,7 +1125,7 @@ func (s *Store) GetImageByOwner(ctx context.Context, ownerID, idOrName string) (
 
 	query := `
 	SELECT id, internal_id, owner_id, name, description, base_image, packages, rootfs_path, kernel_path,
-	       size_mb, status, error_message, created_at, updated_at
+	       size_mb, status, error_message, runtime, source_uri, format, created_at, updated_at
 	FROM images
 	WHERE (internal_id = ? OR id = ? OR name = ?)
 	  AND (? = '' OR owner_id = ? OR owner_id = '')
@@ -1300,13 +1133,13 @@ func (s *Store) GetImageByOwner(ctx context.Context, ownerID, idOrName string) (
 	LIMIT 1;
 	`
 
-	row := s.db.QueryRowContext(ctx, query, idOrName, idOrName, idOrName, ownerID, ownerID, idOrName, idOrName)
+	row := s.reader().QueryRowContext(ctx, query, idOrName, idOrName, idOrName, ownerID, ownerID, idOrName, idOrName)
 	img := &CustomImage{}
 	var pkgsStr, statusStr string
 	err := row.Scan(
 		&img.ID, &img.InternalID, &img.OwnerID, &img.Name, &img.Description, &img.BaseImage, &pkgsStr,
 		&img.RootfsPath, &img.KernelPath, &img.SizeMB, &statusStr,
-		&img.ErrorMessage, &img.CreatedAt, &img.UpdatedAt,
+		&img.ErrorMessage, &img.Runtime, &img.SourceURI, &img.Format, &img.CreatedAt, &img.UpdatedAt,
 	)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -1315,6 +1148,12 @@ func (s *Store) GetImageByOwner(ctx context.Context, ownerID, idOrName string) (
 		return nil, err
 	}
 	img.Status = ImageStatus(statusStr)
+	if img.Runtime == "" {
+		img.Runtime = "firecracker"
+	}
+	if img.Format == "" {
+		img.Format = "ext4"
+	}
 	_ = json.Unmarshal([]byte(pkgsStr), &img.Packages)
 	if img.Packages == nil {
 		img.Packages = []string{}
@@ -1329,11 +1168,11 @@ func (s *Store) ListImages(ctx context.Context) ([]*CustomImage, error) {
 
 	query := `
 	SELECT id, internal_id, owner_id, name, description, base_image, packages, rootfs_path, kernel_path,
-	       size_mb, status, error_message, created_at, updated_at
+	       size_mb, status, error_message, runtime, source_uri, format, created_at, updated_at
 	FROM images ORDER BY created_at DESC;
 	`
 
-	rows, err := s.db.QueryContext(ctx, query)
+	rows, err := s.reader().QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}
@@ -1346,12 +1185,18 @@ func (s *Store) ListImages(ctx context.Context) ([]*CustomImage, error) {
 		err := rows.Scan(
 			&img.ID, &img.InternalID, &img.OwnerID, &img.Name, &img.Description, &img.BaseImage, &pkgsStr,
 			&img.RootfsPath, &img.KernelPath, &img.SizeMB, &statusStr,
-			&img.ErrorMessage, &img.CreatedAt, &img.UpdatedAt,
+			&img.ErrorMessage, &img.Runtime, &img.SourceURI, &img.Format, &img.CreatedAt, &img.UpdatedAt,
 		)
 		if err != nil {
 			return nil, err
 		}
 		img.Status = ImageStatus(statusStr)
+		if img.Runtime == "" {
+			img.Runtime = "firecracker"
+		}
+		if img.Format == "" {
+			img.Format = "ext4"
+		}
 		_ = json.Unmarshal([]byte(pkgsStr), &img.Packages)
 		if img.Packages == nil {
 			img.Packages = []string{}
@@ -1452,7 +1297,7 @@ func (s *Store) GetTemplateByOwner(ctx context.Context, ownerID, idOrName string
 	LIMIT 1;
 	`
 
-	row := s.db.QueryRowContext(ctx, query, idOrName, idOrName, idOrName, ownerID, ownerID, idOrName, idOrName)
+	row := s.reader().QueryRowContext(ctx, query, idOrName, idOrName, idOrName, ownerID, ownerID, idOrName, idOrName)
 	tpl := &Template{}
 	err := row.Scan(
 		&tpl.ID, &tpl.InternalID, &tpl.OwnerID, &tpl.Name, &tpl.Description, &tpl.SourceVMID, &tpl.DiskPath,
@@ -1478,7 +1323,7 @@ func (s *Store) ListTemplates(ctx context.Context) ([]*Template, error) {
 	FROM templates ORDER BY created_at DESC;
 	`
 
-	rows, err := s.db.QueryContext(ctx, query)
+	rows, err := s.reader().QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}
@@ -1547,7 +1392,7 @@ func (s *Store) ListSSHKeys(ctx context.Context, ownerID string) ([]*SSHKey, err
 	WHERE (? = "" OR owner_id = ?)
 	ORDER BY created_at DESC;
 	`
-	rows, err := s.db.QueryContext(ctx, query, ownerID, ownerID)
+	rows, err := s.reader().QueryContext(ctx, query, ownerID, ownerID)
 	if err != nil {
 		return nil, err
 	}
@@ -1579,7 +1424,7 @@ func (s *Store) GetSSHKey(ctx context.Context, idOrName string) (*SSHKey, error)
 	ORDER BY CASE WHEN id = ? THEN 1 ELSE 2 END
 	LIMIT 1;
 	`
-	row := s.db.QueryRowContext(ctx, query, idOrName, idOrName, idOrName)
+	row := s.reader().QueryRowContext(ctx, query, idOrName, idOrName, idOrName)
 	k := &SSHKey{}
 	var allSandboxes, isDefault int
 	err := row.Scan(&k.ID, &k.OwnerID, &k.Name, &k.PublicKey, &k.Fingerprint, &allSandboxes, &isDefault, &k.CreatedAt)
@@ -1608,7 +1453,7 @@ func (s *Store) GetSSHKeyByOwner(ctx context.Context, ownerID, idOrName string) 
 	ORDER BY CASE WHEN id = ? THEN 1 ELSE 2 END, created_at DESC
 	LIMIT 1;
 	`
-	row := s.db.QueryRowContext(ctx, query, idOrName, idOrName, ownerID, ownerID, idOrName)
+	row := s.reader().QueryRowContext(ctx, query, idOrName, idOrName, ownerID, ownerID, idOrName)
 	k := &SSHKey{}
 	var allSandboxes, isDefault int
 	err := row.Scan(&k.ID, &k.OwnerID, &k.Name, &k.PublicKey, &k.Fingerprint, &allSandboxes, &isDefault, &k.CreatedAt)
@@ -1637,7 +1482,7 @@ func (s *Store) GetDefaultSSHKey(ctx context.Context, ownerID string) (*SSHKey, 
 	ORDER BY created_at DESC
 	LIMIT 1;
 	`
-	row := s.db.QueryRowContext(ctx, query, ownerID)
+	row := s.reader().QueryRowContext(ctx, query, ownerID)
 	k := &SSHKey{}
 	var allSandboxes, isDefault int
 	err := row.Scan(&k.ID, &k.OwnerID, &k.Name, &k.PublicKey, &k.Fingerprint, &allSandboxes, &isDefault, &k.CreatedAt)
@@ -1697,13 +1542,20 @@ func (s *Store) DeleteSSHKey(ctx context.Context, idOrName string) error {
 	return err
 }
 
-// GetWorkerPool retrieves a pool by ID or name
+// GetWorkerPool retrieves a pool by ID or case-insensitive name.
 func (s *Store) GetWorkerPool(ctx context.Context, id string) (*WorkerPool, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	p := new(WorkerPool)
-	err := s.db.QueryRowContext(ctx, `SELECT id, name, labels_json, policy_json, created_at, updated_at FROM worker_pools WHERE id = ? OR name = ?`, id, id).Scan(
-		&p.ID, &p.Name, &p.LabelsJSON, &p.PolicyJSON, &p.CreatedAt, &p.UpdatedAt,
+	var rawCreated, rawUpdated any
+	err := s.reader().QueryRowContext(ctx, `
+		SELECT id, name, labels_json, policy_json, created_at, updated_at
+		FROM worker_pools
+		WHERE id = ? OR LOWER(TRIM(name)) = LOWER(TRIM(?))
+		ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END
+		LIMIT 1
+	`, id, id, id).Scan(
+		&p.ID, &p.Name, &p.LabelsJSON, &p.PolicyJSON, &rawCreated, &rawUpdated,
 	)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -1711,6 +1563,8 @@ func (s *Store) GetWorkerPool(ctx context.Context, id string) (*WorkerPool, erro
 	if err != nil {
 		return nil, err
 	}
+	p.CreatedAt = parseDBTime(rawCreated)
+	p.UpdatedAt = parseDBTime(rawUpdated)
 	return p, nil
 }
 
@@ -1722,6 +1576,48 @@ func (s *Store) DeleteWorkerPool(ctx context.Context, id string) error {
 	return err
 }
 
+const workerNodeSelectColumns = `id, name, pool_id, role, status, underlay_ip, arch, total_vcpus, total_mem_mb, total_disk_mb, allocated_vcpus, allocated_mem_mb, allocated_disk_mb, physical_vcpus, physical_mem_mb, physical_disk_mb, used_vcpus, used_mem_mb, used_disk_mb, running_vms, labels_json, capabilities_json, runtimes_json, protocol_version, features_json, credential_hash, wg_public_key, wg_endpoint, wg_mesh_ip, agent_version, fc_version, last_heartbeat, revoked_at, created_at, updated_at`
+
+func scanWorkerNode(scanner interface{ Scan(dest ...any) error }) (*WorkerNode, error) {
+	n := new(WorkerNode)
+	var rawLastHeartbeat, rawRevokedAt, rawCreated, rawUpdated any
+	if err := scanner.Scan(
+		&n.ID, &n.Name, &n.PoolID, &n.Role, &n.Status, &n.UnderlayIP, &n.Arch,
+		&n.TotalVCPUs, &n.TotalMemMB, &n.TotalDiskMB,
+		&n.AllocatedVCPUs, &n.AllocatedMemMB, &n.AllocatedDiskMB,
+		&n.PhysicalVCPUs, &n.PhysicalMemMB, &n.PhysicalDiskMB,
+		&n.UsedVCPUs, &n.UsedMemMB, &n.UsedDiskMB, &n.RunningVMs,
+		&n.LabelsJSON, &n.CapabilitiesJSON,
+		&n.RuntimesJSON, &n.ProtocolVersion, &n.FeaturesJSON, &n.CredentialHash,
+		&n.WGPublicKey, &n.WGEndpoint, &n.WGMeshIP,
+		&n.AgentVersion, &n.FCVersion, &rawLastHeartbeat, &rawRevokedAt, &rawCreated, &rawUpdated,
+	); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(n.RuntimesJSON) == "" {
+		n.RuntimesJSON = "{}"
+	}
+	if strings.TrimSpace(n.FeaturesJSON) == "" {
+		n.FeaturesJSON = "[]"
+	}
+	if n.ProtocolVersion <= 0 {
+		n.ProtocolVersion = 1
+	}
+	if rawLastHeartbeat != nil {
+		if t := parseDBTime(rawLastHeartbeat); !t.IsZero() {
+			n.LastHeartbeat = &t
+		}
+	}
+	if rawRevokedAt != nil {
+		if t := parseDBTime(rawRevokedAt); !t.IsZero() {
+			n.RevokedAt = &t
+		}
+	}
+	n.CreatedAt = parseDBTime(rawCreated)
+	n.UpdatedAt = parseDBTime(rawUpdated)
+	return n, nil
+}
+
 // SaveWorkerNode inserts or updates a worker node
 func (s *Store) SaveWorkerNode(ctx context.Context, n *WorkerNode) error {
 	s.mu.Lock()
@@ -1731,6 +1627,15 @@ func (s *Store) SaveWorkerNode(ctx context.Context, n *WorkerNode) error {
 		n.CreatedAt = now
 	}
 	n.UpdatedAt = now
+	if strings.TrimSpace(n.RuntimesJSON) == "" {
+		n.RuntimesJSON = "{}"
+	}
+	if strings.TrimSpace(n.FeaturesJSON) == "" {
+		n.FeaturesJSON = "[]"
+	}
+	if n.ProtocolVersion <= 0 {
+		n.ProtocolVersion = 1
+	}
 	query := `INSERT INTO worker_nodes (
 		id, name, pool_id, role, status, underlay_ip, arch,
 		total_vcpus, total_mem_mb, total_disk_mb,
@@ -1738,8 +1643,10 @@ func (s *Store) SaveWorkerNode(ctx context.Context, n *WorkerNode) error {
 		physical_vcpus, physical_mem_mb, physical_disk_mb,
 		used_vcpus, used_mem_mb, used_disk_mb, running_vms,
 		labels_json, capabilities_json,
-		agent_version, fc_version, last_heartbeat, created_at, updated_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		runtimes_json, protocol_version, features_json, credential_hash,
+		wg_public_key, wg_endpoint, wg_mesh_ip,
+		agent_version, fc_version, last_heartbeat, revoked_at, created_at, updated_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT(id) DO UPDATE SET
 		name = excluded.name,
 		pool_id = excluded.pool_id,
@@ -1762,9 +1669,17 @@ func (s *Store) SaveWorkerNode(ctx context.Context, n *WorkerNode) error {
 		running_vms = excluded.running_vms,
 		labels_json = excluded.labels_json,
 		capabilities_json = excluded.capabilities_json,
+		runtimes_json = excluded.runtimes_json,
+		protocol_version = excluded.protocol_version,
+		features_json = excluded.features_json,
+		credential_hash = CASE WHEN excluded.credential_hash != '' THEN excluded.credential_hash ELSE worker_nodes.credential_hash END,
+		wg_public_key = excluded.wg_public_key,
+		wg_endpoint = excluded.wg_endpoint,
+		wg_mesh_ip = excluded.wg_mesh_ip,
 		agent_version = excluded.agent_version,
 		fc_version = excluded.fc_version,
 		last_heartbeat = excluded.last_heartbeat,
+		revoked_at = COALESCE(excluded.revoked_at, worker_nodes.revoked_at),
 		updated_at = excluded.updated_at`
 	_, err := s.db.ExecContext(ctx, query,
 		n.ID, n.Name, n.PoolID, n.Role, n.Status, n.UnderlayIP, n.Arch,
@@ -1773,7 +1688,9 @@ func (s *Store) SaveWorkerNode(ctx context.Context, n *WorkerNode) error {
 		n.PhysicalVCPUs, n.PhysicalMemMB, n.PhysicalDiskMB,
 		n.UsedVCPUs, n.UsedMemMB, n.UsedDiskMB, n.RunningVMs,
 		n.LabelsJSON, n.CapabilitiesJSON,
-		n.AgentVersion, n.FCVersion, n.LastHeartbeat, n.CreatedAt, n.UpdatedAt,
+		n.RuntimesJSON, n.ProtocolVersion, n.FeaturesJSON, n.CredentialHash,
+		n.WGPublicKey, n.WGEndpoint, n.WGMeshIP,
+		n.AgentVersion, n.FCVersion, n.LastHeartbeat, n.RevokedAt, n.CreatedAt, n.UpdatedAt,
 	)
 	return err
 }
@@ -1782,16 +1699,8 @@ func (s *Store) SaveWorkerNode(ctx context.Context, n *WorkerNode) error {
 func (s *Store) GetWorkerNode(ctx context.Context, id string) (*WorkerNode, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	n := new(WorkerNode)
-	err := s.db.QueryRowContext(ctx, `SELECT id, name, pool_id, role, status, underlay_ip, arch, total_vcpus, total_mem_mb, total_disk_mb, allocated_vcpus, allocated_mem_mb, allocated_disk_mb, physical_vcpus, physical_mem_mb, physical_disk_mb, used_vcpus, used_mem_mb, used_disk_mb, running_vms, labels_json, capabilities_json, agent_version, fc_version, last_heartbeat, created_at, updated_at FROM worker_nodes WHERE id = ? OR name = ? LIMIT 1`, id, id).Scan(
-		&n.ID, &n.Name, &n.PoolID, &n.Role, &n.Status, &n.UnderlayIP, &n.Arch,
-		&n.TotalVCPUs, &n.TotalMemMB, &n.TotalDiskMB,
-		&n.AllocatedVCPUs, &n.AllocatedMemMB, &n.AllocatedDiskMB,
-		&n.PhysicalVCPUs, &n.PhysicalMemMB, &n.PhysicalDiskMB,
-		&n.UsedVCPUs, &n.UsedMemMB, &n.UsedDiskMB, &n.RunningVMs,
-		&n.LabelsJSON, &n.CapabilitiesJSON,
-		&n.AgentVersion, &n.FCVersion, &n.LastHeartbeat, &n.CreatedAt, &n.UpdatedAt,
-	)
+	row := s.reader().QueryRowContext(ctx, `SELECT `+workerNodeSelectColumns+` FROM worker_nodes WHERE id = ? OR name = ? LIMIT 1`, id, id)
+	n, err := scanWorkerNode(row)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -1805,23 +1714,15 @@ func (s *Store) GetWorkerNode(ctx context.Context, id string) (*WorkerNode, erro
 func (s *Store) ListWorkerNodes(ctx context.Context) ([]*WorkerNode, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	rows, err := s.db.QueryContext(ctx, `SELECT id, name, pool_id, role, status, underlay_ip, arch, total_vcpus, total_mem_mb, total_disk_mb, allocated_vcpus, allocated_mem_mb, allocated_disk_mb, physical_vcpus, physical_mem_mb, physical_disk_mb, used_vcpus, used_mem_mb, used_disk_mb, running_vms, labels_json, capabilities_json, agent_version, fc_version, last_heartbeat, created_at, updated_at FROM worker_nodes ORDER BY created_at DESC`)
+	rows, err := s.reader().QueryContext(ctx, `SELECT `+workerNodeSelectColumns+` FROM worker_nodes ORDER BY created_at DESC`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []*WorkerNode
 	for rows.Next() {
-		n := new(WorkerNode)
-		if err := rows.Scan(
-			&n.ID, &n.Name, &n.PoolID, &n.Role, &n.Status, &n.UnderlayIP, &n.Arch,
-			&n.TotalVCPUs, &n.TotalMemMB, &n.TotalDiskMB,
-			&n.AllocatedVCPUs, &n.AllocatedMemMB, &n.AllocatedDiskMB,
-			&n.PhysicalVCPUs, &n.PhysicalMemMB, &n.PhysicalDiskMB,
-			&n.UsedVCPUs, &n.UsedMemMB, &n.UsedDiskMB, &n.RunningVMs,
-			&n.LabelsJSON, &n.CapabilitiesJSON,
-			&n.AgentVersion, &n.FCVersion, &n.LastHeartbeat, &n.CreatedAt, &n.UpdatedAt,
-		); err != nil {
+		n, err := scanWorkerNode(rows)
+		if err != nil {
 			return nil, err
 		}
 		out = append(out, n)
@@ -1850,7 +1751,7 @@ func (s *Store) GetJob(ctx context.Context, id string) (*Job, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	j := new(Job)
-	err := s.db.QueryRowContext(ctx, `SELECT id, owner_id, pool_id, type, state, priority, spec_json, result_json, repo_id, repo_url, repo_name, branch, commit_sha, source, vm_id, worker_id, environment_json, base_image, template_id, env_setup_duration_ms, execution_duration_ms, failure_phase, queued_at, started_at, finished_at, deadline_at, created_at, updated_at FROM jobs WHERE id = ?`, id).Scan(
+	err := s.reader().QueryRowContext(ctx, `SELECT id, owner_id, pool_id, type, state, priority, spec_json, result_json, repo_id, repo_url, repo_name, branch, commit_sha, source, vm_id, worker_id, environment_json, base_image, template_id, env_setup_duration_ms, execution_duration_ms, failure_phase, queued_at, started_at, finished_at, deadline_at, created_at, updated_at FROM jobs WHERE id = ?`, id).Scan(
 		&j.ID, &j.OwnerID, &j.PoolID, &j.Type, &j.State, &j.Priority, &j.SpecJSON, &j.ResultJSON, &j.RepoID, &j.RepoURL, &j.RepoName, &j.Branch, &j.CommitSHA, &j.Source, &j.VMID, &j.WorkerID, &j.EnvironmentJSON, &j.BaseImage, &j.TemplateID, &j.EnvSetupDurationMs, &j.ExecutionDurationMs, &j.FailurePhase, &j.QueuedAt, &j.StartedAt, &j.FinishedAt, &j.DeadlineAt, &j.CreatedAt, &j.UpdatedAt,
 	)
 	if err == sql.ErrNoRows {
@@ -1872,11 +1773,11 @@ func (s *Store) ListJobs(ctx context.Context, ownerID string) ([]*Job, error) {
 		err  error
 	)
 	if ownerID == "" {
-		rows, err = s.db.QueryContext(ctx, selectCols+` ORDER BY queued_at DESC`)
+		rows, err = s.reader().QueryContext(ctx, selectCols+` ORDER BY queued_at DESC`)
 	} else {
 		// A specific owner sees strictly their own jobs; the legacy "default"
 		// owner is not shared with authenticated tenants.
-		rows, err = s.db.QueryContext(ctx, selectCols+` WHERE owner_id = ? ORDER BY queued_at DESC`, ownerID)
+		rows, err = s.reader().QueryContext(ctx, selectCols+` WHERE owner_id = ? ORDER BY queued_at DESC`, ownerID)
 	}
 	if err != nil {
 		return nil, err
@@ -2034,7 +1935,7 @@ func (s *Store) AppendJobLog(ctx context.Context, l *JobLog) error {
 func (s *Store) GetJobLogs(ctx context.Context, jobID string) ([]*JobLog, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	rows, err := s.db.QueryContext(ctx, `SELECT id, job_id, attempt_id, stream, seq, data, created_at FROM job_logs WHERE job_id = ? ORDER BY seq ASC, created_at ASC`, jobID)
+	rows, err := s.reader().QueryContext(ctx, `SELECT id, job_id, attempt_id, stream, seq, data, created_at FROM job_logs WHERE job_id = ? ORDER BY seq ASC, created_at ASC`, jobID)
 	if err != nil {
 		return nil, err
 	}
@@ -2116,7 +2017,7 @@ func (s *Store) GetVolumeByOwner(ctx context.Context, ownerID, idOrName string) 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	v := new(Volume)
-	err := s.db.QueryRowContext(ctx, `SELECT id, owner_id, name, pool, size_gb, used_gb, status, attached_vm, device_path, mount_point, filesystem, path, iops, throughput, snapshots, created_at, updated_at FROM volumes WHERE (id = ? OR name = ?) AND (? = '' OR owner_id = ?) ORDER BY CASE WHEN id = ? THEN 1 ELSE 2 END LIMIT 1`, idOrName, idOrName, ownerID, ownerID, idOrName).Scan(
+	err := s.reader().QueryRowContext(ctx, `SELECT id, owner_id, name, pool, size_gb, used_gb, status, attached_vm, device_path, mount_point, filesystem, path, iops, throughput, snapshots, created_at, updated_at FROM volumes WHERE (id = ? OR name = ?) AND (? = '' OR owner_id = ?) ORDER BY CASE WHEN id = ? THEN 1 ELSE 2 END LIMIT 1`, idOrName, idOrName, ownerID, ownerID, idOrName).Scan(
 		&v.ID, &v.OwnerID, &v.Name, &v.Pool, &v.SizeGB, &v.UsedGB, &v.Status, &v.AttachedVM,
 		&v.DevicePath, &v.MountPoint, &v.Filesystem, &v.Path, &v.IOPS, &v.Throughput, &v.Snapshots, &v.CreatedAt, &v.UpdatedAt,
 	)
@@ -2138,7 +2039,7 @@ func (s *Store) ListVolumes(ctx context.Context) ([]*Volume, error) {
 func (s *Store) ListVolumesByOwner(ctx context.Context, ownerID string) ([]*Volume, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	rows, err := s.db.QueryContext(ctx, `SELECT id, owner_id, name, pool, size_gb, used_gb, status, attached_vm, device_path, mount_point, filesystem, path, iops, throughput, snapshots, created_at, updated_at FROM volumes WHERE (? = '' OR owner_id = ?) ORDER BY created_at DESC`, ownerID, ownerID)
+	rows, err := s.reader().QueryContext(ctx, `SELECT id, owner_id, name, pool, size_gb, used_gb, status, attached_vm, device_path, mount_point, filesystem, path, iops, throughput, snapshots, created_at, updated_at FROM volumes WHERE (? = '' OR owner_id = ?) ORDER BY created_at DESC`, ownerID, ownerID)
 	if err != nil {
 		return nil, err
 	}
@@ -2229,7 +2130,7 @@ func (s *Store) GetWebhook(ctx context.Context, id string) (*WebhookEndpoint, er
 	w := new(WebhookEndpoint)
 	var eventsJSON string
 	var activeInt int
-	err := s.db.QueryRowContext(ctx, `SELECT id, url, description, secret, events, active, last_delivery, success_rate, deliveries_count, created_at, updated_at FROM webhooks WHERE id = ? LIMIT 1`, id).Scan(
+	err := s.reader().QueryRowContext(ctx, `SELECT id, url, description, secret, events, active, last_delivery, success_rate, deliveries_count, created_at, updated_at FROM webhooks WHERE id = ? LIMIT 1`, id).Scan(
 		&w.ID, &w.URL, &w.Description, &w.Secret, &eventsJSON, &activeInt, &w.LastDelivery, &w.SuccessRate, &w.DeliveriesCount, &w.CreatedAt, &w.UpdatedAt,
 	)
 	if err == sql.ErrNoRows {
@@ -2254,7 +2155,7 @@ func (s *Store) GetWebhook(ctx context.Context, id string) (*WebhookEndpoint, er
 func (s *Store) ListWebhooks(ctx context.Context) ([]*WebhookEndpoint, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	rows, err := s.db.QueryContext(ctx, `SELECT id, url, description, secret, events, active, last_delivery, success_rate, deliveries_count, created_at, updated_at FROM webhooks ORDER BY created_at DESC`)
+	rows, err := s.reader().QueryContext(ctx, `SELECT id, url, description, secret, events, active, last_delivery, success_rate, deliveries_count, created_at, updated_at FROM webhooks ORDER BY created_at DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -2297,7 +2198,7 @@ func (s *Store) GetOTelConfig(ctx context.Context) (*OTelConfig, error) {
 	defer s.mu.RUnlock()
 	c := new(OTelConfig)
 	var enabledInt, metricsInt, tracesInt, logsInt int
-	err := s.db.QueryRowContext(ctx, `SELECT enabled, endpoint, protocol, auth_header, service_name, sample_rate, export_interval, metrics_enabled, traces_enabled, logs_enabled, spans_exported, last_export_at FROM otel_config WHERE id = 1 LIMIT 1`).Scan(
+	err := s.reader().QueryRowContext(ctx, `SELECT enabled, endpoint, protocol, auth_header, service_name, sample_rate, export_interval, metrics_enabled, traces_enabled, logs_enabled, spans_exported, last_export_at FROM otel_config WHERE id = 1 LIMIT 1`).Scan(
 		&enabledInt, &c.Endpoint, &c.Protocol, &c.AuthHeader, &c.ServiceName, &c.SampleRate, &c.ExportInterval, &metricsInt, &tracesInt, &logsInt, &c.SpansExported, &c.LastExportAt,
 	)
 	if err == sql.ErrNoRows {
@@ -2394,7 +2295,7 @@ func (s *Store) ListAuditEvents(ctx context.Context, limit int) ([]*AuditEvent, 
 	if limit <= 0 {
 		limit = 100
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id, timestamp, event, actor, target, status, duration_ms, payload FROM audit_events ORDER BY timestamp DESC LIMIT ?`, limit)
+	rows, err := s.reader().QueryContext(ctx, `SELECT id, timestamp, event, actor, target, status, duration_ms, payload FROM audit_events ORDER BY timestamp DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -2449,7 +2350,7 @@ func (s *Store) GetAccessAPIKey(ctx context.Context, id string) (*AccessAPIKey, 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	k := new(AccessAPIKey)
-	err := s.db.QueryRowContext(ctx, `SELECT id, name, prefix, token, scope, last_used, expires_at, created_by, created_at FROM access_api_keys WHERE id = ? LIMIT 1`, id).Scan(
+	err := s.reader().QueryRowContext(ctx, `SELECT id, name, prefix, token, scope, last_used, expires_at, created_by, created_at FROM access_api_keys WHERE id = ? LIMIT 1`, id).Scan(
 		&k.ID, &k.Name, &k.Prefix, &k.Token, &k.Scope, &k.LastUsed, &k.ExpiresAt, &k.CreatedBy, &k.CreatedAt,
 	)
 	if err == sql.ErrNoRows {
@@ -2467,7 +2368,7 @@ func (s *Store) GetAccessAPIKeyByToken(ctx context.Context, token string) (*Acce
 	defer s.mu.RUnlock()
 	hashed := HashToken(token)
 	k := new(AccessAPIKey)
-	err := s.db.QueryRowContext(ctx, `SELECT id, name, prefix, token, scope, last_used, expires_at, created_by, created_at FROM access_api_keys WHERE token = ? OR token = ? LIMIT 1`, hashed, token).Scan(
+	err := s.reader().QueryRowContext(ctx, `SELECT id, name, prefix, token, scope, last_used, expires_at, created_by, created_at FROM access_api_keys WHERE token = ? OR token = ? LIMIT 1`, hashed, token).Scan(
 		&k.ID, &k.Name, &k.Prefix, &k.Token, &k.Scope, &k.LastUsed, &k.ExpiresAt, &k.CreatedBy, &k.CreatedAt,
 	)
 	if err == sql.ErrNoRows {
@@ -2486,7 +2387,7 @@ func (s *Store) GetAccessAPIKeyByToken(ctx context.Context, token string) (*Acce
 func (s *Store) ListAccessAPIKeysByCreator(ctx context.Context, createdBy string) ([]*AccessAPIKey, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	rows, err := s.db.QueryContext(ctx, `SELECT id, name, prefix, token, scope, last_used, expires_at, created_by, created_at FROM access_api_keys WHERE created_by = ? ORDER BY created_at DESC`, createdBy)
+	rows, err := s.reader().QueryContext(ctx, `SELECT id, name, prefix, token, scope, last_used, expires_at, created_by, created_at FROM access_api_keys WHERE created_by = ? ORDER BY created_at DESC`, createdBy)
 	if err != nil {
 		return nil, err
 	}
@@ -2506,7 +2407,7 @@ func (s *Store) ListAccessAPIKeysByCreator(ctx context.Context, createdBy string
 func (s *Store) ListAccessAPIKeys(ctx context.Context) ([]*AccessAPIKey, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	rows, err := s.db.QueryContext(ctx, `SELECT id, name, prefix, token, scope, last_used, expires_at, created_by, created_at FROM access_api_keys ORDER BY created_at DESC`)
+	rows, err := s.reader().QueryContext(ctx, `SELECT id, name, prefix, token, scope, last_used, expires_at, created_by, created_at FROM access_api_keys ORDER BY created_at DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -2604,7 +2505,7 @@ func (s *Store) GetEnvironmentByOwner(ctx context.Context, ownerID, name string)
 	var reposJSON string
 	var isDefInt, safeInt, ghInt, secInt, boatInt, agInt int
 	query := `SELECT owner_id, name, is_default, safe_for_third_party, github_repos_enabled, github_repos, secrets_enabled, secrets, boat_creds_enabled, agent_creds_enabled, credential_profile, version, updated_at FROM environments WHERE owner_id = ? AND name = ? LIMIT 1`
-	err := s.db.QueryRowContext(ctx, query, ownerID, name).Scan(
+	err := s.reader().QueryRowContext(ctx, query, ownerID, name).Scan(
 		&e.OwnerID, &e.Name, &isDefInt, &safeInt, &ghInt, &reposJSON, &secInt, &e.Secrets, &boatInt, &agInt, &e.CredentialProfile, &e.Version, &e.UpdatedAt,
 	)
 	if err == sql.ErrNoRows {
@@ -2640,7 +2541,7 @@ func (s *Store) GetEnvironment(ctx context.Context, name string) (*EnvironmentPr
 	var reposJSON string
 	var isDefInt, safeInt, ghInt, secInt, boatInt, agInt int
 	query := `SELECT owner_id, name, is_default, safe_for_third_party, github_repos_enabled, github_repos, secrets_enabled, secrets, boat_creds_enabled, agent_creds_enabled, credential_profile, version, updated_at FROM environments WHERE name = ? ORDER BY CASE WHEN owner_id = '' OR owner_id = 'default' THEN 0 ELSE 1 END LIMIT 1`
-	err := s.db.QueryRowContext(ctx, query, name).Scan(
+	err := s.reader().QueryRowContext(ctx, query, name).Scan(
 		&e.OwnerID, &e.Name, &isDefInt, &safeInt, &ghInt, &reposJSON, &secInt, &e.Secrets, &boatInt, &agInt, &e.CredentialProfile, &e.Version, &e.UpdatedAt,
 	)
 	if err == sql.ErrNoRows {
@@ -2676,9 +2577,9 @@ func (s *Store) ListEnvironmentsByOwner(ctx context.Context, ownerID string) ([]
 	var err error
 	const selectCols = `SELECT owner_id, name, is_default, safe_for_third_party, github_repos_enabled, github_repos, secrets_enabled, secrets, boat_creds_enabled, agent_creds_enabled, credential_profile, version, updated_at FROM environments`
 	if ownerID == "" {
-		rows, err = s.db.QueryContext(ctx, selectCols+` ORDER BY is_default DESC, name ASC`)
+		rows, err = s.reader().QueryContext(ctx, selectCols+` ORDER BY is_default DESC, name ASC`)
 	} else {
-		rows, err = s.db.QueryContext(ctx, selectCols+` WHERE owner_id = ? ORDER BY is_default DESC, name ASC`, ownerID)
+		rows, err = s.reader().QueryContext(ctx, selectCols+` WHERE owner_id = ? ORDER BY is_default DESC, name ASC`, ownerID)
 	}
 	if err != nil {
 		return nil, err
@@ -2792,7 +2693,7 @@ func (s *Store) GetPortForwardBySubdomain(ctx context.Context, subdomain string)
 	}
 	pf := new(PortForward)
 	var publicInt int
-	err := s.db.QueryRowContext(ctx, `SELECT id, owner_id, host_port, vm_id, vm_name, guest_port, protocol, subdomain, public_url, status, public, created_at FROM port_forwards WHERE lower(subdomain) = ? LIMIT 1`, subdomain).Scan(
+	err := s.reader().QueryRowContext(ctx, `SELECT id, owner_id, host_port, vm_id, vm_name, guest_port, protocol, subdomain, public_url, status, public, created_at FROM port_forwards WHERE lower(subdomain) = ? LIMIT 1`, subdomain).Scan(
 		&pf.ID, &pf.OwnerID, &pf.HostPort, &pf.VMID, &pf.VMName, &pf.GuestPort, &pf.Protocol, &pf.Subdomain, &pf.PublicURL, &pf.Status, &publicInt, &pf.CreatedAt,
 	)
 	if err == sql.ErrNoRows {
@@ -2811,7 +2712,7 @@ func (s *Store) GetPortForward(ctx context.Context, id string) (*PortForward, er
 	defer s.mu.RUnlock()
 	pf := new(PortForward)
 	var publicInt int
-	err := s.db.QueryRowContext(ctx, `SELECT id, owner_id, host_port, vm_id, vm_name, guest_port, protocol, subdomain, public_url, status, public, created_at FROM port_forwards WHERE id = ? LIMIT 1`, id).Scan(
+	err := s.reader().QueryRowContext(ctx, `SELECT id, owner_id, host_port, vm_id, vm_name, guest_port, protocol, subdomain, public_url, status, public, created_at FROM port_forwards WHERE id = ? LIMIT 1`, id).Scan(
 		&pf.ID, &pf.OwnerID, &pf.HostPort, &pf.VMID, &pf.VMName, &pf.GuestPort, &pf.Protocol, &pf.Subdomain, &pf.PublicURL, &pf.Status, &publicInt, &pf.CreatedAt,
 	)
 	if err == sql.ErrNoRows {
@@ -2833,7 +2734,7 @@ func (s *Store) ListPortForwards(ctx context.Context) ([]*PortForward, error) {
 func (s *Store) ListPortForwardsByOwner(ctx context.Context, ownerID string) ([]*PortForward, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	rows, err := s.db.QueryContext(ctx, `SELECT id, owner_id, host_port, vm_id, vm_name, guest_port, protocol, subdomain, public_url, status, public, created_at FROM port_forwards WHERE (? = '' OR owner_id = ?) ORDER BY created_at DESC`, ownerID, ownerID)
+	rows, err := s.reader().QueryContext(ctx, `SELECT id, owner_id, host_port, vm_id, vm_name, guest_port, protocol, subdomain, public_url, status, public, created_at FROM port_forwards WHERE (? = '' OR owner_id = ?) ORDER BY created_at DESC`, ownerID, ownerID)
 	if err != nil {
 		return nil, err
 	}
@@ -2864,7 +2765,7 @@ func (s *Store) IsPortForwardPublicForOwner(ctx context.Context, ownerID, vmIDOr
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	var count int
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM port_forwards WHERE (? = '' OR owner_id = ?) AND (vm_id = ? OR vm_name = ?) AND guest_port = ? AND public = 1`, ownerID, ownerID, vmIDOrName, vmIDOrName, guestPort).Scan(&count)
+	_ = s.reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM port_forwards WHERE (? = '' OR owner_id = ?) AND (vm_id = ? OR vm_name = ?) AND guest_port = ? AND public = 1`, ownerID, ownerID, vmIDOrName, vmIDOrName, guestPort).Scan(&count)
 	return count > 0
 }
 
@@ -2872,7 +2773,7 @@ func (s *Store) IsPortForwardPublicForOwner(ctx context.Context, ownerID, vmIDOr
 func (s *Store) ListPortForwardsForVM(ctx context.Context, ownerID, vmID, vmName string) ([]*PortForward, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	rows, err := s.db.QueryContext(ctx, `SELECT id, owner_id, host_port, vm_id, vm_name, guest_port, protocol, subdomain, public_url, status, public, created_at FROM port_forwards WHERE (? = '' OR owner_id = ?) AND (vm_id = ? OR (? != '' AND vm_name = ?)) ORDER BY guest_port ASC, created_at DESC`, ownerID, ownerID, vmID, vmName, vmName)
+	rows, err := s.reader().QueryContext(ctx, `SELECT id, owner_id, host_port, vm_id, vm_name, guest_port, protocol, subdomain, public_url, status, public, created_at FROM port_forwards WHERE (? = '' OR owner_id = ?) AND (vm_id = ? OR (? != '' AND vm_name = ?)) ORDER BY guest_port ASC, created_at DESC`, ownerID, ownerID, vmID, vmName, vmName)
 	if err != nil {
 		return nil, err
 	}
@@ -2969,7 +2870,7 @@ func (s *Store) GetGitHubConnection(ctx context.Context, id string) (*GitHubConn
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	c := new(GitHubConnection)
-	err := s.db.QueryRowContext(ctx, `SELECT id, owner_id, name, repo_url, default_branch, github_token, webhook_secret, default_command, vcpus, memory_mb, timeout_sec, status, last_triggered_at, created_at FROM github_connections WHERE id = ? LIMIT 1`, id).Scan(
+	err := s.reader().QueryRowContext(ctx, `SELECT id, owner_id, name, repo_url, default_branch, github_token, webhook_secret, default_command, vcpus, memory_mb, timeout_sec, status, last_triggered_at, created_at FROM github_connections WHERE id = ? LIMIT 1`, id).Scan(
 		&c.ID, &c.OwnerID, &c.Name, &c.RepoURL, &c.DefaultBranch, &c.GitHubToken, &c.WebhookSecret,
 		&c.DefaultCommand, &c.VCPUs, &c.MemoryMB, &c.TimeoutSec, &c.Status, &c.LastTriggeredAt, &c.CreatedAt,
 	)
@@ -2999,9 +2900,9 @@ func (s *Store) ListGitHubConnections(ctx context.Context, ownerID string) ([]*G
 		err  error
 	)
 	if ownerID == "" {
-		rows, err = s.db.QueryContext(ctx, selectCols+` ORDER BY created_at DESC`)
+		rows, err = s.reader().QueryContext(ctx, selectCols+` ORDER BY created_at DESC`)
 	} else {
-		rows, err = s.db.QueryContext(ctx, selectCols+` WHERE owner_id = ? ORDER BY created_at DESC`, ownerID)
+		rows, err = s.reader().QueryContext(ctx, selectCols+` WHERE owner_id = ? ORDER BY created_at DESC`, ownerID)
 	}
 	if err != nil {
 		return nil, err
@@ -3080,7 +2981,7 @@ func (s *Store) GetSchedulingPolicy(ctx context.Context) (ClusterSchedulingPolic
 	defer s.mu.RUnlock()
 
 	var valueJSON string
-	err := s.db.QueryRowContext(ctx, `SELECT value_json FROM cluster_settings WHERE key = ? LIMIT 1`, schedulingPolicySettingKey).Scan(&valueJSON)
+	err := s.reader().QueryRowContext(ctx, `SELECT value_json FROM cluster_settings WHERE key = ? LIMIT 1`, schedulingPolicySettingKey).Scan(&valueJSON)
 	if err == sql.ErrNoRows {
 		return policy, nil
 	}

@@ -14,6 +14,7 @@ import (
 	"github.com/Rashid2G/compute/internal/db"
 	"github.com/Rashid2G/compute/internal/network"
 	"github.com/Rashid2G/compute/internal/vm"
+	"github.com/Rashid2G/compute/pkg/api"
 )
 
 func TestDaemonClient(t *testing.T) {
@@ -639,5 +640,118 @@ func TestDialSSHWebSocket_ProxyRawMode(t *testing.T) {
 	}
 	if msgType != websocket.MessageBinary || string(data) != "raw-stream-binary-data" {
 		t.Fatalf("unexpected message: type=%v, data=%s", msgType, string(data))
+	}
+}
+
+func TestDaemonClient_MigrationMethods(t *testing.T) {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("/api/v1/vms/vm-1/migrate", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		var req api.MigrateVMRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatalf("decode migrate VM req: %v", err)
+		}
+		status := db.StatusRunning
+		if req.Start != nil && !*req.Start {
+			status = db.StatusStopped
+		}
+		_ = json.NewEncoder(w).Encode(&db.VM{
+			ID:       "vm-1",
+			Name:     "vm-1",
+			Status:   status,
+			WorkerID: req.TargetWorkerID,
+			PoolID:   req.TargetPoolID,
+		})
+	})
+
+	mux.HandleFunc("/api/v1/workers/wrk-1/migrate", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		var req api.MigrateWorkerRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatalf("decode migrate worker req: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(&api.WorkerMigrationResponse{
+			SourceWorkerID:    "wrk-1",
+			TargetPoolID:      req.TargetPoolID,
+			SandboxesMigrated: 2,
+			MigratedVMIDs:     []string{"vm-a", "vm-b"},
+		})
+	})
+
+	mux.HandleFunc("/api/v1/pools/default/migrate", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		var req api.MigratePoolRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatalf("decode migrate pool req: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(&api.PoolMigrationResponse{
+			SourcePoolID:      "default",
+			TargetPoolID:      req.TargetPoolID,
+			SandboxesMigrated: 1,
+			MigratedVMIDs:     []string{"vm-p"},
+		})
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	client := NewDaemonClient(srv.URL)
+	ctx := context.Background()
+
+	migratedVM, err := client.MigrateVM(ctx, "vm-1", api.MigrateVMRequest{
+		TargetWorkerID: "nod-2",
+		TargetPoolID:   "gpu-pool",
+	})
+	if err != nil || migratedVM.WorkerID != "nod-2" || migratedVM.Status != db.StatusRunning {
+		t.Fatalf("MigrateVM failed: vm=%+v err=%v", migratedVM, err)
+	}
+
+	startFalse := false
+	stoppedVM, err := client.MigrateVM(ctx, "vm-1", api.MigrateVMRequest{
+		TargetWorkerID: "nod-2",
+		Start:          &startFalse,
+	})
+	if err != nil || stoppedVM.WorkerID != "nod-2" || stoppedVM.Status != db.StatusStopped {
+		t.Fatalf("MigrateVM start=false failed: vm=%+v err=%v", stoppedVM, err)
+	}
+
+	workerResp, err := client.MigrateWorker(ctx, "wrk-1", api.MigrateWorkerRequest{
+		TargetPoolID: "gpu-pool",
+		CordonSource: true,
+	})
+	if err != nil || workerResp.SandboxesMigrated != 2 || len(workerResp.MigratedVMIDs) != 2 {
+		t.Fatalf("MigrateWorker mismatch: resp=%+v err=%v", workerResp, err)
+	}
+
+	poolResp, err := client.MigratePool(ctx, "default", api.MigratePoolRequest{
+		TargetPoolID:     "gpu-pool",
+		MigrateSandboxes: true,
+	})
+	if err != nil || poolResp.SandboxesMigrated != 1 || len(poolResp.MigratedVMIDs) != 1 {
+		t.Fatalf("MigratePool mismatch: resp=%+v err=%v", poolResp, err)
+	}
+}
+
+func TestCLI_MigrationFlagHelpers(t *testing.T) {
+	reordered := reorderFlagsFirst([]string{"sbx-alpha", "--worker", "nod-2", "--start=false"}, map[string]bool{
+		"worker": true,
+		"pool":   true,
+	})
+	want := []string{"--worker", "nod-2", "--start=false", "sbx-alpha"}
+	if strings.Join(reordered, "|") != strings.Join(want, "|") {
+		t.Fatalf("reorderFlagsFirst = %v, want %v", reordered, want)
 	}
 }

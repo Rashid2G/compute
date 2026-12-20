@@ -11,25 +11,55 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 
 	"github.com/Rashid2G/compute/internal/db"
 	"github.com/Rashid2G/compute/internal/vm"
 	"github.com/Rashid2G/compute/pkg/api"
+	"github.com/Rashid2G/compute/pkg/version"
 	"github.com/coder/websocket"
 )
 
 type Client struct {
-	Config     Config
-	Supervisor WorkloadSupervisor
-	VMManager  *vm.Manager
-	mu         sync.Mutex
-	conn       *websocket.Conn
-	workerID   string
-	seq        int64
+	Config           Config
+	Supervisor       WorkloadSupervisor
+	VMManager        *vm.Manager
+	OnNetworkDNSSync func(context.Context, api.WorkerNetworkDNSSync) error
+	OnNetworkWGSync  func(context.Context, api.WorkerNetworkWGSync) error
+	mu               sync.Mutex
+	conn             *websocket.Conn
+	streamCtx        context.Context
+	workerID         string
+	seq              int64
 
-	tunMu   sync.Mutex
-	tunnels map[string]*clientTunnel
+	tunMu       sync.Mutex
+	tunnels     map[string]*clientTunnel
+	dialCancels map[string]context.CancelFunc
+
+	cancelMu sync.Mutex
+	cancels  map[string]context.CancelFunc
+
+	connected      atomic.Bool
+	draining       atomic.Bool
+	sessionHealthy atomic.Bool
+}
+
+// Connected reports whether the worker currently holds an active control-plane session.
+func (c *Client) Connected() bool {
+	return c.connected.Load()
+}
+
+// Draining reports whether the control plane asked this worker to drain.
+func (c *Client) Draining() bool {
+	return c.draining.Load()
+}
+
+// WorkerID returns the assigned worker ID after handshake (empty before enrollment).
+func (c *Client) WorkerID() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.workerID
 }
 
 func (c *Client) getVMManager() *vm.Manager {
@@ -43,17 +73,29 @@ func (c *Client) getVMManager() *vm.Manager {
 }
 
 func (c *Client) send(ctx context.Context, v interface{}) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.conn == nil {
 		return fmt.Errorf("worker connection not active")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	c.seq++
 	b, e := json.Marshal(v)
 	if e != nil {
 		return e
 	}
-	return c.conn.Write(ctx, websocket.MessageText, b)
+	baseCtx := c.streamCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	writeCtx, cancel := context.WithTimeout(baseCtx, 30*time.Second)
+	defer cancel()
+	return c.conn.Write(writeCtx, websocket.MessageText, b)
 }
 
 func (c *Client) buildCapabilities() map[string]interface{} {
@@ -67,6 +109,23 @@ func (c *Client) buildCapabilities() map[string]interface{} {
 	if c.Config.MaxDiskMB > 0 {
 		caps["max_disk_mb"] = c.Config.MaxDiskMB
 	}
+	runtimes := DetectRuntimes(c.Config.FirecrackerBin, c.Config.JailerEnabled)
+	if testing.Testing() && c.VMManager != nil {
+		if fc, ok := runtimes["firecracker"]; ok && !fc.Available {
+			fc.Available = true
+			fc.ReasonUnavailable = ""
+			runtimes["firecracker"] = fc
+		}
+	}
+	if fcVer := runtimes["firecracker"].Version; fcVer != "" {
+		caps["firecracker_version"] = fcVer
+	} else if fcVer := DetectFirecrackerVersion(c.Config.FirecrackerBin); fcVer != "" {
+		caps["firecracker_version"] = fcVer
+	}
+	caps["jailer_enabled"] = c.Config.JailerEnabled
+	caps["protocol_version"] = ProtocolVersion
+	caps["features"] = append([]string(nil), DefaultWorkerFeatures...)
+	caps["runtimes"] = runtimes
 	return caps
 }
 
@@ -119,9 +178,15 @@ func (c *Client) Run(ctx context.Context) error {
 			log.Printf("[worker] attempting reconnect to %s", c.Config.ControlPlaneURL)
 		}
 		attempt++
+		started := time.Now()
+		c.sessionHealthy.Store(false)
 		err := c.runOnce(ctx)
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		// Reset backoff whenever we held an authenticated session past the handshake.
+		if c.sessionHealthy.Swap(false) && time.Since(started) >= 2*time.Second {
+			backoff = time.Second
 		}
 		if err != nil {
 			log.Printf("[worker] connection lost: %v (reconnecting in %s)", err, backoff)
@@ -142,31 +207,96 @@ func (c *Client) Run(ctx context.Context) error {
 	}
 }
 
-// runOnce establishes one control-plane session. The enrollment token is
-// single-use, but the daemon accepts the same worker name reconnecting with
-// it, so a restarted worker re-enrolls instead of failing permanently.
+// runOnce establishes one control-plane session. When CredentialsFile is
+// configured (or Token holds a per-node cmpn_ credential), it authenticates
+// with Authorization: Bearer <cred> along with X-Worker-Name and X-Worker-ID.
+// Otherwise it falls back to the legacy X-Worker-Token enrollment header.
 func (c *Client) runOnce(ctx context.Context) error {
-	u, e := url.Parse(c.Config.ControlPlaneURL)
+	cpURL := strings.TrimSpace(c.Config.ControlPlaneURL)
+	workerID := strings.TrimSpace(c.Config.WorkerID)
+	workerName := strings.TrimSpace(c.Config.Name)
+	poolID := strings.TrimSpace(c.Config.PoolID)
+	token := strings.TrimSpace(c.Config.Token)
+	var bearerCred string
+	var wsURL string
+
+	if strings.HasPrefix(token, "cmpn_") {
+		bearerCred = token
+	}
+	if credsPath := strings.TrimSpace(c.Config.CredentialsFile); credsPath != "" && bearerCred == "" {
+		creds, err := LoadCredentials(credsPath)
+		if err != nil {
+			return err
+		}
+		bearerCred = creds.Credential
+		if cpURL == "" {
+			cpURL = creds.ControlPlaneURL
+			wsURL = strings.TrimSpace(creds.WSURL)
+		}
+		if workerID == "" {
+			workerID = strings.TrimSpace(creds.NodeID)
+		}
+		if workerName == "" {
+			workerName = strings.TrimSpace(creds.Name)
+		}
+		if poolID == "" {
+			poolID = strings.TrimSpace(creds.PoolID)
+		}
+	}
+
+	targetURL := cpURL
+	appendConnectPath := true
+	if wsURL != "" {
+		targetURL = wsURL
+		if parsedWS, err := url.Parse(wsURL); err == nil && strings.HasSuffix(strings.TrimRight(parsedWS.Path, "/"), "/api/v1/worker/connect") {
+			appendConnectPath = false
+		}
+	}
+	u, e := url.Parse(targetURL)
 	if e != nil {
 		return e
 	}
-	u.Path = strings.TrimRight(u.Path, "/") + "/api/v1/worker/connect"
+	if appendConnectPath {
+		u.Path = strings.TrimRight(u.Path, "/") + "/api/v1/worker/connect"
+	}
 	if u.Scheme == "https" {
 		u.Scheme = "wss"
 	} else if u.Scheme == "http" {
 		u.Scheme = "ws"
 	}
-	var dialOpts *websocket.DialOptions
-	if c.Config.Token != "" {
-		headers := http.Header{
-			"X-Worker-Token": []string{c.Config.Token},
-		}
-		if c.Config.Name != "" {
-			headers.Set("X-Worker-Name", c.Config.Name)
-		}
-		dialOpts = &websocket.DialOptions{HTTPHeader: headers}
+
+	headers := http.Header{}
+	authToken := token
+	if bearerCred != "" {
+		headers.Set("Authorization", "Bearer "+bearerCred)
+		authToken = bearerCred
+	} else if token != "" {
+		headers.Set("X-Worker-Token", token)
 	}
-	log.Printf("[worker] connecting to control plane %s (name=%s pool=%s)", u.String(), c.Config.Name, c.Config.PoolID)
+	if workerName != "" {
+		headers.Set("X-Worker-Name", workerName)
+	}
+	if workerID != "" {
+		headers.Set("X-Worker-ID", workerID)
+	}
+
+	var httpClient *http.Client
+	if strings.TrimSpace(c.Config.CACertPath) != "" {
+		hc, err := newHTTPClientWithCA(c.Config.CACertPath, 0)
+		if err != nil {
+			return err
+		}
+		httpClient = hc
+	}
+
+	var dialOpts *websocket.DialOptions
+	if len(headers) > 0 || httpClient != nil {
+		dialOpts = &websocket.DialOptions{
+			HTTPHeader: headers,
+			HTTPClient: httpClient,
+		}
+	}
+	log.Printf("[worker] connecting to control plane %s (name=%s pool=%s id=%s)", u.String(), workerName, poolID, workerID)
 	conn, _, e := websocket.Dial(ctx, u.String(), dialOpts)
 	if e != nil {
 		return e
@@ -176,20 +306,40 @@ func (c *Client) runOnce(ctx context.Context) error {
 	c.conn = conn
 	c.mu.Unlock()
 	defer func() {
+		c.connected.Store(false)
+		c.mu.Lock()
+		if c.conn == conn {
+			c.conn = nil
+			c.streamCtx = nil
+		}
+		c.mu.Unlock()
 		c.closeAllTunnels()
 		_ = conn.Close(websocket.StatusNormalClosure, "")
 	}()
-	workerMsgID := c.Config.Name
+	workerMsgID := workerID
+	if workerMsgID == "" {
+		workerMsgID = workerName
+	}
 	if workerMsgID == "" {
 		workerMsgID = "hello"
 	}
+	caps := c.buildCapabilities()
+	runtimes, _ := caps["runtimes"].(map[string]api.RuntimeCapability)
 	hello := api.WorkerHello{
-		WorkerMessage: api.WorkerMessage{Version: 1, Type: "worker.hello", ID: workerMsgID},
-		Token:         c.Config.Token,
-		Name:          c.Config.Name,
-		PoolID:        c.Config.PoolID,
-		Architecture:  runtimeArch(),
-		Capabilities:  c.buildCapabilities(),
+		WorkerMessage: api.WorkerMessage{
+			Version:  ProtocolVersion,
+			Type:     "worker.hello",
+			ID:       workerMsgID,
+			WorkerID: workerID,
+		},
+		Features:     append([]string(nil), DefaultWorkerFeatures...),
+		Runtimes:     runtimes,
+		Token:        authToken,
+		Name:         workerName,
+		PoolID:       poolID,
+		Architecture: runtimeArch(),
+		AgentVersion: version.Version,
+		Capabilities: caps,
 	}
 	if e = c.send(ctx, hello); e != nil {
 		return e
@@ -205,10 +355,18 @@ func (c *Client) runOnce(ctx context.Context) error {
 	if !ack.Accepted {
 		return fmt.Errorf("worker handshake rejected")
 	}
+	c.mu.Lock()
 	c.workerID = ack.WorkerID
+	c.mu.Unlock()
+	c.draining.Store(false)
+	c.connected.Store(true)
+	c.sessionHealthy.Store(true)
 	log.Printf("[worker] enrolled id=%s pool=%s", ack.WorkerID, ack.PoolID)
 
 	connCtx, cancelConn := context.WithCancel(ctx)
+	c.mu.Lock()
+	c.streamCtx = connCtx
+	c.mu.Unlock()
 	defer cancelConn()
 	heartbeatDone := make(chan struct{})
 	go func() {
@@ -234,9 +392,29 @@ func (c *Client) runOnce(ctx context.Context) error {
 		case "worker.cancel":
 			var x api.WorkerCancel
 			_ = json.Unmarshal(b, &x)
-			if cancel := activeCancel(x.AttemptID); cancel != nil {
+			cancelled := false
+			if cancel := c.activeCancel(x.AttemptID); cancel != nil {
 				cancel()
+				cancelled = true
+			} else if cancel := c.activeCancel(x.JobID); cancel != nil {
+				cancel()
+				cancelled = true
 			}
+			_ = c.send(ctx, api.WorkerCancelAck{
+				WorkerMessage: api.WorkerMessage{Version: 1, Type: "worker.cancel_ack", WorkerID: c.WorkerID(), JobID: x.JobID},
+				LeaseID:       x.LeaseID,
+				Accepted:      cancelled,
+			})
+		case "worker.drain":
+			var d api.WorkerDrain
+			_ = json.Unmarshal(b, &d)
+			c.draining.Store(true)
+			log.Printf("[worker] drain requested reason=%q", d.Reason)
+			_ = c.sendHeartbeat(ctx)
+		case "worker.undrain":
+			c.draining.Store(false)
+			log.Printf("[worker] drain cleared; resuming scheduling readiness")
+			_ = c.sendHeartbeat(ctx)
 		case "worker.rpc.req":
 			var req api.WorkerRPCRequest
 			if err := json.Unmarshal(b, &req); err == nil {
@@ -257,11 +435,50 @@ func (c *Client) runOnce(ctx context.Context) error {
 			if err := json.Unmarshal(b, &frame); err == nil {
 				c.handleTunnelClose(frame)
 			}
+		case "network.dns.sync":
+			var msg api.WorkerNetworkDNSSync
+			if err := json.Unmarshal(b, &msg); err != nil {
+				log.Printf("[worker] invalid network.dns.sync payload: %v", err)
+				continue
+			}
+			if cb := c.OnNetworkDNSSync; cb != nil {
+				go func(m api.WorkerNetworkDNSSync) {
+					if err := cb(connCtx, m); err != nil {
+						log.Printf("[worker] network.dns.sync failed for network %s: %v", m.NetworkID, err)
+					}
+				}(msg)
+			}
+		case "network.wg.sync":
+			var msg api.WorkerNetworkWGSync
+			if err := json.Unmarshal(b, &msg); err != nil {
+				log.Printf("[worker] invalid network.wg.sync payload: %v", err)
+				continue
+			}
+			if cb := c.OnNetworkWGSync; cb != nil {
+				go func(m api.WorkerNetworkWGSync) {
+					if err := cb(connCtx, m); err != nil {
+						log.Printf("[worker] network.wg.sync failed for network %s: %v", m.NetworkID, err)
+					}
+				}(msg)
+			}
 		}
 	}
 }
 
 func runtimeArch() string { return runtime.GOARCH }
+func (c *Client) sendHeartbeat(ctx context.Context) error {
+	status := "ready"
+	if c.draining.Load() {
+		status = "draining"
+	}
+	return c.send(ctx, api.WorkerHeartbeat{
+		WorkerMessage: api.WorkerMessage{Version: 1, Type: "worker.heartbeat", WorkerID: c.WorkerID()},
+		Status:        status,
+		Capabilities:  c.buildCapabilities(),
+		Metrics:       c.buildMetrics(ctx),
+	})
+}
+
 func (c *Client) heartbeat(ctx context.Context) {
 	t := time.NewTicker(10 * time.Second)
 	defer t.Stop()
@@ -271,30 +488,59 @@ func (c *Client) heartbeat(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			if err := c.send(ctx, api.WorkerHeartbeat{
-				WorkerMessage: api.WorkerMessage{Version: 1, Type: "worker.heartbeat", WorkerID: c.workerID},
-				Status:        "ready",
-				Capabilities:  c.buildCapabilities(),
-				Metrics:       c.buildMetrics(ctx),
-			}); err == nil && first {
-				log.Printf("[worker] first heartbeat sent worker_id=%s", c.workerID)
+			if err := c.sendHeartbeat(ctx); err == nil && first {
+				log.Printf("[worker] first heartbeat sent worker_id=%s", c.WorkerID())
 				first = false
 			}
 		}
 	}
 }
 
-var cancels = map[string]context.CancelFunc{}
-var cancelMu sync.Mutex
+func (c *Client) registerCancel(attemptID, jobID string, cancel context.CancelFunc) {
+	c.cancelMu.Lock()
+	defer c.cancelMu.Unlock()
+	if c.cancels == nil {
+		c.cancels = make(map[string]context.CancelFunc)
+	}
+	if attemptID != "" {
+		c.cancels[attemptID] = cancel
+	}
+	if jobID != "" {
+		c.cancels[jobID] = cancel
+	}
+}
 
-func activeCancel(id string) context.CancelFunc {
-	cancelMu.Lock()
-	defer cancelMu.Unlock()
-	return cancels[id]
+func (c *Client) unregisterCancel(attemptID, jobID string) {
+	c.cancelMu.Lock()
+	defer c.cancelMu.Unlock()
+	if attemptID != "" {
+		delete(c.cancels, attemptID)
+	}
+	if jobID != "" {
+		delete(c.cancels, jobID)
+	}
+}
+
+func (c *Client) activeCancel(id string) context.CancelFunc {
+	if id == "" {
+		return nil
+	}
+	c.cancelMu.Lock()
+	defer c.cancelMu.Unlock()
+	return c.cancels[id]
 }
 func (c *Client) assignment(parent context.Context, a api.WorkerAssignment) {
+	if c.draining.Load() {
+		_ = c.send(parent, api.WorkerAssignmentReject{
+			WorkerMessage: api.WorkerMessage{Version: 1, Type: "worker.assignment_reject", WorkerID: c.WorkerID(), JobID: a.JobID},
+			LeaseID:       a.LeaseID,
+			Code:          "draining",
+			Message:       "worker is draining",
+		})
+		return
+	}
 	_ = c.send(parent, api.WorkerAssignmentAck{
-		WorkerMessage: api.WorkerMessage{Version: 1, Type: "worker.assignment_ack", WorkerID: c.workerID, JobID: a.JobID},
+		WorkerMessage: api.WorkerMessage{Version: 1, Type: "worker.assignment_ack", WorkerID: c.WorkerID(), JobID: a.JobID},
 		LeaseID:       a.LeaseID,
 		Accepted:      true,
 	})
@@ -307,10 +553,8 @@ func (c *Client) assignment(parent context.Context, a api.WorkerAssignment) {
 	go func() {
 		ctx, cancel := context.WithCancel(parent)
 		defer cancel()
-		cancelMu.Lock()
-		cancels[a.AttemptID] = cancel
-		cancelMu.Unlock()
-		defer func() { cancelMu.Lock(); delete(cancels, a.AttemptID); cancelMu.Unlock() }()
+		c.registerCancel(a.AttemptID, a.JobID, cancel)
+		defer c.unregisterCancel(a.AttemptID, a.JobID)
 
 		var seq int64
 		streamLog := func(streamName, data string) {

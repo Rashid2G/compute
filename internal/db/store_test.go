@@ -990,7 +990,7 @@ func TestStore_VMTailnetFields(t *testing.T) {
 	}
 }
 
-func TestStore_MigratesSSHPasswordEnabled(t *testing.T) {
+func TestStore_SSHPasswordEnabledDefaultAndPersistence(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "legacy.db")
 
@@ -1005,11 +1005,6 @@ func TestStore_MigratesSSHPasswordEnabled(t *testing.T) {
 		store.Close()
 		t.Fatalf("failed to save VM: %v", err)
 	}
-	// Simulate a database created before ssh_password_enabled existed.
-	if _, err := store.db.Exec("ALTER TABLE vms DROP COLUMN ssh_password_enabled"); err != nil {
-		store.Close()
-		t.Fatalf("failed to drop column: %v", err)
-	}
 	if err := store.Close(); err != nil {
 		t.Fatalf("failed to close store: %v", err)
 	}
@@ -1022,18 +1017,18 @@ func TestStore_MigratesSSHPasswordEnabled(t *testing.T) {
 
 	got, err := reopened.GetVM(ctx, "legacy-vm")
 	if err != nil {
-		t.Fatalf("GetVM after migration: %v", err)
+		t.Fatalf("GetVM after reopen: %v", err)
 	}
 	if got == nil || got.SSHPasswordEnabled {
-		t.Fatalf("migrated VM = %+v, want ssh_password_enabled=false", got)
+		t.Fatalf("reopened VM = %+v, want ssh_password_enabled=false", got)
 	}
 
 	all, err := reopened.ListVMs(ctx)
 	if err != nil {
-		t.Fatalf("ListVMs after migration: %v", err)
+		t.Fatalf("ListVMs after reopen: %v", err)
 	}
 	if len(all) != 1 || all[0].SSHPasswordEnabled {
-		t.Fatalf("migrated list = %+v, want one VM with ssh_password_enabled=false", all)
+		t.Fatalf("reopened list = %+v, want one VM with ssh_password_enabled=false", all)
 	}
 }
 
@@ -1047,7 +1042,7 @@ func TestStore_NetworkIsolationPersistenceAndMigration(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	vmAcc := &VM{
+	vmDefault := &VM{
 		ID:               "vm-iso-default",
 		InternalID:       "ins_iso_default",
 		Name:             "vm-iso-default",
@@ -1056,7 +1051,18 @@ func TestStore_NetworkIsolationPersistenceAndMigration(t *testing.T) {
 		IPAddress:        "172.16.0.21",
 		MACAddress:       "06:00:ac:10:00:15",
 		TAPDevice:        "mftap-21",
-		NetworkIsolation: "", // should normalize to account
+		NetworkIsolation: "", // should normalize to isolated by default
+	}
+	vmAcc := &VM{
+		ID:               "vm-iso-account",
+		InternalID:       "ins_iso_account",
+		Name:             "vm-iso-account",
+		OwnerID:          "usr_1",
+		Status:           StatusRunning,
+		IPAddress:        "172.16.0.23",
+		MACAddress:       "06:00:ac:10:00:17",
+		TAPDevice:        "mftap-23",
+		NetworkIsolation: NetworkIsolationAccount, // explicit opt-in still works
 	}
 	vmIso := &VM{
 		ID:               "vm-iso-only",
@@ -1069,6 +1075,9 @@ func TestStore_NetworkIsolationPersistenceAndMigration(t *testing.T) {
 		TAPDevice:        "mftap-22",
 		NetworkIsolation: NetworkIsolationIsolated,
 	}
+	if err := store.SaveVM(ctx, vmDefault); err != nil {
+		t.Fatalf("SaveVM vmDefault: %v", err)
+	}
 	if err := store.SaveVM(ctx, vmAcc); err != nil {
 		t.Fatalf("SaveVM vmAcc: %v", err)
 	}
@@ -1076,9 +1085,13 @@ func TestStore_NetworkIsolationPersistenceAndMigration(t *testing.T) {
 		t.Fatalf("SaveVM vmIso: %v", err)
 	}
 
-	gotAcc, err := store.GetVMByOwner(ctx, "usr_1", "vm-iso-default")
+	gotDefault, err := store.GetVMByOwner(ctx, "usr_1", "vm-iso-default")
+	if err != nil || gotDefault == nil || gotDefault.NetworkIsolation != NetworkIsolationIsolated {
+		t.Fatalf("expected default network_isolation=isolated, got %+v (err=%v)", gotDefault, err)
+	}
+	gotAcc, err := store.GetVMByOwner(ctx, "usr_1", "vm-iso-account")
 	if err != nil || gotAcc == nil || gotAcc.NetworkIsolation != NetworkIsolationAccount {
-		t.Fatalf("expected default network_isolation=account, got %+v (err=%v)", gotAcc, err)
+		t.Fatalf("expected explicit network_isolation=account, got %+v (err=%v)", gotAcc, err)
 	}
 	gotIso, err := store.GetVMByOwner(ctx, "usr_1", "vm-iso-only")
 	if err != nil || gotIso == nil || gotIso.NetworkIsolation != NetworkIsolationIsolated {
@@ -1090,14 +1103,8 @@ func TestStore_NetworkIsolationPersistenceAndMigration(t *testing.T) {
 		t.Fatalf("expected allocation network_isolation=isolated, got %+v (err=%v)", alloc, err)
 	}
 	allocs, err := store.GetNetworkAllocations(ctx)
-	if err != nil || len(allocs) != 2 {
-		t.Fatalf("expected 2 allocations, got %d (err=%v)", len(allocs), err)
-	}
-
-	// Simulate pre-migration DB lacking network_isolation column.
-	if _, err := store.db.Exec("ALTER TABLE vms DROP COLUMN network_isolation"); err != nil {
-		store.Close()
-		t.Fatalf("drop network_isolation failed: %v", err)
+	if err != nil || len(allocs) != 3 {
+		t.Fatalf("expected 3 allocations, got %d (err=%v)", len(allocs), err)
 	}
 	_ = store.Close()
 
@@ -1108,13 +1115,21 @@ func TestStore_NetworkIsolationPersistenceAndMigration(t *testing.T) {
 	defer reopened.Close()
 
 	listed, err := reopened.ListVMsByOwner(ctx, "usr_1")
-	if err != nil || len(listed) != 2 {
-		t.Fatalf("ListVMsByOwner after migration: %d (err=%v)", len(listed), err)
+	if err != nil || len(listed) != 3 {
+		t.Fatalf("ListVMsByOwner after reopen: %d (err=%v)", len(listed), err)
 	}
+	gotByID := map[string]string{}
 	for _, v := range listed {
-		if v.NetworkIsolation != NetworkIsolationAccount {
-			t.Fatalf("expected migrated VM %s to default to account, got %q", v.ID, v.NetworkIsolation)
-		}
+		gotByID[v.ID] = v.NetworkIsolation
+	}
+	if gotByID["vm-iso-default"] != NetworkIsolationIsolated {
+		t.Fatalf("expected vm-iso-default to be isolated, got %q", gotByID["vm-iso-default"])
+	}
+	if gotByID["vm-iso-account"] != NetworkIsolationAccount {
+		t.Fatalf("expected vm-iso-account to be account, got %q", gotByID["vm-iso-account"])
+	}
+	if gotByID["vm-iso-only"] != NetworkIsolationIsolated {
+		t.Fatalf("expected vm-iso-only to be isolated, got %q", gotByID["vm-iso-only"])
 	}
 }
 
@@ -1235,35 +1250,18 @@ func TestStore_Milestone1ModelsAndPolicy(t *testing.T) {
 	}
 }
 
-func TestStore_MigratesPoolWorkerAndHibernateColumns(t *testing.T) {
+func TestStore_PoolWorkerAndHibernateColumnsPersist(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "legacy-m1.db")
 	s, err := NewStore(dbPath)
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
 	ctx := context.Background()
-	if err := s.SaveVM(ctx, &VM{ID: "vm-old", Name: "vm-old", Status: StatusStopped}); err != nil {
+	if err := s.SaveVM(ctx, &VM{ID: "vm-old", Name: "vm-old", Status: StatusStopped, PoolID: "default", WorkerID: "nod-old", HibernateReason: "idle"}); err != nil {
 		t.Fatalf("SaveVM: %v", err)
 	}
-	if err := s.SaveWorkerNode(ctx, &WorkerNode{ID: "nod-old", Name: "nod-old", PoolID: "default", Status: "ready"}); err != nil {
+	if err := s.SaveWorkerNode(ctx, &WorkerNode{ID: "nod-old", Name: "nod-old", PoolID: "default", Status: "ready", AllocatedVCPUs: 2, PhysicalVCPUs: 8}); err != nil {
 		t.Fatalf("SaveWorkerNode: %v", err)
-	}
-	for _, stmt := range []string{
-		"ALTER TABLE vms DROP COLUMN pool_id",
-		"ALTER TABLE vms DROP COLUMN worker_id",
-		"ALTER TABLE vms DROP COLUMN last_activity_at",
-		"ALTER TABLE vms DROP COLUMN auto_hibernated",
-		"ALTER TABLE vms DROP COLUMN hibernate_reason",
-		"ALTER TABLE worker_nodes DROP COLUMN allocated_vcpus",
-		"ALTER TABLE worker_nodes DROP COLUMN allocated_mem_mb",
-		"ALTER TABLE worker_nodes DROP COLUMN allocated_disk_mb",
-		"ALTER TABLE worker_nodes DROP COLUMN physical_vcpus",
-		"ALTER TABLE worker_nodes DROP COLUMN physical_mem_mb",
-		"ALTER TABLE worker_nodes DROP COLUMN physical_disk_mb",
-	} {
-		if _, err := s.db.Exec(stmt); err != nil {
-			t.Fatalf("%s failed: %v", stmt, err)
-		}
 	}
 	_ = s.Close()
 
@@ -1275,11 +1273,17 @@ func TestStore_MigratesPoolWorkerAndHibernateColumns(t *testing.T) {
 
 	vmGot, err := reopened.GetVM(ctx, "vm-old")
 	if err != nil || vmGot == nil {
-		t.Fatalf("GetVM after migration: %+v err=%v", vmGot, err)
+		t.Fatalf("GetVM after reopen: %+v err=%v", vmGot, err)
+	}
+	if vmGot.PoolID != "default" || vmGot.WorkerID != "nod-old" || vmGot.HibernateReason != "idle" {
+		t.Fatalf("VM pool/worker/hibernate fields mismatch: %+v", vmGot)
 	}
 	wnGot, err := reopened.GetWorkerNode(ctx, "nod-old")
 	if err != nil || wnGot == nil {
-		t.Fatalf("GetWorkerNode after migration: %+v err=%v", wnGot, err)
+		t.Fatalf("GetWorkerNode after reopen: %+v err=%v", wnGot, err)
+	}
+	if wnGot.AllocatedVCPUs != 2 || wnGot.PhysicalVCPUs != 8 {
+		t.Fatalf("WorkerNode capacity fields mismatch: %+v", wnGot)
 	}
 }
 
@@ -1351,5 +1355,66 @@ func TestStore_StartupScript(t *testing.T) {
 	}
 	if gotUpdated.StartupScript != updatedScript {
 		t.Fatalf("StartupScript mismatch after update:\ngot:  %q\nwant: %q", gotUpdated.StartupScript, updatedScript)
+	}
+}
+
+func TestStore_PendingMigrationPersistence(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "pending-mig.db")
+	store, err := NewStore(dbPath)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	reqAt := time.Now().UTC().Truncate(time.Second)
+	vm := &VM{
+		ID:                          "vm-pend-1",
+		Name:                        "vm-pend-1",
+		Status:                      StatusRunning,
+		VCPUs:                       1,
+		MemoryMB:                    256,
+		WorkerID:                    "nod-src",
+		PoolID:                      "default",
+		PendingMigrationWorkerID:    "nod-dst",
+		PendingMigrationPoolID:      "gpu-pool",
+		PendingMigrationRequestedAt: &reqAt,
+		CreatedAt:                   reqAt,
+		UpdatedAt:                   reqAt,
+	}
+	if !vm.HasPendingMigration() {
+		t.Fatalf("expected HasPendingMigration() true when fields set")
+	}
+	if err := store.SaveVM(ctx, vm); err != nil {
+		t.Fatalf("SaveVM: %v", err)
+	}
+
+	got, err := store.GetVM(ctx, vm.ID)
+	if err != nil || got == nil {
+		t.Fatalf("GetVM: %v (got=%v)", err, got)
+	}
+	if !got.HasPendingMigration() || got.PendingMigrationWorkerID != "nod-dst" || got.PendingMigrationPoolID != "gpu-pool" || got.PendingMigrationRequestedAt == nil {
+		t.Fatalf("pending migration fields mismatch after GetVM: %+v", got)
+	}
+
+	list, err := store.ListVMs(ctx)
+	if err != nil || len(list) != 1 || !list[0].HasPendingMigration() {
+		t.Fatalf("ListVMs did not preserve pending migration fields: %+v err=%v", list, err)
+	}
+
+	got.ClearPendingMigration()
+	if got.HasPendingMigration() {
+		t.Fatalf("expected HasPendingMigration() false after ClearPendingMigration()")
+	}
+	if err := store.SaveVM(ctx, got); err != nil {
+		t.Fatalf("SaveVM clear: %v", err)
+	}
+
+	cleared, err := store.GetVM(ctx, vm.ID)
+	if err != nil || cleared == nil {
+		t.Fatalf("GetVM after clear: %v", err)
+	}
+	if cleared.HasPendingMigration() || cleared.PendingMigrationWorkerID != "" || cleared.PendingMigrationPoolID != "" || cleared.PendingMigrationRequestedAt != nil {
+		t.Fatalf("expected cleared pending migration fields, got %+v", cleared)
 	}
 }

@@ -20,7 +20,7 @@ import (
 func TestControlPlane_AutoRegistration(t *testing.T) {
 	server := newTestServer(t)
 
-	// 1. Verify default pool exists
+	// 1. Verify exactly one canonical 'default' pool exists and duplicate/delete are rejected.
 	resp, err := http.Get(server.URL + "/api/v1/pools")
 	if err != nil {
 		t.Fatalf("failed to list pools: %v", err)
@@ -30,15 +30,39 @@ func TestControlPlane_AutoRegistration(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&pools); err != nil {
 		t.Fatalf("failed to decode pools: %v", err)
 	}
-	foundDefault := false
+	defaultCount := 0
 	for _, p := range pools {
-		if p.ID == "default" {
-			foundDefault = true
-			break
+		if p.ID == "pool_default" {
+			t.Fatalf("legacy pool_default row should be consolidated into default, got %+v", pools)
+		}
+		if strings.EqualFold(p.Name, "default") {
+			defaultCount++
+			if p.ID != "default" {
+				t.Fatalf("expected canonical default pool ID 'default', got %q", p.ID)
+			}
 		}
 	}
-	if !foundDefault {
-		t.Fatalf("expected 'default' pool in worker_pools")
+	if defaultCount != 1 {
+		t.Fatalf("expected strictly 1 'default' pool in worker_pools, got %d (%+v)", defaultCount, pools)
+	}
+
+	dupResp, err := http.Post(server.URL+"/api/v1/pools", "application/json", strings.NewReader(`{"name":"default"}`))
+	if err != nil {
+		t.Fatalf("POST duplicate pool failed: %v", err)
+	}
+	dupResp.Body.Close()
+	if dupResp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict creating duplicate default pool, got %d", dupResp.StatusCode)
+	}
+
+	delReq, _ := http.NewRequest(http.MethodDelete, server.URL+"/api/v1/pools/default", nil)
+	delResp, err := http.DefaultClient.Do(delReq)
+	if err != nil {
+		t.Fatalf("DELETE default pool failed: %v", err)
+	}
+	delResp.Body.Close()
+	if delResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 Bad Request deleting default pool, got %d", delResp.StatusCode)
 	}
 
 	// 2. Verify local worker node is registered
@@ -453,8 +477,23 @@ func TestControlPlane_AccessAPIKeys(t *testing.T) {
 		t.Fatalf("expected 1 API key, got %d", len(keys))
 	}
 
-	// 3. Delete API key
-	reqDel, _ := http.NewRequest(http.MethodDelete, server.URL+"/api/v1/api-keys/"+key.ID, nil)
+	// 3. Get API key via /api/v1/access/api-keys/{id} alias
+	respAliasGet, err := http.Get(server.URL + "/api/v1/access/api-keys/" + key.ID)
+	if err != nil {
+		t.Fatalf("GET /access/api-keys/{id} failed: %v", err)
+	}
+	defer respAliasGet.Body.Close()
+	if respAliasGet.StatusCode != http.StatusOK {
+		t.Fatalf("GET /access/api-keys/{id} status: %d", respAliasGet.StatusCode)
+	}
+	var gotAlias db.AccessAPIKey
+	_ = json.NewDecoder(respAliasGet.Body).Decode(&gotAlias)
+	if gotAlias.ID != key.ID {
+		t.Fatalf("expected key ID %q, got %q", key.ID, gotAlias.ID)
+	}
+
+	// 4. Delete API key via /api/v1/access/api-keys/{id} alias
+	reqDel, _ := http.NewRequest(http.MethodDelete, server.URL+"/api/v1/access/api-keys/"+key.ID, nil)
 	respDel, err := http.DefaultClient.Do(reqDel)
 	if err != nil {
 		t.Fatalf("DELETE failed: %v", err)

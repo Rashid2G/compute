@@ -7,12 +7,12 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
 
+	computeclient "github.com/Rashid2G/compute/pkg/client"
 	"golang.org/x/term"
 )
 
@@ -23,20 +23,8 @@ type CLIConfigFile struct {
 	OrgID  string `json:"org_id,omitempty"`
 }
 
-func saveCLIConfig(conf CLIConfigFile) error {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return err
-	}
-	dir := filepath.Join(home, ".compute")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	data, err := json.MarshalIndent(conf, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(dir, "config.json"), data, 0o600)
+func saveCLIConfig(conf CLIConfigFile) (string, error) {
+	return computeclient.SaveCLIConfigFile(conf)
 }
 
 func formatKeyTimestamp(raw interface{}) string {
@@ -195,17 +183,22 @@ func handleAuthCommand(ctx context.Context, client *DaemonClient, args []string)
 			}
 		}
 
-		if err := saveCLIConfig(CLIConfigFile{
+		savedPath, saveErr := saveCLIConfig(CLIConfigFile{
 			APIKey: apiKey,
 			Email:  email,
 			UserID: userID,
-		}); err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: failed to save credentials locally: %v\n", err)
+		})
+		if saveErr != nil {
+			fmt.Fprintf(os.Stderr, "Warning: failed to save credentials locally: %v\n", saveErr)
 		}
 
 		fmt.Printf("Login successful! Logged in as %s\n", email)
 		if apiKey != "" && apiKey != token {
-			fmt.Println("New CLI API key configured in ~/.compute/config.json")
+			if savedPath != "" {
+				fmt.Printf("New CLI API key configured in %s\n", savedPath)
+			} else {
+				fmt.Println("New CLI API key configured in ~/.compute/config.json")
+			}
 		}
 
 	case "signup":
@@ -315,9 +308,7 @@ func handleAuthCommand(ctx context.Context, client *DaemonClient, args []string)
 		}
 
 	case "logout":
-		home, _ := os.UserHomeDir()
-		cfgFile := filepath.Join(home, ".compute", "config.json")
-		_ = os.Remove(cfgFile)
+		_ = computeclient.RemoveCLIConfigFiles()
 		fmt.Println("Logged out successfully. Removed credentials.")
 
 	default:

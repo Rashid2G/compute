@@ -242,13 +242,17 @@ type NetworkInfo struct {
 	LinkedBridges  []string `json:"linked_bridges,omitempty"`
 }
 
-// Manager handles bridge, tap, iptables isolation, and multi-bridge linking
+// Manager handles bridge, tap, nftables/iptables isolation, and multi-bridge linking
 type Manager struct {
 	cfg              Config
 	ipam             *IPAM
 	runner           Runner
 	store            AllocationStore
 	isolationConfigs map[string]IsolationConfig
+	publicIPBlocked  map[string]bool
+	nftFw            NFTablesFirewall
+	useNFTables      bool
+	legacyCleaned    bool
 	mu               sync.RWMutex
 	inFlightIPs      map[string]bool
 	inFlightMu       sync.Mutex
@@ -256,8 +260,12 @@ type Manager struct {
 
 // NewManager creates a network manager instance
 func NewManager(cfg Config, runner Runner) (*Manager, error) {
+	realRunner := false
 	if runner == nil {
 		runner = &RealRunner{}
+		realRunner = true
+	} else if _, ok := runner.(*RealRunner); ok {
+		realRunner = true
 	}
 	if cfg.Mode == "" {
 		cfg.Mode = ModeNAT
@@ -311,13 +319,22 @@ func NewManager(cfg Config, runner Runner) (*Manager, error) {
 		return nil, err
 	}
 
-	return &Manager{
+	mgr := &Manager{
 		cfg:              cfg,
 		ipam:             ipam,
 		runner:           runner,
 		isolationConfigs: make(map[string]IsolationConfig),
+		publicIPBlocked:  make(map[string]bool),
 		inFlightIPs:      make(map[string]bool),
-	}, nil
+	}
+	if realRunner {
+		if fw, ok := tryInitNFTables(); ok {
+			mgr.nftFw = fw
+			mgr.useNFTables = true
+			log.Printf("[network] using atomic nftables firewall backend (table inet compute + bridge compute_l2)")
+		}
+	}
+	return mgr, nil
 }
 
 // SetStore configures the allocation store for network allocation lookups during teardown.
@@ -387,15 +404,31 @@ func (m *Manager) EnsureNetwork(ctx context.Context) error {
 	_, _ = m.runner.Run(ctx, "sysctl", "-w", "net.bridge.bridge-nf-call-iptables=0")
 	_, _ = m.runner.Run(ctx, "sysctl", "-w", "net.bridge.bridge-nf-call-arptables=0")
 
-	// 7. Configure forwarding rules
-	m.setupBridgeForward(ctx)
-	if m.cfg.Mode == ModeNAT {
-		m.setupNAT(ctx)
-	}
-	if m.cfg.IsEgressFirewallEnabled() {
-		m.setupEgressFirewall(ctx)
+	// 7. Configure forwarding / NAT / egress firewall rules
+	if m.useNFTables && m.nftFw != nil {
+		if err := m.reconcileNFTablesLocked(ctx); err != nil {
+			log.Printf("[WARN] EnsureNetwork: atomic nftables reconcile failed (%v); falling back to legacy iptables", err)
+			m.useNFTables = false
+			m.setupBridgeForward(ctx)
+			if m.cfg.Mode == ModeNAT {
+				m.setupNAT(ctx)
+			}
+			if m.cfg.IsEgressFirewallEnabled() {
+				m.setupEgressFirewall(ctx)
+			} else {
+				m.teardownEgressFirewall(ctx)
+			}
+		}
 	} else {
-		m.teardownEgressFirewall(ctx)
+		m.setupBridgeForward(ctx)
+		if m.cfg.Mode == ModeNAT {
+			m.setupNAT(ctx)
+		}
+		if m.cfg.IsEgressFirewallEnabled() {
+			m.setupEgressFirewall(ctx)
+		} else {
+			m.teardownEgressFirewall(ctx)
+		}
 	}
 
 	return nil
@@ -515,28 +548,29 @@ func (m *Manager) setupNAT(ctx context.Context) {
 		return
 	}
 	// Add MASQUERADE rule if not present
-	out, _ := m.runner.Run(ctx, "iptables", "-t", "nat", "-C", "POSTROUTING", "-s", m.cfg.SubnetCIDR, "!", "-o", m.cfg.BridgeName, "-j", "MASQUERADE")
-	if len(out) != 0 || out == nil {
+	if _, err := m.runner.Run(ctx, "iptables", "-t", "nat", "-C", "POSTROUTING", "-s", m.cfg.SubnetCIDR, "!", "-o", m.cfg.BridgeName, "-j", "MASQUERADE"); err != nil {
 		m.runner.Run(ctx, "iptables", "-t", "nat", "-A", "POSTROUTING", "-s", m.cfg.SubnetCIDR, "!", "-o", m.cfg.BridgeName, "-j", "MASQUERADE")
 	}
 
-	// Add FORWARD rules
+	// Add FORWARD rules idempotently (check with -C before inserting to avoid duplicates).
 	if !m.cfg.IsEgressFirewallEnabled() {
-		m.runner.Run(ctx, "iptables", "-I", "FORWARD", "-i", m.cfg.BridgeName, "-j", "ACCEPT")
-	}
-	m.runner.Run(ctx, "iptables", "-I", "FORWARD", "-o", m.cfg.BridgeName, "-m", "state", "--state", "RELATED,ESTABLISHED", "-j", "ACCEPT")
-}
-
-func (m *Manager) setupBridgeForward(ctx context.Context) {
-	// Add FORWARD rule for internal bridge forwarding and DHCP
-	if !m.cfg.IsEgressFirewallEnabled() {
-		out, _ := m.runner.Run(ctx, "iptables", "-C", "FORWARD", "-i", m.cfg.BridgeName, "-j", "ACCEPT")
-		if len(out) != 0 || out == nil {
+		if _, err := m.runner.Run(ctx, "iptables", "-C", "FORWARD", "-i", m.cfg.BridgeName, "-j", "ACCEPT"); err != nil {
 			m.runner.Run(ctx, "iptables", "-I", "FORWARD", "-i", m.cfg.BridgeName, "-j", "ACCEPT")
 		}
 	}
-	out2, _ := m.runner.Run(ctx, "iptables", "-C", "FORWARD", "-o", m.cfg.BridgeName, "-j", "ACCEPT")
-	if len(out2) != 0 || out2 == nil {
+	if _, err := m.runner.Run(ctx, "iptables", "-C", "FORWARD", "-o", m.cfg.BridgeName, "-m", "state", "--state", "RELATED,ESTABLISHED", "-j", "ACCEPT"); err != nil {
+		m.runner.Run(ctx, "iptables", "-I", "FORWARD", "-o", m.cfg.BridgeName, "-m", "state", "--state", "RELATED,ESTABLISHED", "-j", "ACCEPT")
+	}
+}
+
+func (m *Manager) setupBridgeForward(ctx context.Context) {
+	// Add FORWARD rule for internal bridge forwarding and DHCP idempotently.
+	if !m.cfg.IsEgressFirewallEnabled() {
+		if _, err := m.runner.Run(ctx, "iptables", "-C", "FORWARD", "-i", m.cfg.BridgeName, "-j", "ACCEPT"); err != nil {
+			m.runner.Run(ctx, "iptables", "-I", "FORWARD", "-i", m.cfg.BridgeName, "-j", "ACCEPT")
+		}
+	}
+	if _, err := m.runner.Run(ctx, "iptables", "-C", "FORWARD", "-o", m.cfg.BridgeName, "-j", "ACCEPT"); err != nil {
 		m.runner.Run(ctx, "iptables", "-I", "FORWARD", "-o", m.cfg.BridgeName, "-j", "ACCEPT")
 	}
 }
@@ -790,8 +824,12 @@ func (m *Manager) SetupTAP(ctx context.Context, tapName string) error {
 	_, err := m.runner.Run(ctx, "ip", "link", "show", tapName)
 	if err == nil {
 		// Exists, ensure attached to bridge and brought up
-		m.runner.Run(ctx, "ip", "link", "set", "dev", tapName, "master", m.cfg.BridgeName)
-		m.runner.Run(ctx, "ip", "link", "set", "dev", tapName, "up")
+		if out, err := m.runner.Run(ctx, "ip", "link", "set", "dev", tapName, "master", m.cfg.BridgeName); err != nil {
+			return fmt.Errorf("failed to attach existing tap %s to bridge %s (%s): %w", tapName, m.cfg.BridgeName, string(out), err)
+		}
+		if out, err := m.runner.Run(ctx, "ip", "link", "set", "dev", tapName, "up"); err != nil {
+			return fmt.Errorf("failed to bring up existing tap %s (%s): %w", tapName, string(out), err)
+		}
 		return nil
 	}
 
@@ -922,6 +960,22 @@ func (m *Manager) ApplyAntiSpoofAndIsolation(ctx context.Context, cfg IsolationC
 		m.isolationConfigs = make(map[string]IsolationConfig)
 	}
 	m.isolationConfigs[cfg.TAPDevice] = cfg
+
+	if m.useNFTables && m.nftFw != nil {
+		var errs []error
+		isoState := "off"
+		if portIsolated {
+			isoState = "on"
+		}
+		if out, err := m.runner.Run(ctx, "bridge", "link", "set", "dev", cfg.TAPDevice, "isolated", isoState); err != nil {
+			log.Printf("[ERROR] ApplyAntiSpoofAndIsolation: bridge link set dev %s isolated %s failed: %v (output: %s)", cfg.TAPDevice, isoState, err, string(out))
+			errs = append(errs, fmt.Errorf("bridge link set dev %s isolated %s failed: %w", cfg.TAPDevice, isoState, err))
+		}
+		if err := m.reconcileNFTablesLocked(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("atomic nftables reconcile: %w", err))
+		}
+		return errors.Join(errs...)
+	}
 
 	var errs []error
 	runSetup := func(name string, args ...string) {
@@ -1131,6 +1185,17 @@ func (m *Manager) removeAntiSpoofAndIsolationLocked(ctx context.Context, cfg Iso
 		}
 	}
 
+	if m.useNFTables && m.nftFw != nil {
+		var errs []error
+		if out, err := m.runner.Run(ctx, "bridge", "link", "set", "dev", targetCfg.TAPDevice, "isolated", "off"); err != nil && !isBenignTeardownError(out, err) {
+			errs = append(errs, fmt.Errorf("bridge link set dev %s isolated off failed: %w", targetCfg.TAPDevice, err))
+		}
+		if err := m.reconcileNFTablesLocked(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("atomic nftables reconcile on teardown: %w", err))
+		}
+		return errors.Join(errs...)
+	}
+
 	var errs []error
 	runTeardown := func(name string, args ...string) {
 		out, err := m.runner.Run(ctx, name, args...)
@@ -1223,6 +1288,20 @@ func (m *Manager) ConfigureVMPublicIP(ctx context.Context, ip string, tapDev str
 		return nil
 	}
 
+	if m.useNFTables && m.nftFw != nil {
+		if m.publicIPBlocked == nil {
+			m.publicIPBlocked = make(map[string]bool)
+		}
+		if ip != "" && ip != "dhcp" {
+			if enabled {
+				delete(m.publicIPBlocked, ip)
+			} else {
+				m.publicIPBlocked[ip] = true
+			}
+		}
+		return m.reconcileNFTablesLocked(ctx)
+	}
+
 	runIPCmd := func(name string, args ...string) {
 		out, err := m.runner.Run(ctx, name, args...)
 		if err != nil && !isBenignTeardownError(out, err) {
@@ -1266,6 +1345,50 @@ func (m *Manager) ConfigureVMPublicIP(ctx context.Context, ip string, tapDev str
 		}
 	}
 
+	return nil
+}
+
+// CleanupVMPublicIP removes all per-VM public IP firewall rules when a VM stops or is deleted,
+// preventing stale per-IP DROP or ACCEPT rules from accumulating across VM lifecycle churn.
+func (m *Manager) CleanupVMPublicIP(ctx context.Context, ip string, tapDev string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if ip == "" && tapDev == "" {
+		return nil
+	}
+
+	if m.useNFTables && m.nftFw != nil {
+		if ip != "" && ip != "dhcp" {
+			delete(m.publicIPBlocked, ip)
+		}
+		return m.reconcileNFTablesLocked(ctx)
+	}
+
+	deleteAll := func(args ...string) {
+		for i := 0; i < 16; i++ {
+			out, err := m.runner.Run(ctx, "iptables", args...)
+			if err != nil {
+				if !isBenignTeardownError(out, err) {
+					log.Printf("[WARN] CleanupVMPublicIP: iptables %s failed: %v (output: %s)", strings.Join(args, " "), err, string(out))
+				}
+				return
+			}
+		}
+	}
+
+	if ip != "" && ip != "dhcp" {
+		deleteAll("-D", "FORWARD", "-s", ip, "!", "-o", m.cfg.BridgeName, "-j", "DROP")
+		deleteAll("-D", "FORWARD", "-d", ip, "!", "-i", m.cfg.BridgeName, "-j", "DROP")
+		deleteAll("-D", "FORWARD", "-d", ip, "-o", m.cfg.BridgeName, "-j", "ACCEPT")
+		deleteAll("-D", "FORWARD", "-s", ip, "-i", m.cfg.BridgeName, "-j", "ACCEPT")
+	}
+	if tapDev != "" && m.cfg.PhysicalNIC != "" {
+		deleteAll("-D", "FORWARD", "-i", tapDev, "-o", m.cfg.PhysicalNIC, "-j", "DROP")
+		deleteAll("-D", "FORWARD", "-i", m.cfg.PhysicalNIC, "-o", tapDev, "-j", "DROP")
+		deleteAll("-D", "FORWARD", "-i", tapDev, "-o", m.cfg.PhysicalNIC, "-j", "ACCEPT")
+		deleteAll("-D", "FORWARD", "-i", m.cfg.PhysicalNIC, "-o", tapDev, "-j", "ACCEPT")
+	}
 	return nil
 }
 

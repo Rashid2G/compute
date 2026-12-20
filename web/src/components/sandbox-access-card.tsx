@@ -42,14 +42,14 @@ function AccessRow({
   return (
     <div className="min-w-0">
       <div className="flex items-center gap-2">
-        <span className="w-10 shrink-0 text-[10px] font-medium uppercase tracking-[0.08em] text-muted-foreground">
+        <span className="w-12 shrink-0 text-[10px] font-medium uppercase tracking-[0.08em] text-muted-foreground">
           {label}
         </span>
         <AccessValue value={value} href={href} />
         <CopyButton value={value} label={copyLabel} className="h-6 w-6 shrink-0" />
       </div>
       {hint ? (
-        <p className="mt-1 pl-12 pr-8 text-[10px] leading-relaxed text-muted-foreground">{hint}</p>
+        <p className="mt-1 pl-14 pr-8 text-[10px] leading-relaxed text-muted-foreground">{hint}</p>
       ) : null}
     </div>
   );
@@ -95,10 +95,10 @@ export function SandboxAccessCard({
             label="SSH"
             value={access.ssh}
             copyLabel="Copy SSH command"
-            hint={access.sshResolvable ? undefined : access.sshNote}
+            hint={access.sshNote}
           />
           {!access.sshResolvable ? (
-            <p className="mt-1 flex items-start gap-1 pl-12 text-[10px] leading-relaxed text-warning">
+            <p className="mt-1 flex items-start gap-1 pl-14 text-[10px] leading-relaxed text-warning">
               <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
               <span>Not resolvable from here until DNS delegation is in place.</span>
             </p>
@@ -108,10 +108,19 @@ export function SandboxAccessCard({
         <p className="text-[11px] text-muted-foreground">{access.sshNote}</p>
       )}
 
+      {access.proxySSH ? (
+        <AccessRow
+          label="PROXY"
+          value={access.proxySSH}
+          copyLabel="Copy OpenSSH ProxyCommand"
+          hint="Standard OpenSSH (VS Code, rsync, port forwarding) tunneled through the daemon."
+        />
+      ) : null}
+
       {access.url ? (
         <div>
           <div className="flex items-center gap-2">
-            <span className="w-10 shrink-0 text-[10px] font-medium uppercase tracking-[0.08em] text-muted-foreground">
+            <span className="w-12 shrink-0 text-[10px] font-medium uppercase tracking-[0.08em] text-muted-foreground">
               URL
             </span>
             {running ? (
@@ -125,20 +134,20 @@ export function SandboxAccessCard({
             <CopyButton value={access.url} label="Copy URL" className="h-6 w-6 shrink-0" />
           </div>
           {running ? null : (
-            <p className="mt-1 flex items-start gap-1 pl-12 text-[10px] leading-relaxed text-muted-foreground">
+            <p className="mt-1 flex items-start gap-1 pl-14 text-[10px] leading-relaxed text-muted-foreground">
               <Info className="mt-0.5 h-3 w-3 shrink-0" />
               <span>Start the sandbox to serve this URL.</span>
             </p>
           )}
           {access.portURL ? (
-            <p className="mt-1 pl-12 font-mono text-[10px] text-muted-foreground">
+            <p className="mt-1 pl-14 font-mono text-[10px] text-muted-foreground">
               port {access.port}: {access.portURL}
             </p>
           ) : null}
         </div>
       ) : (
         <div className="flex items-start gap-2">
-          <span className="w-10 shrink-0 pt-0.5 text-[10px] font-medium uppercase tracking-[0.08em] text-muted-foreground">
+          <span className="w-12 shrink-0 pt-0.5 text-[10px] font-medium uppercase tracking-[0.08em] text-muted-foreground">
             URL
           </span>
           <div className="min-w-0 flex-1">
@@ -163,7 +172,7 @@ export function SandboxAccessCard({
                 : '');
             return (
               <div key={pf.id} className="flex items-center gap-2 min-w-0">
-                <span className="w-10 shrink-0 font-mono text-[10px] font-medium uppercase tracking-[0.04em] text-muted-foreground">
+                <span className="w-12 shrink-0 font-mono text-[10px] font-medium uppercase tracking-[0.04em] text-muted-foreground">
                   :{pf.guest_port}
                 </span>
                 <span
@@ -200,7 +209,7 @@ export function SandboxAccessCard({
         </div>
       ) : null}
 
-      {access.cliSSH ? (
+      {access.cliSSH && access.cliSSH !== access.ssh ? (
         <AccessRow label="CLI" value={access.cliSSH} copyLabel="Copy CLI command" />
       ) : null}
     </div>

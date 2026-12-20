@@ -1,6 +1,7 @@
 import type { VM } from './types';
 
 export type SandboxSSHHostKind =
+  | 'daemon'
   | 'hostname'
   | 'ip_address'
   | 'public_ip'
@@ -14,6 +15,7 @@ export interface SandboxAccess {
   zone?: string;
 
   ssh?: string;
+  proxySSH?: string;
   sshHost?: string;
   sshHostKind: SandboxSSHHostKind;
   sshResolvable: boolean;
@@ -95,31 +97,24 @@ export function sandboxAccess(
 
   const parsed = splitSandboxHostname(access.hostname);
   access.zone = parsed?.zone ?? '';
-  const zoneDelegated = Boolean(parsed && access.zone);
 
-  const guestIp = (vm.ip_address ?? '').trim();
-  const publicIp = (vm.public_ip ?? '').trim();
-
-  // SSH precedence: hostname → guest IP → public IP.
-  if (access.hostname) {
-    access.sshHost = access.hostname;
-    access.sshHostKind = 'hostname';
-    access.sshResolvable = zoneDelegated;
-    access.sshNote = `${access.hostname} requires ${access.zone} to be delegated to this daemon's DNS responder.`;
-  } else if (publicIp) {
-    access.sshHost = publicIp;
-    access.sshHostKind = 'public_ip';
+  // All SSH requests route through the Compute daemon (local runtime or worker WebSocket tunnel).
+  if (access.sandbox) {
+    access.sshHost = access.sandbox;
+    access.sshHostKind = 'daemon';
     access.sshResolvable = true;
-    access.sshNote = 'No DNS name yet; using the public IP.';
-  } else if (guestIp) {
-    access.sshHost = guestIp;
-    access.sshHostKind = 'ip_address';
-    access.sshResolvable = true;
-    access.sshNote = 'No DNS name yet; using the sandbox guest IP.';
+    access.ssh =
+      user === 'compute' ? `compute ssh ${access.sandbox}` : `compute ssh ${user}@${access.sandbox}`;
+    access.cliSSH = access.ssh;
+    access.proxySSH = `ssh -o ProxyCommand="compute ssh --proxy %h" ${user}@${access.sandbox}`;
+    const workerId = (vm.worker_id ?? '').trim();
+    access.sshNote =
+      workerId && workerId !== 'nod_host_local'
+        ? `Routed through the Compute daemon to worker ${workerId}.`
+        : 'Routed through the Compute daemon.';
   } else {
-    access.sshNote = 'No address is assigned to this sandbox yet.';
+    access.sshNote = 'Sandbox identifier is unavailable.';
   }
-  if (access.sshHost) access.ssh = `ssh ${user}@${access.sshHost}`;
 
   // HTTP ingress.
   if (!access.hostname) {
@@ -153,13 +148,12 @@ export function sandboxAccess(
   }
 
   if (access.sandbox) {
-    access.cliSSH = `compute ssh ${access.sandbox}`;
     access.cliURL = `compute url ${access.sandbox}`;
   }
   return access;
 }
 
-/** Best single value for compact lists: URL when available, else SSH name. */
+/** Best single value for compact lists: URL when available, else daemon SSH command. */
 export function primarySandboxAddress(access: SandboxAccess): string {
-  return access.url || access.sshHost || '';
+  return access.url || access.ssh || access.sshHost || '';
 }

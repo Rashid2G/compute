@@ -1,10 +1,12 @@
 import {
   Cpu,
   Database,
+  FolderCode,
   Gauge,
   HardDrive,
   Layers,
   List,
+  Network,
   Settings,
   Zap,
   type LucideIcon,
@@ -12,9 +14,11 @@ import {
 
 export type PageId =
   | 'instances'
+  | 'projects'
   | 'image'
   | 'snapshots'
   | 'storage'
+  | 'networks'
   | 'jobs'
   | 'workers'
   | 'resources'
@@ -58,6 +62,14 @@ export const PAGES: PageMeta[] = [
     section: 'core',
   },
   {
+    id: 'projects',
+    label: 'Projects',
+    shortLabel: 'Projects',
+    description: 'Declarative compute.json cached environments and warm project sandboxes.',
+    icon: FolderCode,
+    section: 'core',
+  },
+  {
     id: 'image',
     label: 'Images',
     shortLabel: 'Images',
@@ -79,6 +91,14 @@ export const PAGES: PageMeta[] = [
     shortLabel: 'Volumes',
     description: 'Attachable ext4/xfs block volumes, IOPS telemetry, and snapshots.',
     icon: HardDrive,
+    section: 'infrastructure',
+  },
+  {
+    id: 'networks',
+    label: 'Networks',
+    shortLabel: 'Networks',
+    description: 'Isolated-by-default networking, shared virtual subnets, IP leases, and DNAT port forwards.',
+    icon: Network,
     section: 'infrastructure',
   },
   {
@@ -118,6 +138,9 @@ export const PAGES: PageMeta[] = [
 
 export const ROUTE_ALIASES: Record<string, PageId> = {
   sandboxes: 'instances',
+  project: 'projects',
+  projects: 'projects',
+  'project-envs': 'projects',
   dashboard: 'instances',
   overview: 'instances',
   console: 'instances',
@@ -127,6 +150,9 @@ export const ROUTE_ALIASES: Record<string, PageId> = {
   images: 'image',
   build: 'image',
   volumes: 'storage',
+  networks: 'networks',
+  net: 'networks',
+  nodes: 'workers',
   queue: 'jobs',
   ci: 'jobs',
   organization: 'workers',

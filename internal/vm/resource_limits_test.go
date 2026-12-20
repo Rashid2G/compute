@@ -716,3 +716,142 @@ func TestMigration_PathTraversalRejected(t *testing.T) {
 		t.Fatalf("expected ExportVMArtifactChunk to reject DiskPath outside VMsDir")
 	}
 }
+
+func TestStoppedVMsDoNotConsumeHostRAM(t *testing.T) {
+	ctx := context.Background()
+	m, store, _ := newMilestone1TestManager(t, config.ResourceLimits{
+		MaxTotalVCPUs:      8,
+		MaxTotalMemoryMB:   1024,
+		MaxTotalDiskMB:     0,
+		MinFreeDiskSpaceMB: 0,
+	})
+	if err := store.SaveWorkerNode(ctx, &db.WorkerNode{
+		ID:             "nod_host_local",
+		Name:           "local",
+		Status:         "ready",
+		PhysicalVCPUs:  8,
+		AllocatedVCPUs: 8,
+		PhysicalMemMB:  1024,
+		AllocatedMemMB: 1024,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create 3 stopped VMs of 512 MB each (1536 MB total if stopped were counted).
+	// Stopped VMs consume zero RAM, so all 3 must succeed.
+	for _, name := range []string{"stopped-1", "stopped-2", "stopped-3"} {
+		if _, err := m.CreateVM(ctx, CreateRequest{
+			Name:     name,
+			VCPUs:    1,
+			MemoryMB: 512,
+			DiskMB:   256,
+		}); err != nil {
+			t.Fatalf("CreateVM(%s) failed unexpectedly: %v", name, err)
+		}
+	}
+
+	// A single VM exceeding host RAM (2048 MB > 1024 MB) must still be rejected.
+	_, err := m.CreateVM(ctx, CreateRequest{
+		Name:     "too-big",
+		VCPUs:    1,
+		MemoryMB: 2048,
+		DiskMB:   256,
+	})
+	var rle *api.ResourceLimitError
+	if !errors.As(err, &rle) || rle.Resource != "memory" {
+		t.Fatalf("expected memory ResourceLimitError for 2048MB VM on 1024MB host, got %v", err)
+	}
+}
+
+func TestFairCPUWeightRebalancing(t *testing.T) {
+	// 1. Proportional fairness math:
+	// Equal vCPUs (2 + 2 on 2 cores): both get 50.
+	if got := computeFairCPUWeight(100, 2, 4, 2, 2); got != 50 {
+		t.Fatalf("expected equal overcommit weight 50, got %d", got)
+	}
+	// Unequal vCPUs (4 + 1 on 4 cores): 4:1 ratio (128 vs 32).
+	w4 := computeFairCPUWeight(100, 4, 5, 4, 2)
+	w1 := computeFairCPUWeight(100, 4, 5, 1, 2)
+	if w4 != 128 || w1 != 32 {
+		t.Fatalf("expected proportional weights (128, 32) for 4vCPU vs 1vCPU on 4 cores, got (%d, %d)", w4, w1)
+	}
+
+	// 2. Live cgroup rebalancing when VMs start and stop.
+	ctx := context.Background()
+	m, store, cgRoot := newMilestone1TestManager(t, config.ResourceLimits{
+		MaxTotalVCPUs:      2,
+		MaxTotalMemoryMB:   8192,
+		MinFreeDiskSpaceMB: 0,
+	})
+	if err := store.SaveSchedulingPolicy(ctx, db.ClusterSchedulingPolicy{
+		CPUSoftOvercommitRatio: 1.0,
+		CPUHardOvercommitRatio: 2.0,
+		CPUShareWeightBase:     100,
+		MemoryHardGuarantee:    true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	alivePIDs := map[int]bool{}
+	nextPID := 70000
+	m.SetProcessChecker(func(pid int) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return alivePIDs[pid]
+	})
+	m.SetLauncher(func(ctx context.Context, v *db.VM) error {
+		mu.Lock()
+		nextPID++
+		pid := nextPID
+		alivePIDs[pid] = true
+		mu.Unlock()
+		v.PID = pid
+		v.Status = db.StatusRunning
+		v.DesiredRunning = true
+		// Simulate cgroup directory creation with initial weight=100 as RunVM does on real hosts.
+		_, err := m.cgroupMgr.Setup(v.ID, CgroupLimits{VCPUs: v.VCPUs, CPUWeight: 100, MemoryMB: v.MemoryMB})
+		return err
+	})
+
+	vm1, err := m.CreateVM(ctx, CreateRequest{Name: "rebal-1", VCPUs: 2, MemoryMB: 256, DiskMB: 256})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.RunVM(ctx, vm1.ID); err != nil {
+		t.Fatal(err)
+	}
+	readWeight := func(id string) string {
+		b, rErr := os.ReadFile(filepath.Join(cgRoot, id, "cpu.weight"))
+		if rErr != nil {
+			t.Fatalf("read cpu.weight for %s: %v", id, rErr)
+		}
+		return strings.TrimSpace(string(b))
+	}
+	if got := readWeight(vm1.ID); got != "100" {
+		t.Fatalf("expected vm1 cpu.weight=100 alone, got %q", got)
+	}
+
+	// Start vm2 (now 4/2 vCPUs): BOTH vm1 and vm2 must be rebalanced to 50.
+	vm2, err := m.CreateVM(ctx, CreateRequest{Name: "rebal-2", VCPUs: 2, MemoryMB: 256, DiskMB: 256})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.RunVM(ctx, vm2.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got1, got2 := readWeight(vm1.ID), readWeight(vm2.ID); got1 != "50" || got2 != "50" {
+		t.Fatalf("expected both vm1 and vm2 rebalanced to cpu.weight=50, got (%q, %q)", got1, got2)
+	}
+
+	// Stop vm1: vm2 must be rebalanced back to 100.
+	mu.Lock()
+	delete(alivePIDs, vm1.PID)
+	mu.Unlock()
+	if err := m.StopVM(ctx, vm1.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got2 := readWeight(vm2.ID); got2 != "100" {
+		t.Fatalf("expected vm2 cpu.weight restored to 100 after vm1 stopped, got %q", got2)
+	}
+}

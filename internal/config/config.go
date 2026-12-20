@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 
 	"github.com/Rashid2G/compute/internal/network"
@@ -24,9 +26,28 @@ const (
 	DiskSize50GB  = 51200  // 50 GB in MB
 	DiskSize100GB = 102400 // 100 GB in MB
 
-	DefaultImageName  = "ubuntu-24"
-	DefaultRootfsName = "ubuntu-24.04.ext4"
+	DefaultImageName       = "ubuntu-24"
+	DefaultRootfsName      = "ubuntu-24.04.ext4"
+	DefaultQEMUImageName   = "ubuntu-24.04-cloudimg"
+	DefaultPodmanImageName = "ubuntu:24.04"
+
+	// ModeAllInOne runs both the control plane and the local Firecracker runtime.
+	ModeAllInOne = "all-in-one"
+	// ModeMaster runs the control plane only; all microVMs run on remote workers.
+	ModeMaster = "master"
 )
+
+// NormalizeMode canonicalizes a daemon mode string. Empty defaults to all-in-one.
+func NormalizeMode(mode string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "", ModeAllInOne, "allinone", "standalone", "local":
+		return ModeAllInOne, nil
+	case ModeMaster, "control-plane", "controlplane":
+		return ModeMaster, nil
+	default:
+		return "", fmt.Errorf("invalid mode %q: expected %q or %q", mode, ModeAllInOne, ModeMaster)
+	}
+}
 
 // VMTier defines a fixed specification tier for VMs
 type VMTier struct {
@@ -120,6 +141,222 @@ func ValidateImage(image string) (string, error) {
 	return "", fmt.Errorf("unsupported image '%s': only 'ubuntu-24' (Ubuntu 24.04 LTS) is supported; users can clone disks to run other VMs from their existing images", image)
 }
 
+var (
+	reFirecrackerImage = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$`)
+	reQEMUImageName    = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,255}$`)
+	reQEMUImagePath    = regexp.MustCompile(`^/?[a-zA-Z0-9._/-]+\.(qcow2|img|iso)$`)
+	reOCIRegistryHost  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]{1,5})?$`)
+	reOCIRepoSegment   = regexp.MustCompile(`^[a-z0-9]+([._-]{1,2}[a-z0-9]+)*$`)
+	reOCITag           = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$`)
+	reOCIDigest        = regexp.MustCompile(`^sha256:[0-9a-fA-F]{64}$`)
+)
+
+func normalizeRuntimeKind(runtimeKind string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(runtimeKind)) {
+	case "", "firecracker", "microvm":
+		return "firecracker", nil
+	case "qemu", "full-vm", "fullvm":
+		return "qemu", nil
+	case "podman", "container", "oci":
+		return "podman", nil
+	default:
+		return "", fmt.Errorf("unsupported runtime %q: expected firecracker, qemu, or podman", runtimeKind)
+	}
+}
+
+func hasUnsafeImageChars(s string) bool {
+	if strings.Contains(s, "..") {
+		return true
+	}
+	for _, r := range s {
+		if r <= 0x20 || r == 0x7f {
+			return true
+		}
+		switch r {
+		case ';', '|', '&', '$', '`', '(', ')', '<', '>', '\\', '\'', '"', '!', '{', '}', '[', ']', '*', '?', '~':
+			return true
+		}
+	}
+	return false
+}
+
+// ValidateAndNormalizeSpecsForRuntime validates and normalizes vCPU, memory,
+// and disk specifications according to the target sandbox runtime backend.
+func ValidateAndNormalizeSpecsForRuntime(runtimeKind string, vcpus, memoryMB, diskMB int) (int, int, int, error) {
+	kind, err := normalizeRuntimeKind(runtimeKind)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+
+	switch kind {
+	case "firecracker":
+		return ValidateAndNormalizeSpecs(vcpus, memoryMB, diskMB)
+	case "qemu":
+		if vcpus <= 0 {
+			vcpus = 2
+		}
+		if vcpus > MaxVCPUsPerVM {
+			return 0, 0, 0, fmt.Errorf("invalid vcpus '%d': qemu supports 1 to %d vcpus", vcpus, MaxVCPUsPerVM)
+		}
+		if memoryMB <= 0 {
+			memoryMB = vcpus * 1024
+			if memoryMB < 2048 {
+				memoryMB = 2048
+			}
+		} else if memoryMB < 256 {
+			return 0, 0, 0, fmt.Errorf("invalid memory '%d MB': minimum memory for qemu is 256 MB", memoryMB)
+		}
+		if diskMB <= 0 {
+			diskMB = 20480
+		} else if diskMB < 512 {
+			diskMB = diskMB * 1024
+		}
+		if diskMB < 1024 {
+			return 0, 0, 0, fmt.Errorf("invalid disk size '%d MB': minimum disk size for qemu is 1024 MB", diskMB)
+		}
+		return vcpus, memoryMB, diskMB, nil
+	case "podman":
+		if vcpus <= 0 {
+			vcpus = 1
+		}
+		if vcpus > MaxVCPUsPerVM {
+			return 0, 0, 0, fmt.Errorf("invalid vcpus '%d': podman supports 1 to %d vcpus", vcpus, MaxVCPUsPerVM)
+		}
+		if memoryMB <= 0 {
+			memoryMB = 512
+		} else if memoryMB < 64 {
+			return 0, 0, 0, fmt.Errorf("invalid memory '%d MB': minimum memory for podman is 64 MB", memoryMB)
+		}
+		if diskMB <= 0 {
+			diskMB = 0
+		} else if diskMB < 512 {
+			diskMB = diskMB * 1024
+		}
+		return vcpus, memoryMB, diskMB, nil
+	default:
+		return 0, 0, 0, fmt.Errorf("unsupported runtime %q", runtimeKind)
+	}
+}
+
+// ValidateImageForRuntime validates and normalizes an image reference for the
+// specified sandbox runtime backend.
+func ValidateImageForRuntime(runtimeKind, image string) (string, error) {
+	kind, err := normalizeRuntimeKind(runtimeKind)
+	if err != nil {
+		return "", err
+	}
+
+	trimmed := strings.TrimSpace(image)
+	if trimmed != "" && hasUnsafeImageChars(trimmed) {
+		return "", fmt.Errorf("invalid image reference %q: contains disallowed characters or path traversal", image)
+	}
+
+	switch kind {
+	case "firecracker":
+		lower := strings.ToLower(trimmed)
+		if lower == "" || lower == "default" || lower == "ubuntu" || lower == "ubuntu-24" || lower == "ubuntu-24.04" || lower == "ubuntu-2404" {
+			return DefaultImageName, nil
+		}
+		if len(trimmed) > 128 || !reFirecrackerImage.MatchString(trimmed) {
+			return "", fmt.Errorf("invalid firecracker image %q: must be alphanumeric (allowing ., _, -, :, /) and at most 128 characters", image)
+		}
+		return trimmed, nil
+	case "qemu":
+		if trimmed == "" {
+			return DefaultQEMUImageName, nil
+		}
+		if strings.Contains(trimmed, "://") {
+			u, parseErr := url.Parse(trimmed)
+			if parseErr != nil {
+				return "", fmt.Errorf("invalid qemu image URI %q: %w", image, parseErr)
+			}
+			scheme := strings.ToLower(u.Scheme)
+			switch scheme {
+			case "http", "https":
+				if u.Host == "" || u.Path == "" || u.Path == "/" {
+					return "", fmt.Errorf("invalid qemu image URI %q: missing host or path", image)
+				}
+				return trimmed, nil
+			case "file":
+				if u.Path == "" {
+					return "", fmt.Errorf("invalid qemu image URI %q: missing file path", image)
+				}
+				lowerPath := strings.ToLower(u.Path)
+				if !strings.HasSuffix(lowerPath, ".qcow2") && !strings.HasSuffix(lowerPath, ".img") && !strings.HasSuffix(lowerPath, ".iso") {
+					return "", fmt.Errorf("invalid qemu image URI %q: file path must end with .qcow2, .img, or .iso", image)
+				}
+				return trimmed, nil
+			default:
+				return "", fmt.Errorf("invalid qemu image URI %q: unsupported scheme %q", image, u.Scheme)
+			}
+		}
+		if reQEMUImagePath.MatchString(strings.ToLower(trimmed)) {
+			return trimmed, nil
+		}
+		if reQEMUImageName.MatchString(trimmed) {
+			return trimmed, nil
+		}
+		return "", fmt.Errorf("invalid qemu image %q: expected image name, URI (http/https/file), or .qcow2/.img/.iso path", image)
+	case "podman":
+		if trimmed == "" {
+			return DefaultPodmanImageName, nil
+		}
+		if len(trimmed) > 512 {
+			return "", fmt.Errorf("invalid OCI image reference %q: exceeds maximum length", image)
+		}
+		if err := validateOCIImageRef(trimmed); err != nil {
+			return "", fmt.Errorf("invalid OCI image reference %q: %w", image, err)
+		}
+		return trimmed, nil
+	default:
+		return "", fmt.Errorf("unsupported runtime %q", runtimeKind)
+	}
+}
+
+func validateOCIImageRef(ref string) error {
+	namePart := ref
+	if atIdx := strings.IndexByte(ref, '@'); atIdx >= 0 {
+		if strings.Count(ref, "@") > 1 {
+			return fmt.Errorf("multiple '@' digest separators")
+		}
+		digest := ref[atIdx+1:]
+		if !reOCIDigest.MatchString(digest) {
+			return fmt.Errorf("invalid digest %q (expected sha256:<64 hex chars>)", digest)
+		}
+		namePart = ref[:atIdx]
+		if namePart == "" {
+			return fmt.Errorf("missing repository name before digest")
+		}
+	}
+
+	lastSlash := strings.LastIndexByte(namePart, '/')
+	if colonIdx := strings.LastIndexByte(namePart, ':'); colonIdx > lastSlash {
+		tag := namePart[colonIdx+1:]
+		if !reOCITag.MatchString(tag) {
+			return fmt.Errorf("invalid tag %q", tag)
+		}
+		namePart = namePart[:colonIdx]
+	}
+
+	if namePart == "" || strings.HasPrefix(namePart, "/") || strings.HasSuffix(namePart, "/") {
+		return fmt.Errorf("invalid repository path")
+	}
+	parts := strings.Split(namePart, "/")
+	startIdx := 0
+	if len(parts) > 1 && (strings.ContainsAny(parts[0], ".:") || parts[0] == "localhost") {
+		if !reOCIRegistryHost.MatchString(parts[0]) {
+			return fmt.Errorf("invalid registry %q", parts[0])
+		}
+		startIdx = 1
+	}
+	for i := startIdx; i < len(parts); i++ {
+		if !reOCIRepoSegment.MatchString(parts[i]) {
+			return fmt.Errorf("invalid repository segment %q", parts[i])
+		}
+	}
+	return nil
+}
+
 // DNSConfig configures the built-in authoritative DNS responder that gives
 // every sandbox a stable hostname of the form
 //
@@ -151,6 +388,7 @@ type DNSConfig struct {
 
 // ServerConfig holds daemon server settings
 type ServerConfig struct {
+	Mode           string `json:"mode,omitempty"`
 	ListenAddr     string `json:"listen"`
 	DBPath         string `json:"db_path"`
 	FirecrackerBin string `json:"firecracker_bin"`
@@ -404,6 +642,19 @@ type GlobalConfig struct {
 // Config is an alias for GlobalConfig for backward compatibility and package consistency.
 type Config = GlobalConfig
 
+// EffectiveMode returns the normalized daemon operating mode ("all-in-one" or "master").
+func (c GlobalConfig) EffectiveMode() string {
+	if mode, err := NormalizeMode(c.Server.Mode); err == nil {
+		return mode
+	}
+	return ModeAllInOne
+}
+
+// IsMasterOnly reports whether the daemon runs as a control-plane-only master without a local Firecracker runtime.
+func (c GlobalConfig) IsMasterOnly() bool {
+	return c.EffectiveMode() == ModeMaster
+}
+
 // DNSBaseDomains returns the effective DNS zones in priority order (primary
 // first, longest-suffix matching is applied by the DNS server). An empty
 // result means DNS naming is not configured.
@@ -454,10 +705,11 @@ func (c GlobalConfig) EdgeListenResolved() string {
 func DefaultConfig() GlobalConfig {
 	return GlobalConfig{
 		Server: ServerConfig{
+			Mode: ModeAllInOne,
 			// Bind loopback by default: a fresh install must not expose the
 			// API/GUI to the network until the operator sets COMPUTE_BIND_ADDRESS.
 			ListenAddr:     "127.0.0.1:18080",
-			DBPath:         "/var/lib/compute/data/compute.db",
+			DBPath:         "/var/lib/compute/data/state.db",
 			FirecrackerBin: "/usr/local/bin/firecracker",
 			SignupEnabled:  false,
 			AdminUsername:  "admin",
@@ -547,11 +799,16 @@ func LoadConfigFile(path string) (GlobalConfig, error) {
 	cfg.ConfigPath = path
 
 	// Normalize defaults if omitted in custom config
+	if normMode, err := NormalizeMode(cfg.Server.Mode); err != nil {
+		return cfg, fmt.Errorf("invalid server.mode in config %s: %w", path, err)
+	} else {
+		cfg.Server.Mode = normMode
+	}
 	if cfg.Server.ListenAddr == "" {
 		cfg.Server.ListenAddr = DefaultConfig().Server.ListenAddr
 	}
 	if cfg.Server.DBPath == "" {
-		cfg.Server.DBPath = "/var/lib/compute/data/compute.db"
+		cfg.Server.DBPath = "/var/lib/compute/data/state.db"
 	}
 	if cfg.Server.FirecrackerBin == "" {
 		cfg.Server.FirecrackerBin = "/usr/local/bin/firecracker"
@@ -611,16 +868,18 @@ func LoadConfigFile(path string) (GlobalConfig, error) {
 		}
 	}
 
-	// Auto-locate Firecracker and Jailer if configured path doesn't exist
-	if _, err := os.Stat(cfg.Server.FirecrackerBin); err != nil {
-		if path, err := exec.LookPath("firecracker"); err == nil {
-			cfg.Server.FirecrackerBin = path
+	// Auto-locate Firecracker and Jailer if configured path doesn't exist (only needed when running local microVMs).
+	if !cfg.IsMasterOnly() {
+		if _, err := os.Stat(cfg.Server.FirecrackerBin); err != nil {
+			if path, err := exec.LookPath("firecracker"); err == nil {
+				cfg.Server.FirecrackerBin = path
+			}
 		}
-	}
-	if cfg.Server.JailerBinary != "" {
-		if _, err := os.Stat(cfg.Server.JailerBinary); err != nil {
-			if path, err := exec.LookPath("jailer"); err == nil {
-				cfg.Server.JailerBinary = path
+		if cfg.Server.JailerBinary != "" {
+			if _, err := os.Stat(cfg.Server.JailerBinary); err != nil {
+				if path, err := exec.LookPath("jailer"); err == nil {
+					cfg.Server.JailerBinary = path
+				}
 			}
 		}
 	}

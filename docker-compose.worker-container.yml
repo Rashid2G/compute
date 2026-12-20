@@ -1,0 +1,54 @@
+name: compute-worker-container
+
+# Standalone container-only (non-KVM) worker node for hosts without /dev/kvm.
+# Connects outbound to the control plane using persisted per-node credentials
+# produced by `compute-worker join` (zero inbound worker ports required).
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  compute-worker-container:
+    image: ${COMPUTE_WORKER_IMAGE:-ghcr.io/rashid2g/compute-worker}:${COMPUTE_VERSION:-0.1.0}
+    pull_policy: ${COMPUTE_PULL_POLICY:-build}
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    restart: unless-stopped
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+    stop_grace_period: 30s
+    logging: *default-logging
+    ulimits:
+      nofile: 65536
+    environment:
+      COMPUTE_RUNTIMES: ${COMPUTE_RUNTIMES:-podman}
+      COMPUTE_CREDENTIALS_FILE: ${COMPUTE_CREDENTIALS_FILE:-/etc/compute-worker/credentials.json}
+      COMPUTE_CA_CERT: ${COMPUTE_CA_CERT:-}
+      COMPUTE_CONTROL_PLANE: ${COMPUTE_CONTROL_PLANE:-}
+      COMPUTE_WORKER_NAME: ${COMPUTE_WORKER_NAME:-}
+      COMPUTE_POOL_ID: ${COMPUTE_POOL_ID:-}
+      COMPUTE_WORKER_STATE_DIR: ${COMPUTE_WORKER_STATE_DIR:-/var/lib/compute-worker}
+      COMPUTE_WORKER_HEALTH_LISTEN: ${COMPUTE_WORKER_HEALTH_LISTEN:-127.0.0.1:${COMPUTE_WORKER_HEALTH_PORT:-18081}}
+      CONTAINER_HOST: ${CONTAINER_HOST:-unix:///run/podman/podman.sock}
+      COMPUTE_WORKER_MAX_VCPUS: ${COMPUTE_WORKER_MAX_VCPUS:-}
+      COMPUTE_WORKER_MAX_MEMORY_MB: ${COMPUTE_WORKER_MAX_MEMORY_MB:-}
+      COMPUTE_WORKER_MAX_DISK_MB: ${COMPUTE_WORKER_MAX_DISK_MB:-}
+      # Non-KVM container workers do not have /dev/kvm for Firecracker preflight.
+      COMPUTE_ALLOW_UNREADY_STARTUP: ${COMPUTE_ALLOW_UNREADY_STARTUP:-true}
+    command: ["run"]
+    volumes:
+      - ${COMPUTE_WORKER_DATA_DIR:-./data/worker}:/var/lib/compute-worker
+      - ${COMPUTE_WORKER_CONFIG_DIR:-/etc/compute-worker}:/etc/compute-worker
+      - ${PODMAN_SOCKET:-/run/podman/podman.sock}:/run/podman/podman.sock
+      - ${PODMAN_GRAPHROOT:-/var/lib/containers}:/var/lib/containers
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS \"http://127.0.0.1:${COMPUTE_WORKER_HEALTH_PORT:-18081}/healthz\""]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 15s

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   ArrowRightLeft,
   CheckCircle2,
@@ -35,6 +35,7 @@ import {
 import { toast } from 'sonner';
 import { api, errorMessage } from '@/lib/api';
 import { formatDateTime, formatMemory } from '@/lib/format';
+import { dedupeWorkerPools } from '@/lib/utils';
 import type {
   NetworkInspectResult,
   PortForwardRecord,
@@ -93,9 +94,10 @@ export function InspectVMDialog({
   const [migrateOpen, setMigrateOpen] = useState(false);
   const [targetWorkerId, setTargetWorkerId] = useState('');
   const [targetPoolId, setTargetPoolId] = useState('');
-  const [migrateForce, setMigrateForce] = useState(false);
+  const [startOnTarget, setStartOnTarget] = useState(false);
 
   const vmId = vm?.id ?? null;
+  const uniquePools = useMemo(() => dedupeWorkerPools(pools), [pools]);
 
   useEffect(() => {
     if (!open || !vmId) return;
@@ -106,7 +108,7 @@ export function InspectVMDialog({
     setMigrateOpen(false);
     setTargetWorkerId('');
     setTargetPoolId('');
-    setMigrateForce(false);
+    setStartOnTarget(vm?.status === 'running');
 
     api
       .inspectNetwork(vmId)
@@ -155,7 +157,7 @@ export function InspectVMDialog({
     const payload = {
       target_worker_id: targetWorkerId || undefined,
       target_pool_id: targetPoolId || undefined,
-      force: migrateForce,
+      start: startOnTarget,
     };
     onOpenChange(false);
     const toastID = toast.loading(`Migrating sandbox ${vmName}…`);
@@ -324,8 +326,8 @@ export function InspectVMDialog({
                           >
                             <option value="">Keep current / match worker</option>
                             <option value="default">default</option>
-                            {pools
-                              .filter((p) => p.name !== 'default')
+                            {uniquePools
+                              .filter((p) => p.name.toLowerCase() !== 'default')
                               .map((p) => (
                                 <option key={p.id || p.name} value={p.name}>
                                   {p.name}
@@ -335,16 +337,26 @@ export function InspectVMDialog({
                         </div>
                       </div>
 
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <label className="inline-flex items-center gap-2 text-foreground">
-                          <input
-                            type="checkbox"
-                            checked={migrateForce}
-                            onChange={(e) => setMigrateForce(e.target.checked)}
-                            className="accent-primary"
-                          />
-                          <span>Force stop &amp; migrate if currently running</span>
-                        </label>
+                      <label className="flex items-start gap-2 rounded-md border border-border bg-secondary/20 px-3 py-2 text-xs cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={startOnTarget}
+                          onChange={(e) => setStartOnTarget(e.target.checked)}
+                          className="mt-0.5 h-3.5 w-3.5 rounded border-border accent-primary"
+                        />
+                        <span>
+                          <span className="font-medium text-foreground block">
+                            Start on target after migration
+                          </span>
+                          <span className="text-[11px] text-muted-foreground">
+                            {vm.status === 'running'
+                              ? 'Disk pre-copies online, stops briefly for final sync, and boots on the target when checked.'
+                              : 'Transfers the sandbox disk to the target node cleanly.'}
+                          </span>
+                        </span>
+                      </label>
+
+                      <div className="flex justify-end">
                         <Button type="submit" size="sm" className="h-8 text-xs">
                           Confirm Migration
                         </Button>

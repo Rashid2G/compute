@@ -1,9 +1,14 @@
 package jobs
 
 import (
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/Rashid2G/compute/internal/db"
+	"github.com/Rashid2G/compute/internal/project"
 	"github.com/Rashid2G/compute/pkg/api"
 )
 
@@ -59,8 +64,11 @@ func TestBuildImageConfigCommand(t *testing.T) {
 	if !strings.Contains(script, "apt-get update -y") {
 		t.Fatalf("missing apt-get update in %s", script)
 	}
-	if !strings.Contains(script, "apt-get install -y --no-install-recommends 'curl' 'git' 'nodejs' 'npm'") {
+	if !strings.Contains(script, "apt-get install -y --no-install-recommends") || !strings.Contains(script, "'curl' 'git' 'nodejs' 'npm'") {
 		t.Fatalf("missing packages installation in %s", script)
+	}
+	if !strings.Contains(script, "DPkg::Lock::Timeout=120") || !strings.Contains(script, "Acquire::Retries=3") {
+		t.Fatalf("missing apt retry/lock hardening options in %s", script)
 	}
 	if !strings.Contains(script, "npm install -g pnpm") {
 		t.Fatalf("missing user script in %s", script)
@@ -150,4 +158,129 @@ func TestBuildImageConfigCommand_DiverseScenarios(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDetectProjectConfig(t *testing.T) {
+	// Absent compute.json returns (nil, nil) and does not walk to parent dir.
+	parent := t.TempDir()
+	repo := filepath.Join(parent, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(parent, project.ConfigFileName), []byte(`{"name":"parent"}`), 0o644); err != nil {
+		t.Fatalf("write parent config: %v", err)
+	}
+	cfg, err := DetectProjectConfig(repo)
+	if err != nil {
+		t.Fatalf("unexpected error when absent: %v", err)
+	}
+	if cfg != nil {
+		t.Fatalf("expected nil config when absent in repoDir, got %+v", cfg)
+	}
+
+	// Valid compute.json in repoDir loads cleanly.
+	raw := `{"name":"ci-repo","runtime":"qemu","image":"ubuntu-24","resources":{"vcpus":4,"memory_mb":4096},"dependencies":{"setup":["make deps"]}}`
+	if err := os.WriteFile(filepath.Join(repo, project.ConfigFileName), []byte(raw), 0o644); err != nil {
+		t.Fatalf("write repo config: %v", err)
+	}
+	cfg, err = DetectProjectConfig(repo)
+	if err != nil {
+		t.Fatalf("DetectProjectConfig failed: %v", err)
+	}
+	if cfg == nil || cfg.Name != "ci-repo" || cfg.Runtime != "qemu" {
+		t.Fatalf("unexpected config: %+v", cfg)
+	}
+
+	// Invalid compute.json returns an error.
+	badRepo := t.TempDir()
+	if err := os.WriteFile(filepath.Join(badRepo, project.ConfigFileName), []byte(`{"name":"bad","dependencies":{"secrets":["LEAK=1"]}}`), 0o644); err != nil {
+		t.Fatalf("write bad config: %v", err)
+	}
+	if _, err := DetectProjectConfig(badRepo); err == nil {
+		t.Fatalf("expected error for invalid compute.json")
+	}
+
+	// Symlinked compute.json is refused.
+	symRepo := t.TempDir()
+	target := filepath.Join(t.TempDir(), "outside.json")
+	if err := os.WriteFile(target, []byte(`{"name":"outside"}`), 0o644); err != nil {
+		t.Fatalf("write outside: %v", err)
+	}
+	if err := os.Symlink(target, filepath.Join(symRepo, project.ConfigFileName)); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	if _, err := DetectProjectConfig(symRepo); err == nil {
+		t.Fatalf("expected error for symlinked compute.json")
+	}
+}
+
+func TestApplyProjectConfigToJob(t *testing.T) {
+	cfg := &project.Config{
+		Name:      "demo",
+		Runtime:   "podman",
+		Image:     "ubuntu-24-go",
+		Resources: project.ResourceSpec{VCPUs: 4, MemoryMB: 4096},
+		Dependencies: project.DependencySpec{
+			Setup: []string{"go mod download", "go vet ./..."},
+		},
+	}
+
+	t.Run("fills unset fields", func(t *testing.T) {
+		job := &db.Job{SpecJSON: `{"command":["go","test","./..."],"cwd":"/workspace"}`}
+		if !ApplyProjectConfigToJob(job, cfg) {
+			t.Fatalf("expected ApplyProjectConfigToJob to report changes")
+		}
+		var got map[string]any
+		if err := json.Unmarshal([]byte(job.SpecJSON), &got); err != nil {
+			t.Fatalf("unmarshal SpecJSON: %v", err)
+		}
+		if got["runtime"] != "podman" {
+			t.Fatalf("runtime = %v, want podman", got["runtime"])
+		}
+		if got["image_id"] != "ubuntu-24-go" {
+			t.Fatalf("image_id = %v, want ubuntu-24-go", got["image_id"])
+		}
+		if got["vcpus"] != float64(4) || got["memory_mb"] != float64(4096) {
+			t.Fatalf("resources = (%v, %v), want (4, 4096)", got["vcpus"], got["memory_mb"])
+		}
+		if got["script"] != "go mod download\ngo vet ./..." {
+			t.Fatalf("script = %v", got["script"])
+		}
+		if got["cwd"] != "/workspace" {
+			t.Fatalf("expected cwd preserved, got %v", got["cwd"])
+		}
+	})
+
+	t.Run("preserves explicit job overrides", func(t *testing.T) {
+		job := &db.Job{
+			SpecJSON: `{"runtime":"firecracker","image_id":"custom-img","vcpus":8,"memory_mb":8192,"script":"echo custom"}`,
+		}
+		if ApplyProjectConfigToJob(job, cfg) {
+			t.Fatalf("expected no changes when all fields are explicitly overridden")
+		}
+		var got map[string]any
+		if err := json.Unmarshal([]byte(job.SpecJSON), &got); err != nil {
+			t.Fatalf("unmarshal SpecJSON: %v", err)
+		}
+		if got["runtime"] != "firecracker" || got["image_id"] != "custom-img" || got["vcpus"] != float64(8) || got["memory_mb"] != float64(8192) || got["script"] != "echo custom" {
+			t.Fatalf("explicit overrides were modified: %+v", got)
+		}
+	})
+
+	t.Run("handles empty and invalid inputs safely", func(t *testing.T) {
+		if ApplyProjectConfigToJob(nil, cfg) {
+			t.Fatalf("expected false for nil job")
+		}
+		if ApplyProjectConfigToJob(&db.Job{}, nil) {
+			t.Fatalf("expected false for nil cfg")
+		}
+		bad := &db.Job{SpecJSON: "{not-json"}
+		if ApplyProjectConfigToJob(bad, cfg) {
+			t.Fatalf("expected false for invalid JSON")
+		}
+		empty := &db.Job{}
+		if !ApplyProjectConfigToJob(empty, cfg) {
+			t.Fatalf("expected empty SpecJSON to receive defaults")
+		}
+	})
 }

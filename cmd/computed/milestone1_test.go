@@ -447,14 +447,44 @@ func TestMilestone1_HTTP429ResourceLimitResponses(t *testing.T) {
 	})
 
 	t.Run("memory_limits", func(t *testing.T) {
-		ts, _, _ := newMilestone1Server(t, config.ResourceLimits{
+		ts, vmMgr, _ := newMilestone1Server(t, config.ResourceLimits{
 			MaxTotalVCPUs:      8,
 			MaxTotalMemoryMB:   1024,
 			MaxTotalDiskMB:     512000,
 			MinFreeDiskSpaceMB: 0,
 		})
 
-		// 1. Two 512 MB sandboxes fit exactly within the 1024 MB ceiling.
+		var mu sync.Mutex
+		alivePIDs := map[int]bool{}
+		nextPID := 55000
+		vmMgr.SetProcessChecker(func(pid int) bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return alivePIDs[pid]
+		})
+		vmMgr.SetLauncher(func(ctx context.Context, v *db.VM) error {
+			mu.Lock()
+			nextPID++
+			pid := nextPID
+			alivePIDs[pid] = true
+			mu.Unlock()
+			v.PID = pid
+			v.Status = db.StatusRunning
+			v.DesiredRunning = true
+			return nil
+		})
+
+		// 1. A single sandbox larger than host RAM is rejected immediately -> 429.
+		respTooBig, bodyTooBig := doJSONRequest(t, http.MethodPost, ts.URL+"/api/v1/vms", map[string]interface{}{
+			"name":      "vm-mem-too-big",
+			"vcpus":     1,
+			"memory_mb": 2048,
+			"disk_mb":   1024,
+		})
+		assert429(t, "CreateVM single VM exceeding host RAM", respTooBig, bodyTooBig, "memory")
+
+		// 2. Stopped sandboxes hold zero RAM, so creating them does not exhaust RAM;
+		// running sandboxes consume host RAM up to the 1024 MB ceiling.
 		for i, name := range []string{"vm-mem-a", "vm-mem-b"} {
 			resp, body := doJSONRequest(t, http.MethodPost, ts.URL+"/api/v1/vms", map[string]interface{}{
 				"name":      name,
@@ -465,9 +495,13 @@ func TestMilestone1_HTTP429ResourceLimitResponses(t *testing.T) {
 			if resp.StatusCode != http.StatusCreated {
 				t.Fatalf("create %s (index %d) failed: %d %s", name, i, resp.StatusCode, string(body))
 			}
+			runResp, runBody := doJSONRequest(t, http.MethodPost, ts.URL+"/api/v1/vms/"+name+"/run", nil)
+			if runResp.StatusCode != http.StatusOK {
+				t.Fatalf("run %s failed: %d %s", name, runResp.StatusCode, string(runBody))
+			}
 		}
 
-		// 2. A third 256 MB sandbox exceeds committed host RAM -> 429.
+		// 3. A third 256 MB sandbox exceeds running host RAM -> 429.
 		respOver, bodyOver := doJSONRequest(t, http.MethodPost, ts.URL+"/api/v1/vms", map[string]interface{}{
 			"name":      "vm-mem-over",
 			"vcpus":     1,

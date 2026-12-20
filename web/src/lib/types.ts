@@ -1,3 +1,46 @@
+import type {
+  NetworkAllocationResponse,
+  NetworkResponse,
+  RuntimeCapability,
+} from './types.generated';
+
+export type {
+  RuntimeCapability,
+  ClusterCapabilitiesResponse,
+  NetworkCreateRequest,
+  NetworkResponse,
+  NetworkAllocationResponse,
+  NodeInviteCreateRequest,
+  NodeInviteResponse,
+  NodeJoinRequest,
+  NodeJoinResponse,
+} from './types.generated';
+
+export interface NetworkDetailResponse extends NetworkResponse {
+  allocations: NetworkAllocationResponse[];
+  dns_names?: string[];
+}
+
+export interface NodeJoinedEvent {
+  type?: 'node.joined';
+  node_id?: string;
+  name?: string;
+  pool_id?: string;
+  node?: {
+    id?: string;
+    name?: string;
+    pool_id?: string;
+    total_vcpus?: number;
+    total_mem_mb?: number;
+    total_disk_mb?: number;
+    arch?: string;
+  };
+  runtimes?: Record<string, RuntimeCapability>;
+  invite_id?: string;
+  timestamp?: string;
+  [key: string]: unknown;
+}
+
 export type VMStatus =
   | 'created'
   | 'queued'
@@ -57,6 +100,11 @@ export interface VM {
   startup_script?: string;
   pool_id?: string;
   worker_id?: string;
+  runtime?: string;
+  runtime_config_json?: string;
+  network_id?: string;
+  project_key?: string;
+  env_hash?: string;
   last_activity_at?: string | null;
   auto_hibernated?: boolean;
   hibernate_reason?: string;
@@ -111,6 +159,9 @@ export interface CreateVMRequest {
   template?: string;
   pool_id?: string;
   worker_id?: string;
+  runtime?: string;
+  runtime_config?: Record<string, unknown>;
+  network_id?: string;
   ip_address?: string;
   mac_address?: string;
   public_ip?: boolean;
@@ -275,6 +326,7 @@ export interface LaunchTemplateRequest {
 
 export interface DaemonConfig {
   server: {
+    mode?: string;
     listen: string;
     db_path: string;
     firecracker_bin: string;
@@ -351,6 +403,10 @@ export interface WorkerNodeRecord {
   available_disk_mb?: number;
   labels_json: string;
   capabilities_json: string;
+  runtimes_json?: string;
+  protocol_version?: number;
+  features_json?: string;
+  revoked_at?: string | null;
   agent_version: string;
   fc_version: string;
   last_heartbeat?: string | null;
@@ -894,7 +950,7 @@ export interface UpdateWorkerRequest {
 export interface MigrateVMRequest {
   target_worker_id?: string;
   target_pool_id?: string;
-  force?: boolean;
+  start?: boolean;
 }
 
 export interface MigratePoolRequest {
@@ -902,7 +958,6 @@ export interface MigratePoolRequest {
   target_worker_id?: string;
   migrate_workers?: boolean;
   migrate_sandboxes?: boolean;
-  force?: boolean;
 }
 
 export interface PoolMigrationResponse {
@@ -913,6 +968,22 @@ export interface PoolMigrationResponse {
   sandboxes_migrated: number;
   sandboxes_failed: number;
   moved_worker_ids: string[];
+  migrated_vm_ids: string[];
+  errors?: string[];
+}
+
+export interface MigrateWorkerRequest {
+  target_worker_id?: string;
+  target_pool_id?: string;
+  cordon_source?: boolean;
+}
+
+export interface WorkerMigrationResponse {
+  source_worker_id: string;
+  target_worker_id?: string;
+  target_pool_id?: string;
+  sandboxes_migrated: number;
+  sandboxes_failed: number;
   migrated_vm_ids: string[];
   errors?: string[];
 }
@@ -1046,4 +1117,19 @@ export interface ExecStreamEvent {
   data?: string;
   error?: string;
   exit_code?: number;
+}
+
+export interface ProjectEnvironmentRecord {
+  id: string;
+  owner_id: string;
+  project_name: string;
+  env_hash: string;
+  runtime: string;
+  arch: string;
+  artifact_ref: string;
+  spec_json: string;
+  size_bytes: number;
+  status: 'building' | 'ready' | 'failed' | 'pruned' | string;
+  last_used_at: string;
+  created_at: string;
 }

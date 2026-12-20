@@ -1,13 +1,17 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRightLeft,
+  Ban,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Copy,
   Cpu,
   Edit3,
   HardDrive,
+  KeyRound,
+  Loader2,
   MemoryStick,
   Plus,
   RotateCw,
@@ -16,6 +20,7 @@ import {
   Server,
   ShieldCheck,
   Trash2,
+  UserPlus,
   X,
 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -32,12 +37,31 @@ import type {
   WorkerPoolRecord,
   WorkerTokenRecord,
 } from '@/lib/types';
-import { cn } from '@/lib/utils';
+import type {
+  NodeInviteCreateRequest,
+  NodeInviteResponse,
+  RuntimeCapability,
+} from '@/lib/types.generated';
+import { cn, dedupeWorkerPools } from '@/lib/utils';
+
+export interface JoinedNodeEvent {
+  node?: {
+    id?: string;
+    name?: string;
+    pool_id?: string;
+    total_vcpus?: number;
+    total_mem_mb?: number;
+    total_disk_mb?: number;
+  };
+  runtimes?: Record<string, RuntimeCapability>;
+}
 
 interface WorkersPageProps {
   workers?: WorkerNodeRecord[];
   pools?: WorkerPoolRecord[];
   workerTokens?: WorkerTokenRecord[];
+  nodeInvites?: NodeInviteResponse[];
+  lastJoinedNode?: JoinedNodeEvent | null;
   schedulingPolicy?: ClusterSchedulingPolicy | null;
   stats?: StatsResult | null;
   vms?: VM[];
@@ -46,6 +70,202 @@ interface WorkersPageProps {
   isAdmin?: boolean;
   wsConnected?: boolean;
   onRefresh?: () => void;
+}
+
+const RUNTIME_PILL_ORDER: Array<{ key: string; label: string }> = [
+  { key: 'firecracker', label: 'FC' },
+  { key: 'qemu', label: 'QEMU' },
+  { key: 'podman', label: 'Podman' },
+];
+
+const INVITE_EXPIRY_OPTIONS: Array<{ label: string; seconds: number }> = [
+  { label: '15m', seconds: 900 },
+  { label: '1h', seconds: 3600 },
+  { label: '24h', seconds: 86400 },
+  { label: '7d', seconds: 604800 },
+];
+
+const INVITE_RUNTIME_OPTIONS = ['auto', 'firecracker', 'qemu', 'podman'] as const;
+
+function safeParseObject(raw?: string | null): Record<string, unknown> | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === '{}') return null;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Ignore malformed JSON
+  }
+  return null;
+}
+
+function normalizeRuntimeMap(
+  input?: Record<string, RuntimeCapability> | null,
+): Record<string, RuntimeCapability> {
+  const out: Record<string, RuntimeCapability> = {};
+  if (!input || typeof input !== 'object') return out;
+  for (const [k, v] of Object.entries(input)) {
+    if (v && typeof v === 'object') {
+      out[k.toLowerCase()] = v;
+    }
+  }
+  return out;
+}
+
+function parseWorkerRuntimes(
+  node: WorkerNodeRecord,
+): Record<string, RuntimeCapability> {
+  const runtimesRaw = (node as WorkerNodeRecord & { runtimes_json?: string })
+    .runtimes_json;
+  const parsedRuntimes = safeParseObject(runtimesRaw);
+  if (parsedRuntimes && Object.keys(parsedRuntimes).length > 0) {
+    return normalizeRuntimeMap(
+      parsedRuntimes as unknown as Record<string, RuntimeCapability>,
+    );
+  }
+
+  const caps = safeParseObject(node.capabilities_json);
+  if (caps) {
+    if (caps.runtimes && typeof caps.runtimes === 'object') {
+      return normalizeRuntimeMap(
+        caps.runtimes as Record<string, RuntimeCapability>,
+      );
+    }
+    const inferred: Record<string, RuntimeCapability> = {};
+    if (typeof caps.firecracker === 'boolean' || typeof caps.kvm === 'boolean') {
+      inferred.firecracker = {
+        kind: 'firecracker',
+        available: Boolean(caps.firecracker ?? caps.kvm),
+        version: node.fc_version || undefined,
+        requires_kvm: true,
+        supports_suspend: true,
+        supports_disk_export: true,
+        supports_console: true,
+        supports_bridge_net: true,
+        reason_unavailable:
+          caps.kvm === false ? '/dev/kvm unavailable on host' : undefined,
+      };
+    }
+    if (typeof caps.qemu === 'boolean') {
+      inferred.qemu = {
+        kind: 'qemu',
+        available: Boolean(caps.qemu),
+        requires_kvm: false,
+        supports_suspend: false,
+        supports_disk_export: true,
+        supports_console: true,
+        supports_bridge_net: true,
+      };
+    }
+    if (typeof caps.podman === 'boolean') {
+      inferred.podman = {
+        kind: 'podman',
+        available: Boolean(caps.podman),
+        requires_kvm: false,
+        supports_suspend: false,
+        supports_disk_export: false,
+        supports_console: true,
+        supports_bridge_net: true,
+      };
+    }
+    if (Object.keys(inferred).length > 0) return inferred;
+  }
+
+  return {};
+}
+
+function buildRuntimeTooltip(label: string, cap?: RuntimeCapability): string {
+  if (!cap) {
+    return `${label}: unavailable (not reported by node)`;
+  }
+  if (!cap.available) {
+    return `${label}: unavailable${cap.reason_unavailable ? ` — ${cap.reason_unavailable}` : ''}`;
+  }
+  const parts: string[] = [`${label}: available`];
+  if (cap.version) parts.push(`v${cap.version}`);
+  const flags: string[] = [];
+  if (cap.supports_suspend) flags.push('suspend');
+  if (cap.supports_console) flags.push('console');
+  if (cap.supports_disk_export) flags.push('disk-export');
+  if (cap.supports_bridge_net) flags.push('bridge-net');
+  if (flags.length > 0) parts.push(`(${flags.join(', ')})`);
+  return parts.join(' ');
+}
+
+function RuntimeCapabilityPills({
+  runtimes,
+  compact = false,
+}: {
+  runtimes: Record<string, RuntimeCapability>;
+  compact?: boolean;
+}) {
+  return (
+    <div className="inline-flex flex-wrap items-center gap-1">
+      {RUNTIME_PILL_ORDER.map(({ key, label }) => {
+        const cap = runtimes[key];
+        const available = Boolean(cap?.available);
+        return (
+          <span
+            key={key}
+            title={buildRuntimeTooltip(label, cap)}
+            className={cn(
+              'inline-flex items-center gap-0.5 border font-mono uppercase tracking-tight',
+              compact ? 'px-1 py-0 text-[9.5px]' : 'px-1.5 py-0.5 text-[10px]',
+              available
+                ? 'border-success/40 bg-success/10 text-success'
+                : 'border-border bg-muted/30 text-muted-foreground',
+            )}
+          >
+            <span>{label}</span>
+            {available && <Check className="h-2.5 w-2.5" />}
+          </span>
+        );
+      })}
+    </div>
+  );
+}
+
+function parseLabelPairs(input: string): Record<string, string> | undefined {
+  const out: Record<string, string> = {};
+  const entries = input
+    .split(/[\n,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  for (const entry of entries) {
+    const idx = entry.indexOf('=');
+    if (idx <= 0) continue;
+    const k = entry.slice(0, idx).trim();
+    const v = entry.slice(idx + 1).trim();
+    if (k && v) out[k] = v;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function formatUnixExpiry(unixSec?: number | null): string {
+  if (!unixSec || !Number.isFinite(unixSec)) return '—';
+  return formatRelativeTime(new Date(unixSec * 1000).toISOString());
+}
+
+function inviteStatus(inv: NodeInviteResponse): {
+  label: string;
+  tone: 'active' | 'revoked' | 'expired' | 'exhausted';
+} {
+  if (inv.revoked_at) return { label: 'Revoked', tone: 'revoked' };
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (inv.expires_at && inv.expires_at <= nowSec) {
+    return { label: 'Expired', tone: 'expired' };
+  }
+  if (inv.max_uses > 0 && inv.use_count >= inv.max_uses) {
+    return { label: 'Used', tone: 'exhausted' };
+  }
+  return { label: 'Active', tone: 'active' };
+}
+
+function shellQuote(val: string): string {
+  return `'${val.replace(/'/g, `'\\''`)}'`;
 }
 
 const DEFAULT_POLICY: ClusterSchedulingPolicy = {
@@ -99,6 +319,8 @@ export function WorkersPage({
   workers: propWorkers,
   pools: propPools,
   workerTokens: propTokens,
+  nodeInvites: propInvites,
+  lastJoinedNode = null,
   schedulingPolicy: propPolicy,
   stats,
   vms = [],
@@ -109,8 +331,9 @@ export function WorkersPage({
   onRefresh,
 }: WorkersPageProps) {
   const [workers, setWorkers] = useState<WorkerNodeRecord[]>(propWorkers || []);
-  const [pools, setPools] = useState<WorkerPoolRecord[]>(propPools || []);
+  const [pools, setPools] = useState<WorkerPoolRecord[]>(() => dedupeWorkerPools(propPools));
   const [tokens, setTokens] = useState<WorkerTokenRecord[]>(propTokens || []);
+  const [invites, setInvites] = useState<NodeInviteResponse[]>(propInvites || []);
   const [policy, setPolicy] = useState<ClusterSchedulingPolicy>(
     propPolicy ?? DEFAULT_POLICY,
   );
@@ -130,7 +353,28 @@ export function WorkersPage({
   const [newTokenPool, setNewTokenPool] = useState('default');
   const [generatedToken, setGeneratedToken] = useState<string | null>(null);
   const [generatedTokenName, setGeneratedTokenName] = useState('');
+  const [enrollTab, setEnrollTab] = useState<'docker' | 'binary'>('docker');
   const [copiedToken, setCopiedToken] = useState(false);
+
+  // Tailscale-style Invite Node Wizard state
+  const [inviteOpen, setInviteOpen] = useState(false);
+  const [inviteStep, setInviteStep] = useState<1 | 2>(1);
+  const [inviteName, setInviteName] = useState('');
+  const [invitePool, setInvitePool] = useState('default');
+  const [inviteLabels, setInviteLabels] = useState('');
+  const [inviteReusable, setInviteReusable] = useState(false);
+  const [inviteMaxUses, setInviteMaxUses] = useState('5');
+  const [inviteExpiry, setInviteExpiry] = useState(3600);
+  const [inviteRuntimes, setInviteRuntimes] = useState<string[]>(['auto']);
+  const [creatingInvite, setCreatingInvite] = useState(false);
+  const [createdInvite, setCreatedInvite] = useState<NodeInviteResponse | null>(null);
+  const [inviteCmdTab, setInviteCmdTab] = useState<'curl' | 'compose' | 'binary'>('curl');
+  const [copiedInviteCmd, setCopiedInviteCmd] = useState(false);
+  const [joinBaseline, setJoinBaseline] = useState<JoinedNodeEvent | null>(null);
+  const [joinedConfirmation, setJoinedConfirmation] = useState<JoinedNodeEvent | null>(null);
+
+  // Revoke Worker confirmation modal state
+  const [revokeNodeTarget, setRevokeNodeTarget] = useState<WorkerNodeRecord | null>(null);
 
   const [createPoolOpen, setCreatePoolOpen] = useState(false);
   const [newPoolName, setNewPoolName] = useState('');
@@ -147,28 +391,45 @@ export function WorkersPage({
   const [migratePoolTarget, setMigratePoolTarget] = useState<WorkerPoolRecord | null>(null);
   const [migrateDestPool, setMigrateDestPool] = useState('');
   const [migrateDestWorker, setMigrateDestWorker] = useState('');
-  const [migrateWorkersFlag, setMigrateWorkersFlag] = useState(true);
-  const [migrateSandboxesFlag, setMigrateSandboxesFlag] = useState(true);
-  const [migrateForceFlag, setMigrateForceFlag] = useState(false);
+  const [migrateWorkersFlag, setMigrateWorkersFlag] = useState(false);
+
+  // Worker Migration modal state
+  const [migrateWorkerTarget, setMigrateWorkerTarget] = useState<WorkerNodeRecord | null>(null);
+  const [migrateWorkerDestWorker, setMigrateWorkerDestWorker] = useState('');
+  const [migrateWorkerDestPool, setMigrateWorkerDestPool] = useState('');
+  const [migrateWorkerCordon, setMigrateWorkerCordon] = useState(true);
 
   const applyServerPolicy = useCallback((next: ClusterSchedulingPolicy) => {
     setPolicy(next);
     setPolicyNums(policyToDraftStrings(next));
   }, []);
 
+  const loadInvites = useCallback(async (force = false) => {
+    if (!force && propInvites !== undefined) return;
+    if (!isAdmin) return;
+    try {
+      const list = await api.listNodeInvites();
+      setInvites(Array.isArray(list) ? list : []);
+    } catch {
+      // Ignore if endpoint unavailable on older daemons/mocks
+    }
+  }, [isAdmin, propInvites]);
+
   const loadData = useCallback(async () => {
     if (wsConnected) return;
     setLoading(true);
     try {
-      const [wRes, pRes, tRes, polRes] = await Promise.allSettled([
+      const [wRes, pRes, tRes, invRes, polRes] = await Promise.allSettled([
         api.listWorkers(),
         api.listPools(),
         api.listWorkerTokens(),
+        isAdmin ? api.listNodeInvites() : Promise.resolve([]),
         isAdmin ? api.getSchedulingPolicy() : Promise.resolve(null),
       ]);
       if (wRes.status === 'fulfilled') setWorkers(wRes.value || []);
-      if (pRes.status === 'fulfilled') setPools(pRes.value || []);
+      if (pRes.status === 'fulfilled') setPools(dedupeWorkerPools(pRes.value));
       if (tRes.status === 'fulfilled') setTokens(tRes.value || []);
+      if (invRes.status === 'fulfilled') setInvites(Array.isArray(invRes.value) ? invRes.value : []);
       if (polRes.status === 'fulfilled' && polRes.value && !policyDirtyRef.current) {
         applyServerPolicy(polRes.value);
       }
@@ -182,12 +443,16 @@ export function WorkersPage({
   }, [propWorkers]);
 
   useEffect(() => {
-    if (propPools) setPools(propPools);
+    if (propPools) setPools(dedupeWorkerPools(propPools));
   }, [propPools]);
 
   useEffect(() => {
     if (propTokens) setTokens(propTokens);
   }, [propTokens]);
+
+  useEffect(() => {
+    if (propInvites !== undefined) setInvites(propInvites);
+  }, [propInvites]);
 
   useEffect(() => {
     if (propPolicy && !policyDirtyRef.current) {
@@ -200,6 +465,23 @@ export function WorkersPage({
       void loadData();
     }
   }, [loadData, wsConnected]);
+
+  // Surface live node.joined WS events inside Step 2 of the Invite Node wizard
+  useEffect(() => {
+    if (!inviteOpen || inviteStep !== 2) return;
+    if (!lastJoinedNode) return;
+    if (lastJoinedNode === joinBaseline) return;
+    const sameNode =
+      lastJoinedNode.node?.id &&
+      joinBaseline?.node?.id &&
+      lastJoinedNode.node.id === joinBaseline.node.id &&
+      lastJoinedNode.node?.name === joinBaseline.node?.name;
+    if (sameNode) return;
+    setJoinedConfirmation(lastJoinedNode);
+    void loadData();
+    void loadInvites(true);
+    onRefresh?.();
+  }, [lastJoinedNode, joinBaseline, inviteOpen, inviteStep, loadData, loadInvites, onRefresh]);
 
   const sandboxesByWorker = useMemo(() => {
     const map: Record<string, VM[]> = {};
@@ -370,9 +652,7 @@ export function WorkersPage({
     const otherPool = pools.find((p) => p.name !== pool.name);
     setMigrateDestPool(otherPool?.name || '');
     setMigrateDestWorker('');
-    setMigrateWorkersFlag(true);
-    setMigrateSandboxesFlag(true);
-    setMigrateForceFlag(false);
+    setMigrateWorkersFlag(false);
   }
 
   function handleMigratePoolSubmit(e: React.FormEvent) {
@@ -383,8 +663,7 @@ export function WorkersPage({
       target_pool_id: migrateDestPool.trim() || undefined,
       target_worker_id: migrateDestWorker.trim() || undefined,
       migrate_workers: migrateWorkersFlag,
-      migrate_sandboxes: migrateSandboxesFlag,
-      force: migrateForceFlag,
+      migrate_sandboxes: true,
     };
     setMigratePoolTarget(null);
 
@@ -411,6 +690,52 @@ export function WorkersPage({
       })
       .catch((err) => {
         toast.error(`Pool migration failed: ${errorMessage(err)}`, {
+          id: toastID,
+        });
+      });
+  }
+
+  function openMigrateWorkerModal(node: WorkerNodeRecord) {
+    setMigrateWorkerTarget(node);
+    setMigrateWorkerDestWorker('');
+    setMigrateWorkerDestPool('');
+    setMigrateWorkerCordon(true);
+  }
+
+  function handleMigrateWorkerSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!migrateWorkerTarget) return;
+    const src = migrateWorkerTarget;
+    const payload = {
+      target_worker_id: migrateWorkerDestWorker.trim() || undefined,
+      target_pool_id: migrateWorkerDestPool.trim() || undefined,
+      cordon_source: migrateWorkerCordon,
+    };
+    setMigrateWorkerTarget(null);
+
+    const toastID = toast.loading(`Migrating worker "${src.name}"…`);
+    void api
+      .migrateWorker(src.id, payload)
+      .then(async (res) => {
+        const desc = `${res.sandboxes_migrated} sandbox(es) migrated${
+          res.errors && res.errors.length > 0 ? ` · errors: ${res.errors.join('; ')}` : ''
+        }`;
+        if (res.sandboxes_failed > 0) {
+          toast.warning(`Worker migration completed with warnings`, {
+            id: toastID,
+            description: desc,
+          });
+        } else {
+          toast.success(`Migrated worker "${src.name}"`, {
+            id: toastID,
+            description: desc,
+          });
+        }
+        await loadData();
+        onRefresh?.();
+      })
+      .catch((err) => {
+        toast.error(`Worker migration failed: ${errorMessage(err)}`, {
           id: toastID,
         });
       });
@@ -465,6 +790,106 @@ export function WorkersPage({
     }
   }
 
+  function openInviteWizard() {
+    setInviteStep(1);
+    setInviteName('');
+    setInvitePool('default');
+    setInviteLabels('');
+    setInviteReusable(false);
+    setInviteMaxUses('5');
+    setInviteExpiry(3600);
+    setInviteRuntimes(['auto']);
+    setCreatedInvite(null);
+    setInviteCmdTab('curl');
+    setCopiedInviteCmd(false);
+    setJoinBaseline(lastJoinedNode ?? null);
+    setJoinedConfirmation(null);
+    setInviteOpen(true);
+    void loadInvites(true);
+  }
+
+  function toggleInviteRuntime(rt: string) {
+    if (rt === 'auto') {
+      setInviteRuntimes(['auto']);
+      return;
+    }
+    setInviteRuntimes((prev) => {
+      const withoutAuto = prev.filter((x) => x !== 'auto');
+      const exists = withoutAuto.includes(rt);
+      const next = exists
+        ? withoutAuto.filter((x) => x !== rt)
+        : [...withoutAuto, rt];
+      return next.length === 0 ? ['auto'] : next;
+    });
+  }
+
+  async function handleCreateInvite(e: React.FormEvent) {
+    e.preventDefault();
+    const parsedMax = inviteReusable
+      ? Math.max(0, Math.round(Number(inviteMaxUses) || 0))
+      : 1;
+    const req: NodeInviteCreateRequest = {
+      name: inviteName.trim() || undefined,
+      pool_id: invitePool || 'default',
+      labels: parseLabelPairs(inviteLabels),
+      runtimes: inviteRuntimes.length > 0 ? inviteRuntimes : ['auto'],
+      reusable: inviteReusable,
+      max_uses: parsedMax,
+      expires_in_seconds: inviteExpiry,
+    };
+
+    setCreatingInvite(true);
+    try {
+      const resp = await api.createNodeInvite(req);
+      setCreatedInvite(resp);
+      setJoinBaseline(lastJoinedNode ?? null);
+      setJoinedConfirmation(null);
+      setInviteCmdTab('curl');
+      setCopiedInviteCmd(false);
+      setInviteStep(2);
+      toast.success('Node invite created');
+      await loadInvites(true);
+      onRefresh?.();
+    } catch (err) {
+      toast.error(errorMessage(err));
+    } finally {
+      setCreatingInvite(false);
+    }
+  }
+
+  function handleRevokeInvite(inv: NodeInviteResponse) {
+    const toastID = toast.loading(`Revoking invite ${inv.token_prefix}…`);
+    void api
+      .revokeNodeInvite(inv.id)
+      .then(async () => {
+        toast.success(`Revoked invite ${inv.token_prefix}`, { id: toastID });
+        await loadInvites(true);
+        onRefresh?.();
+      })
+      .catch((err) => {
+        toast.error(errorMessage(err), { id: toastID });
+      });
+  }
+
+  function handleConfirmRevokeWorker(e: React.FormEvent) {
+    e.preventDefault();
+    if (!revokeNodeTarget) return;
+    const target = revokeNodeTarget;
+    setRevokeNodeTarget(null);
+
+    const toastID = toast.loading(`Revoking credentials for ${target.name}…`);
+    void api
+      .revokeWorker(target.id)
+      .then(async () => {
+        toast.success(`Revoked worker ${target.name}`, { id: toastID });
+        await loadData();
+        onRefresh?.();
+      })
+      .catch((err) => {
+        toast.error(errorMessage(err), { id: toastID });
+      });
+  }
+
   async function handleGenerateToken(e: React.FormEvent) {
     e.preventDefault();
     const boundName = newTokenName.trim();
@@ -508,9 +933,23 @@ export function WorkersPage({
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="font-display text-[22px] font-medium tracking-tight text-foreground">
-            Worker Nodes
-          </h1>
+          <div className="flex items-center gap-2.5">
+            <h1 className="font-display text-[22px] font-medium tracking-tight text-foreground">
+              Worker Nodes
+            </h1>
+            <span
+              className={cn(
+                'inline-flex items-center border px-2 py-0.5 font-mono text-[10.5px] uppercase tracking-wider',
+                config?.server?.mode === 'master'
+                  ? 'border-primary/40 bg-primary/10 text-primary'
+                  : 'border-border bg-muted/40 text-muted-foreground',
+              )}
+            >
+              {config?.server?.mode === 'master'
+                ? 'Master (Control Plane)'
+                : 'All-in-One'}
+            </span>
+          </div>
           <p className="text-[12px] text-muted-foreground">
             Bare-metal KVM hypervisor nodes, placement pools, and mTLS lease
             heartbeats.
@@ -537,10 +976,18 @@ export function WorkersPage({
           <button
             type="button"
             onClick={() => setEnrollOpen((v) => !v)}
+            className="flex h-8 items-center gap-1.5 border border-border bg-background px-3 text-[12px] text-muted-foreground hover:text-foreground transition-colors"
+          >
+            <KeyRound className="h-3.5 w-3.5" />
+            <span>Legacy Token</span>
+          </button>
+          <button
+            type="button"
+            onClick={openInviteWizard}
             className="flex h-8 items-center gap-1.5 bg-primary px-3 text-[12px] font-medium text-primary-foreground hover:bg-primary-hover transition-colors"
           >
-            <ShieldCheck className="h-3.5 w-3.5" />
-            <span>Enroll Worker</span>
+            <UserPlus className="h-3.5 w-3.5" />
+            <span>Invite Node</span>
           </button>
         </div>
       </div>
@@ -720,36 +1167,69 @@ export function WorkersPage({
             </button>
           </form>
 
-          {generatedToken && (
-            <div className="border border-primary bg-selected/60 p-3 space-y-2">
-              <div className="flex items-center justify-between text-[11.5px]">
-                <span className="font-medium text-foreground">
-                  Run on target KVM host:
-                </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    void navigator.clipboard.writeText(
-                      `sudo compute-worker run --control-plane ${window.location.origin} --token ${generatedToken}${generatedTokenName ? ` --name ${generatedTokenName}` : ''} --pool ${newTokenPool}`,
-                    );
-                    setCopiedToken(true);
-                    setTimeout(() => setCopiedToken(false), 1500);
-                  }}
-                  className="inline-flex items-center gap-1 text-foreground hover:underline"
-                >
-                  {copiedToken ? (
-                    <Check className="h-3.5 w-3.5 text-success" />
-                  ) : (
-                    <Copy className="h-3.5 w-3.5" />
-                  )}
-                  <span>Copy Command</span>
-                </button>
+          {generatedToken && (() => {
+            const nameArg = generatedTokenName ? ` --name ${generatedTokenName}` : '';
+            const dockerNameEnv = generatedTokenName ? ` COMPUTE_WORKER_NAME=${generatedTokenName}` : '';
+            const dockerCmd = `COMPUTE_CONTROL_PLANE=${window.location.origin} COMPUTE_WORKER_TOKEN=${generatedToken}${dockerNameEnv} COMPUTE_POOL_ID=${newTokenPool} docker compose -f docker-compose.worker.yml up -d`;
+            const binaryCmd = `sudo compute-worker run --control-plane ${window.location.origin} --token ${generatedToken}${nameArg} --pool ${newTokenPool}`;
+            const activeCmd = enrollTab === 'docker' ? dockerCmd : binaryCmd;
+            return (
+              <div className="border border-primary bg-selected/60 p-3 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
+                  <div className="flex items-center gap-2">
+                    <span className="font-medium text-foreground">
+                      Run on target KVM host:
+                    </span>
+                    <div className="inline-flex border border-border bg-background text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => setEnrollTab('docker')}
+                        className={cn(
+                          'px-2 py-0.5 transition-colors',
+                          enrollTab === 'docker'
+                            ? 'bg-primary text-primary-foreground font-medium'
+                            : 'text-muted-foreground hover:text-foreground',
+                        )}
+                      >
+                        Docker Compose
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEnrollTab('binary')}
+                        className={cn(
+                          'px-2 py-0.5 transition-colors',
+                          enrollTab === 'binary'
+                            ? 'bg-primary text-primary-foreground font-medium'
+                            : 'text-muted-foreground hover:text-foreground',
+                        )}
+                      >
+                        Binary
+                      </button>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard.writeText(activeCmd);
+                      setCopiedToken(true);
+                      setTimeout(() => setCopiedToken(false), 1500);
+                    }}
+                    className="inline-flex items-center gap-1 text-foreground hover:underline"
+                  >
+                    {copiedToken ? (
+                      <Check className="h-3.5 w-3.5 text-success" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )}
+                    <span>Copy Command</span>
+                  </button>
+                </div>
+                <pre className="overflow-x-auto bg-[#0a0a0b] p-2.5 font-mono text-[11.5px] text-[#f5f5f4]">
+                  {activeCmd}
+                </pre>
               </div>
-              <pre className="overflow-x-auto bg-[#0a0a0b] p-2.5 font-mono text-[11.5px] text-[#f5f5f4]">
-                {`sudo compute-worker run --control-plane ${window.location.origin} --token ${generatedToken}${generatedTokenName ? ` --name ${generatedTokenName}` : ''} --pool ${newTokenPool}`}
-              </pre>
-            </div>
-          )}
+            );
+          })()}
 
           {tokens.length > 0 && (
             <div className="space-y-1.5">
@@ -849,6 +1329,7 @@ export function WorkersPage({
               <th className="py-2.5 px-3 font-normal">Node / ID</th>
               <th className="py-2.5 px-3 font-normal">Pool / Role</th>
               <th className="py-2.5 px-3 font-normal">Status</th>
+              <th className="py-2.5 px-3 font-normal">Runtimes</th>
               <th className="py-2.5 px-3 font-normal">Underlay IP / Arch</th>
               <th className="py-2.5 px-3 font-normal">
                 Physical / Allocated / Used
@@ -863,7 +1344,7 @@ export function WorkersPage({
             <tbody>
               <tr>
                 <td
-                  colSpan={8}
+                  colSpan={9}
                   className="py-16 text-center text-muted-foreground"
                 >
                   {loading
@@ -972,6 +1453,11 @@ export function WorkersPage({
                         </span>
                       </td>
                       <td className="py-3 px-3">
+                        <RuntimeCapabilityPills
+                          runtimes={parseWorkerRuntimes(node)}
+                        />
+                      </td>
+                      <td className="py-3 px-3">
                         <div className="text-foreground">
                           {node.underlay_ip || '127.0.0.1'}
                         </div>
@@ -1032,6 +1518,17 @@ export function WorkersPage({
                           >
                             Drain
                           </button>
+                          {isAdmin && (
+                            <button
+                              type="button"
+                              onClick={() => openMigrateWorkerModal(node)}
+                              title="Migrate Sandboxes Off Worker"
+                              className="inline-flex items-center gap-1 border border-border bg-background px-2 py-1 text-[11px] text-foreground hover:border-primary"
+                            >
+                              <ArrowRightLeft className="h-3 w-3" />
+                              <span>Migrate</span>
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => void handleReconcile(node)}
@@ -1040,6 +1537,17 @@ export function WorkersPage({
                           >
                             <RotateCw className="h-3.5 w-3.5" />
                           </button>
+                          {node.id !== 'nod_host_local' && isAdmin && (
+                            <button
+                              type="button"
+                              onClick={() => setRevokeNodeTarget(node)}
+                              title="Revoke Node Credentials"
+                              className="inline-flex items-center gap-1 border border-border bg-background px-2 py-1 text-[11px] text-muted-foreground hover:border-destructive hover:text-destructive"
+                            >
+                              <Ban className="h-3 w-3" />
+                              <span>Revoke</span>
+                            </button>
+                          )}
                           {node.id !== 'nod_host_local' && (
                             <button
                               type="button"
@@ -1063,7 +1571,7 @@ export function WorkersPage({
                     </tr>
                     {isExpanded && (
                       <tr key={`${node.id}-sandboxes`} className="bg-muted/15">
-                        <td colSpan={8} className="px-6 py-3">
+                        <td colSpan={9} className="px-6 py-3">
                           <div className="text-[11px] font-sans font-medium text-muted-foreground mb-2">
                             Sandboxes on {node.name} ({nodeSandboxes.length})
                           </div>
@@ -1118,6 +1626,105 @@ export function WorkersPage({
           )}
         </table>
       </div>
+
+      {/* Active Node Invites */}
+      {isAdmin && invites.length > 0 && (
+        <div className="space-y-3 pt-2" aria-label="Active Node Invites">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-[15px] font-medium text-foreground">
+                Active Node Invites
+              </h2>
+              <p className="text-[12px] text-muted-foreground">
+                Short-lived join tokens stored hashed on the control plane.
+              </p>
+            </div>
+            <span className="border border-border bg-muted/30 px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
+              {invites.length} invite{invites.length === 1 ? '' : 's'}
+            </span>
+          </div>
+
+          <div className="border border-border bg-background overflow-x-auto">
+            <table className="w-full border-collapse text-left text-[12px]">
+              <thead>
+                <tr className="border-b border-border bg-muted/30 text-[11.5px] text-muted-foreground">
+                  <th className="py-2 px-3 font-normal">Prefix / Name</th>
+                  <th className="py-2 px-3 font-normal">Pool</th>
+                  <th className="py-2 px-3 font-normal">Runtimes</th>
+                  <th className="py-2 px-3 font-normal">Uses</th>
+                  <th className="py-2 px-3 font-normal">Expires</th>
+                  <th className="py-2 px-3 font-normal">Status</th>
+                  <th className="py-2 px-3 text-right font-normal">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border font-mono text-[11.5px]">
+                {invites.map((inv) => {
+                  const st = inviteStatus(inv);
+                  const usesLabel = inv.reusable
+                    ? `${inv.use_count}/${inv.max_uses > 0 ? inv.max_uses : '∞'}`
+                    : `${inv.use_count}/1`;
+                  return (
+                    <tr key={inv.id} className="hover:bg-muted/30">
+                      <td className="py-2 px-3">
+                        <div className="text-foreground">{inv.token_prefix}</div>
+                        {inv.name && (
+                          <div className="font-sans text-[10.5px] text-muted-foreground">
+                            {inv.name}
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-2 px-3 text-foreground">{inv.pool_id}</td>
+                      <td className="py-2 px-3 text-muted-foreground">
+                        {inv.runtimes && inv.runtimes.length > 0
+                          ? inv.runtimes.join(', ')
+                          : 'auto'}
+                      </td>
+                      <td className="py-2 px-3 tabular text-foreground">
+                        {usesLabel}
+                      </td>
+                      <td
+                        className="py-2 px-3 text-muted-foreground"
+                        title={
+                          inv.expires_at
+                            ? new Date(inv.expires_at * 1000).toLocaleString()
+                            : undefined
+                        }
+                      >
+                        {formatUnixExpiry(inv.expires_at)}
+                      </td>
+                      <td className="py-2 px-3">
+                        <span
+                          className={cn(
+                            'inline-flex items-center border px-1.5 py-0.5 text-[10px] uppercase',
+                            st.tone === 'active' &&
+                              'border-success/40 bg-success/10 text-success',
+                            st.tone === 'revoked' &&
+                              'border-destructive/40 bg-destructive/10 text-destructive',
+                            (st.tone === 'expired' || st.tone === 'exhausted') &&
+                              'border-border bg-muted/30 text-muted-foreground',
+                          )}
+                        >
+                          {st.label}
+                        </span>
+                      </td>
+                      <td className="py-2 px-3 text-right">
+                        <button
+                          type="button"
+                          disabled={Boolean(inv.revoked_at)}
+                          onClick={() => handleRevokeInvite(inv)}
+                          className="border border-border bg-background px-2 py-0.5 text-[11px] text-muted-foreground hover:border-destructive hover:text-destructive disabled:opacity-40"
+                        >
+                          Revoke
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
       {/* Pools & Pool Migration */}
       <div className="space-y-3 pt-2">
@@ -1634,6 +2241,532 @@ export function WorkersPage({
         })()}
       </div>
 
+      {/* Invite Node Wizard Dialog */}
+      {inviteOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Invite Node"
+        >
+          <div className="w-full max-w-2xl max-h-[90vh] overflow-y-auto border border-border bg-background p-5 space-y-4">
+            <div className="flex items-start justify-between border-b border-border pb-3">
+              <div>
+                <div className="flex items-center gap-2">
+                  <h3 className="text-[15px] font-medium text-foreground">
+                    Invite Node
+                  </h3>
+                  <span className="border border-border bg-muted/30 px-1.5 py-0.5 font-mono text-[10px] uppercase text-muted-foreground">
+                    Step {inviteStep} of 2
+                  </span>
+                </div>
+                <p className="text-[11.5px] text-muted-foreground mt-0.5">
+                  {inviteStep === 1
+                    ? 'Configure a short-lived, hashed join token to connect a Firecracker, QEMU, or Podman worker.'
+                    : 'Run the command below on your target server. Status updates live over WebSocket.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close invite node dialog"
+                onClick={() => setInviteOpen(false)}
+                className="text-muted-foreground hover:text-foreground"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {inviteStep === 1 ? (
+              <form onSubmit={(e) => void handleCreateInvite(e)} className="space-y-4 text-[12px]">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] text-muted-foreground mb-1">
+                      Node Name (optional)
+                    </label>
+                    <input
+                      type="text"
+                      aria-label="Invite node name"
+                      value={inviteName}
+                      onChange={(e) => setInviteName(e.target.value)}
+                      placeholder="e.g. us-east-worker-02"
+                      className="h-8 w-full border border-border bg-background px-2.5 font-mono text-[12px] text-foreground focus:border-primary focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-muted-foreground mb-1">
+                      Pool
+                    </label>
+                    <select
+                      aria-label="Invite node pool"
+                      value={invitePool}
+                      onChange={(e) => setInvitePool(e.target.value)}
+                      className="h-8 w-full border border-border bg-background px-2.5 font-mono text-[12px] text-foreground focus:border-primary focus:outline-none"
+                    >
+                      <option value="default">default</option>
+                      {pools
+                        .filter((p) => p.name !== 'default')
+                        .map((p) => (
+                          <option key={p.id || p.name} value={p.name}>
+                            {p.name}
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-muted-foreground mb-1">
+                    Labels (optional, <code className="font-mono">k=v</code> comma-separated)
+                  </label>
+                  <input
+                    type="text"
+                    aria-label="Invite node labels"
+                    value={inviteLabels}
+                    onChange={(e) => setInviteLabels(e.target.value)}
+                    placeholder="region=us-east, tier=gpu"
+                    className="h-8 w-full border border-border bg-background px-2.5 font-mono text-[12px] text-foreground focus:border-primary focus:outline-none"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-1.5">
+                    <label className="block text-[11px] text-muted-foreground">
+                      Token Type
+                    </label>
+                    <div className="inline-flex w-full border border-border bg-background h-8 text-[12px]">
+                      <button
+                        type="button"
+                        onClick={() => setInviteReusable(false)}
+                        className={cn(
+                          'flex-1 px-2.5 transition-colors',
+                          !inviteReusable
+                            ? 'compute-selected font-medium'
+                            : 'text-muted-foreground hover:text-foreground',
+                        )}
+                      >
+                        One-time
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setInviteReusable(true)}
+                        className={cn(
+                          'flex-1 border-l border-border px-2.5 transition-colors',
+                          inviteReusable
+                            ? 'compute-selected font-medium'
+                            : 'text-muted-foreground hover:text-foreground',
+                        )}
+                      >
+                        Reusable
+                      </button>
+                    </div>
+                    {inviteReusable && (
+                      <div className="flex items-center gap-2 pt-1">
+                        <label className="text-[11px] text-muted-foreground">
+                          Max Uses (0 = unlimited):
+                        </label>
+                        <input
+                          type="number"
+                          aria-label="Invite max uses"
+                          min={0}
+                          value={inviteMaxUses}
+                          onChange={(e) => setInviteMaxUses(e.target.value)}
+                          className="h-7 w-20 border border-border bg-background px-2 font-mono text-[12px] text-foreground tabular focus:border-primary focus:outline-none"
+                        />
+                      </div>
+                    )}
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] text-muted-foreground mb-1">
+                      Expiration
+                    </label>
+                    <div className="inline-flex w-full border border-border bg-background h-8 text-[12px] font-mono">
+                      {INVITE_EXPIRY_OPTIONS.map((opt, idx) => (
+                        <button
+                          key={opt.label}
+                          type="button"
+                          onClick={() => setInviteExpiry(opt.seconds)}
+                          className={cn(
+                            'flex-1 transition-colors',
+                            idx > 0 && 'border-l border-border',
+                            inviteExpiry === opt.seconds
+                              ? 'compute-selected font-medium'
+                              : 'text-muted-foreground hover:text-foreground',
+                          )}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-muted-foreground mb-1.5">
+                    Runtimes
+                  </label>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {INVITE_RUNTIME_OPTIONS.map((rt) => {
+                      const active = inviteRuntimes.includes(rt);
+                      return (
+                        <button
+                          key={rt}
+                          type="button"
+                          onClick={() => toggleInviteRuntime(rt)}
+                          className={cn(
+                            'inline-flex items-center gap-1.5 border px-2.5 py-1 font-mono text-[11.5px] transition-colors',
+                            active
+                              ? 'border-primary bg-primary/10 text-foreground font-medium'
+                              : 'border-border bg-background text-muted-foreground hover:text-foreground',
+                          )}
+                        >
+                          {active && <Check className="h-3 w-3 text-primary" />}
+                          <span>{rt}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="flex justify-end gap-2 border-t border-border pt-3">
+                  <button
+                    type="button"
+                    onClick={() => setInviteOpen(false)}
+                    className="h-8 border border-border bg-background px-3 text-[12px] text-foreground hover:bg-muted/40"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={creatingInvite}
+                    className="flex h-8 items-center gap-1.5 bg-primary hover:bg-primary-hover px-3 text-[12px] font-medium text-primary-foreground disabled:opacity-50"
+                  >
+                    {creatingInvite && (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    )}
+                    <span>
+                      {creatingInvite ? 'Generating…' : 'Generate Invite Command'}
+                    </span>
+                  </button>
+                </div>
+              </form>
+            ) : (
+              (() => {
+                const origin = window.location.origin;
+                const rawToken = createdInvite?.token || '';
+                const pool = createdInvite?.pool_id || invitePool || 'default';
+                const name = createdInvite?.name || inviteName.trim();
+                const rtCSV =
+                  createdInvite?.runtimes && createdInvite.runtimes.length > 0
+                    ? createdInvite.runtimes.join(',')
+                    : inviteRuntimes.join(',') || 'auto';
+                const installCmd =
+                  createdInvite?.install_command ||
+                  `curl -fsSL ${origin}/join/install.sh | sudo COMPUTE_JOIN_TOKEN="${rawToken}" sh -s -- --control-plane ${shellQuote(origin)} --pool ${shellQuote(pool)}${name ? ` --name ${shellQuote(name)}` : ''} --runtimes ${shellQuote(rtCSV)}`;
+                const composeCmd =
+                  createdInvite?.docker_compose_command ||
+                  `COMPUTE_JOIN_TOKEN="${rawToken}" COMPUTE_CONTROL_PLANE=${shellQuote(origin)} COMPUTE_POOL=${shellQuote(pool)} COMPUTE_RUNTIMES=${shellQuote(rtCSV)} docker compose -f docker-compose.worker.yml up -d`;
+                const binaryCmd = `sudo COMPUTE_JOIN_TOKEN="${rawToken}" compute-worker join --control-plane ${shellQuote(origin)} --pool ${shellQuote(pool)}${name ? ` --name ${shellQuote(name)}` : ''} --runtimes ${shellQuote(rtCSV)}`;
+                const activeCmd =
+                  inviteCmdTab === 'curl'
+                    ? installCmd
+                    : inviteCmdTab === 'compose'
+                      ? composeCmd
+                      : binaryCmd;
+
+                return (
+                  <div className="space-y-4 text-[12px]">
+                    {/* Live Join Status Banner */}
+                    {joinedConfirmation ? (
+                      <div
+                        className="border border-success/40 bg-success/10 p-3.5 space-y-2"
+                        aria-live="polite"
+                      >
+                        <div className="flex items-center gap-2 text-success font-medium">
+                          <CheckCircle2 className="h-4 w-4 shrink-0" />
+                          <span>Node connected!</span>
+                        </div>
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] font-mono">
+                          <div>
+                            <span className="font-sans font-medium text-foreground">
+                              {joinedConfirmation.node?.name ||
+                                joinedConfirmation.node?.id ||
+                                'New worker'}
+                            </span>
+                            {joinedConfirmation.node?.pool_id && (
+                              <span className="ml-2 text-muted-foreground">
+                                pool:{joinedConfirmation.node.pool_id}
+                              </span>
+                            )}
+                          </div>
+                          <RuntimeCapabilityPills
+                            runtimes={normalizeRuntimeMap(
+                              joinedConfirmation.runtimes,
+                            )}
+                            compact
+                          />
+                        </div>
+                        {(joinedConfirmation.node?.total_vcpus ||
+                          joinedConfirmation.node?.total_mem_mb ||
+                          joinedConfirmation.node?.total_disk_mb) && (
+                          <div className="font-mono text-[11px] text-muted-foreground">
+                            {joinedConfirmation.node.total_vcpus ?? 0} vCPU ·{' '}
+                            {formatMemory(
+                              joinedConfirmation.node.total_mem_mb ?? 0,
+                            )}{' '}
+                            RAM ·{' '}
+                            {Math.round(
+                              (joinedConfirmation.node.total_disk_mb ?? 0) /
+                                1024,
+                            )}{' '}
+                            GB disk
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div
+                        className="flex items-center gap-2.5 border border-border bg-muted/25 px-3.5 py-2.5 text-[12px]"
+                        aria-live="polite"
+                      >
+                        <Loader2 className="h-4 w-4 shrink-0 animate-spin text-primary" />
+                        <div>
+                          <div className="font-medium text-foreground">
+                            Waiting for node to connect...
+                          </div>
+                          <div className="text-[11px] text-muted-foreground">
+                            This banner switches automatically as soon as the
+                            worker registers over WebSocket.
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Security notice */}
+                    <div className="flex items-start gap-2 border border-border bg-muted/15 px-3 py-2 text-[11px] text-muted-foreground">
+                      <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-primary" />
+                      <span>
+                        Token prefix{' '}
+                        <code className="font-mono text-foreground">
+                          {createdInvite?.token_prefix || 'cmpj_...'}
+                        </code>{' '}
+                        is shown once and stored hashed server-side. It is passed
+                        via <code className="font-mono text-foreground">COMPUTE_JOIN_TOKEN</code>{' '}
+                        (never in URLs).
+                      </span>
+                    </div>
+
+                    {/* Tabbed Instructions */}
+                    <div className="space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="inline-flex border border-border bg-background text-[11.5px]">
+                          <button
+                            type="button"
+                            onClick={() => setInviteCmdTab('curl')}
+                            className={cn(
+                              'px-2.5 py-1 transition-colors',
+                              inviteCmdTab === 'curl'
+                                ? 'bg-primary text-primary-foreground font-medium'
+                                : 'text-muted-foreground hover:text-foreground',
+                            )}
+                          >
+                            Quick Install (curl | sh)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setInviteCmdTab('compose')}
+                            className={cn(
+                              'border-l border-border px-2.5 py-1 transition-colors',
+                              inviteCmdTab === 'compose'
+                                ? 'bg-primary text-primary-foreground font-medium'
+                                : 'text-muted-foreground hover:text-foreground',
+                            )}
+                          >
+                            Docker Compose
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setInviteCmdTab('binary')}
+                            className={cn(
+                              'border-l border-border px-2.5 py-1 transition-colors',
+                              inviteCmdTab === 'binary'
+                                ? 'bg-primary text-primary-foreground font-medium'
+                                : 'text-muted-foreground hover:text-foreground',
+                            )}
+                          >
+                            Manual Binary
+                          </button>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard.writeText(activeCmd);
+                            setCopiedInviteCmd(true);
+                            setTimeout(() => setCopiedInviteCmd(false), 1500);
+                          }}
+                          className="inline-flex items-center gap-1 border border-border px-2.5 py-1 text-[11.5px] text-foreground hover:border-primary"
+                        >
+                          {copiedInviteCmd ? (
+                            <Check className="h-3.5 w-3.5 text-success" />
+                          ) : (
+                            <Copy className="h-3.5 w-3.5" />
+                          )}
+                          <span>{copiedInviteCmd ? 'Copied' : 'Copy'}</span>
+                        </button>
+                      </div>
+
+                      <pre className="overflow-x-auto bg-[#0a0a0b] p-3 font-mono text-[11.5px] text-[#f5f5f4] whitespace-pre-wrap break-all">
+                        {activeCmd}
+                      </pre>
+
+                      {inviteCmdTab === 'compose' && (
+                        <p className="text-[11px] text-muted-foreground">
+                          For non-KVM container hosts, pass{' '}
+                          <code className="font-mono text-foreground">
+                            COMPUTE_RUNTIMES=podman
+                          </code>{' '}
+                          to run Podman sandboxes without{' '}
+                          <code className="font-mono text-foreground">
+                            /dev/kvm
+                          </code>
+                          .
+                        </p>
+                      )}
+                    </div>
+
+                    {/* Active Invites snapshot inside wizard */}
+                    {invites.length > 0 && (
+                      <div className="space-y-1.5 pt-1">
+                        <div className="text-[11px] font-medium text-muted-foreground">
+                          Active Invites ({invites.length})
+                        </div>
+                        <div className="max-h-36 overflow-y-auto divide-y divide-border border border-border bg-background font-mono text-[11px]">
+                          {invites.map((inv) => {
+                            const st = inviteStatus(inv);
+                            const usesLabel = inv.reusable
+                              ? `${inv.use_count}/${inv.max_uses > 0 ? inv.max_uses : '∞'}`
+                              : `${inv.use_count}/1`;
+                            return (
+                              <div
+                                key={inv.id}
+                                className="flex items-center justify-between gap-2 px-3 py-1.5"
+                              >
+                                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                                  <span className="text-foreground">
+                                    {inv.token_prefix}
+                                  </span>
+                                  <span className="text-muted-foreground">
+                                    pool:{inv.pool_id}
+                                  </span>
+                                  <span className="text-muted-foreground tabular">
+                                    {usesLabel}
+                                  </span>
+                                  <span className="text-muted-foreground">
+                                    {formatUnixExpiry(inv.expires_at)}
+                                  </span>
+                                  <span className="border border-border px-1 text-[9.5px] uppercase text-muted-foreground">
+                                    {st.label}
+                                  </span>
+                                </div>
+                                <button
+                                  type="button"
+                                  disabled={Boolean(inv.revoked_at)}
+                                  onClick={() => handleRevokeInvite(inv)}
+                                  className="shrink-0 text-muted-foreground hover:text-destructive disabled:opacity-40"
+                                >
+                                  Revoke
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="flex items-center justify-between border-t border-border pt-3">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setInviteStep(1);
+                          setCreatedInvite(null);
+                          setJoinedConfirmation(null);
+                        }}
+                        className="h-8 border border-border bg-background px-3 text-[12px] text-foreground hover:bg-muted/40"
+                      >
+                        Create Another
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setInviteOpen(false)}
+                        className="h-8 bg-primary hover:bg-primary-hover px-3 text-[12px] font-medium text-primary-foreground"
+                      >
+                        Done
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Revoke Worker Confirmation Modal */}
+      {revokeNodeTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Revoke Worker"
+        >
+          <form
+            onSubmit={handleConfirmRevokeWorker}
+            className="w-full max-w-md border border-border bg-background p-5 space-y-4"
+          >
+            <div className="flex items-center justify-between border-b border-border pb-3">
+              <div>
+                <h3 className="text-[14px] font-medium text-foreground">
+                  Revoke worker &ldquo;{revokeNodeTarget.name}&rdquo;?
+                </h3>
+                <p className="font-mono text-[11px] text-muted-foreground">
+                  {revokeNodeTarget.id} · pool:{revokeNodeTarget.pool_id}
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close revoke worker dialog"
+                onClick={() => setRevokeNodeTarget(null)}
+                className="text-muted-foreground hover:text-foreground"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <p className="text-[12px] text-muted-foreground leading-relaxed">
+              This invalidates the node&apos;s bearer credential immediately and
+              disconnects it from the control plane. To rejoin this host later,
+              issue a new Invite Node command.
+            </p>
+
+            <div className="flex justify-end gap-2 border-t border-border pt-3">
+              <button
+                type="button"
+                onClick={() => setRevokeNodeTarget(null)}
+                className="h-8 border border-border bg-background px-3 text-[12px] text-foreground hover:bg-muted/40"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="h-8 bg-destructive px-3 text-[12px] font-medium text-destructive-foreground hover:opacity-90"
+              >
+                Revoke Credentials
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
       {/* Edit Node Allocation & Pool Modal */}
       {editNodeTarget && (
         <div
@@ -1865,6 +2998,10 @@ export function WorkersPage({
                 </select>
               </div>
 
+              <p className="text-[11px] text-muted-foreground">
+                Migrates sandbox disks in this pool onto the destination worker/pool.
+              </p>
+
               <div className="space-y-1.5 pt-1">
                 <label className="flex items-center gap-2 text-foreground">
                   <input
@@ -1873,25 +3010,7 @@ export function WorkersPage({
                     onChange={(e) => setMigrateWorkersFlag(e.target.checked)}
                     className="accent-primary"
                   />
-                  <span>Migrate worker nodes into destination pool</span>
-                </label>
-                <label className="flex items-center gap-2 text-foreground">
-                  <input
-                    type="checkbox"
-                    checked={migrateSandboxesFlag}
-                    onChange={(e) => setMigrateSandboxesFlag(e.target.checked)}
-                    className="accent-primary"
-                  />
-                  <span>Migrate sandboxes to destination pool/worker</span>
-                </label>
-                <label className="flex items-center gap-2 text-foreground">
-                  <input
-                    type="checkbox"
-                    checked={migrateForceFlag}
-                    onChange={(e) => setMigrateForceFlag(e.target.checked)}
-                    className="accent-primary"
-                  />
-                  <span>Force stop &amp; migrate running sandboxes</span>
+                  <span>Also move worker nodes into destination pool</span>
                 </label>
               </div>
             </div>
@@ -1909,6 +3028,112 @@ export function WorkersPage({
                 className="h-8 bg-primary hover:bg-primary-hover px-3 text-[12px] font-medium text-primary-foreground"
               >
                 Start Pool Migration
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Migrate Worker Modal */}
+      {migrateWorkerTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Migrate Worker"
+        >
+          <form
+            onSubmit={handleMigrateWorkerSubmit}
+            className="w-full max-w-md border border-border bg-background p-5 space-y-4"
+          >
+            <div className="flex items-center justify-between border-b border-border pb-3">
+              <div>
+                <h3 className="text-[14px] font-medium text-foreground">
+                  Migrate Worker &ldquo;{migrateWorkerTarget.name}&rdquo;
+                </h3>
+                <p className="text-[11px] text-muted-foreground">
+                  Evacuate sandboxes off this worker node to other healthy nodes.
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close migrate worker dialog"
+                onClick={() => setMigrateWorkerTarget(null)}
+                className="text-muted-foreground hover:text-foreground"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3 text-[12px]">
+              <div>
+                <label className="block text-[11px] text-muted-foreground mb-1">
+                  Destination Worker Node (optional)
+                </label>
+                <select
+                  aria-label="Destination Worker Node"
+                  value={migrateWorkerDestWorker}
+                  onChange={(e) => setMigrateWorkerDestWorker(e.target.value)}
+                  className="h-8 w-full border border-border bg-background px-2 font-mono text-[12px] text-foreground focus:border-primary focus:outline-none"
+                >
+                  <option value="">Auto-select healthy worker</option>
+                  {workers
+                    .filter((w) => w.id !== migrateWorkerTarget.id)
+                    .map((w) => (
+                      <option key={w.id} value={w.id}>
+                        {w.name} ({w.pool_id} · {w.status})
+                      </option>
+                    ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] text-muted-foreground mb-1">
+                  Destination Pool (optional)
+                </label>
+                <select
+                  aria-label="Destination Pool"
+                  value={migrateWorkerDestPool}
+                  onChange={(e) => setMigrateWorkerDestPool(e.target.value)}
+                  className="h-8 w-full border border-border bg-background px-2 font-mono text-[12px] text-foreground focus:border-primary focus:outline-none"
+                >
+                  <option value="">Keep current pool / auto-place</option>
+                  {pools.map((p) => (
+                    <option key={p.id || p.name} value={p.name}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <p className="text-[11px] text-muted-foreground">
+                Migrates all sandbox disks off this worker host cleanly.
+              </p>
+
+              <label className="flex items-center gap-2 text-foreground pt-1">
+                <input
+                  type="checkbox"
+                  checked={migrateWorkerCordon}
+                  onChange={(e) => setMigrateWorkerCordon(e.target.checked)}
+                  className="accent-primary"
+                />
+                <span>Cordon source worker before migrating</span>
+              </label>
+            </div>
+
+            <div className="flex justify-end gap-2 border-t border-border pt-3">
+              <button
+                type="button"
+                onClick={() => setMigrateWorkerTarget(null)}
+                className="h-8 border border-border bg-background px-3 text-[12px] text-foreground hover:bg-muted/40"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="h-8 bg-primary hover:bg-primary-hover px-3 text-[12px] font-medium text-primary-foreground"
+              >
+                Start Worker Migration
               </button>
             </div>
           </form>

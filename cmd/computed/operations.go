@@ -41,10 +41,7 @@ func newOperationID() string {
 }
 
 func (s *Server) operationStore() *db.Store {
-	if s == nil || s.vmMgr == nil {
-		return nil
-	}
-	return s.vmMgr.GetStore()
+	return s.getStore()
 }
 
 func marshalOperationPayload(v interface{}) string {

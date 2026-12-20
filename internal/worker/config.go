@@ -15,6 +15,8 @@ type Config struct {
 	Name            string `json:"name"`
 	PoolID          string `json:"pool_id,omitempty"`
 	Token           string `json:"token,omitempty"`
+	CredentialsFile string `json:"credentials_file,omitempty"`
+	CACertPath      string `json:"ca_cert_path,omitempty"`
 	StateDir        string `json:"state_dir,omitempty"`
 	MaxVCPUs        int    `json:"max_vcpus,omitempty"`
 	MaxMemoryMB     int    `json:"max_memory_mb,omitempty"`
@@ -23,6 +25,12 @@ type Config struct {
 	// Host runtime. A worker executes jobs inside its own Firecracker VMs, so
 	// it needs the same image, network and cgroup configuration as a daemon.
 	FirecrackerBin        string   `json:"firecracker_bin,omitempty"`
+	JailerEnabled         bool     `json:"jailer_enabled,omitempty"`
+	JailerBinary          string   `json:"jailer_binary,omitempty"`
+	JailerBaseDir         string   `json:"jailer_base_dir,omitempty"`
+	HealthListen          string   `json:"health_listen,omitempty"`
+	AutoInitImages        bool     `json:"auto_init_images,omitempty"`
+	CgroupParent          string   `json:"cgroup_parent,omitempty"`
 	CgroupEnforce         bool     `json:"cgroup_enforce,omitempty"`
 	ImagesDir             string   `json:"images_dir,omitempty"`
 	VMsDir                string   `json:"vms_dir,omitempty"`
@@ -68,6 +76,8 @@ func LoadConfig(path string) (Config, error) {
 	env("COMPUTE_WORKER_NAME", &c.Name)
 	env("COMPUTE_POOL_ID", &c.PoolID)
 	env("COMPUTE_WORKER_TOKEN", &c.Token)
+	env("COMPUTE_CREDENTIALS_FILE", &c.CredentialsFile)
+	env("COMPUTE_CA_CERT", &c.CACertPath)
 	env("COMPUTE_WORKER_STATE_DIR", &c.StateDir)
 	env("COMPUTE_FIRECRACKER_BIN", &c.FirecrackerBin)
 	env("COMPUTE_IMAGES_DIR", &c.ImagesDir)
@@ -149,8 +159,18 @@ func LoadConfig(path string) (Config, error) {
 	if v := strings.TrimSpace(os.Getenv("COMPUTE_WORKER_ALLOW_LOCAL_EXEC")); v != "" {
 		c.AllowLocalExec = envBool(v)
 	}
+	env("COMPUTE_CGROUP_PARENT", &c.CgroupParent)
 	if v := strings.TrimSpace(os.Getenv("COMPUTE_CGROUP_ENFORCE")); v != "" {
 		c.CgroupEnforce = envBool(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("COMPUTE_JAILER_ENABLED")); v != "" {
+		c.JailerEnabled = envBool(v)
+	}
+	env("COMPUTE_JAILER_BIN", &c.JailerBinary)
+	env("COMPUTE_JAILER_DIR", &c.JailerBaseDir)
+	env("COMPUTE_WORKER_HEALTH_LISTEN", &c.HealthListen)
+	if v := strings.TrimSpace(os.Getenv("COMPUTE_WORKER_AUTO_INIT_IMAGES")); v != "" {
+		c.AutoInitImages = envBool(v)
 	}
 	if c.Name == "" {
 		if hn, err := os.Hostname(); err == nil && strings.TrimSpace(hn) != "" {
@@ -168,16 +188,31 @@ func LoadConfig(path string) (Config, error) {
 	if c.VMsDir == "" {
 		c.VMsDir = filepath.Join(c.StateDir, "vms")
 	}
+	if c.SSHKeyPath == "" {
+		c.SSHKeyPath = filepath.Join(c.ImagesDir, "ssh", "id_ed25519")
+	}
 	if c.DefaultKernel == "" {
 		c.DefaultKernel = "vmlinux"
 	}
 	if c.DefaultRootfs == "" {
 		c.DefaultRootfs = "ubuntu-24.04.ext4"
 	}
+	if c.FirecrackerBin == "" {
+		c.FirecrackerBin = "/usr/local/bin/firecracker"
+	}
+	if c.JailerBinary == "" {
+		c.JailerBinary = "/usr/local/bin/jailer"
+	}
+	if c.JailerBaseDir == "" {
+		c.JailerBaseDir = "/srv/jailer"
+	}
+	if c.HealthListen == "" {
+		c.HealthListen = "127.0.0.1:18081"
+	}
 	if c.BootTimeout <= 0 {
 		c.BootTimeout = 90
 	}
-	if c.ControlPlaneURL == "" {
+	if c.ControlPlaneURL == "" && c.CredentialsFile == "" {
 		return c, errors.New("control plane URL is required")
 	}
 	return c, nil
@@ -208,6 +243,10 @@ func parseTOML(b []byte, c *Config) {
 			c.PoolID = v
 		case "token":
 			c.Token = v
+		case "credentials_file":
+			c.CredentialsFile = v
+		case "ca_cert_path":
+			c.CACertPath = v
 		case "state_dir":
 			c.StateDir = v
 		case "max_vcpus":

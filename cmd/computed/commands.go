@@ -175,12 +175,21 @@ func runInitImages(mode, manifestURL, imagesDir, sshKeyPath string) {
 func runCheck(args []string) {
 	fs := flag.NewFlagSet("check", flag.ExitOnError)
 	jsonOut := fs.Bool("json", false, "Print the report as JSON")
+	modeFlag := fs.String("mode", "", "Override daemon mode (all-in-one or master)")
 	_ = fs.Parse(args)
 
 	cfg, _, err := config.ResolveConfig("")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: invalid configuration: %v\n", err)
 		os.Exit(1)
+	}
+	if *modeFlag != "" {
+		norm, err := config.NormalizeMode(*modeFlag)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+		cfg.Server.Mode = norm
 	}
 	report := doctor.Run(cfg)
 	if *jsonOut {

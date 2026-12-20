@@ -348,3 +348,94 @@ func TestWorkerRegistry_DisconnectCleansUpRPCAndTunnels(t *testing.T) {
 		t.Fatalf("pending CallRPC hung after disconnect")
 	}
 }
+
+func TestWorkerRegistry_CancelledCallerContextPreservesWebSocketStream(t *testing.T) {
+	reg := NewWorkerRegistry()
+	srv, disconnected := startRegistryTestServer(t, reg)
+
+	wsCtx, wsCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer wsCancel()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	wsConn, _, err := websocket.Dial(wsCtx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	defer wsConn.Close(websocket.StatusNormalClosure, "done")
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := reg.Get("wrk-rpc-1"); ok {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	gotOpen := make(chan api.WorkerTunnelOpen, 1)
+	go func() {
+		for {
+			_, data, rErr := wsConn.Read(wsCtx)
+			if rErr != nil {
+				return
+			}
+			var head api.WorkerMessage
+			if json.Unmarshal(data, &head) != nil {
+				continue
+			}
+			switch head.Type {
+			case "worker.tunnel.open":
+				var open api.WorkerTunnelOpen
+				_ = json.Unmarshal(data, &open)
+				select {
+				case gotOpen <- open:
+				default:
+				}
+				// Deliberately do not reply immediately so OpenTunnel hits caller timeout.
+			case "worker.rpc.req":
+				var req api.WorkerRPCRequest
+				_ = json.Unmarshal(data, &req)
+				resp := api.WorkerRPCResponse{
+					WorkerMessage: api.WorkerMessage{Version: 1, Type: "worker.rpc.resp", WorkerID: "wrk-rpc-1"},
+					RequestID:     req.RequestID,
+					Result:        json.RawMessage("{}"),
+				}
+				b, _ := json.Marshal(resp)
+				_ = wsConn.Write(wsCtx, websocket.MessageText, b)
+			}
+		}
+	}()
+
+	// 1. Pre-cancelled context on Send must fail cleanly without dropping the shared stream.
+	cancelledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	if err := reg.Send(cancelledCtx, "wrk-rpc-1", map[string]string{"type": "noop"}); err == nil {
+		t.Fatalf("expected error on cancelled Send context")
+	}
+
+	// 2. Short-timed-out OpenTunnel must fail with context error and leave WebSocket alive.
+	dialCtx, dialCancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer dialCancel()
+	if _, err := reg.OpenTunnel(dialCtx, "wrk-rpc-1", "10.0.0.2:22"); err == nil {
+		t.Fatalf("expected OpenTunnel timeout error")
+	}
+
+	select {
+	case open := <-gotOpen:
+		if open.TimeoutMS <= 0 || open.TimeoutMS > 30000 {
+			t.Fatalf("expected positive clamped TimeoutMS, got %d", open.TimeoutMS)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("did not receive worker.tunnel.open frame")
+	}
+
+	select {
+	case <-disconnected:
+		t.Fatalf("shared worker WebSocket stream closed after caller OpenTunnel timeout")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// 3. Subsequent RPC on the same worker stream still succeeds.
+	if err := reg.CallRPC(wsCtx, "wrk-rpc-1", "vm.status", map[string]string{"vm_id": "x"}, nil); err != nil {
+		t.Fatalf("CallRPC failed after cancelled Send / timed-out OpenTunnel: %v", err)
+	}
+}

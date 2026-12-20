@@ -166,10 +166,10 @@ func (s *Server) newWebhookHTTPClient() *http.Client {
 // deliverWebhooks fans an audit event out to every active webhook subscribed to
 // that event. Delivery happens asynchronously so API latency is unaffected.
 func (s *Server) deliverWebhooks(evt *db.AuditEvent) {
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil || evt == nil {
+	if s.getStore() == nil || evt == nil {
 		return
 	}
-	hooks, err := s.vmMgr.GetStore().ListWebhooks(context.Background())
+	hooks, err := s.getStore().ListWebhooks(context.Background())
 	if err != nil {
 		return
 	}
@@ -201,13 +201,13 @@ func webhookSubscribed(events []string, event string) bool {
 
 // recordWebhookResult safely updates delivery statistics on the stored webhook record.
 func (s *Server) recordWebhookResult(hookID string, code int, delivered bool, deliveryErr error) {
-	if s.vmMgr == nil || s.vmMgr.GetStore() == nil || hookID == "" {
+	if s.getStore() == nil || hookID == "" {
 		return
 	}
 	s.webhookStatsMu.Lock()
 	defer s.webhookStatsMu.Unlock()
 
-	latest, err := s.vmMgr.GetStore().GetWebhook(context.Background(), hookID)
+	latest, err := s.getStore().GetWebhook(context.Background(), hookID)
 	if err != nil || latest == nil {
 		return
 	}
@@ -225,7 +225,7 @@ func (s *Server) recordWebhookResult(hookID string, code int, delivered bool, de
 		latest.SuccessRate = "0%"
 	}
 
-	_ = s.vmMgr.GetStore().SaveWebhook(context.Background(), latest)
+	_ = s.getStore().SaveWebhook(context.Background(), latest)
 }
 
 // deliverWebhook performs one signed HTTP delivery and updates delivery stats.

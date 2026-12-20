@@ -128,6 +128,35 @@ type InstanceCreate struct {
 	StartupScript      string            `json:"startup_script,omitempty"`
 	PoolID             string            `json:"pool_id,omitempty"`
 	WorkerID           string            `json:"worker_id,omitempty"`
+	Runtime            string            `json:"runtime,omitempty"`
+	RuntimeConfig      map[string]any    `json:"runtime_config,omitempty"`
+	NetworkID          string            `json:"network_id,omitempty"`
+}
+
+// RuntimeCapability describes the availability and feature flags of a sandbox
+// runtime (e.g. firecracker, qemu, podman) on a worker or across the cluster.
+type RuntimeCapability struct {
+	Kind               string          `json:"kind"`
+	Available          bool            `json:"available"`
+	Version            string          `json:"version,omitempty"`
+	RequiresKVM        bool            `json:"requires_kvm"`
+	SupportsSuspend    bool            `json:"supports_suspend"`
+	SupportsDiskExport bool            `json:"supports_disk_export"`
+	SupportsConsole    bool            `json:"supports_console"`
+	SupportsBridgeNet  bool            `json:"supports_bridge_net"`
+	ReasonUnavailable  string          `json:"reason_unavailable,omitempty"`
+	Features           map[string]bool `json:"features,omitempty"`
+}
+
+// ClusterCapabilitiesResponse reports cluster-wide runtime capabilities,
+// defaults, protocol version, and active scheduling policy.
+type ClusterCapabilitiesResponse struct {
+	DefaultRuntime   string                       `json:"default_runtime"`
+	ProtocolVersion  int                          `json:"protocol_version"`
+	Runtimes         map[string]RuntimeCapability `json:"runtimes"`
+	DefaultImages    map[string]string            `json:"default_images,omitempty"`
+	SchedulingPolicy ClusterSchedulingPolicy      `json:"scheduling_policy"`
+	Features         []string                     `json:"features,omitempty"`
 }
 
 type APIKeyCreateReq struct {
@@ -319,11 +348,11 @@ type UpdateWorkerRequest struct {
 	Status          *string            `json:"status,omitempty"`
 }
 
-// MigrateVMRequest migrates a sandbox to a target worker or pool.
+// MigrateVMRequest migrates a sandbox disk to a target worker or pool.
 type MigrateVMRequest struct {
 	TargetWorkerID string `json:"target_worker_id,omitempty"`
 	TargetPoolID   string `json:"target_pool_id,omitempty"`
-	Force          bool   `json:"force,omitempty"`
+	Start          *bool  `json:"start,omitempty"`
 }
 
 // MigratePoolRequest moves workers and/or sandboxes out of a pool.
@@ -332,7 +361,6 @@ type MigratePoolRequest struct {
 	TargetWorkerID   string `json:"target_worker_id,omitempty"`
 	MigrateWorkers   bool   `json:"migrate_workers,omitempty"`
 	MigrateSandboxes bool   `json:"migrate_sandboxes,omitempty"`
-	Force            bool   `json:"force,omitempty"`
 }
 
 // PoolMigrationResponse summarizes a pool migration operation.
@@ -344,6 +372,24 @@ type PoolMigrationResponse struct {
 	SandboxesMigrated int      `json:"sandboxes_migrated"`
 	SandboxesFailed   int      `json:"sandboxes_failed"`
 	MovedWorkerIDs    []string `json:"moved_worker_ids"`
+	MigratedVMIDs     []string `json:"migrated_vm_ids"`
+	Errors            []string `json:"errors,omitempty"`
+}
+
+// MigrateWorkerRequest migrates all sandboxes off a worker node.
+type MigrateWorkerRequest struct {
+	TargetWorkerID string `json:"target_worker_id,omitempty"`
+	TargetPoolID   string `json:"target_pool_id,omitempty"`
+	CordonSource   bool   `json:"cordon_source,omitempty"`
+}
+
+// WorkerMigrationResponse summarizes a worker node migration operation.
+type WorkerMigrationResponse struct {
+	SourceWorkerID    string   `json:"source_worker_id"`
+	TargetWorkerID    string   `json:"target_worker_id,omitempty"`
+	TargetPoolID      string   `json:"target_pool_id,omitempty"`
+	SandboxesMigrated int      `json:"sandboxes_migrated"`
+	SandboxesFailed   int      `json:"sandboxes_failed"`
 	MigratedVMIDs     []string `json:"migrated_vm_ids"`
 	Errors            []string `json:"errors,omitempty"`
 }
@@ -378,4 +424,161 @@ type BulkVMsResponse struct {
 	// request, in item order. Each ID can be resolved through
 	// GET /api/v1/operations/{id} while the work is still in flight.
 	OperationIDs []string `json:"operation_ids,omitempty"`
+}
+
+// NetworkCreateRequest creates a named virtual network overlay.
+type NetworkCreateRequest struct {
+	Name       string `json:"name"`
+	CIDR       string `json:"cidr,omitempty"`
+	EgressMode string `json:"egress_mode,omitempty"`
+	DNSEnabled *bool  `json:"dns_enabled,omitempty"`
+}
+
+// NetworkResponse describes a virtual network overlay and its allocation count.
+type NetworkResponse struct {
+	ID               string `json:"id"`
+	OwnerID          string `json:"owner_id"`
+	Name             string `json:"name"`
+	CIDR             string `json:"cidr"`
+	GatewayIP        string `json:"gateway_ip"`
+	VNI              int    `json:"vni"`
+	EgressMode       string `json:"egress_mode"`
+	DNSEnabled       bool   `json:"dns_enabled"`
+	AllocationsCount int    `json:"allocations_count"`
+	CreatedAt        int64  `json:"created_at"`
+	UpdatedAt        int64  `json:"updated_at"`
+}
+
+// NetworkAllocationResponse describes an IP/MAC allocation within a virtual network.
+type NetworkAllocationResponse struct {
+	ID        string `json:"id"`
+	NetworkID string `json:"network_id"`
+	IP        string `json:"ip"`
+	VMID      string `json:"vm_id"`
+	VMName    string `json:"vm_name,omitempty"`
+	Runtime   string `json:"runtime,omitempty"`
+	MAC       string `json:"mac"`
+	NodeID    string `json:"node_id,omitempty"`
+	CreatedAt int64  `json:"created_at"`
+}
+
+// NodeInviteCreateRequest creates a short-lived, hashed worker join invite token.
+type NodeInviteCreateRequest struct {
+	Name             string            `json:"name,omitempty"`
+	PoolID           string            `json:"pool_id,omitempty"`
+	Labels           map[string]string `json:"labels,omitempty"`
+	Runtimes         []string          `json:"runtimes,omitempty"`
+	Reusable         bool              `json:"reusable,omitempty"`
+	MaxUses          int               `json:"max_uses,omitempty"`
+	ExpiresInSeconds int               `json:"expires_in_seconds,omitempty"`
+}
+
+// NodeInviteResponse describes a node join invite. Token, InstallCommand, and
+// DockerComposeCommand are populated only once on POST create and never returned
+// on subsequent GET calls.
+type NodeInviteResponse struct {
+	ID                   string            `json:"id"`
+	TokenPrefix          string            `json:"token_prefix"`
+	Token                string            `json:"token,omitempty"`
+	Name                 string            `json:"name,omitempty"`
+	PoolID               string            `json:"pool_id"`
+	Labels               map[string]string `json:"labels,omitempty"`
+	Runtimes             []string          `json:"runtimes,omitempty"`
+	Reusable             bool              `json:"reusable"`
+	MaxUses              int               `json:"max_uses"`
+	UseCount             int               `json:"use_count"`
+	CreatedBy            string            `json:"created_by,omitempty"`
+	ExpiresAt            int64             `json:"expires_at"`
+	RevokedAt            *int64            `json:"revoked_at,omitempty"`
+	CreatedAt            int64             `json:"created_at"`
+	InstallCommand       string            `json:"install_command,omitempty"`
+	DockerComposeCommand string            `json:"docker_compose_command,omitempty"`
+}
+
+// NodeJoinRequest exchanges an invite token for a unique per-node bearer credential.
+type NodeJoinRequest struct {
+	Token        string                       `json:"token"`
+	Name         string                       `json:"name,omitempty"`
+	Arch         string                       `json:"arch,omitempty"`
+	AgentVersion string                       `json:"agent_version,omitempty"`
+	Runtimes     map[string]RuntimeCapability `json:"runtimes,omitempty"`
+	Capabilities map[string]interface{}       `json:"capabilities,omitempty"`
+	WGPublicKey  string                       `json:"wg_public_key,omitempty"`
+	WGEndpoint   string                       `json:"wg_endpoint,omitempty"`
+}
+
+// NodeJoinResponse returns the one-time per-node bearer credential and control-plane endpoints.
+type NodeJoinResponse struct {
+	NodeID          string   `json:"node_id"`
+	Name            string   `json:"name"`
+	PoolID          string   `json:"pool_id"`
+	Credential      string   `json:"credential"`
+	ControlPlaneURL string   `json:"control_plane_url"`
+	WSURL           string   `json:"ws_url"`
+	Runtimes        []string `json:"runtimes,omitempty"`
+}
+
+// ProjectEnvRecord describes a cached, content-addressed project environment artifact.
+type ProjectEnvRecord struct {
+	ID          string `json:"id"`
+	OwnerID     string `json:"owner_id,omitempty"`
+	ProjectName string `json:"project_name"`
+	EnvHash     string `json:"env_hash"`
+	Runtime     string `json:"runtime"`
+	Arch        string `json:"arch"`
+	ArtifactRef string `json:"artifact_ref,omitempty"`
+	SpecJSON    string `json:"spec_json"`
+	SizeBytes   int64  `json:"size_bytes"`
+	Status      string `json:"status"`
+	LastUsedAt  string `json:"last_used_at"`
+	CreatedAt   string `json:"created_at"`
+}
+
+// ProjectEnvResolveRequest resolves a project environment cache entry and optional warm VM lease.
+type ProjectEnvResolveRequest struct {
+	ProjectName string `json:"project_name"`
+	ProjectKey  string `json:"project_key,omitempty"`
+	EnvHash     string `json:"env_hash"`
+	Runtime     string `json:"runtime,omitempty"`
+	Arch        string `json:"arch,omitempty"`
+	SpecJSON    string `json:"spec_json,omitempty"`
+	Lifecycle   string `json:"lifecycle,omitempty"`
+	Fresh       bool   `json:"fresh,omitempty"`
+}
+
+// ProjectEnvResolveResponse reports cache hit status and warm VM lease acquisition for a resolve request.
+type ProjectEnvResolveResponse struct {
+	Environment            ProjectEnvRecord `json:"environment"`
+	CacheHit               bool             `json:"cache_hit"`
+	WarmVMID               string           `json:"warm_vm_id,omitempty"`
+	LeaseAcquired          bool             `json:"lease_acquired"`
+	LeaseToken             string           `json:"lease_token,omitempty"`
+	EphemeralCloneRequired bool             `json:"ephemeral_clone_required"`
+	TargetArch             string           `json:"target_arch"`
+}
+
+// ProjectEnvReleaseLeaseRequest releases a previously acquired warm project VM lease.
+type ProjectEnvReleaseLeaseRequest struct {
+	ProjectKey string `json:"project_key"`
+	LeaseToken string `json:"lease_token"`
+}
+
+// ProjectEnvReadyRequest marks a project environment artifact as ready (or updates its status).
+type ProjectEnvReadyRequest struct {
+	ArtifactRef string `json:"artifact_ref,omitempty"`
+	SizeBytes   int64  `json:"size_bytes,omitempty"`
+	Status      string `json:"status,omitempty"`
+}
+
+// ProjectEnvPruneRequest configures TTL and LRU cache eviction for project environments.
+type ProjectEnvPruneRequest struct {
+	MaxCacheGB float64 `json:"max_cache_gb,omitempty"`
+	TTLHours   int     `json:"ttl_hours,omitempty"`
+}
+
+// ProjectEnvPruneResponse summarizes the project environments evicted by a prune operation.
+type ProjectEnvPruneResponse struct {
+	PrunedCount int      `json:"pruned_count"`
+	FreedBytes  int64    `json:"freed_bytes"`
+	PrunedIDs   []string `json:"pruned_ids"`
 }

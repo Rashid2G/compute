@@ -12,7 +12,7 @@ import (
 )
 
 func TestIngressURL(t *testing.T) {
-	client := &DaemonClient{baseURL: "http://127.0.0.1:18080"}
+	client := NewDaemonClient("http://127.0.0.1:18080")
 	cases := map[string]string{
 		"/preview/@alice/web/8080/": "http://127.0.0.1:18080/preview/@alice/web/8080/",
 		"https://web.compute.dev/":  "https://web.compute.dev/",
@@ -96,7 +96,8 @@ func TestDaemonClientExposePort(t *testing.T) {
 }
 
 func TestIngressURLUsesAdvertisedPublicURL(t *testing.T) {
-	client := &DaemonClient{baseURL: "http://127.0.0.1:18080", publicURL: "https://compute-lab.tailb1be99.ts.net"}
+	client := NewDaemonClient("http://127.0.0.1:18080")
+	client.SetPublicURL("https://compute-lab.tailb1be99.ts.net")
 	if got, want := ingressURL(client, "/preview/web/8080/"), "https://compute-lab.tailb1be99.ts.net/preview/web/8080/"; got != want {
 		t.Fatalf("ingressURL = %q, want %q", got, want)
 	}

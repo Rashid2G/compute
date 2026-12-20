@@ -4,6 +4,7 @@
 package doctor
 
 import (
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
@@ -43,6 +44,37 @@ type Report struct {
 	Checks []Check `json:"checks"`
 }
 
+// WorkerCheckConfig defines parameters checked on a compute worker host.
+type WorkerCheckConfig struct {
+	DataDir            string
+	ImagesDir          string
+	VMsDir             string
+	DBPath             string
+	FirecrackerBin     string
+	DefaultKernel      string
+	DefaultRootfs      string
+	SSHKeyPath         string
+	BridgeName         string
+	MinFreeDiskSpaceMB int64
+	JailerEnabled      bool
+	JailerBinary       string
+}
+
+type runtimeCheckParams struct {
+	Mode               string
+	DBPath             string
+	ImagesDir          string
+	DefaultKernel      string
+	DefaultRootfs      string
+	SSHKeyPath         string
+	FirecrackerBin     string
+	BridgeName         string
+	MinFreeDiskSpaceMB int64
+	JailerEnabled      bool
+	JailerBinary       string
+	IncludeBridge      bool
+}
+
 // Run executes the readiness checks for cfg.
 func Run(cfg config.GlobalConfig) Report {
 	return run(cfg, true)
@@ -54,25 +86,157 @@ func Preflight(cfg config.GlobalConfig) Report {
 	return run(cfg, false)
 }
 
+// RunWorker executes full readiness checks for a compute worker node.
+func RunWorker(cfg WorkerCheckConfig) Report {
+	return runWorker(cfg, true)
+}
+
+// PreflightWorker runs startup checks before worker networking is initialized.
+func PreflightWorker(cfg WorkerCheckConfig) Report {
+	return runWorker(cfg, false)
+}
+
 func run(cfg config.GlobalConfig, includeBridge bool) Report {
+	if cfg.IsMasterOnly() {
+		dbPath := firstNonEmpty(cfg.Server.DBPath, "/var/lib/compute/data/state.db")
+		checks := []Check{
+			ok("mode", Info, config.ModeMaster),
+			ok("os", Info, runtime.GOOS),
+			ok("arch", Info, runtime.GOARCH),
+			checkDBWritable(dbPath),
+			checkDiskSpace(filepath.Dir(dbPath), cfg.Resources.MinFreeDiskSpaceMB),
+		}
+		return aggregateChecks(checks)
+	}
+
+	return runLocalRuntimeChecks(runtimeCheckParams{
+		Mode:               config.ModeAllInOne,
+		DBPath:             cfg.Server.DBPath,
+		ImagesDir:          cfg.Images.ImagesDir,
+		DefaultKernel:      cfg.Images.DefaultKernel,
+		DefaultRootfs:      cfg.Images.DefaultRootfs,
+		SSHKeyPath:         cfg.Images.SSHKeyPath,
+		FirecrackerBin:     cfg.Server.FirecrackerBin,
+		BridgeName:         cfg.Network.BridgeName,
+		MinFreeDiskSpaceMB: cfg.Resources.MinFreeDiskSpaceMB,
+		JailerEnabled:      cfg.Server.JailerEnabled,
+		JailerBinary:       cfg.Server.JailerBinary,
+		IncludeBridge:      includeBridge,
+	})
+}
+
+func runWorker(cfg WorkerCheckConfig, includeBridge bool) Report {
+	dataDir := firstNonEmpty(cfg.DataDir, "/var/lib/compute")
+	imagesDir := firstNonEmpty(cfg.ImagesDir, filepath.Join(dataDir, "images"))
+	dbPath := firstNonEmpty(cfg.DBPath, filepath.Join(dataDir, "worker", "worker.db"))
+	sshKeyPath := firstNonEmpty(cfg.SSHKeyPath, filepath.Join(imagesDir, "ssh", "id_ed25519"))
+	return runLocalRuntimeChecks(runtimeCheckParams{
+		Mode:               "worker",
+		DBPath:             dbPath,
+		ImagesDir:          imagesDir,
+		DefaultKernel:      firstNonEmpty(cfg.DefaultKernel, "vmlinux"),
+		DefaultRootfs:      firstNonEmpty(cfg.DefaultRootfs, config.DefaultRootfsName),
+		SSHKeyPath:         sshKeyPath,
+		FirecrackerBin:     firstNonEmpty(cfg.FirecrackerBin, "/usr/local/bin/firecracker"),
+		BridgeName:         firstNonEmpty(cfg.BridgeName, "mft3br0"),
+		MinFreeDiskSpaceMB: cfg.MinFreeDiskSpaceMB,
+		JailerEnabled:      cfg.JailerEnabled,
+		JailerBinary:       firstNonEmpty(cfg.JailerBinary, "/usr/local/bin/jailer"),
+		IncludeBridge:      includeBridge,
+	})
+}
+
+type runtimeProbes struct {
+	arch       string
+	openKVM    func() error
+	statFile   func(string) (os.FileInfo, error)
+	lookPath   func(string) (string, error)
+	execOutput func(name string, args ...string) ([]byte, error)
+	geteuid    func() int
+}
+
+func defaultRuntimeProbes() runtimeProbes {
+	return runtimeProbes{
+		arch: runtime.GOARCH,
+		openKVM: func() error {
+			f, err := os.OpenFile("/dev/kvm", os.O_RDWR, 0)
+			if err != nil {
+				return err
+			}
+			_ = f.Close()
+			return nil
+		},
+		statFile: os.Stat,
+		lookPath: exec.LookPath,
+		execOutput: func(name string, args ...string) ([]byte, error) {
+			return exec.Command(name, args...).Output()
+		},
+		geteuid: os.Geteuid,
+	}
+}
+
+func runLocalRuntimeChecks(p runtimeCheckParams) Report {
+	return runLocalRuntimeChecksWith(p, defaultRuntimeProbes())
+}
+
+func runLocalRuntimeChecksWith(p runtimeCheckParams, probes runtimeProbes) Report {
+	kvmCheck := checkKVMWith(probes)
+	fcCheck := checkFirecrackerWith(p.FirecrackerBin, probes)
+	kernelCheck := checkKernel(p.ImagesDir, p.DefaultKernel)
+	rootfsCheck := checkRootfs(p.ImagesDir, p.DefaultRootfs)
+	qemuCheck := checkQEMUWith(probes)
+	podmanCheck := checkPodmanWith(probes)
+
+	var availableRuntimes []string
+	if kvmCheck.OK && fcCheck.OK && kernelCheck.OK && rootfsCheck.OK {
+		availableRuntimes = append(availableRuntimes, "firecracker")
+	}
+	if kvmCheck.OK && qemuCheck.OK {
+		availableRuntimes = append(availableRuntimes, "qemu")
+	}
+	if podmanCheck.OK {
+		availableRuntimes = append(availableRuntimes, "podman")
+	}
+
+	var runtimesCheck Check
+	if len(availableRuntimes) > 0 {
+		runtimesCheck = ok("runtimes", Critical, "available: "+strings.Join(availableRuntimes, ", "))
+		for _, c := range []*Check{&kvmCheck, &fcCheck, &kernelCheck, &rootfsCheck, &qemuCheck, &podmanCheck} {
+			if !c.OK {
+				c.Severity = Warning
+			}
+		}
+	} else {
+		runtimesCheck = fail("runtimes", Critical, "no sandbox runtime is available",
+			"Enable at least one runtime: Firecracker (/dev/kvm + firecracker binary + kernel + ext4 rootfs), QEMU (/dev/kvm + qemu-system-x86_64/qemu-system-aarch64), or Podman (install podman and ensure it is rootful or accessible).")
+	}
+
 	checks := []Check{
+		ok("mode", Info, p.Mode),
 		checkOS(),
 		checkArch(),
 		checkHostNetwork(),
-		checkKVM(),
-		checkFirecracker(cfg.Server.FirecrackerBin),
-		checkKernel(cfg.Images.ImagesDir, cfg.Images.DefaultKernel),
-		checkRootfs(cfg.Images.ImagesDir, cfg.Images.DefaultRootfs),
-		checkSSHKey(cfg.Images.SSHKeyPath),
-		checkImagesDir(cfg.Images.ImagesDir),
-		checkDBWritable(cfg.Server.DBPath),
+		runtimesCheck,
+		kvmCheck,
+		fcCheck,
+		kernelCheck,
+		rootfsCheck,
+		qemuCheck,
+		podmanCheck,
+		checkSSHKey(p.SSHKeyPath),
+		checkImagesDir(p.ImagesDir),
+		checkDBWritable(p.DBPath),
 		checkCgroups(),
-		checkDiskSpace(cfg.Images.ImagesDir, cfg.Resources.MinFreeDiskSpaceMB),
-		checkJailer(cfg.Server.JailerEnabled, cfg.Server.JailerBinary),
+		checkDiskSpace(p.ImagesDir, p.MinFreeDiskSpaceMB),
+		checkJailer(p.JailerEnabled, p.JailerBinary),
 	}
-	if includeBridge {
-		checks = append(checks, checkBridge(cfg.Network.BridgeName))
+	if p.IncludeBridge {
+		checks = append(checks, checkBridge(p.BridgeName))
 	}
+	return aggregateChecks(checks)
+}
+
+func aggregateChecks(checks []Check) Report {
 	report := Report{OK: true, Checks: checks}
 	for _, c := range checks {
 		if !c.OK && c.Severity == Critical {
@@ -128,29 +292,97 @@ func checkHostNetwork() Check {
 }
 
 func checkKVM() Check {
-	f, err := os.OpenFile("/dev/kvm", os.O_RDWR, 0)
-	if err != nil {
+	return checkKVMWith(defaultRuntimeProbes())
+}
+
+func checkKVMWith(probes runtimeProbes) Check {
+	if err := probes.openKVM(); err != nil {
 		return fail("kvm", Critical, fmt.Sprintf("/dev/kvm is not readable/writable: %v", err),
 			"Enable nested virtualization on the host, load the kvm module, and pass /dev/kvm into the container (chmod 666 /dev/kvm or add the user to the kvm group).")
 	}
-	_ = f.Close()
 	return ok("kvm", Critical, "/dev/kvm read/write")
 }
 
 func checkFirecracker(path string) Check {
+	return checkFirecrackerWith(path, defaultRuntimeProbes())
+}
+
+func checkFirecrackerWith(path string, probes runtimeProbes) Check {
 	if path == "" {
 		path = "firecracker"
 	}
-	if info, err := os.Stat(path); err == nil {
+	if info, err := probes.statFile(path); err == nil {
 		if info.Mode().IsRegular() && info.Mode().Perm()&0111 != 0 {
 			return ok("firecracker", Critical, path)
 		}
 		return fail("firecracker", Critical, path+" is not executable", "Rebuild the daemon image or install a Firecracker binary and set COMPUTE_FIRECRACKER_BIN.")
 	}
-	if found, err := exec.LookPath(filepath.Base(path)); err == nil {
+	if found, err := probes.lookPath(filepath.Base(path)); err == nil {
 		return ok("firecracker", Critical, found)
 	}
 	return fail("firecracker", Critical, path+" not found", "Install Firecracker (the daemon image bundles it) or set COMPUTE_FIRECRACKER_BIN to its absolute path.")
+}
+
+func qemuBinaryForArch(arch string) string {
+	switch arch {
+	case "amd64":
+		return "qemu-system-x86_64"
+	case "arm64":
+		return "qemu-system-aarch64"
+	default:
+		return "qemu-system-x86_64"
+	}
+}
+
+func checkQEMU() Check {
+	return checkQEMUWith(defaultRuntimeProbes())
+}
+
+func checkQEMUWith(probes runtimeProbes) Check {
+	bin := qemuBinaryForArch(probes.arch)
+	found, err := probes.lookPath(bin)
+	if err != nil {
+		return fail("qemu", Warning, bin+" not found",
+			"Install QEMU (e.g. apt-get install qemu-system-x86 qemu-utils or qemu-system-arm qemu-utils) to enable the QEMU runtime.")
+	}
+	if _, imgErr := probes.lookPath("qemu-img"); imgErr != nil {
+		return ok("qemu", Warning, found+" (qemu-img not found; disk operations may be limited)")
+	}
+	return ok("qemu", Warning, found)
+}
+
+func checkPodman() Check {
+	return checkPodmanWith(defaultRuntimeProbes())
+}
+
+func checkPodmanWith(probes runtimeProbes) Check {
+	found, err := probes.lookPath("podman")
+	if err != nil {
+		return fail("podman", Warning, "podman not found",
+			"Install Podman (e.g. apt-get install podman) to enable the container runtime on non-KVM hosts.")
+	}
+	if probes.geteuid() == 0 {
+		return ok("podman", Warning, found+" (rootful)")
+	}
+	out, infoErr := probes.execOutput(found, "info", "--format", "json")
+	if infoErr != nil {
+		return fail("podman", Warning, fmt.Sprintf("%s is not accessible: %v", found, infoErr),
+			"Ensure podman is configured and accessible for the current user or run as root for rootful podman.")
+	}
+	var info struct {
+		Host struct {
+			Security struct {
+				Rootless *bool `json:"rootless"`
+			} `json:"security"`
+		} `json:"host"`
+	}
+	if err := json.Unmarshal(out, &info); err == nil && info.Host.Security.Rootless != nil {
+		if *info.Host.Security.Rootless {
+			return ok("podman", Warning, found+" (rootless; bridge networking unavailable)")
+		}
+		return ok("podman", Warning, found+" (rootful)")
+	}
+	return ok("podman", Warning, found)
 }
 
 func checkKernel(imagesDir, name string) Check {

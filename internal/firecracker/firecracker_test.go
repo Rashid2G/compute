@@ -58,6 +58,13 @@ func TestFirecrackerClientMock(t *testing.T) {
 				w.WriteHeader(http.StatusNoContent)
 			case "/snapshot/load":
 				w.WriteHeader(http.StatusNoContent)
+			case "/vsock":
+				var vsock VsockConfig
+				json.NewDecoder(r.Body).Decode(&vsock)
+				if vsock.GuestCID != 3 || vsock.UdsPath != "/test/vsock.sock" {
+					t.Errorf("unexpected vsock config: %+v", vsock)
+				}
+				w.WriteHeader(http.StatusNoContent)
 			default:
 				http.NotFound(w, r)
 			}
@@ -83,6 +90,10 @@ func TestFirecrackerClientMock(t *testing.T) {
 
 	if err := client.AttachNetworkInterface(ctx, NetworkInterface{IfaceID: "eth0", GuestMAC: "06:00:ac:10:00:02", HostDevName: "tap0"}); err != nil {
 		t.Fatalf("AttachNetworkInterface failed: %v", err)
+	}
+
+	if err := client.SetVsock(ctx, VsockConfig{VsockID: "vsock", GuestCID: 3, UdsPath: "/test/vsock.sock"}); err != nil {
+		t.Fatalf("SetVsock failed: %v", err)
 	}
 
 	if err := client.StartInstance(ctx); err != nil {
@@ -114,6 +125,7 @@ func TestFirecrackerClientMock(t *testing.T) {
 		"PUT /boot-source",
 		"PUT /drives/rootfs",
 		"PUT /network-interfaces/eth0",
+		"PUT /vsock",
 		"PUT /actions",
 		"PATCH /vm",
 		"PUT /snapshot/create",
@@ -124,5 +136,59 @@ func TestFirecrackerClientMock(t *testing.T) {
 		if !calledEndpoints[ep] {
 			t.Errorf("expected endpoint %s was not called", ep)
 		}
+	}
+}
+
+func TestLoadSnapshotWithOptions_OverridesPayload(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("/tmp", "fc-snap-opt-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	sockPath := filepath.Join(tmpDir, "fc.sock")
+	l, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	defer l.Close()
+
+	var got SnapshotLoadParams
+	server := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPut && r.URL.Path == "/snapshot/load" {
+				if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+					t.Errorf("decode payload: %v", err)
+				}
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			http.NotFound(w, r)
+		}),
+	}
+	go server.Serve(l)
+	defer server.Close()
+
+	client := NewClient(sockPath)
+	err = client.LoadSnapshotWithOptions(context.Background(), SnapshotLoadParams{
+		SnapshotPath: "/vms/v1/vm.snap",
+		MemFilePath:  "/vms/v1/vm.mem",
+		ResumeVM:     true,
+		NetworkOverrides: []NetworkOverride{
+			{IfaceID: "eth0", HostDevName: "mftap-new1"},
+		},
+		VsockOverride: &VsockOverride{UdsPath: "vsock.sock"},
+	})
+	if err != nil {
+		t.Fatalf("LoadSnapshotWithOptions failed: %v", err)
+	}
+	if !got.ResumeVM || got.SnapshotPath != "/vms/v1/vm.snap" || got.MemFilePath != "/vms/v1/vm.mem" {
+		t.Fatalf("unexpected basic fields: %+v", got)
+	}
+	if len(got.NetworkOverrides) != 1 || got.NetworkOverrides[0].IfaceID != "eth0" || got.NetworkOverrides[0].HostDevName != "mftap-new1" {
+		t.Fatalf("unexpected network overrides: %+v", got.NetworkOverrides)
+	}
+	if got.VsockOverride == nil || got.VsockOverride.UdsPath != "vsock.sock" {
+		t.Fatalf("unexpected vsock override: %+v", got.VsockOverride)
 	}
 }

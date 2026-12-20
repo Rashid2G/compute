@@ -10,22 +10,16 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"runtime"
-	"strconv"
+	"sort"
 	"strings"
-	"sync"
 	"syscall"
 	"text/tabwriter"
 	"time"
 
-	"github.com/coder/websocket"
-	"golang.org/x/term"
-
-	"github.com/Rashid2G/compute/internal/db"
 	"github.com/Rashid2G/compute/internal/gui"
 	"github.com/Rashid2G/compute/internal/vm"
 	"github.com/Rashid2G/compute/pkg/api"
@@ -34,7 +28,37 @@ import (
 
 const defaultDaemonAddr = "127.0.0.1:18080"
 
+var globalJSON bool
+
+func shouldJSON(local bool) bool {
+	return local || globalJSON
+}
+
+// extractLeadingJSONFlag peels any leading --json, --json=true, or --json=false
+// flags from args so `compute --json <cmd> ...` and `compute <cmd> --json ...`
+// both work without disturbing arguments after `--`.
+func extractLeadingJSONFlag(args []string) (rest []string, found bool, val bool) {
+	i := 0
+	for i < len(args) {
+		switch args[i] {
+		case "--json", "--json=true":
+			found = true
+			val = true
+			i++
+		case "--json=false":
+			found = true
+			val = false
+			i++
+		default:
+			return args[i:], found, val
+		}
+	}
+	return args[i:], found, val
+}
+
 func main() {
+	globalJSON = false
+
 	daemonAddr := os.Getenv("COMPUTE_DAEMON")
 	if daemonAddr == "" {
 		daemonAddr = os.Getenv("COMPUTE_HOST")
@@ -46,77 +70,104 @@ func main() {
 		daemonAddr = defaultDaemonAddr
 	}
 
-	if len(os.Args) < 2 {
+	rawArgs, foundJSON, jsonVal := extractLeadingJSONFlag(os.Args[1:])
+	if foundJSON {
+		globalJSON = jsonVal
+	}
+
+	if len(rawArgs) < 1 {
 		printCommandError("no command specified.", "", "")
 	}
 
-	cmd := os.Args[1]
+	cmd := rawArgs[0]
+	cmdArgs := rawArgs[1:]
 	if cmd == "-v" || cmd == "--version" || cmd == "-version" {
 		cmd = "version"
 	}
 	client := NewDaemonClient(daemonAddr)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
+	sigCtx, sigCancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer sigCancel()
 
 	switch cmd {
 	case "version", "-v", "--version", "-version":
-		handleVersionCommand(ctx, client, os.Args[2:])
+		handleVersionCommand(ctx, client, cmdArgs)
+		return
+
+	case "capabilities":
+		handleCapabilitiesCommand(ctx, client, cmdArgs)
+		return
+
+	case "run":
+		handleRunCommand(sigCtx, client, cmdArgs)
+		return
+
+	case "env":
+		handleEnvCommand(ctx, client, cmdArgs)
 		return
 
 	case "ssh":
-		handleSandboxSSH(context.Background(), client, os.Args[2:])
+		handleSandboxSSH(context.Background(), client, cmdArgs)
 		return
 
 	case "exec":
-		handleExecCommand(ctx, client, os.Args[2:])
+		handleExecCommand(sigCtx, client, cmdArgs)
 		return
 
 	case "url":
-		handleSandboxURL(ctx, client, os.Args[2:])
+		if globalJSON {
+			cmdArgs = append([]string{"--json"}, cmdArgs...)
+		}
+		handleSandboxURL(ctx, client, cmdArgs)
 		return
 
 	case "expose":
-		handleExposeCommand(ctx, client, os.Args[2:])
+		handleExposeCommand(ctx, client, cmdArgs)
 		return
 
 	case "ports":
-		handlePortsCommand(ctx, client, os.Args[2:])
+		handlePortsCommand(ctx, client, cmdArgs)
 		return
 
 	case "unexpose":
-		handleUnexposeCommand(ctx, client, os.Args[2:])
+		handleUnexposeCommand(ctx, client, cmdArgs)
 		return
 
 	case "auth":
-		handleAuthCommand(ctx, client, os.Args[2:])
+		handleAuthCommand(ctx, client, cmdArgs)
 		return
 
 	case "keys", "key", "ssh-keys":
-		handleKeysCommand(ctx, client, os.Args[2:])
+		handleKeysCommand(ctx, client, cmdArgs)
 		return
 
 	case "sandbox", "vm":
-		handleSandboxCommand(ctx, client, os.Args[2:])
+		handleSandboxCommand(sigCtx, client, cmdArgs)
+		return
+
+	case "container", "containers":
+		handleSandboxCommandWithDefaults(sigCtx, client, cmdArgs, "podman")
 		return
 
 	case "file", "files":
-		handleSandboxFileCommand(ctx, client, os.Args[2:])
+		handleSandboxFileCommand(sigCtx, client, cmdArgs)
 		return
 
 	case "cp":
-		handleSandboxCpCommand(ctx, client, os.Args[2:])
+		handleSandboxCpCommand(sigCtx, client, cmdArgs)
 		return
 
 	case "scp":
-		handleSandboxScpCommand(ctx, client, os.Args[2:])
+		handleSandboxScpCommand(sigCtx, client, cmdArgs)
 		return
 
 	case "process", "processes", "ps":
-		handleSandboxProcessCommand(ctx, client, os.Args[2:])
+		handleSandboxProcessCommand(ctx, client, cmdArgs)
 		return
 
 	case "job", "jobs":
-		handleJobCommand(ctx, client, os.Args[2:])
+		handleJobCommand(sigCtx, client, cmdArgs)
 		return
 
 	case "ci":
@@ -124,27 +175,27 @@ func main() {
 		return
 
 	case "network", "net":
-		handleNetworkCommand(ctx, client, os.Args[2:])
+		handleNetworkCommand(ctx, client, cmdArgs)
 		return
 
-	case "worker", "workers":
-		handleWorkerCommand(ctx, client, os.Args[2:])
+	case "node", "nodes", "worker", "workers":
+		handleWorkerCommand(sigCtx, client, cmdArgs)
 		return
 
 	case "pool", "pools":
-		handlePoolCommand(ctx, client, os.Args[2:])
+		handlePoolCommand(ctx, client, cmdArgs)
 		return
 
 	case "image", "images":
-		handleImageCommand(ctx, client, os.Args[2:])
+		handleImageCommand(sigCtx, client, cmdArgs)
 		return
 
 	case "doctor", "check":
-		handleDoctorCommand(ctx, client, os.Args[2:])
+		handleDoctorCommand(ctx, client, cmdArgs)
 		return
 
 	case "template", "templates":
-		handleTemplateCommand(ctx, client, os.Args[2:])
+		handleTemplateCommand(ctx, client, cmdArgs)
 		return
 
 	case "gui", "web", "ui":
@@ -152,7 +203,7 @@ func main() {
 		port := guiCmd.Int("port", 8080, "Port to serve the Web UI on")
 		addr := guiCmd.String("addr", "0.0.0.0", "Address to bind the Web UI server to")
 		targetDaemon := guiCmd.String("daemon", daemonAddr, "Compute daemon URL/address")
-		guiCmd.Parse(os.Args[2:])
+		guiCmd.Parse(cmdArgs)
 
 		listenAddr := fmt.Sprintf("%s:%d", *addr, *port)
 
@@ -166,14 +217,14 @@ func main() {
 		return
 
 	case "completion", "autocomplete":
-		handleCompletionCommand(os.Args[2:])
+		handleCompletionCommand(cmdArgs)
 		return
 
 	case "__complete":
-		if len(os.Args) >= 3 {
+		if len(cmdArgs) >= 1 {
 			quickCtx, quickCancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
 			defer quickCancel()
-			switch os.Args[2] {
+			switch cmdArgs[0] {
 			case "vms", "sandboxes":
 				vms, err := client.ListVMs(quickCtx)
 				if err == nil {
@@ -238,7 +289,7 @@ func main() {
 						}
 					}
 				}
-			case "workers":
+			case "workers", "nodes":
 				workers, err := client.ListWorkers(quickCtx)
 				if err == nil {
 					seen := make(map[string]bool)
@@ -284,8 +335,8 @@ func main() {
 		}
 
 	case "help", "-h", "--help":
-		if len(os.Args) > 2 {
-			if help, ok := commandHelp[os.Args[2]]; ok {
+		if len(cmdArgs) > 0 {
+			if help, ok := commandHelp[cmdArgs[0]]; ok {
 				fmt.Println(help)
 				return
 			}
@@ -294,6 +345,24 @@ func main() {
 		return
 
 	default:
+		cwd, err := os.Getwd()
+		if err == nil {
+			action, target, hint := resolveFallbackDispatch(cmd, cmdArgs, cwd)
+			switch action {
+			case "script", "run":
+				exitCode := runProjectCommand(sigCtx, client, cwd, target, os.Stdout, os.Stderr)
+				if exitCode != 0 {
+					os.Exit(exitCode)
+				}
+				return
+			case "typo":
+				fmt.Fprintf(os.Stderr, "Error: Unknown command '%s'. %s\n", cmd, hint)
+				os.Exit(1)
+			case "error":
+				fmt.Fprintf(os.Stderr, "Error: %s\n", hint)
+				os.Exit(1)
+			}
+		}
 		printCommandError(fmt.Sprintf("Unknown command '%s'.", cmd), "", "")
 	}
 }
@@ -306,11 +375,15 @@ func printUsageTo(w io.Writer) {
 	fmt.Fprintln(w, "Usage: compute <command> [subcommand] [options]")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Core Commands:")
+	fmt.Fprintln(w, "  run                Run a command inside the project's cached compute.json environment")
+	fmt.Fprintln(w, "  env                Manage declarative compute.json project environments (init, status, rebuild, clean)")
 	fmt.Fprintln(w, "  auth               User accounts, authentication and API keys (login, signup, whoami, keys, logout)")
-	fmt.Fprintln(w, "  sandbox, vm        Manage isolated compute sandboxes (list, create, start, stop, exec, ssh, delete, info)")
+	fmt.Fprintln(w, "  sandbox, vm        Manage isolated compute sandboxes (list, create, start, stop, exec, ssh, console, migrate, delete, info)")
+	fmt.Fprintln(w, "  container          Manage Podman container sandboxes (alias for sandbox with --runtime podman)")
 	fmt.Fprintln(w, "  job, jobs          Run and monitor distributed compute jobs (run, list, info, logs, cancel)")
-	fmt.Fprintln(w, "  worker, workers    Manage worker nodes and enrollments (token create, list, info, cordon, drain, delete)")
-	fmt.Fprintln(w, "  pool, pools        Manage worker pools (list, create, delete)")
+	fmt.Fprintln(w, "  node, worker       Manage cluster nodes and invites (invite, invites, list, info, cordon, uncordon, drain, migrate, revoke, delete)")
+	fmt.Fprintln(w, "  pool, pools        Manage worker pools (list, create, migrate, delete)")
+	fmt.Fprintln(w, "  network, net       Manage named shared networks and cluster networking (create, list, inspect, delete, allocations, info, prune)")
 	fmt.Fprintln(w, "  image, images      Manage base and custom rootfs images (list, build, inspect, delete)")
 	fmt.Fprintln(w, "  template, templates Manage VM disk templates (list, create, launch, inspect, delete)")
 	fmt.Fprintln(w, "  keys               Manage saved SSH public keys (list, add, update, apply, delete)")
@@ -326,6 +399,7 @@ func printUsageTo(w io.Writer) {
 	fmt.Fprintln(w, "  expose             Publish a sandbox port on the daemon ingress URL (--private, --subdomain)")
 	fmt.Fprintln(w, "  ports              List guest ports exposed on a sandbox")
 	fmt.Fprintln(w, "  unexpose           Remove a sandbox port exposure")
+	fmt.Fprintln(w, "  capabilities       Display cluster default runtime, available runtimes, default images, and scheduling policy (--json)")
 	fmt.Fprintln(w, "  doctor, check      Print daemon readiness checks with remediation for failures")
 	fmt.Fprintln(w, "  version, -v        Display version, build, and release information (--client, --short, --json)")
 	fmt.Fprintln(w, "  gui, web, ui       Launch the Web UI dashboard (--port, --addr, --daemon)")
@@ -333,990 +407,130 @@ func printUsageTo(w io.Writer) {
 	fmt.Fprintln(w, "  help               Show help documentation")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Global Options:")
-	fmt.Fprintln(w, "  COMPUTE_DAEMON      Daemon address (default: 127.0.0.1:18080)")
+	fmt.Fprintln(w, "  --json             Output JSON where supported (works before or after subcommands)")
+	fmt.Fprintln(w, "  COMPUTE_DAEMON     Daemon address (default: 127.0.0.1:18080)")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "Project Shorthand:")
+	fmt.Fprintln(w, "  Inside a directory containing compute.json, unknown commands run inside the")
+	fmt.Fprintln(w, "  project environment (matching scripts in compute.json execute via sh -c).")
+	fmt.Fprintln(w, "  Built-in commands always take precedence; distance-1 typos prompt to disambiguate.")
 }
 
-// queuedVMReason returns the admission-queue reason for a VM, or "" when the
-// VM is not queued (or the queue cannot be read).
-func queuedVMReason(ctx context.Context, client *DaemonClient, vmID string) string {
-	queue, err := client.GetQueue(ctx)
+func handleCapabilitiesCommand(ctx context.Context, client *DaemonClient, args []string) {
+	if printHelpIfRequested("capabilities", args) {
+		return
+	}
+	fs := flag.NewFlagSet("capabilities", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	asJSON := fs.Bool("json", false, "Output cluster capabilities as JSON")
+	if err := fs.Parse(reorderFlagsFirst(args, nil)); err != nil {
+		printCommandError("invalid capabilities flags.", "Usage: compute capabilities [--json]", "capabilities")
+	}
+
+	caps, err := client.GetCapabilities(ctx)
 	if err != nil {
-		return ""
-	}
-	for _, item := range queue.QueuedVMs {
-		if item != nil && item.VMID == vmID {
-			return item.Reason
-		}
-	}
-	return ""
-}
-
-// printQueuedHint explains why a sandbox is waiting instead of booting.
-func printQueuedHint(ctx context.Context, client *DaemonClient, v *db.VM) {
-	reason := queuedVMReason(ctx, client, v.ID)
-	if reason == "" {
-		reason = "host capacity is insufficient for the requested resources"
-	}
-	fmt.Printf("  Queue reason:  %s\n", reason)
-	fmt.Printf("  Hint:          stop a running sandbox or free host resources; for a smaller\n")
-	fmt.Printf("                 request use --memory/--vcpus, then run 'compute sandbox start %s'\n", v.Name)
-}
-
-// Sandbox command implementation
-func handleSandboxCommand(ctx context.Context, client *DaemonClient, args []string) {
-	if printHelpIfRequested("sandbox", args) {
-		return
-	}
-	if len(args) == 0 {
-		fmt.Printf("%s\n\n", commandHelp["sandbox"])
-		return
-	}
-	if args[0] == "list" || args[0] == "ls" {
-		vms, err := client.ListVMs(ctx)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error listing sandboxes: %v\n", err)
-			os.Exit(1)
-		}
-		if len(vms) == 0 {
-			fmt.Println("No sandboxes found. Create one with: compute sandbox create --name <name>")
-			return
-		}
-		writeSandboxList(os.Stdout, vms)
-		return
-	}
-
-	sub := args[0]
-	subArgs := args[1:]
-	switch sub {
-	case "create":
-		createCmd := flag.NewFlagSet("sandbox create", flag.ExitOnError)
-		name := createCmd.String("name", "", "Human-readable sandbox name")
-		tier := createCmd.String("tier", "", "VM tier ('1vcpu', '2vcpu', '4vcpu')")
-		vcpus := createCmd.Int("vcpus", 0, "Number of vCPUs: 1, 2, or 4")
-		mem := createCmd.Int("memory", 0, "Memory size in MiB")
-		disk := createCmd.Int("disk", 0, "Disk size in GiB or MiB")
-		image := createCmd.String("image", "", "Base image name")
-		template := createCmd.String("template", "", "Template name or ID")
-		sshKey := createCmd.String("ssh-key", "", "SSH public key name or path")
-		noSSHKey := createCmd.Bool("no-ssh-key", false, "Exclude the account's default SSH key from this sandbox")
-		sshPassword := createCmd.String("ssh-password", "", "Optional SSH password for compute/root (min 8 chars; use '-' to read from stdin)")
-		networkIsolation := createCmd.String("network-isolation", "", "Sandbox network isolation mode: 'account' (communicate with account sandboxes) or 'isolated' (own sandbox only)")
-		isolated := createCmd.Bool("isolated", false, "Isolate this sandbox on its own network (shorthand for --network-isolation isolated)")
-		protected := createCmd.Bool("protected", false, "Enable deletion protection")
-		startupScript := createCmd.String("startup-script", "", "Bash startup script string, '-' to read from stdin, or path to script file")
-		startupScriptFile := createCmd.String("startup-script-file", "", "Path to bash startup script file")
-		buildCommand := createCmd.String("command", "", "Command to execute inside the sandbox on build/start")
-		createCmd.StringVar(buildCommand, "build-command", "", "Alias for --command")
-		execUser := createCmd.String("user", "compute", "User to run the build command as (default: compute)")
-		startNow := createCmd.Bool("start", false, "Immediately boot/start the sandbox after creation")
-		bootNow := createCmd.Bool("boot", false, "Alias for --start")
-		createCmd.Parse(subArgs)
-
-		isolatedSet := false
-		createCmd.Visit(func(f *flag.Flag) {
-			if f.Name == "isolated" {
-				isolatedSet = true
-			}
-		})
-		var isolatedPtr *bool
-		if isolatedSet {
-			val := *isolated
-			isolatedPtr = &val
-		}
-
-		scriptContent := ""
-		if strings.TrimSpace(*startupScriptFile) != "" {
-			filePath := expandHome(strings.TrimSpace(*startupScriptFile))
-			data, err := os.ReadFile(filePath)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Error reading startup script file %s: %v\n", *startupScriptFile, err)
-				os.Exit(1)
-			}
-			scriptContent = string(data)
-		} else if strings.TrimSpace(*startupScript) != "" {
-			candidate := strings.TrimSpace(*startupScript)
-			if candidate == "-" {
-				data, err := io.ReadAll(os.Stdin)
-				if err != nil {
-					fmt.Fprintf(os.Stderr, "Error reading startup script from stdin: %v\n", err)
-					os.Exit(1)
-				}
-				scriptContent = string(data)
-			} else if info, err := os.Stat(expandHome(candidate)); err == nil && !info.IsDir() {
-				data, err := os.ReadFile(expandHome(candidate))
-				if err != nil {
-					fmt.Fprintf(os.Stderr, "Error reading startup script file %s: %v\n", candidate, err)
-					os.Exit(1)
-				}
-				scriptContent = string(data)
-			} else {
-				scriptContent = *startupScript
-			}
-		}
-
-		password := *sshPassword
-		if password == "-" {
-			data, err := io.ReadAll(os.Stdin)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Error reading SSH password from stdin: %v\n", err)
-				os.Exit(1)
-			}
-			password = strings.TrimRight(string(data), "\r\n")
-		}
-		// --ssh-key accepts a saved key name/ID, a literal public key, or a path
-		// to a public key file. Files and literals are sent inline; names are
-		// resolved by the daemon against the caller's account keys.
-		sshKeyID := ""
-		sshPublicKey := ""
-		if strings.TrimSpace(*sshKey) != "" {
-			candidate := strings.TrimSpace(*sshKey)
-			if looksLikePublicKey(candidate) {
-				sshPublicKey = candidate
-			} else if data, err := os.ReadFile(expandHome(candidate)); err == nil && len(data) > 0 {
-				sshPublicKey = strings.TrimSpace(string(data))
-			} else {
-				sshKeyID = candidate
-			}
-			if sshPublicKey != "" {
-				if err := validatePublicKey(sshPublicKey); err != nil {
-					fmt.Fprintf(os.Stderr, "Error reading SSH key %s: %v\n", candidate, err)
-					os.Exit(1)
-				}
-			}
-		}
-		v, err := client.CreateVM(ctx, vm.CreateRequest{
-			Name:             *name,
-			Tier:             *tier,
-			VCPUs:            *vcpus,
-			MemoryMB:         *mem,
-			DiskMB:           *disk,
-			Image:            *image,
-			Template:         *template,
-			SSHKeyID:         sshKeyID,
-			SSHPublicKey:     sshPublicKey,
-			SSHNoDefaultKey:  *noSSHKey,
-			SSHPassword:      password,
-			Protected:        protected,
-			StartupScript:    scriptContent,
-			Command:          *buildCommand,
-			ExecUser:         *execUser,
-			NetworkIsolation: *networkIsolation,
-			Isolated:         isolatedPtr,
-		})
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error creating sandbox: %v\n", err)
-			os.Exit(1)
-		}
-		protMsg := ""
-		if v.Protected {
-			protMsg = " [protected]"
-		}
-		netMode := v.NetworkIsolation
-		if netMode == "" {
-			netMode = db.NetworkIsolationAccount
-		}
-		fmt.Printf("Sandbox Created: ID=%s Name=%s IP=%s Status=%s Network=%s%s (vCPUs=%d, RAM=%dMB)\n",
-			v.ID, v.Name, v.IPAddress, v.Status, netMode, protMsg, v.VCPUs, v.MemoryMB)
-		if v.SSHPasswordEnabled {
-			fmt.Println("SSH auth:        password enabled for compute and root (embedded public keys also accepted)")
-		} else {
-			fmt.Println("SSH auth:        public key only (no SSH password configured)")
-		}
-		if v.StartupScript != "" {
-			fmt.Printf("Startup script:  configured (%d bytes bash script)\n", len(v.StartupScript))
-		}
-
-		if *startNow || *bootNow {
-			fmt.Printf("Booting sandbox %s...\n", v.Name)
-			runningVM, err := client.RunVM(ctx, v.ID)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Error booting sandbox %s: %v\n", v.Name, err)
-				os.Exit(1)
-			}
-			v = runningVM
-			fmt.Printf("Sandbox Started: ID=%s Name=%s IP=%s Status=%s\n",
-				v.ID, v.Name, v.IPAddress, v.Status)
-			if v.Status == db.StatusQueued {
-				printQueuedHint(ctx, client, v)
-			}
-		}
-
-		if *buildCommand != "" {
-			if !(*startNow || *bootNow) {
-				fmt.Printf("Booting sandbox %s for build command execution...\n", v.Name)
-				runningVM, err := client.RunVM(ctx, v.ID)
-				if err != nil {
-					fmt.Fprintf(os.Stderr, "Error booting sandbox %s: %v\n", v.Name, err)
-					os.Exit(1)
-				}
-				v = runningVM
-				fmt.Printf("Sandbox Started: ID=%s Name=%s IP=%s Status=%s\n",
-					v.ID, v.Name, v.IPAddress, v.Status)
-			}
-			fmt.Printf("Executing build command on %s (%s):\n", v.Name, *buildCommand)
-			exitCode := 0
-			streamErr := ""
-			err := client.ExecVMStream(ctx, v.ID, vm.ExecRequest{
-				Command: *buildCommand,
-				User:    *execUser,
-			}, func(ev vm.ExecStreamEvent) error {
-				if ev.Data != "" {
-					if ev.Stream == "stderr" {
-						fmt.Fprint(os.Stderr, ev.Data)
-					} else {
-						fmt.Fprint(os.Stdout, ev.Data)
-					}
-				}
-				if ev.Error != "" {
-					streamErr = ev.Error
-				}
-				if ev.ExitCode != nil {
-					exitCode = *ev.ExitCode
-				}
-				return nil
-			})
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Build command error: %v\n", err)
-				os.Exit(1)
-			}
-			if streamErr != "" {
-				fmt.Fprintf(os.Stderr, "Build command error: %s\n", streamErr)
-			}
-			if exitCode != 0 {
-				fmt.Fprintf(os.Stderr, "Build command exited with code %d\n", exitCode)
-				os.Exit(exitCode)
-			}
-			fmt.Printf("Build command completed successfully (exit 0).\n")
-		}
-
-	case "start", "run":
-		if len(subArgs) < 1 {
-			printCommandError("missing required argument for 'sandbox start'.", "Usage: compute sandbox start <name|id|pattern>...", "sandbox")
-		}
-		targets, err := resolveSandboxTargets(ctx, client, subArgs)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error resolving sandbox targets: %v\n", err)
-			os.Exit(1)
-		}
-		var wg sync.WaitGroup
-		type startResult struct {
-			v   *db.VM
-			err error
-			id  string
-		}
-		results := make([]startResult, len(targets))
-		for i, id := range targets {
-			wg.Add(1)
-			go func(idx int, targetID string) {
-				defer wg.Done()
-				v, err := client.RunVM(ctx, targetID)
-				results[idx] = startResult{v: v, err: err, id: targetID}
-			}(i, id)
-		}
-		wg.Wait()
-		hasErr := false
-		for _, res := range results {
-			if res.err != nil {
-				fmt.Fprintf(os.Stderr, "Error starting sandbox %s: %v\n", res.id, res.err)
-				hasErr = true
-			} else if res.v != nil {
-				fmt.Printf("Sandbox Started: ID=%s Name=%s IP=%s Status=%s", res.v.ID, res.v.Name, res.v.IPAddress, res.v.Status)
-				if res.v.PID > 0 {
-					fmt.Printf(" PID=%d", res.v.PID)
-				}
-				fmt.Println()
-			}
-		}
-		if hasErr {
-			os.Exit(1)
-		}
-
-	case "stop":
-		if len(subArgs) < 1 {
-			printCommandError("missing required argument for 'sandbox stop'.", "Usage: compute sandbox stop <name|id|pattern>...", "sandbox")
-		}
-		targets, err := resolveSandboxTargets(ctx, client, subArgs)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error resolving sandbox targets: %v\n", err)
-			os.Exit(1)
-		}
-		var wg sync.WaitGroup
-		type stopResult struct {
-			v   *db.VM
-			err error
-			id  string
-		}
-		results := make([]stopResult, len(targets))
-		for i, id := range targets {
-			wg.Add(1)
-			go func(idx int, targetID string) {
-				defer wg.Done()
-				v, err := client.StopVM(ctx, targetID)
-				results[idx] = stopResult{v: v, err: err, id: targetID}
-			}(i, id)
-		}
-		wg.Wait()
-		hasErr := false
-		for _, res := range results {
-			if res.err != nil {
-				fmt.Fprintf(os.Stderr, "Error stopping sandbox %s: %v\n", res.id, res.err)
-				hasErr = true
-			} else if res.v != nil {
-				fmt.Printf("Sandbox Stopped: ID=%s Name=%s Status=%s\n", res.v.ID, res.v.Name, res.v.Status)
-			}
-		}
-		if hasErr {
-			os.Exit(1)
-		}
-
-	case "save-state", "snapshot":
-		if len(subArgs) < 1 {
-			printCommandError("missing required argument for 'sandbox save-state'.", "Usage: compute sandbox save-state <name|id>", "sandbox")
-		}
-		targets, err := resolveSandboxTargets(ctx, client, subArgs[:1])
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error resolving sandbox target: %v\n", err)
-			os.Exit(1)
-		}
-		v, err := client.SaveState(ctx, targets[0])
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error saving sandbox state: %v\n", err)
-			os.Exit(1)
-		}
-		fmt.Printf("Sandbox Snapshot Saved: ID=%s Name=%s Status=%s Snapshot=%s\n",
-			v.ID, v.Name, v.Status, v.SnapshotPath)
-
-	case "resume":
-		if len(subArgs) < 1 {
-			printCommandError("missing required argument for 'sandbox resume'.", "Usage: compute sandbox resume <name|id>", "sandbox")
-		}
-		targets, err := resolveSandboxTargets(ctx, client, subArgs[:1])
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error resolving sandbox target: %v\n", err)
-			os.Exit(1)
-		}
-		v, err := client.ResumeVM(ctx, targets[0])
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error resuming sandbox: %v\n", err)
-			os.Exit(1)
-		}
-		fmt.Printf("Sandbox Resumed: ID=%s Name=%s Status=%s\n", v.ID, v.Name, v.Status)
-
-	case "delete", "rm":
-		if len(subArgs) < 1 {
-			printCommandError("missing required argument for 'sandbox delete'.", "Usage: compute sandbox delete <name|id|pattern>...", "sandbox")
-		}
-		targets, err := resolveSandboxTargets(ctx, client, subArgs)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error resolving sandbox targets: %v\n", err)
-			os.Exit(1)
-		}
-		var wg sync.WaitGroup
-		type deleteResult struct {
-			err error
-			id  string
-		}
-		results := make([]deleteResult, len(targets))
-		for i, id := range targets {
-			wg.Add(1)
-			go func(idx int, targetID string) {
-				defer wg.Done()
-				err := client.DeleteVM(ctx, targetID)
-				results[idx] = deleteResult{err: err, id: targetID}
-			}(i, id)
-		}
-		wg.Wait()
-		hasErr := false
-		for _, res := range results {
-			if res.err != nil {
-				fmt.Fprintf(os.Stderr, "Error deleting sandbox %s: %v\n", res.id, res.err)
-				hasErr = true
-			} else {
-				fmt.Printf("Sandbox Deleted: ID=%s\n", res.id)
-			}
-		}
-		if hasErr {
-			os.Exit(1)
-		}
-
-	case "exec":
-		handleExecCommand(ctx, client, subArgs)
-
-	case "ssh":
-		handleSandboxSSH(ctx, client, subArgs)
-
-	case "info", "inspect", "show":
-		if len(subArgs) < 1 {
-			printCommandError("missing required sandbox name or ID.", "Usage: compute sandbox info <name|id|hostname>", "sandbox")
-		}
-		v, err := resolveSandboxReference(ctx, client, subArgs[0])
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error inspecting sandbox: %v\n", err)
-			os.Exit(1)
-		}
-		fmt.Printf("Sandbox %s:\n", v.Name)
-		fmt.Printf("  ID:            %s\n", v.ID)
-		fmt.Printf("  Status:        %s\n", v.Status)
-		fmt.Printf("  vCPUs:         %d\n", v.VCPUs)
-		fmt.Printf("  Memory:        %d MB\n", v.MemoryMB)
-		fmt.Printf("  IP Address:    %s\n", v.IPAddress)
-		if v.PublicIP != "" {
-			fmt.Printf("  Public IP:     %s\n", v.PublicIP)
-		}
-		if v.TailnetIP != "" {
-			fmt.Printf("  Tailnet IP:    %s\n", v.TailnetIP)
-		} else if v.TailscaleEnabled {
-			fmt.Printf("  Tailnet:       provisioning in progress\n")
-		}
-		for _, line := range sandboxAccessLines(sandboxAccessForVM(v, "compute", 0)) {
-			fmt.Println(line)
-		}
-		if v.SSHPasswordEnabled {
-			fmt.Printf("  SSH auth:      password enabled for compute and root\n")
-		} else {
-			fmt.Printf("  SSH auth:      public key only\n")
-		}
-		netMode := v.NetworkIsolation
-		if netMode == "" {
-			netMode = db.NetworkIsolationAccount
-		}
-		if netMode == db.NetworkIsolationIsolated {
-			fmt.Printf("  Network:       isolated (own sandbox only)\n")
-		} else {
-			fmt.Printf("  Network:       account (can communicate with all account sandboxes)\n")
-		}
-		fmt.Printf("  Protected:     %t\n", v.Protected)
-		if v.StartupScript != "" {
-			fmt.Printf("  Startup Script: configured (%d bytes bash script)\n", len(v.StartupScript))
-		}
-		fmt.Printf("  Created:       %s\n", v.CreatedAt.Format(time.RFC3339))
-		if v.Status == db.StatusQueued {
-			printQueuedHint(ctx, client, v)
-		}
-
-	case "url":
-		handleSandboxURL(ctx, client, subArgs)
-
-	case "expose":
-		handleExposeCommand(ctx, client, subArgs)
-
-	case "ports":
-		handlePortsCommand(ctx, client, subArgs)
-
-	case "unexpose":
-		handleUnexposeCommand(ctx, client, subArgs)
-
-	case "protect":
-		if len(subArgs) < 1 {
-			printCommandError("missing required sandbox name or ID.", "Usage: compute sandbox protect <name|id>", "sandbox")
-		}
-		targetID := subArgs[0]
-		v, err := client.ProtectVM(ctx, targetID)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error enabling protection for sandbox %s: %v\n", targetID, err)
-			os.Exit(1)
-		}
-		fmt.Printf("Sandbox %s: deletion protection enabled\n", v.Name)
-
-	case "unprotect":
-		if len(subArgs) < 1 {
-			printCommandError("missing required sandbox name or ID.", "Usage: compute sandbox unprotect <name|id>", "sandbox")
-		}
-		targetID := subArgs[0]
-		v, err := client.UnprotectVM(ctx, targetID)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error disabling protection for sandbox %s: %v\n", targetID, err)
-			os.Exit(1)
-		}
-		fmt.Printf("Sandbox %s: deletion protection disabled\n", v.Name)
-
-	case "network-isolation":
-		if len(subArgs) < 2 {
-			printCommandError("missing required sandbox or mode.", "Usage: compute sandbox network-isolation <name|id> <account|isolated>", "sandbox")
-		}
-		targetRef, err := resolveSandboxReference(ctx, client, subArgs[0])
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error resolving sandbox %s: %v\n", subArgs[0], err)
-			os.Exit(1)
-		}
-		mode, ok := db.NormalizeNetworkIsolation(subArgs[1])
-		if !ok {
-			printCommandError(fmt.Sprintf("invalid network isolation mode %q (expected 'account' or 'isolated').", subArgs[1]), "Usage: compute sandbox network-isolation <name|id> <account|isolated>", "sandbox")
-		}
-		updated, err := client.SetVMNetworkIsolation(ctx, targetRef.ID, mode)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error updating network isolation for sandbox %s: %v\n", subArgs[0], err)
-			os.Exit(1)
-		}
-		fmt.Printf("Sandbox %s: network isolation set to %s\n", updated.Name, updated.NetworkIsolation)
-
-	case "images", "image":
-		handleImageCommand(ctx, client, append([]string{"list"}, subArgs...))
-
-	case "templates", "template":
-		handleTemplateCommand(ctx, client, append([]string{"list"}, subArgs...))
-
-	case "file", "files":
-		handleSandboxFileCommand(ctx, client, subArgs)
-
-	case "cp":
-		handleSandboxCpCommand(ctx, client, subArgs)
-
-	case "process", "processes", "ps":
-		handleSandboxProcessCommand(ctx, client, subArgs)
-
-	default:
-		printCommandError(fmt.Sprintf("unknown sandbox command '%s'.", sub), "", "sandbox")
-	}
-}
-
-func printSSHUsage() {
-	fmt.Fprintf(os.Stderr, "Usage: compute [sandbox] ssh [options] [user@]<name|id|hostname> [-- <cmd...> ]\n\n")
-	fmt.Fprintf(os.Stderr, "Connect to sandbox SSH via WebSocket connection through the daemon.\n\n")
-	fmt.Fprintf(os.Stderr, "Options:\n")
-	fmt.Fprintf(os.Stderr, "  -u, --user <username>       SSH user (default: compute)\n")
-	fmt.Fprintf(os.Stderr, "      --proxy, --stdio        Run in raw stream mode bridging stdin/stdout (OpenSSH ProxyCommand)\n")
-	fmt.Fprintf(os.Stderr, "  -p, --password <password>   SSH password\n")
-	fmt.Fprintf(os.Stderr, "  -t                          Force pseudo-terminal allocation\n")
-	fmt.Fprintf(os.Stderr, "  -T                          Disable pseudo-terminal allocation\n")
-}
-
-func handleSandboxSSH(ctx context.Context, client *DaemonClient, args []string) {
-	if len(args) < 1 {
-		printCommandError("missing sandbox target for SSH.", "Usage: compute [sandbox] ssh [options] [user@]<name|id|hostname> [-- <cmd...> ]", "ssh")
-	}
-
-	var user string
-	var target string
-	var password string
-	var forcePTY bool
-	var disablePTY bool
-	var proxyMode bool
-	var command []string
-
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		if arg == "--" {
-			command = args[i+1:]
-			break
-		}
-		if arg == "-h" || arg == "--help" {
-			printSSHUsage()
-			return
-		}
-		if arg == "--proxy" || arg == "--stdio" {
-			proxyMode = true
-			continue
-		}
-		if arg == "-u" || arg == "--user" {
-			if i+1 < len(args) {
-				user = args[i+1]
-				i++
-				continue
-			}
-		}
-		if strings.HasPrefix(arg, "--user=") {
-			user = strings.TrimPrefix(arg, "--user=")
-			continue
-		}
-		if arg == "-p" || arg == "--password" {
-			if i+1 < len(args) {
-				password = args[i+1]
-				i++
-				continue
-			}
-		}
-		if strings.HasPrefix(arg, "--password=") {
-			password = strings.TrimPrefix(arg, "--password=")
-			continue
-		}
-		if arg == "-t" {
-			forcePTY = true
-			continue
-		}
-		if arg == "-T" {
-			disablePTY = true
-			continue
-		}
-		if strings.HasPrefix(arg, "-") {
-			if (arg == "-i" || arg == "-o") && i+1 < len(args) {
-				i++
-			}
-			continue
-		}
-		if target == "" {
-			target = arg
-			continue
-		}
-		command = args[i:]
-		break
-	}
-
-	if target == "" {
-		printCommandError("missing sandbox target for SSH.", "Usage: compute [sandbox] ssh [options] [user@]<name|id|hostname> [-- <cmd...> ]", "ssh")
-	}
-
-	vmID := target
-	if strings.Contains(target, "@") {
-		parts := strings.SplitN(target, "@", 2)
-		if user == "" {
-			user = parts[0]
-		}
-		vmID = parts[1]
-	}
-	if user == "" {
-		user = "compute"
-	}
-
-	quickCtx, quickCancel := context.WithTimeout(ctx, 10*time.Second)
-	v, err := resolveSandboxReference(quickCtx, client, vmID)
-	quickCancel()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error getting sandbox %s: %v\n", vmID, err)
+		fmt.Fprintf(os.Stderr, "Error fetching cluster capabilities: %v\n", err)
 		os.Exit(1)
 	}
-
-	if v.Status != "running" {
-		fmt.Fprintf(os.Stderr, "Sandbox '%s' is not running (status: %s). Start it with: compute sandbox start %s\n", v.Name, v.Status, v.Name)
-		os.Exit(1)
-	}
-
-	canonicalID := v.ID
-
-	if proxyMode {
-		query := url.Values{}
-		query.Set("stream", "raw")
-		query.Set("mode", "stdio")
-		if user != "" {
-			query.Set("user", user)
-		}
-
-		wsCtx, wsCancel := context.WithCancel(context.Background())
-		defer wsCancel()
-
-		wsConn, err := client.DialSSHWebSocket(wsCtx, canonicalID, query)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error connecting to sandbox SSH via daemon: %v\n", err)
+	if shouldJSON(*asJSON) {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(caps); err != nil {
+			fmt.Fprintf(os.Stderr, "Error encoding JSON: %v\n", err)
 			os.Exit(1)
-		}
-		defer wsConn.Close(websocket.StatusNormalClosure, "client exit")
-
-		sigCh := make(chan os.Signal, 1)
-		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
-		go func() {
-			<-sigCh
-			_ = wsConn.Close(websocket.StatusNormalClosure, "interrupted")
-			os.Exit(130)
-		}()
-
-		done := make(chan struct{})
-
-		// Stdin -> WebSocket
-		go func() {
-			defer close(done)
-			buf := make([]byte, 32768)
-			for {
-				n, rErr := os.Stdin.Read(buf)
-				if n > 0 {
-					if wErr := wsConn.Write(wsCtx, websocket.MessageBinary, buf[:n]); wErr != nil {
-						return
-					}
-				}
-				if rErr != nil {
-					_ = wsConn.Close(websocket.StatusNormalClosure, "stdin EOF")
-					return
-				}
-			}
-		}()
-
-		// WebSocket -> Stdout
-		for {
-			_, data, rErr := wsConn.Read(wsCtx)
-			if rErr != nil {
-				break
-			}
-			if len(data) > 0 {
-				if _, wErr := os.Stdout.Write(data); wErr != nil {
-					break
-				}
-			}
-		}
-
-		wsCancel()
-		<-done
-		return
-	}
-
-	isTerminal := term.IsTerminal(int(os.Stdin.Fd()))
-	usePTY := isTerminal
-	if len(command) > 0 {
-		usePTY = false
-	}
-	if forcePTY {
-		usePTY = true
-	} else if disablePTY {
-		usePTY = false
-	}
-
-	cols := 80
-	rows := 24
-	if isTerminal {
-		if w, h, err := term.GetSize(int(os.Stdout.Fd())); err == nil && w > 0 && h > 0 {
-			cols = w
-			rows = h
-		}
-	}
-
-	query := url.Values{}
-	query.Set("user", user)
-	query.Set("cols", strconv.Itoa(cols))
-	query.Set("rows", strconv.Itoa(rows))
-	if termEnv := os.Getenv("TERM"); termEnv != "" {
-		query.Set("term", termEnv)
-	} else {
-		query.Set("term", "xterm-256color")
-	}
-	if len(command) > 0 {
-		query.Set("cmd", strings.Join(command, " "))
-	}
-	if usePTY {
-		query.Set("pty", "true")
-	} else {
-		query.Set("pty", "false")
-	}
-	if password != "" {
-		query.Set("password", password)
-	}
-
-	wsCtx, wsCancel := context.WithCancel(context.Background())
-	defer wsCancel()
-
-	wsConn, err := client.DialSSHWebSocket(wsCtx, canonicalID, query)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error connecting to sandbox SSH via daemon: %v\n", err)
-		os.Exit(1)
-	}
-	defer wsConn.Close(websocket.StatusNormalClosure, "client exit")
-
-	var oldState *term.State
-	if isTerminal && usePTY {
-		oldState, err = term.MakeRaw(int(os.Stdin.Fd()))
-		if err == nil {
-			defer term.Restore(int(os.Stdin.Fd()), oldState)
-		}
-	}
-
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
-	go func() {
-		<-sigCh
-		if oldState != nil {
-			_ = term.Restore(int(os.Stdin.Fd()), oldState)
-		}
-		_ = wsConn.Close(websocket.StatusNormalClosure, "interrupted")
-		os.Exit(130)
-	}()
-
-	if isTerminal && usePTY {
-		winchCh := make(chan os.Signal, 1)
-		notifyWinch(winchCh)
-		go func() {
-			for range winchCh {
-				if w, h, err := term.GetSize(int(os.Stdout.Fd())); err == nil && w > 0 && h > 0 {
-					resizeMsg, _ := json.Marshal(map[string]interface{}{
-						"type": "resize",
-						"cols": w,
-						"rows": h,
-					})
-					_ = wsConn.Write(wsCtx, websocket.MessageText, resizeMsg)
-				}
-			}
-		}()
-	}
-
-	go func() {
-		buf := make([]byte, 4096)
-		for {
-			n, rErr := os.Stdin.Read(buf)
-			if n > 0 {
-				if wErr := wsConn.Write(wsCtx, websocket.MessageBinary, buf[:n]); wErr != nil {
-					return
-				}
-			}
-			if rErr != nil {
-				return
-			}
-		}
-	}()
-
-	exitCode := 0
-	for {
-		msgType, data, rErr := wsConn.Read(wsCtx)
-		if rErr != nil {
-			break
-		}
-		if msgType == websocket.MessageText && len(data) > 0 && data[0] == '{' {
-			var ctrl struct {
-				Type string `json:"type"`
-				Code int    `json:"code"`
-			}
-			if jErr := json.Unmarshal(data, &ctrl); jErr == nil && ctrl.Type == "exit" {
-				exitCode = ctrl.Code
-				continue
-			}
-		}
-		_, _ = os.Stdout.Write(data)
-	}
-
-	if oldState != nil {
-		_ = term.Restore(int(os.Stdin.Fd()), oldState)
-		oldState = nil
-	}
-	if exitCode != 0 {
-		os.Exit(exitCode)
-	}
-}
-
-func handleExecCommand(ctx context.Context, client *DaemonClient, args []string) {
-	execCmd := flag.NewFlagSet("sandbox exec", flag.ContinueOnError)
-	execCmd.SetOutput(os.Stderr)
-	noStream := execCmd.Bool("no-stream", false, "Buffer output and print it only when the command finishes")
-	jsonOut := execCmd.Bool("json", false, "Print the buffered result as JSON (implies --no-stream)")
-	timeout := execCmd.Int("timeout", 0, "Command timeout in seconds (0 = no timeout while streaming)")
-	userFlag := execCmd.String("user", "", "SSH user (default: compute)")
-
-	const usage = "Usage: compute sandbox exec [flags] [user@]<name|id> [--] <command...>"
-	if err := execCmd.Parse(args); err != nil {
-		printCommandError("invalid exec flags.", usage, "sandbox")
-	}
-	rest := execCmd.Args()
-	if len(rest) < 1 {
-		printCommandError("missing sandbox target for exec.", usage, "sandbox")
-	}
-
-	target := rest[0]
-	user := "compute"
-	if *userFlag != "" {
-		user = *userFlag
-	}
-	vmID := target
-	if strings.Contains(target, "@") {
-		parts := strings.SplitN(target, "@", 2)
-		user = parts[0]
-		vmID = parts[1]
-	}
-	if resolved, err := resolveSandboxReference(ctx, client, vmID); err == nil && resolved != nil {
-		vmID = resolved.ID
-	}
-
-	cmdArgs := rest[1:]
-	if len(cmdArgs) > 0 && cmdArgs[0] == "--" {
-		cmdArgs = cmdArgs[1:]
-	}
-	if len(cmdArgs) == 0 {
-		printCommandError("no command specified to execute inside sandbox.", usage, "sandbox")
-	}
-
-	req := vm.ExecRequest{
-		Command: buildExecCommand(cmdArgs),
-		User:    user,
-		Timeout: *timeout,
-	}
-
-	if *jsonOut {
-		*noStream = true
-	}
-	if *noStream {
-		resp, err := client.ExecVM(ctx, vmID, req)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Exec error: %v\n", err)
-			os.Exit(1)
-		}
-		if *jsonOut {
-			_ = json.NewEncoder(os.Stdout).Encode(resp)
-		} else {
-			if resp.Stdout != "" {
-				fmt.Print(resp.Stdout)
-			}
-			if resp.Stderr != "" {
-				fmt.Fprint(os.Stderr, resp.Stderr)
-			}
-		}
-		if resp.ExitCode != 0 {
-			os.Exit(resp.ExitCode)
 		}
 		return
 	}
 
-	exitCode := 0
-	streamErr := ""
-	err := client.ExecVMStream(ctx, vmID, req, func(ev vm.ExecStreamEvent) error {
-		if ev.Data != "" {
-			if ev.Stream == "stderr" {
-				fmt.Fprint(os.Stderr, ev.Data)
-			} else {
-				fmt.Fprint(os.Stdout, ev.Data)
-			}
-		}
-		if ev.Error != "" {
-			streamErr = ev.Error
-		}
-		if ev.ExitCode != nil {
-			exitCode = *ev.ExitCode
-		}
-		return nil
-	})
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Exec error: %v\n", err)
-		os.Exit(1)
+	defaultRT := caps.DefaultRuntime
+	if defaultRT == "" {
+		defaultRT = "-"
 	}
-	if streamErr != "" {
-		fmt.Fprintf(os.Stderr, "Exec error: %s\n", streamErr)
+	fmt.Printf("Default Runtime:  %s\n", defaultRT)
+	if caps.ProtocolVersion > 0 {
+		fmt.Printf("Protocol Version: %d\n", caps.ProtocolVersion)
 	}
-	if exitCode != 0 {
-		os.Exit(exitCode)
+
+	fmt.Println()
+	fmt.Println("Runtimes:")
+	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 3, ' ', 0)
+	fmt.Fprintln(tw, "RUNTIME\tAVAILABLE\tVERSION\tKVM\tSUSPEND\tREASON")
+	rtNames := orderedCapabilityNames(caps.Runtimes)
+	for _, name := range rtNames {
+		rc := caps.Runtimes[name]
+		label := rc.Kind
+		if label == "" {
+			label = name
+		}
+		ver := rc.Version
+		if ver == "" {
+			ver = "-"
+		}
+		reason := rc.ReasonUnavailable
+		if reason == "" {
+			reason = "-"
+		}
+		fmt.Fprintf(tw, "%s\t%t\t%s\t%t\t%t\t%s\n",
+			label, rc.Available, ver, rc.RequiresKVM, rc.SupportsSuspend, reason)
+	}
+	_ = tw.Flush()
+
+	if len(caps.DefaultImages) > 0 {
+		fmt.Println()
+		fmt.Println("Default Images:")
+		imgKeys := make([]string, 0, len(caps.DefaultImages))
+		for k := range caps.DefaultImages {
+			imgKeys = append(imgKeys, k)
+		}
+		sort.Strings(imgKeys)
+		for _, k := range imgKeys {
+			fmt.Printf("  %s: %s\n", k, caps.DefaultImages[k])
+		}
+	}
+
+	sp := caps.SchedulingPolicy
+	fmt.Println()
+	fmt.Println("Scheduling Policy:")
+	strategy := sp.Strategy
+	if strategy == "" {
+		strategy = "-"
+	}
+	fmt.Printf("  Strategy:                %s\n", strategy)
+	fmt.Printf("  Weights (CPU/Mem/Disk):  %.2f / %.2f / %.2f\n", sp.CPUWeight, sp.MemoryWeight, sp.DiskWeight)
+	if sp.CPUSoftOvercommitRatio > 0 || sp.CPUHardOvercommitRatio > 0 {
+		fmt.Printf("  CPU Overcommit (S/H):    %.2f / %.2f\n", sp.CPUSoftOvercommitRatio, sp.CPUHardOvercommitRatio)
+	}
+	fmt.Printf("  Memory Hard Guarantee:   %t\n", sp.MemoryHardGuarantee)
+	fmt.Printf("  Idle RAM Snapshot:       %t\n", sp.IdleRAMSnapshotEnabled)
+	fmt.Printf("  Disk Hard Enforcement:   %t\n", sp.DiskHardEnforcement)
+	if sp.HostReservedVCPUs > 0 || sp.HostReservedMemoryMB > 0 || sp.HostReservedDiskMB > 0 {
+		fmt.Printf("  Host Reserved:           %d vCPU, %d MB RAM, %d MB Disk\n",
+			sp.HostReservedVCPUs, sp.HostReservedMemoryMB, sp.HostReservedDiskMB)
+	}
+
+	if len(caps.Features) > 0 {
+		fmt.Println()
+		fmt.Printf("Features: %s\n", strings.Join(caps.Features, ", "))
 	}
 }
 
-// quoteForRemoteShell wraps an argument in single quotes if it contains spaces
-// or shell metacharacters, escaping any inner single quotes, so that compound
-// arguments (e.g. bash -c "mkdir -p /path && cmd") survive remote SSH shell execution.
-func quoteForRemoteShell(arg string) string {
-	if len(arg) == 0 {
-		return "''"
-	}
-	safe := true
-	for i := 0; i < len(arg); i++ {
-		c := arg[i]
-		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-			c == '_' || c == '-' || c == '.' || c == '/' || c == ':' || c == '=' || c == '@' {
-			continue
+func orderedCapabilityNames(runtimes map[string]api.RuntimeCapability) []string {
+	seen := make(map[string]bool, len(runtimes))
+	var ordered []string
+	for _, canonical := range []string{"firecracker", "qemu", "podman"} {
+		if _, ok := runtimes[canonical]; ok {
+			ordered = append(ordered, canonical)
+			seen[canonical] = true
 		}
-		safe = false
-		break
 	}
-	if safe {
-		return arg
+	var extras []string
+	for k := range runtimes {
+		if !seen[k] {
+			extras = append(extras, k)
+		}
 	}
-	return "'" + strings.ReplaceAll(arg, "'", `'\''`) + "'"
-}
-
-// buildExecCommand combines command arguments into a remote shell string.
-// If a single argument is supplied, it is treated as a raw shell command string.
-// If multiple arguments are supplied, each argument is safely shell-quoted so
-// subcommands, flags, and compound commands preserve their boundaries over SSH.
-func buildExecCommand(cmdArgs []string) string {
-	if len(cmdArgs) == 0 {
-		return ""
-	}
-	if len(cmdArgs) == 1 {
-		return cmdArgs[0]
-	}
-	quoted := make([]string, len(cmdArgs))
-	for i, a := range cmdArgs {
-		quoted[i] = quoteForRemoteShell(a)
-	}
-	return strings.Join(quoted, " ")
+	sort.Strings(extras)
+	return append(ordered, extras...)
 }
 
 // Job Command Implementation
@@ -1606,170 +820,29 @@ func handleCICommand(ctx context.Context, client *DaemonClient, args []string) {
 	handleJobCommand(ctx, client, args)
 }
 
-// Worker Command Implementation
-func handleWorkerCommand(ctx context.Context, client *DaemonClient, args []string) {
-	if printHelpIfRequested("worker", args) {
-		return
-	}
-	if len(args) == 0 {
-		fmt.Printf("%s\n\n", commandHelp["worker"])
-		return
-	}
-	if args[0] == "list" || args[0] == "ls" {
-		workers, err := client.ListWorkers(ctx)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error listing workers: %v\n", err)
-			os.Exit(1)
+func reorderFlagsFirst(args []string, valueFlags map[string]bool) []string {
+	var flags []string
+	var positional []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			positional = append(positional, args[i+1:]...)
+			break
 		}
-		if len(workers) == 0 {
-			fmt.Println("No workers connected. Generate an enrollment token with: compute worker token create")
-			return
-		}
-		w := tabwriter.NewWriter(os.Stdout, 0, 0, 3, ' ', 0)
-		fmt.Fprintln(w, "ID\tNAME\tPOOL\tSTATUS\tARCH\tVCPUS\tMEM(MB)\tLAST HEARTBEAT")
-		for _, wrk := range workers {
-			hb := "-"
-			if wrk.LastHeartbeat != nil {
-				hb = wrk.LastHeartbeat.Format("15:04:05")
+		if len(arg) > 1 && arg[0] == '-' {
+			flags = append(flags, arg)
+			if !strings.Contains(arg, "=") {
+				name := strings.TrimLeft(arg, "-")
+				if valueFlags[name] && i+1 < len(args) {
+					flags = append(flags, args[i+1])
+					i++
+				}
 			}
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%d\t%d\t%s\n",
-				wrk.ID, wrk.Name, wrk.PoolID, wrk.Status, wrk.Arch, wrk.TotalVCPUs, wrk.TotalMemMB, hb)
+			continue
 		}
-		w.Flush()
-		return
+		positional = append(positional, arg)
 	}
-
-	sub := args[0]
-	switch sub {
-	case "token":
-		if len(args) < 2 || args[1] != "create" {
-			printCommandError("missing or invalid action for 'worker token'.", "Usage: compute worker token create [--pool <pool>]", "worker")
-		}
-		tokenCmd := flag.NewFlagSet("worker token create", flag.ExitOnError)
-		pool := tokenCmd.String("pool", "default", "Worker pool ID")
-		name := tokenCmd.String("name", "", "Worker name to bind the token to (default: bind to the first worker that enrolls)")
-		tokenCmd.Parse(args[2:])
-
-		resp, err := client.CreateWorkerToken(ctx, api.WorkerTokenCreateRequest{
-			Name:   *name,
-			PoolID: *pool,
-		})
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error creating worker token: %v\n", err)
-			os.Exit(1)
-		}
-
-		fmt.Println("Worker Enrollment Token Generated:")
-		fmt.Printf("  Token: %s\n", resp.Token)
-		fmt.Println()
-		fmt.Println("Run this command on your worker machine to enroll:")
-		fmt.Printf("  compute-worker run --control-plane %s --token %s --pool %s\n", client.baseURL, resp.Token, *pool)
-
-	case "info":
-		if len(args) < 2 {
-			printCommandError("missing required worker ID.", "Usage: compute worker info <id>", "worker")
-		}
-		wrk, err := client.GetWorker(ctx, args[1])
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error getting worker: %v\n", err)
-			os.Exit(1)
-		}
-		fmt.Printf("Worker Details: %s\n", wrk.ID)
-		fmt.Printf("  Name:         %s\n", wrk.Name)
-		fmt.Printf("  Pool:         %s\n", wrk.PoolID)
-		fmt.Printf("  Status:       %s\n", wrk.Status)
-		fmt.Printf("  Arch:         %s\n", wrk.Arch)
-		fmt.Printf("  Capabilities: %s\n", wrk.CapabilitiesJSON)
-
-	case "cordon":
-		if len(args) < 2 {
-			printCommandError("missing required worker ID.", "Usage: compute worker cordon <id>", "worker")
-		}
-		if err := client.CordonWorker(ctx, args[1]); err != nil {
-			fmt.Fprintf(os.Stderr, "Error cordoning worker: %v\n", err)
-			os.Exit(1)
-		}
-		fmt.Printf("Worker %s cordoned\n", args[1])
-
-	case "drain":
-		if len(args) < 2 {
-			printCommandError("missing required worker ID.", "Usage: compute worker drain <id>", "worker")
-		}
-		if err := client.DrainWorker(ctx, args[1]); err != nil {
-			fmt.Fprintf(os.Stderr, "Error draining worker: %v\n", err)
-			os.Exit(1)
-		}
-		fmt.Printf("Worker %s draining\n", args[1])
-
-	case "delete", "rm":
-		if len(args) < 2 {
-			printCommandError("missing required worker ID.", "Usage: compute worker delete <id>", "worker")
-		}
-		if err := client.DeleteWorker(ctx, args[1]); err != nil {
-			fmt.Fprintf(os.Stderr, "Error deleting worker: %v\n", err)
-			os.Exit(1)
-		}
-		fmt.Printf("Worker %s removed\n", args[1])
-
-	default:
-		printCommandError(fmt.Sprintf("unknown worker command '%s'.", sub), "", "worker")
-	}
-}
-
-// Pool Command Implementation
-func handlePoolCommand(ctx context.Context, client *DaemonClient, args []string) {
-	if printHelpIfRequested("pool", args) {
-		return
-	}
-	if len(args) == 0 {
-		fmt.Printf("%s\n\n", commandHelp["pool"])
-		return
-	}
-	if args[0] == "list" || args[0] == "ls" {
-		pools, err := client.ListPools(ctx)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error listing pools: %v\n", err)
-			os.Exit(1)
-		}
-		if len(pools) == 0 {
-			fmt.Println("No worker pools defined. Create one with: compute pool create <name>")
-			return
-		}
-		w := tabwriter.NewWriter(os.Stdout, 0, 0, 3, ' ', 0)
-		fmt.Fprintln(w, "ID\tNAME\tCREATED")
-		for _, p := range pools {
-			fmt.Fprintf(w, "%s\t%s\t%s\n", p.ID, p.Name, p.CreatedAt.Format("2006-01-02 15:04:05"))
-		}
-		w.Flush()
-		return
-	}
-
-	sub := args[0]
-	switch sub {
-	case "create":
-		if len(args) < 2 {
-			printCommandError("missing required pool name.", "Usage: compute pool create <name>", "pool")
-		}
-		pool, err := client.CreatePool(ctx, args[1])
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error creating pool: %v\n", err)
-			os.Exit(1)
-		}
-		fmt.Printf("Pool created: ID=%s Name=%s\n", pool.ID, pool.Name)
-
-	case "delete", "rm":
-		if len(args) < 2 {
-			printCommandError("missing required pool ID.", "Usage: compute pool delete <id>", "pool")
-		}
-		if err := client.DeletePool(ctx, args[1]); err != nil {
-			fmt.Fprintf(os.Stderr, "Error deleting pool: %v\n", err)
-			os.Exit(1)
-		}
-		fmt.Printf("Pool %s deleted\n", args[1])
-
-	default:
-		printCommandError(fmt.Sprintf("unknown pool command '%s'.", sub), "", "pool")
-	}
+	return append(flags, positional...)
 }
 
 // handleDoctorCommand renders the daemon readiness report with remediation.
@@ -2124,100 +1197,6 @@ func packageFilesToTarGzBase64(srcPath string) (string, error) {
 	return base64.StdEncoding.EncodeToString(buf.Bytes()), nil
 }
 
-func handleNetworkCommand(ctx context.Context, client *DaemonClient, args []string) {
-	if len(args) == 0 {
-		args = []string{"status"}
-	}
-	switch args[0] {
-	case "status", "info", "show":
-		info, err := client.GetNetworkInfo(ctx)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error fetching network status: %v\n", err)
-			os.Exit(1)
-		}
-		nat := "disabled"
-		if info.NATEnabled {
-			nat = "enabled"
-		}
-		fmt.Printf("Mode:             %s\n", info.Mode)
-		fmt.Printf("Bridge Interface: %s\n", info.BridgeName)
-		fmt.Printf("Bridge IP:        %s\n", info.BridgeIP)
-		fmt.Printf("Subnet:           %s\n", info.SubnetCIDR)
-		fmt.Printf("Gateway:          %s\n", info.GatewayIP)
-		fmt.Printf("Netmask:          %s\n", info.Netmask)
-		fmt.Printf("NAT Masquerading: %s\n", nat)
-		fmt.Printf("Bridge Active:    %t\n", info.BridgeActive)
-		fmt.Printf("Allocated IPs:    %d\n", info.AllocatedIPs)
-		if len(info.ActiveTAPs) > 0 {
-			fmt.Printf("Active TAPs:      %s\n", strings.Join(info.ActiveTAPs, ", "))
-		}
-
-	case "list", "ls":
-		allocs, err := client.GetNetworkAllocations(ctx)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error listing network allocations: %v\n", err)
-			os.Exit(1)
-		}
-		w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-		fmt.Fprintln(w, "VM ID\tNAME\tSTATUS\tIP ADDRESS\tPUBLIC IP\tMAC\tTAP")
-		for _, a := range allocs {
-			pub := a.PublicIP
-			if pub == "" {
-				pub = "-"
-			}
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", a.VMID, a.VMName, a.Status, a.IPAddress, pub, a.MACAddress, a.TAPDevice)
-		}
-		_ = w.Flush()
-
-	case "inspect":
-		if len(args) < 2 {
-			fmt.Fprintln(os.Stderr, "Usage: compute network inspect <sandbox-id|name>")
-			os.Exit(1)
-		}
-		res, err := client.InspectNetwork(ctx, args[1])
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error inspecting network: %v\n", err)
-			os.Exit(1)
-		}
-		reach := "Unreachable"
-		if res.Reachable {
-			reach = "Reachable"
-		}
-		fmt.Printf("VM:             %s (%s)\n", res.VMName, res.VMID)
-		fmt.Printf("Status:         %s\n", res.Status)
-		fmt.Printf("IPv4 Address:  %s\n", res.IPAddress)
-		fmt.Printf("Public IP:      %s\n", res.PublicIP)
-		fmt.Printf("MAC Address:    %s\n", res.MACAddress)
-		fmt.Printf("TAP Device:     %s\n", res.TAPDevice)
-		fmt.Printf("Bridge:         %s\n", res.BridgeName)
-		fmt.Printf("Gateway:        %s\n", res.Gateway)
-		fmt.Printf("Connectivity:   %s\n", reach)
-		if res.Connectivity != "" {
-			fmt.Printf("Details:        %s\n", res.Connectivity)
-		}
-
-	case "prune":
-		pruned, err := client.PruneNetwork(ctx)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error pruning network: %v\n", err)
-			os.Exit(1)
-		}
-		if len(pruned) == 0 {
-			fmt.Println("Network is clean; no orphaned TAP devices or stale allocations found.")
-		} else {
-			for _, item := range pruned {
-				fmt.Printf("Pruned: %s\n", item)
-			}
-			fmt.Printf("Network is clean; pruned %d orphaned item(s).\n", len(pruned))
-		}
-
-	default:
-		fmt.Fprintf(os.Stderr, "Unknown network command %q.\n\n", args[0])
-		fmt.Fprintln(os.Stderr, "Usage: compute network status|list|inspect <id>|prune")
-		os.Exit(1)
-	}
-}
-
 func handleVersionCommand(ctx context.Context, client *DaemonClient, args []string) {
 	fs := flag.NewFlagSet("version", flag.ExitOnError)
 	clientOnly := fs.Bool("client", false, "Display client version only (do not query daemon)")
@@ -2248,7 +1227,7 @@ func handleVersionCommand(ctx context.Context, client *DaemonClient, args []stri
 		daemonInfo, daemonErr = client.GetVersion(queryCtx)
 	}
 
-	if *asJSON {
+	if shouldJSON(*asJSON) {
 		res := map[string]interface{}{
 			"client": clientInfo,
 		}
@@ -2270,7 +1249,7 @@ func handleVersionCommand(ctx context.Context, client *DaemonClient, args []stri
 		fmt.Print(clientInfo.Detailed("  "))
 		fmt.Println()
 		if !*clientOnly && daemonErr != nil {
-			fmt.Printf("\nDaemon (%s):\n  Status:      unreachable (%v)\n", client.baseURL, daemonErr)
+			fmt.Printf("\nDaemon (%s):\n  Status:      unreachable (%v)\n", client.BaseURL(), daemonErr)
 		}
 		return
 	}
@@ -2281,7 +1260,10 @@ func handleVersionCommand(ctx context.Context, client *DaemonClient, args []stri
 	fmt.Println()
 
 	if daemonInfo != nil {
-		fmt.Printf("\nDaemon (%s):\n", client.baseURL)
+		fmt.Printf("\nDaemon (%s):\n", client.BaseURL())
+		if daemonInfo.Mode != "" {
+			fmt.Printf("  Mode:        %s\n", daemonInfo.Mode)
+		}
 		fmt.Print(daemonInfo.Detailed("  "))
 		fmt.Println()
 	}

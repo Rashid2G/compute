@@ -129,6 +129,8 @@ class Sandbox:
     def create(
         cls,
         template: Optional[str] = None,
+        image: Optional[str] = None,
+        runtime: Optional[str] = None,
         tier: Optional[str] = None,
         vcpus: Optional[int] = None,
         memory_mb: Optional[int] = None,
@@ -152,6 +154,10 @@ class Sandbox:
         payload = {}
         if template:
             payload["template"] = template
+        if image:
+            payload["image"] = image
+        if runtime:
+            payload["runtime"] = runtime
         if tier:
             payload["tier"] = tier
         if vcpus:

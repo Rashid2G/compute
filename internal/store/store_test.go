@@ -21,12 +21,13 @@ func TestStore_OpenAndMigrations(t *testing.T) {
 	}
 	defer s.Close()
 
-	// Verify table existence
+	// Verify active table existence
 	tables := []string{
-		"users", "sessions", "api_keys", "nodes", "node_join_tokens",
+		"users", "sessions", "api_keys", "nodes",
 		"sizes", "kernels", "images", "image_node_cache", "registry_credentials",
-		"templates", "vpcs", "instances", "ip_allocations", "instance_secrets",
-		"user_ssh_keys", "volumes", "snapshots", "operations", "settings",
+		"templates", "user_ssh_keys", "volumes", "operations", "settings",
+		"vms", "networks", "network_ip_allocations", "node_invites",
+		"project_environments",
 	}
 
 	for _, table := range tables {
@@ -34,6 +35,44 @@ func TestStore_OpenAndMigrations(t *testing.T) {
 		err := s.Reader().QueryRow("SELECT name FROM sqlite_master WHERE type='table' AND name=?", table).Scan(&name)
 		if err != nil {
 			t.Errorf("table %s was not created: %v", table, err)
+		}
+	}
+
+	// Verify Migration 0007 added project_key and env_hash columns to vms
+	rows, err := s.Reader().Query("PRAGMA table_info(vms)")
+	if err != nil {
+		t.Fatalf("PRAGMA table_info(vms) failed: %v", err)
+	}
+	defer rows.Close()
+	vmCols := make(map[string]bool)
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			t.Fatalf("scan PRAGMA table_info(vms) failed: %v", err)
+		}
+		vmCols[name] = true
+	}
+	for _, col := range []string{"project_key", "env_hash"} {
+		if !vmCols[col] {
+			t.Errorf("column vms.%s was not added by migration 0007", col)
+		}
+	}
+
+	// Verify retired 0001 shadow tables were dropped by migration 0005
+	retired := []string{
+		"node_join_tokens", "vpcs", "instances", "ip_allocations", "instance_secrets", "snapshots",
+	}
+	for _, table := range retired {
+		var name string
+		err := s.Reader().QueryRow("SELECT name FROM sqlite_master WHERE type='table' AND name=?", table).Scan(&name)
+		if err == nil {
+			t.Errorf("retired table %s should have been dropped by migration 0005", table)
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			t.Errorf("unexpected error checking retired table %s: %v", table, err)
 		}
 	}
 
@@ -284,39 +323,9 @@ func TestStore_ResourceDistinctIDsAndTenantIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. VPCs with same name for both users, distinct internal IDs
-	vpc1ID := NewVPCID()
-	vpc2ID := NewVPCID()
-	if vpc1ID == vpc2ID {
-		t.Fatal("expected distinct VPC IDs")
-	}
-	v1 := &db.VPC{ID: vpc1ID, OwnerID: u1.ID, Name: "default", CIDR: "10.0.0.0/24", VNI: 5001, Egress: "nat", CreatedAt: db.NowMillis()}
-	v2 := &db.VPC{ID: vpc2ID, OwnerID: u2.ID, Name: "default", CIDR: "10.1.0.0/24", VNI: 5002, Egress: "nat", CreatedAt: db.NowMillis()}
-	if err := q.CreateVPC(ctx, v1); err != nil {
-		t.Fatal(err)
-	}
-	if err := q.CreateVPC(ctx, v2); err != nil {
-		t.Fatal(err)
-	}
-
-	// Lookup by distinct ID
-	gotV1, err := q.GetVPC(ctx, u1.ID, vpc1ID)
-	if err != nil || gotV1.ID != vpc1ID {
-		t.Fatalf("failed to get VPC by distinct ID: %+v, err: %v", gotV1, err)
-	}
-	// Lookup by name scoped to owner
-	gotV1ByName, err := q.GetVPC(ctx, u1.ID, "default")
-	if err != nil || gotV1ByName.ID != vpc1ID {
-		t.Fatalf("expected u1 VPC, got: %+v", gotV1ByName)
-	}
-	gotV2ByName, err := q.GetVPC(ctx, u2.ID, "default")
-	if err != nil || gotV2ByName.ID != vpc2ID {
-		t.Fatalf("expected u2 VPC, got: %+v", gotV2ByName)
-	}
-
-	// 2. Images with distinct IDs
+	// 1. Images with distinct IDs (including microvm kind from migration 0005)
 	img1ID := NewImageID()
-	img1 := &db.Image{ID: img1ID, OwnerID: &u1.ID, Kind: "vm", Name: "custom-ubuntu", Arch: "amd64", Status: "ready", CreatedAt: db.NowMillis()}
+	img1 := &db.Image{ID: img1ID, OwnerID: &u1.ID, Kind: "microvm", Name: "custom-ubuntu", Arch: "amd64", Status: "ready", CreatedAt: db.NowMillis()}
 	if err := q.CreateImage(ctx, img1); err != nil {
 		t.Fatal(err)
 	}
@@ -325,43 +334,7 @@ func TestStore_ResourceDistinctIDsAndTenantIsolation(t *testing.T) {
 		t.Fatalf("failed to get image by name: %+v", gotImg)
 	}
 
-	// 3. Instances (VMs) with same name for both users, distinct internal IDs
-	ins1ID := NewInstanceID()
-	ins2ID := NewInstanceID()
-	i1 := &db.Instance{
-		ID: ins1ID, OwnerID: u1.ID, Name: "web-server", Kind: "vm", ImageID: img1ID,
-		VCPUs: 2, MemoryMB: 2048, VPCID: vpc1ID, DesiredState: "running", State: "running", RestartPolicy: "no",
-		CreatedAt: db.NowMillis(), UpdatedAt: db.NowMillis(),
-	}
-	i2 := &db.Instance{
-		ID: ins2ID, OwnerID: u2.ID, Name: "web-server", Kind: "vm", ImageID: img1ID,
-		VCPUs: 4, MemoryMB: 4096, VPCID: vpc2ID, DesiredState: "stopped", State: "stopped", RestartPolicy: "no",
-		CreatedAt: db.NowMillis(), UpdatedAt: db.NowMillis(),
-	}
-	if err := q.CreateInstance(ctx, i1); err != nil {
-		t.Fatal(err)
-	}
-	if err := q.CreateInstance(ctx, i2); err != nil {
-		t.Fatal(err)
-	}
-
-	// Lookup instance by name only
-	gotI1ByName, err := q.GetInstance(ctx, u1.ID, "web-server")
-	if err != nil || gotI1ByName.ID != ins1ID || gotI1ByName.VCPUs != 2 {
-		t.Fatalf("expected u1 instance by name, got: %+v", gotI1ByName)
-	}
-	gotI2ByName, err := q.GetInstance(ctx, u2.ID, "web-server")
-	if err != nil || gotI2ByName.ID != ins2ID || gotI2ByName.VCPUs != 4 {
-		t.Fatalf("expected u2 instance by name, got: %+v", gotI2ByName)
-	}
-
-	// Lookup instance by distinct internal ID
-	gotI1ByID, err := q.GetInstance(ctx, u1.ID, ins1ID)
-	if err != nil || gotI1ByID.ID != ins1ID {
-		t.Fatalf("expected instance by ID, got: %+v", gotI1ByID)
-	}
-
-	// 4. Volumes with same name for both users, distinct internal IDs
+	// 2. Volumes with same name for both users, distinct internal IDs
 	vol1ID := NewVolumeID()
 	vol2ID := NewVolumeID()
 	vl1 := &db.Volume{ID: vol1ID, OwnerID: u1.ID, Name: "data-disk", SizeMB: 51200, Kind: "data", Status: "available", CreatedAt: db.NowMillis()}

@@ -31,8 +31,8 @@ func ApplyEnvOverrides(cfg *GlobalConfig) error {
 
 	// Compatibility root first, so explicit path variables below can win.
 	if dataDir := strings.TrimSpace(os.Getenv("COMPUTE_DATA_DIR")); dataDir != "" {
-		if cfg.Server.DBPath == "" || cfg.Server.DBPath == "/var/lib/compute/data/compute.db" || strings.HasPrefix(cfg.Server.DBPath, "/home/") {
-			cfg.Server.DBPath = filepath.Join(dataDir, "data", "compute.db")
+		if cfg.Server.DBPath == "" || cfg.Server.DBPath == "/var/lib/compute/data/state.db" || cfg.Server.DBPath == "/var/lib/compute/data/compute.db" || strings.HasPrefix(cfg.Server.DBPath, "/home/") {
+			cfg.Server.DBPath = filepath.Join(dataDir, "data", "state.db")
 		}
 		if cfg.Images.ImagesDir == "" || cfg.Images.ImagesDir == "/var/lib/compute/images" || strings.HasPrefix(cfg.Images.ImagesDir, "/home/") {
 			cfg.Images.ImagesDir = filepath.Join(dataDir, "images")
@@ -46,6 +46,14 @@ func ApplyEnvOverrides(cfg *GlobalConfig) error {
 	}
 
 	// Server / API.
+	if rawMode := env.str("COMPUTE_MODE"); rawMode != "" {
+		mode, err := NormalizeMode(rawMode)
+		if err != nil {
+			env.fail("COMPUTE_MODE", `one of "all-in-one" or "master"`, rawMode)
+		} else {
+			cfg.Server.Mode = mode
+		}
+	}
 	listen := env.str("COMPUTE_LISTEN")
 	bind := env.str("COMPUTE_BIND_ADDRESS")
 	port := env.intValue("COMPUTE_API_PORT")

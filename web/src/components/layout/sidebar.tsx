@@ -1,6 +1,7 @@
 import {
   Cpu,
   Database,
+  FolderCode,
   Gauge,
   HardDrive,
   Layers,
@@ -8,6 +9,7 @@ import {
   Lock,
   LogOut,
   Moon,
+  Network,
   PanelLeftClose,
   PanelLeftOpen,
   Settings,
@@ -78,6 +80,11 @@ export function Sidebar({
       count: totalVMs > 0 ? `${runningVMs}/${totalVMs}` : undefined,
     },
     {
+      id: 'projects',
+      label: 'Projects',
+      icon: FolderCode,
+    },
+    {
       id: 'image',
       label: 'Images',
       icon: Layers,
@@ -93,6 +100,11 @@ export function Sidebar({
       id: 'storage',
       label: 'Volumes',
       icon: HardDrive,
+    },
+    {
+      id: 'networks',
+      label: 'Networks',
+      icon: Network,
     },
     {
       id: 'jobs',

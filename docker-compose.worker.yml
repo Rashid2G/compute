@@ -1,0 +1,78 @@
+name: compute-worker
+
+# Standalone Firecracker worker node for remote or clustered KVM hosts.
+# Connects outbound to COMPUTE_CONTROL_PLANE over WebSocket RPC/TCP tunnels
+# (zero inbound worker ports required).
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  compute-worker:
+    image: ${COMPUTE_WORKER_IMAGE:-ghcr.io/rashid2g/compute-worker}:${COMPUTE_VERSION:-0.1.0}
+    pull_policy: ${COMPUTE_PULL_POLICY:-build}
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    restart: unless-stopped
+    # Host networking and cgroup v2 host access are required on compute workers
+    # so mft3br0/TAP/NAT and per-VM cgroup limits operate directly on the host.
+    network_mode: host
+    privileged: true
+    cgroup: host
+    stop_grace_period: 30s
+    logging: *default-logging
+    ulimits:
+      nofile: 65536
+    environment:
+      COMPUTE_HOST_NETWORK: "1"
+      COMPUTE_CONTROL_PLANE: ${COMPUTE_CONTROL_PLANE:-http://127.0.0.1:${COMPUTE_API_PORT:-18080}}
+      COMPUTE_WORKER_ID: ${COMPUTE_WORKER_ID:-}
+      COMPUTE_WORKER_TOKEN: ${COMPUTE_WORKER_TOKEN:-}
+      COMPUTE_WORKER_NAME: ${COMPUTE_WORKER_NAME:-docker-worker}
+      COMPUTE_POOL_ID: ${COMPUTE_POOL_ID:-default}
+      COMPUTE_WORKER_STATE_DIR: ${COMPUTE_WORKER_STATE_DIR:-/var/lib/compute-worker}
+      COMPUTE_WORKER_HEALTH_LISTEN: ${COMPUTE_WORKER_HEALTH_LISTEN:-127.0.0.1:${COMPUTE_WORKER_HEALTH_PORT:-18081}}
+      COMPUTE_WORKER_AUTO_INIT_IMAGES: ${COMPUTE_WORKER_AUTO_INIT_IMAGES:-false}
+      COMPUTE_FIRECRACKER_BIN: ${COMPUTE_FIRECRACKER_BIN:-}
+      COMPUTE_CGROUP_ENFORCE: ${COMPUTE_CGROUP_ENFORCE:-}
+      COMPUTE_JAILER_ENABLED: ${COMPUTE_JAILER_ENABLED:-}
+      COMPUTE_JAILER_BIN: ${COMPUTE_JAILER_BIN:-}
+      COMPUTE_JAILER_DIR: ${COMPUTE_JAILER_DIR:-}
+      COMPUTE_IMAGES_DIR: ${COMPUTE_IMAGES_DIR:-/var/lib/compute/images}
+      COMPUTE_VMS_DIR: ${COMPUTE_VMS_DIR:-/var/lib/compute-worker/vms}
+      COMPUTE_SSH_KEY_PATH: ${COMPUTE_SSH_KEY_PATH:-/var/lib/compute/images/ssh/id_ed25519}
+      COMPUTE_DEFAULT_KERNEL: ${COMPUTE_DEFAULT_KERNEL:-vmlinux}
+      COMPUTE_DEFAULT_ROOTFS: ${COMPUTE_DEFAULT_ROOTFS:-ubuntu-24.04.ext4}
+      COMPUTE_NETWORK_MODE: ${COMPUTE_NETWORK_MODE:-}
+      COMPUTE_BRIDGE_NAME: ${COMPUTE_BRIDGE_NAME:-mft3br0}
+      COMPUTE_BRIDGE_IP: ${COMPUTE_BRIDGE_IP:-}
+      COMPUTE_SUBNET: ${COMPUTE_SUBNET:-}
+      COMPUTE_GATEWAY_IP: ${COMPUTE_GATEWAY_IP:-}
+      COMPUTE_NETWORK_EGRESS_FIREWALL: ${COMPUTE_NETWORK_EGRESS_FIREWALL:-}
+      COMPUTE_NETWORK_BLOCK_HOST_BRIDGE_PORTS: ${COMPUTE_NETWORK_BLOCK_HOST_BRIDGE_PORTS:-}
+      COMPUTE_NETWORK_EGRESS_DENY_CIDRS: ${COMPUTE_NETWORK_EGRESS_DENY_CIDRS:-}
+      COMPUTE_NETWORK_EGRESS_ALLOW_CIDRS: ${COMPUTE_NETWORK_EGRESS_ALLOW_CIDRS:-}
+      COMPUTE_WORKER_MAX_VCPUS: ${COMPUTE_WORKER_MAX_VCPUS:-}
+      COMPUTE_WORKER_MAX_MEMORY_MB: ${COMPUTE_WORKER_MAX_MEMORY_MB:-}
+      COMPUTE_WORKER_MAX_DISK_MB: ${COMPUTE_WORKER_MAX_DISK_MB:-}
+      COMPUTE_WORKER_BOOT_TIMEOUT_SECONDS: ${COMPUTE_WORKER_BOOT_TIMEOUT_SECONDS:-}
+      COMPUTE_WORKER_ALLOW_LOCAL_EXEC: ${COMPUTE_WORKER_ALLOW_LOCAL_EXEC:-}
+      COMPUTE_ALLOW_UNREADY_STARTUP: ${COMPUTE_ALLOW_UNREADY_STARTUP:-}
+    command: ["run"]
+    volumes:
+      - ${COMPUTE_WORKER_DATA_DIR:-./data/worker}:/var/lib/compute-worker
+      - ${COMPUTE_HOST_DATA_DIR:-./data}/images:/var/lib/compute/images
+      - /sys/fs/cgroup:/sys/fs/cgroup:rw
+      - /dev/kvm:/dev/kvm
+    devices:
+      - /dev/kvm:/dev/kvm
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS \"http://127.0.0.1:${COMPUTE_WORKER_HEALTH_PORT:-18081}/healthz\""]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 15s

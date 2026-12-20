@@ -157,7 +157,7 @@ module_available() {
     fi
     [ -n "${modinfo_bin}" ] && "${modinfo_bin}" "$1" >/dev/null 2>&1
 }
-for module in tun bridge br_netfilter vhost_net; do
+for module in tun bridge br_netfilter vhost_net vhost_vsock; do
     if [ -d "/sys/module/${module}" ]; then
         say_ok "module ${module} loaded"
     elif module_available "${module}"; then
@@ -166,6 +166,10 @@ for module in tun bridge br_netfilter vhost_net; do
         # Firecracker uses userspace virtio-net when vhost_net is absent;
         # vhost_net only improves throughput on some hosts.
         say_warn "module ${module} is unavailable; Firecracker will use userspace virtio-net (optional performance hint)"
+    elif [ "${module}" = "vhost_vsock" ]; then
+        # QEMU uses vhost_vsock for the in-guest compute-agent; QMP, serial
+        # console, and SSH still work when vhost_vsock is absent.
+        say_warn "module ${module} is unavailable; QEMU will boot without vhost-vsock guest agent (optional)"
     else
         say_fail "module ${module} is unavailable: install linux-modules-extra for your kernel"
     fi

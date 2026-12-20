@@ -1,6 +1,6 @@
-.PHONY: help all build build-ui dev-ui dev run test test-web test-coverage test-features vet docker-build setup up down clean clean-hard clean-hard-all preflight host-prepare setup-host build-images validate-compose benchmark bench install systemd release-tarballs
+.PHONY: help all build build-ui dev-ui dev run test test-web test-coverage test-features vet docker-build docker-build-master docker-build-worker setup up down up-master down-master up-worker down-worker clean clean-hard clean-hard-all preflight host-prepare setup-host build-images validate-compose benchmark bench install systemd release-tarballs
 
-VERSION ?= 1.1.0
+VERSION ?= 0.1.0
 RELEASE_NAME ?= Compute
 GIT_COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo "dev")
 BUILD_DATE ?= $(shell date -u +"%Y-%m-%dT%H:%M:%SZ")
@@ -17,13 +17,19 @@ help: ## Show available Make targets
 
 all: build ## Build Go binaries
 
-build: ## Build compute, computed, compute-worker, and compute-bench binaries
+build: ## Build compute, computed, compute-worker, compute-bench, and compute-agent binaries
 	@command -v go >/dev/null 2>&1 || { echo "Error: 'go' is not installed or not in PATH (Go 1.26+ required)" >&2; exit 127; }
 	mkdir -p bin
 	go build $(LDFLAGS) -o bin/compute ./cmd/compute
 	go build $(LDFLAGS) -o bin/computed ./cmd/computed
 	go build $(LDFLAGS) -o bin/compute-worker ./cmd/compute-worker
 	go build $(LDFLAGS) -o bin/compute-bench ./cmd/compute-bench
+	CGO_ENABLED=0 go build $(LDFLAGS) -o bin/compute-agent ./cmd/compute-agent
+
+compute-agent: ## Build compute-agent static binary
+	@command -v go >/dev/null 2>&1 || { echo "Error: 'go' is not installed or not in PATH (Go 1.26+ required)" >&2; exit 127; }
+	mkdir -p bin
+	CGO_ENABLED=0 go build $(LDFLAGS) -o bin/compute-agent ./cmd/compute-agent
 
 build-ui: ## Build the React/Vite Web UI into internal/gui/assets
 	cd web && (bun run build || npm run build)
@@ -55,6 +61,12 @@ vet: ## Run go vet across all packages
 docker-build: ## Build Docker Compose images for daemon and worker
 	docker compose build
 
+docker-build-master: ## Build the unprivileged master control-plane Docker image
+	docker compose -f docker-compose.master.yml build
+
+docker-build-worker: ## Build the standalone compute-worker Docker image
+	docker compose -f docker-compose.worker.yml build
+
 setup: ## Prepare host and build Firecracker kernel, Ubuntu 24.04 rootfs, and SSH key
 	./scripts/install.sh
 
@@ -63,7 +75,7 @@ up: ## Start Compute stack via Docker Compose (bootstraps host/images if missing
 	if [ -f .env ]; then set -a; . ./.env; set +a; fi; \
 	img_dir="$${COMPUTE_IMAGES_DIR:-$${COMPUTE_HOST_DATA_DIR:+$$COMPUTE_HOST_DATA_DIR/images}}"; \
 	img_dir="$${img_dir:-$(IMAGES_DIR)}"; \
-	if [ ! -f "$$img_dir/vmlinux" ] || [ ! -f "$$img_dir/ubuntu-24.04.ext4" ] || [ ! -f "$$img_dir/ssh/id_ed25519" ]; then \
+	if [ ! -f "$$img_dir/vmlinux" ] || [ ! -f "$$img_dir/ubuntu-24.04.ext4" ] || [ ! -f "$$img_dir/ssh/id_ed25519" ] || { [ ! -f "$$img_dir/ubuntu-24.04-cloudimg.img" ] && [ ! -f "$$img_dir/ubuntu-24.04-cloudimg.qcow2" ]; }; then \
 		echo "==> Base images or internal SSH key missing in $$img_dir; running ./scripts/install.sh..."; \
 		./scripts/install.sh; \
 	fi
@@ -71,6 +83,32 @@ up: ## Start Compute stack via Docker Compose (bootstraps host/images if missing
 
 down: ## Stop Compute Docker Compose stack
 	docker compose --profile gui --profile worker down
+
+up-master: ## Start unprivileged control-plane master via docker-compose.master.yml
+	@set -e; \
+	if [ -f .env ]; then set -a; . ./.env; set +a; fi; \
+	master_dir="$${COMPUTE_MASTER_DATA_DIR:-./data/master}"; \
+	mkdir -p "$$master_dir/data/ssh"; \
+	docker compose -f docker-compose.master.yml up -d
+
+down-master: ## Stop unprivileged master control-plane stack
+	docker compose -f docker-compose.master.yml down
+
+up-worker: ## Start standalone KVM compute-worker via docker-compose.worker.yml (bootstraps host/images if missing)
+	@set -e; \
+	if [ -f .env ]; then set -a; . ./.env; set +a; fi; \
+	img_dir="$${COMPUTE_IMAGES_DIR:-$${COMPUTE_HOST_DATA_DIR:+$$COMPUTE_HOST_DATA_DIR/images}}"; \
+	img_dir="$${img_dir:-$(IMAGES_DIR)}"; \
+	worker_dir="$${COMPUTE_WORKER_DATA_DIR:-./data/worker}"; \
+	mkdir -p "$$worker_dir"; \
+	if [ ! -f "$$img_dir/vmlinux" ] || [ ! -f "$$img_dir/ubuntu-24.04.ext4" ] || [ ! -f "$$img_dir/ssh/id_ed25519" ] || { [ ! -f "$$img_dir/ubuntu-24.04-cloudimg.img" ] && [ ! -f "$$img_dir/ubuntu-24.04-cloudimg.qcow2" ]; }; then \
+		echo "==> Base images or internal SSH key missing in $$img_dir; running ./scripts/install.sh --worker..."; \
+		./scripts/install.sh --worker; \
+	fi
+	docker compose -f docker-compose.worker.yml up -d
+
+down-worker: ## Stop standalone compute-worker stack
+	docker compose -f docker-compose.worker.yml down
 
 clean: ## Remove build artifacts and temporary coverage/benchmark outputs
 	rm -rf bin/ dist/ coverage.out benchmark-results.json
@@ -111,6 +149,7 @@ install: build ## Install compiled binaries, helper scripts, and default config
 	sudo install -m 755 bin/compute /usr/local/bin/compute
 	sudo install -m 755 bin/computed /usr/local/bin/computed
 	@if [ -f bin/compute-worker ]; then sudo install -m 755 bin/compute-worker /usr/local/bin/compute-worker; fi
+	@if [ -f bin/compute-agent ]; then sudo install -m 755 bin/compute-agent /usr/local/bin/compute-agent; fi
 	@if [ -f scripts/build-rootfs-chroot.sh ]; then sudo install -m 755 scripts/build-rootfs-chroot.sh /usr/local/share/compute/build-rootfs-chroot.sh; fi
 	@if [ -f config/daemon.json ] && [ ! -f /etc/compute/daemon.json ]; then sudo install -m 644 config/daemon.json /etc/compute/daemon.json; fi
 
@@ -129,11 +168,13 @@ release-tarballs: ## Build cross-platform release tarballs and SHA-256 checksums
 		GOOS=linux GOARCH=$${arch} CGO_ENABLED=0 go build $(LDFLAGS) -o dist/linux-$${arch}/computed ./cmd/computed; \
 		GOOS=linux GOARCH=$${arch} CGO_ENABLED=0 go build $(LDFLAGS) -o dist/linux-$${arch}/compute-worker ./cmd/compute-worker; \
 		GOOS=linux GOARCH=$${arch} CGO_ENABLED=0 go build $(LDFLAGS) -o dist/linux-$${arch}/compute-bench ./cmd/compute-bench; \
+		GOOS=linux GOARCH=$${arch} CGO_ENABLED=0 go build $(LDFLAGS) -o dist/linux-$${arch}/compute-agent ./cmd/compute-agent; \
 		tar -czf dist/compute_$(VERSION)_linux_$${arch}.tar.gz -C dist/linux-$${arch} compute; \
 		tar -czf dist/computed_$(VERSION)_linux_$${arch}.tar.gz -C dist/linux-$${arch} computed; \
 		tar -czf dist/compute-worker_$(VERSION)_linux_$${arch}.tar.gz -C dist/linux-$${arch} compute-worker; \
 		tar -czf dist/compute-bench_$(VERSION)_linux_$${arch}.tar.gz -C dist/linux-$${arch} compute-bench; \
-		tar -czf dist/compute-suite_$(VERSION)_linux_$${arch}.tar.gz -C dist/linux-$${arch} compute computed compute-worker compute-bench; \
+		tar -czf dist/compute-agent_$(VERSION)_linux_$${arch}.tar.gz -C dist/linux-$${arch} compute-agent; \
+		tar -czf dist/compute-suite_$(VERSION)_linux_$${arch}.tar.gz -C dist/linux-$${arch} compute computed compute-worker compute-bench compute-agent; \
 	done
 	cd dist && sha256sum *.tar.gz > checksums.txt
 
