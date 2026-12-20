@@ -21,8 +21,8 @@ The readiness report checks:
 | `host_network` | yes | Run the daemon with `network_mode: host` and `COMPUTE_HOST_NETWORK=1` in containers. |
 | `kvm` | yes | Load KVM, pass `/dev/kvm`, add the user to the `kvm` group or `chmod 666 /dev/kvm`. |
 | `firecracker` | yes | Install Firecracker or set `COMPUTE_FIRECRACKER_BIN`. |
-| `kernel` | yes | Run `./scripts/install.sh` or `./scripts/build-kernel.sh ./data/images`. |
-| `rootfs` | yes | Run `./scripts/install.sh` or `./scripts/build-rootfs.sh ./data/images 2048`. |
+| `kernel` | yes | Run `./scripts/install.sh` or `make build-images`. |
+| `rootfs` | yes | Run `./scripts/install.sh` or `make build-images`. |
 | `ssh_key` | yes | Regenerate the internal key with the installer; ensure mode `0600`. |
 | `images_dir` | yes | Create/mount the data directory. |
 | `database` | yes | Make `COMPUTE_DB_PATH` writable. |

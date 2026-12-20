@@ -18,7 +18,7 @@
 - [ ] `make vet` / `go vet ./...`
 - [ ] Focused `go test` (and `-race` where available)
 - [ ] Web typecheck/build/tests (if `web/` changed)
-- [ ] `shellcheck -S error scripts/*.sh` / `./scripts/validate-compose.sh` (if scripts or compose changed)
+- [ ] `shellcheck -S error scripts/*.sh` / `make validate-compose` (if scripts or compose changed)
 - [ ] Post-deploy live smoke check (`./scripts/smoke-deploy.sh`) run on a KVM host (or noted why not run)
 
 ## Linked Issues

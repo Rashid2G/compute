@@ -101,7 +101,7 @@ cd web && npm ci && cd ..
 make build-ui && make build
 ```
 
-Run `make vet`, `make test`, and `make test-web` to verify local builds.
+Run `make vet`, `make test`, and `make test-web` to verify local builds (see `make help` for image and systemd targets).
 
 ---
 
@@ -111,8 +111,7 @@ Deploy an unprivileged `compute-master` control plane (`docker-compose.master.ym
 
 ```bash
 # 1. On control-plane host (no KVM needed):
-mkdir -p ./data/master/data/ssh
-docker compose -f docker-compose.master.yml up -d
+make up-master
 
 # 2. Mint an enrollment token:
 compute worker token create --name worker-1 --pool gpu-pool

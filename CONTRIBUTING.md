@@ -6,7 +6,7 @@ Thank you for your interest in contributing to Compute! This guide covers reposi
 
 - **Go**: matches `go.mod` (currently 1.26 or newer)
 - **Node.js**: 22 recommended (20 or newer supported, with `npm` or `bun`) for the Web Dashboard
-- **Linux with `/dev/kvm`** (optional for unit tests, required for booting live Firecracker/QEMU microVMs and running `./scripts/test-all-features.sh`)
+- **Linux with `/dev/kvm`** (optional for unit tests, required for booting live Firecracker/QEMU microVMs and running `make test-features`)
 - **Docker Engine 24+ & Compose v2.20+** (optional, for validating and running the containerized stack)
 - **ShellCheck** (optional, run by CI on `scripts/*.sh`)
 
@@ -70,7 +70,7 @@ go test -race -timeout 15m -count=1 ./cmd/computed ./internal/... ./pkg/...
 make test-web
 
 # Docker Compose & shell script checks
-./scripts/validate-compose.sh
+make validate-compose
 shellcheck -S error scripts/*.sh
 
 # Trailing whitespace / patch hygiene
@@ -80,7 +80,7 @@ git diff --check
 If you are on a Linux host with `/dev/kvm` and a running `computed` daemon, you can also run the live microVM integration suite:
 
 ```bash
-./scripts/test-all-features.sh ./bin/compute 127.0.0.1:18080
+make test-features
 ```
 
 ## Pull Request Standards
