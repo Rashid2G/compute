@@ -33,6 +33,21 @@ function extractListenPort(listenAddr?: string): string {
   return '18080';
 }
 
+export function resolveTailscaleDirectScheme(opts?: {
+  protocol?: string;
+  serveTarget?: string;
+  tlsEnabled?: boolean;
+}): 'http' | 'https' {
+  if (opts?.tlsEnabled) return 'https';
+  if (opts?.serveTarget?.trim().toLowerCase().startsWith('https://')) {
+    return 'https';
+  }
+  const proto =
+    opts?.protocol ??
+    (typeof window !== 'undefined' ? window.location?.protocol : 'http:');
+  return proto === 'https:' ? 'https' : 'http';
+}
+
 export function TailscaleServePanel({
   status,
   loading = false,
@@ -92,14 +107,20 @@ export function TailscaleServePanel({
   }
 
   const port = extractListenPort(listenAddr);
+  const directScheme = resolveTailscaleDirectScheme({
+    serveTarget: status?.serve_target,
+  });
   const tsIPURL = status?.tailscale_ip
-    ? `http://${status.tailscale_ip}:${port}`
+    ? `${directScheme}://${status.tailscale_ip}:${port}`
     : '';
   const tsDomainDirectURL =
     status?.dns_name && !loopbackOnly
-      ? `http://${status.dns_name}:${port}`
+      ? `${directScheme}://${status.dns_name}:${port}`
       : '';
   const normalizedSelected = (selectedURL || '').trim().replace(/\/+$/, '');
+  const normalizedServeURL = (status?.serve_url || '')
+    .trim()
+    .replace(/\/+$/, '');
 
   return (
     <div
@@ -263,7 +284,7 @@ export function TailscaleServePanel({
               onClick={() => onSelectURL(status.serve_url!)}
               className={cn(
                 'border px-2 py-0.5 font-mono text-[10.5px] transition-colors',
-                normalizedSelected === status.serve_url
+                normalizedSelected === normalizedServeURL
                   ? 'border-primary bg-primary/10 text-foreground font-medium'
                   : 'border-border bg-background text-muted-foreground hover:text-foreground',
               )}

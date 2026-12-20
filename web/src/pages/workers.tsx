@@ -276,6 +276,114 @@ function shellQuote(val: string): string {
   return `'${val.replace(/'/g, `'\\''`)}'`;
 }
 
+export function isLoopbackURL(raw?: string | null): boolean {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return false;
+  try {
+    const withScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)
+      ? trimmed
+      : `http://${trimmed}`;
+    const host = new URL(withScheme).hostname.toLowerCase();
+    return (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '::1' ||
+      host === '[::1]' ||
+      host === '0.0.0.0' ||
+      host.startsWith('127.')
+    );
+  } catch {
+    return /^(localhost|127\.|\[?::1\]?|0\.0\.0\.0)/i.test(trimmed);
+  }
+}
+
+export function hasCustomRuntimes(runtimes?: string[] | null): boolean {
+  if (!runtimes || runtimes.length === 0) return false;
+  const normalized = runtimes
+    .map((r) => r.trim().toLowerCase())
+    .filter(Boolean);
+  if (normalized.length === 0) return false;
+  return !(normalized.length === 1 && normalized[0] === 'auto');
+}
+
+export function buildWorkerJoinCommands(params: {
+  origin: string;
+  token: string;
+  pool: string;
+  name?: string;
+  runtimes?: string[] | null;
+  serverInstallCommand?: string;
+  serverComposeCommand?: string;
+}): {
+  installCmd: string;
+  composeCmd: string;
+  binaryCmd: string;
+} {
+  const origin = params.origin.trim().replace(/\/+$/, '');
+  const token = params.token || '';
+  const pool = (params.pool || 'default').trim() || 'default';
+  const name = (params.name || '').trim();
+  const customRuntimes = hasCustomRuntimes(params.runtimes);
+  const rtCSV = customRuntimes
+    ? (params.runtimes || [])
+        .map((r) => r.trim().toLowerCase())
+        .filter((r) => r && r !== 'auto')
+        .join(',')
+    : '';
+  const nameFlag = name ? ` --name ${shellQuote(name)}` : '';
+  const runtimesFlag = rtCSV ? ` --runtimes ${shellQuote(rtCSV)}` : '';
+  const runtimesEnv = rtCSV ? ` COMPUTE_RUNTIMES=${shellQuote(rtCSV)}` : '';
+
+  const installCmd =
+    params.serverInstallCommand ||
+    `curl -fsSL ${origin}/join/install.sh | sudo COMPUTE_JOIN_TOKEN="${token}" sh -s -- --control-plane ${shellQuote(origin)} --pool ${shellQuote(pool)}${nameFlag}${runtimesFlag}`;
+  const composeCmd =
+    params.serverComposeCommand ||
+    `COMPUTE_JOIN_TOKEN="${token}" COMPUTE_CONTROL_PLANE=${shellQuote(origin)} COMPUTE_POOL_ID=${shellQuote(pool)}${runtimesEnv} docker compose -f docker-compose.worker.yml up -d`;
+  const binaryCmd = `sudo COMPUTE_JOIN_TOKEN="${token}" compute-worker join --control-plane ${shellQuote(origin)} --pool ${shellQuote(pool)}${nameFlag}${runtimesFlag} --run`;
+
+  return { installCmd, composeCmd, binaryCmd };
+}
+
+export function formatAdvancedOptionsSummary(params: {
+  runtimes: string[];
+  autoProvision: boolean;
+  reusable: boolean;
+  maxUses: string;
+  expirySeconds: number;
+  labels: string;
+}): string {
+  const parts: string[] = [];
+  if (hasCustomRuntimes(params.runtimes)) {
+    const list = params.runtimes.filter((r) => r !== 'auto').join(', ');
+    parts.push(
+      params.autoProvision ? `${list} (auto-provision)` : list,
+    );
+  } else {
+    parts.push('Auto-detect runtimes');
+  }
+
+  if (params.reusable) {
+    const max = Math.max(0, Math.round(Number(params.maxUses) || 0));
+    parts.push(max > 0 ? `Reusable (${max} uses)` : 'Reusable');
+  } else {
+    parts.push('Single-use');
+  }
+
+  const expOpt = INVITE_EXPIRY_OPTIONS.find(
+    (o) => o.seconds === params.expirySeconds,
+  );
+  parts.push(expOpt ? expOpt.label : `${params.expirySeconds}s`);
+
+  const parsedLabels = parseLabelPairs(params.labels);
+  if (parsedLabels) {
+    const count = Object.keys(parsedLabels).length;
+    parts.push(`${count} ${count === 1 ? 'label' : 'labels'}`);
+  }
+
+  return parts.join(' · ');
+}
+
 const DEFAULT_POLICY: ClusterSchedulingPolicy = {
   strategy: 'least_loaded',
   cpu_weight: 0.4,
@@ -364,7 +472,7 @@ export function WorkersPage({
   const [enrollTab, setEnrollTab] = useState<'docker' | 'binary'>('docker');
   const [copiedToken, setCopiedToken] = useState(false);
 
-  // Tailscale-style Invite Node Wizard state
+  // Add Worker Wizard state
   const [inviteOpen, setInviteOpen] = useState(false);
   const [inviteStep, setInviteStep] = useState<1 | 2>(1);
   const [inviteName, setInviteName] = useState('');
@@ -372,10 +480,12 @@ export function WorkersPage({
   const [inviteLabels, setInviteLabels] = useState('');
   const [inviteReusable, setInviteReusable] = useState(false);
   const [inviteMaxUses, setInviteMaxUses] = useState('5');
-  const [inviteExpiry, setInviteExpiry] = useState(3600);
+  const [inviteExpiry, setInviteExpiry] = useState(86400);
   const [inviteRuntimes, setInviteRuntimes] = useState<string[]>(['auto']);
   const [inviteAutoProvision, setInviteAutoProvision] = useState(false);
   const [inviteControlPlaneURL, setInviteControlPlaneURL] = useState('');
+  const [inviteAddressExpanded, setInviteAddressExpanded] = useState(false);
+  const [inviteAdvancedOpen, setInviteAdvancedOpen] = useState(false);
   const [reachability, setReachability] =
     useState<NodeReachabilityResponse | null>(null);
   const [tailscaleStatus, setTailscaleStatus] =
@@ -814,9 +924,12 @@ export function WorkersPage({
     setInviteLabels('');
     setInviteReusable(false);
     setInviteMaxUses('5');
-    setInviteExpiry(3600);
+    setInviteExpiry(86400);
     setInviteRuntimes(['auto']);
+    setInviteAutoProvision(false);
     setInviteControlPlaneURL('');
+    setInviteAddressExpanded(false);
+    setInviteAdvancedOpen(false);
     setReachability(null);
     setTailscaleStatus(null);
     setTailscaleLoading(true);
@@ -887,7 +1000,7 @@ export function WorkersPage({
       setInviteCmdTab('curl');
       setCopiedInviteCmd(false);
       setInviteStep(2);
-      toast.success('Node invite created');
+      toast.success('Worker join command created');
       await loadInvites(true);
       onRefresh?.();
     } catch (err) {
@@ -991,8 +1104,8 @@ export function WorkersPage({
             </span>
           </div>
           <p className="text-[12px] text-muted-foreground">
-            Bare-metal KVM hypervisor nodes, placement pools, and mTLS lease
-            heartbeats.
+            Manage worker nodes, placement pools, runtimes, and scheduling
+            capacity.
           </p>
         </div>
 
@@ -1015,19 +1128,11 @@ export function WorkersPage({
           </button>
           <button
             type="button"
-            onClick={() => setEnrollOpen((v) => !v)}
-            className="flex h-8 items-center gap-1.5 border border-border bg-background px-3 text-[12px] text-muted-foreground hover:text-foreground transition-colors"
-          >
-            <KeyRound className="h-3.5 w-3.5" />
-            <span>Legacy Token</span>
-          </button>
-          <button
-            type="button"
             onClick={openInviteWizard}
             className="flex h-8 items-center gap-1.5 bg-primary px-3 text-[12px] font-medium text-primary-foreground hover:bg-primary-hover transition-colors"
           >
             <UserPlus className="h-3.5 w-3.5" />
-            <span>Invite Node</span>
+            <span>Add Worker</span>
           </button>
         </div>
       </div>
@@ -1137,25 +1242,36 @@ export function WorkersPage({
         </form>
       )}
 
-      {/* Enroll Worker Modal/Drawer */}
+      {/* Legacy Static Token Drawer */}
       {enrollOpen && (
         <div className="border border-border bg-muted/15 p-4 space-y-4">
           <div className="flex items-center justify-between">
             <div>
               <h2 className="text-[13.5px] font-medium text-foreground">
-                Enroll Bare-Metal KVM Worker Node
+                Legacy Static Worker Token
               </h2>
               <p className="text-[11.5px] text-muted-foreground">
-                Generate a one-time bootstrap token to join a host via{' '}
+                Generate a static bootstrap token for legacy{' '}
                 <code className="font-mono text-foreground">
                   compute-worker run
-                </code>
-                .
+                </code>{' '}
+                scripts. For most setups, use{' '}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEnrollOpen(false);
+                    openInviteWizard();
+                  }}
+                  className="text-foreground underline underline-offset-2 hover:text-primary"
+                >
+                  Add Worker
+                </button>{' '}
+                instead.
               </p>
             </div>
             <button
               type="button"
-              aria-label="Close worker enrollment form"
+              aria-label="Close legacy worker token form"
               onClick={() => setEnrollOpen(false)}
               className="text-muted-foreground hover:text-foreground"
             >
@@ -2304,20 +2420,20 @@ export function WorkersPage({
         })()}
       </div>
 
-      {/* Invite Node Wizard Dialog */}
+      {/* Add Worker Wizard Dialog */}
       {inviteOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
           role="dialog"
           aria-modal="true"
-          aria-label="Invite Node"
+          aria-label="Add Worker"
         >
           <div className="w-full max-w-2xl max-h-[90vh] overflow-y-auto border border-border bg-background p-5 space-y-4">
             <div className="flex items-start justify-between border-b border-border pb-3">
               <div>
                 <div className="flex items-center gap-2">
                   <h3 className="text-[15px] font-medium text-foreground">
-                    Invite Node
+                    Add Worker
                   </h3>
                   <span className="border border-border bg-muted/30 px-1.5 py-0.5 font-mono text-[10px] uppercase text-muted-foreground">
                     Step {inviteStep} of 2
@@ -2325,13 +2441,13 @@ export function WorkersPage({
                 </div>
                 <p className="text-[11.5px] text-muted-foreground mt-0.5">
                   {inviteStep === 1
-                    ? 'Configure a short-lived, hashed join token to connect a Firecracker, QEMU, or Podman worker.'
-                    : 'Run the command below on your target server. Status updates live over WebSocket.'}
+                    ? 'Generate a short-lived join command to connect a Firecracker, QEMU, or Podman worker node.'
+                    : 'Run the command below on your target machine. Connection status updates live.'}
                 </p>
               </div>
               <button
                 type="button"
-                aria-label="Close invite node dialog"
+                aria-label="Close add worker dialog"
                 onClick={() => setInviteOpen(false)}
                 className="text-muted-foreground hover:text-foreground"
               >
@@ -2340,284 +2456,435 @@ export function WorkersPage({
             </div>
 
             {inviteStep === 1 ? (
-              <form onSubmit={(e) => void handleCreateInvite(e)} className="space-y-4 text-[12px]">
-                {reachability?.warning && (
-                  <div
-                    className="border border-amber-500/40 bg-amber-500/10 p-3 space-y-1.5 text-[11.5px]"
-                    role="alert"
-                  >
-                    <div className="flex items-start gap-2 text-amber-600 dark:text-amber-400 font-medium">
-                      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                      <span>{reachability.warning}</span>
-                    </div>
-                    <p className="text-muted-foreground pl-5">
-                      Enable Tailscale Serve below, or run{' '}
-                      <code className="font-mono text-foreground">
-                        {reachability.remediation || 'sudo computed expose --restart'}
-                      </code>{' '}
-                      on this host (or set{' '}
-                      <code className="font-mono text-foreground">
-                        COMPUTE_BIND_ADDRESS=0.0.0.0
-                      </code>{' '}
-                      and a strong{' '}
-                      <code className="font-mono text-foreground">
-                        COMPUTE_ADMIN_PASSWORD
-                      </code>{' '}
-                      in <code className="font-mono text-foreground">.env</code> for Docker).
-                    </p>
-                  </div>
-                )}
+              (() => {
+                const fallbackOrigin =
+                  typeof window !== 'undefined' ? window.location.origin : '';
+                const effectiveURL = (
+                  inviteControlPlaneURL ||
+                  reachability?.recommended_url ||
+                  fallbackOrigin
+                )
+                  .trim()
+                  .replace(/\/+$/, '');
+                const urlIsLoopback = effectiveURL
+                  ? isLoopbackURL(effectiveURL)
+                  : Boolean(reachability?.loopback_only);
+                const needsAddressAttention =
+                  !tailscaleLoading &&
+                  (Boolean(reachability?.warning) ||
+                    (Boolean(reachability?.loopback_only) &&
+                      !tailscaleStatus?.serve_active &&
+                      urlIsLoopback) ||
+                    urlIsLoopback);
+                const advancedSummary = formatAdvancedOptionsSummary({
+                  runtimes: inviteRuntimes,
+                  autoProvision: inviteAutoProvision,
+                  reusable: inviteReusable,
+                  maxUses: inviteMaxUses,
+                  expirySeconds: inviteExpiry,
+                  labels: inviteLabels,
+                });
 
-                <TailscaleServePanel
-                  status={tailscaleStatus}
-                  loading={tailscaleLoading}
-                  compact
-                  selectedURL={inviteControlPlaneURL}
-                  listenAddr={reachability?.listen_addr}
-                  loopbackOnly={reachability?.loopback_only}
-                  onSelectURL={(url) => setInviteControlPlaneURL(url)}
-                  onStatusChange={(next) => {
-                    setTailscaleStatus(next);
-                    void api
-                      .getNodeReachability()
-                      .then((info) => {
-                        setReachability(info);
-                        if (next.serve_active && next.serve_url) {
-                          setInviteControlPlaneURL(next.serve_url);
-                        } else if (info.recommended_url) {
-                          setInviteControlPlaneURL(info.recommended_url);
+                const addressEditor = (
+                  <div className="space-y-3">
+                    <TailscaleServePanel
+                      status={tailscaleStatus}
+                      loading={tailscaleLoading}
+                      compact
+                      selectedURL={inviteControlPlaneURL}
+                      listenAddr={reachability?.listen_addr}
+                      loopbackOnly={reachability?.loopback_only}
+                      onSelectURL={(url) => setInviteControlPlaneURL(url)}
+                      onStatusChange={(next) => {
+                        setTailscaleStatus(next);
+                        void api
+                          .getNodeReachability()
+                          .then((info) => {
+                            setReachability(info);
+                            if (next.serve_active && next.serve_url) {
+                              setInviteControlPlaneURL(next.serve_url);
+                            } else if (info.recommended_url) {
+                              setInviteControlPlaneURL(info.recommended_url);
+                            }
+                          })
+                          .catch(() => {});
+                      }}
+                    />
+
+                    <div>
+                      <label className="block text-[11px] text-muted-foreground mb-1">
+                        Control Plane Address (URL remote workers will connect
+                        to)
+                      </label>
+                      <input
+                        type="text"
+                        aria-label="Control plane address"
+                        value={inviteControlPlaneURL}
+                        onChange={(e) =>
+                          setInviteControlPlaneURL(e.target.value)
                         }
-                      })
-                      .catch(() => {});
-                  }}
-                />
+                        placeholder="e.g. https://compute.tailnet.ts.net or http://192.168.1.50:18080"
+                        className="h-8 w-full border border-border bg-background px-2.5 font-mono text-[12px] text-foreground focus:border-primary focus:outline-none"
+                      />
+                      {reachability?.candidate_urls &&
+                        reachability.candidate_urls.length > 0 && (
+                          <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                            <span className="text-[10.5px] text-muted-foreground">
+                              Detected:
+                            </span>
+                            {reachability.candidate_urls.map((cand) => {
+                              const active =
+                                inviteControlPlaneURL
+                                  .trim()
+                                  .replace(/\/+$/, '') === cand;
+                              return (
+                                <button
+                                  key={cand}
+                                  type="button"
+                                  onClick={() => setInviteControlPlaneURL(cand)}
+                                  className={cn(
+                                    'border px-2 py-0.5 font-mono text-[10.5px] transition-colors',
+                                    active
+                                      ? 'border-primary bg-primary/10 text-foreground font-medium'
+                                      : 'border-border bg-background text-muted-foreground hover:text-foreground',
+                                  )}
+                                >
+                                  {cand}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                    </div>
+                  </div>
+                );
 
-                <div>
-                  <label className="block text-[11px] text-muted-foreground mb-1">
-                    Control Plane Address (URL remote nodes will connect to)
-                  </label>
-                  <input
-                    type="text"
-                    aria-label="Control plane address"
-                    value={inviteControlPlaneURL}
-                    onChange={(e) => setInviteControlPlaneURL(e.target.value)}
-                    placeholder="e.g. http://192.168.1.50:18080 or https://compute.example.com"
-                    className="h-8 w-full border border-border bg-background px-2.5 font-mono text-[12px] text-foreground focus:border-primary focus:outline-none"
-                  />
-                  {reachability?.candidate_urls &&
-                    reachability.candidate_urls.length > 0 && (
-                      <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                        <span className="text-[10.5px] text-muted-foreground">
-                          Detected:
-                        </span>
-                        {reachability.candidate_urls.map((cand) => {
-                          const active =
-                            inviteControlPlaneURL.trim().replace(/\/+$/, '') ===
-                            cand;
-                          return (
-                            <button
-                              key={cand}
-                              type="button"
-                              onClick={() => setInviteControlPlaneURL(cand)}
-                              className={cn(
-                                'border px-2 py-0.5 font-mono text-[10.5px] transition-colors',
-                                active
-                                  ? 'border-primary bg-primary/10 text-foreground font-medium'
-                                  : 'border-border bg-background text-muted-foreground hover:text-foreground',
-                              )}
-                            >
-                              {cand}
-                            </button>
-                          );
-                        })}
+                return (
+                  <form
+                    onSubmit={(e) => void handleCreateInvite(e)}
+                    className="space-y-4 text-[12px]"
+                  >
+                    {/* Control Plane Reachability Section */}
+                    {tailscaleLoading ? (
+                      <div className="flex items-center gap-2 border border-border bg-muted/20 px-3 py-2 text-[11.5px] text-muted-foreground">
+                        <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                        <span>Checking control-plane reachability…</span>
+                      </div>
+                    ) : needsAddressAttention ? (
+                      <div className="space-y-3">
+                        <div
+                          className="border border-amber-500/40 bg-amber-500/10 p-3 space-y-1.5 text-[11.5px]"
+                          role="alert"
+                        >
+                          <div className="flex items-start gap-2 text-amber-600 dark:text-amber-400 font-medium">
+                            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                            <span>
+                              {reachability?.warning ||
+                                "Remote machines can't reach localhost. Enable Tailscale Serve or pick a reachable address below."}
+                            </span>
+                          </div>
+                          <p className="text-muted-foreground pl-5">
+                            Enable Tailscale Serve below for 1-click private
+                            HTTPS, or run{' '}
+                            <code className="font-mono text-foreground">
+                              {reachability?.remediation ||
+                                'sudo computed expose --restart'}
+                            </code>{' '}
+                            on this host.
+                          </p>
+                        </div>
+                        {addressEditor}
+                      </div>
+                    ) : (
+                      <div className="space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2 border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-[11.5px]">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                            <span className="text-muted-foreground shrink-0">
+                              Reachable at
+                            </span>
+                            <code className="font-mono font-medium text-foreground truncate">
+                              {effectiveURL}
+                            </code>
+                            {tailscaleStatus?.serve_active && (
+                              <span className="border border-emerald-500/40 bg-background px-1.5 py-0.5 font-mono text-[9.5px] uppercase text-emerald-600 dark:text-emerald-400 shrink-0">
+                                Tailscale Serve
+                              </span>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            aria-expanded={inviteAddressExpanded}
+                            aria-controls="add-worker-address-panel"
+                            onClick={() =>
+                              setInviteAddressExpanded((v) => !v)
+                            }
+                            className="inline-flex items-center gap-1 text-[11px] font-medium text-foreground hover:text-primary shrink-0"
+                          >
+                            <span>Change address / Tailscale</span>
+                            {inviteAddressExpanded ? (
+                              <ChevronDown className="h-3.5 w-3.5" />
+                            ) : (
+                              <ChevronRight className="h-3.5 w-3.5" />
+                            )}
+                          </button>
+                        </div>
+
+                        {inviteAddressExpanded && (
+                          <div
+                            id="add-worker-address-panel"
+                            className="border border-border bg-muted/10 p-3"
+                          >
+                            {addressEditor}
+                          </div>
+                        )}
                       </div>
                     )}
-                </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-[11px] text-muted-foreground mb-1">
-                      Node Name (optional)
-                    </label>
-                    <input
-                      type="text"
-                      aria-label="Invite node name"
-                      value={inviteName}
-                      onChange={(e) => setInviteName(e.target.value)}
-                      placeholder="e.g. us-east-worker-02"
-                      className="h-8 w-full border border-border bg-background px-2.5 font-mono text-[12px] text-foreground focus:border-primary focus:outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] text-muted-foreground mb-1">
-                      Pool
-                    </label>
-                    <select
-                      aria-label="Invite node pool"
-                      value={invitePool}
-                      onChange={(e) => setInvitePool(e.target.value)}
-                      className="h-8 w-full border border-border bg-background px-2.5 font-mono text-[12px] text-foreground focus:border-primary focus:outline-none"
-                    >
-                      <option value="default">default</option>
-                      {pools
-                        .filter((p) => p.name !== 'default')
-                        .map((p) => (
-                          <option key={p.id || p.name} value={p.name}>
-                            {p.name}
-                          </option>
-                        ))}
-                    </select>
-                  </div>
-                </div>
-
-                <div>
-                  <label className="block text-[11px] text-muted-foreground mb-1">
-                    Labels (optional, <code className="font-mono">k=v</code> comma-separated)
-                  </label>
-                  <input
-                    type="text"
-                    aria-label="Invite node labels"
-                    value={inviteLabels}
-                    onChange={(e) => setInviteLabels(e.target.value)}
-                    placeholder="region=us-east, tier=gpu"
-                    className="h-8 w-full border border-border bg-background px-2.5 font-mono text-[12px] text-foreground focus:border-primary focus:outline-none"
-                  />
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div className="space-y-1.5">
-                    <label className="block text-[11px] text-muted-foreground">
-                      Token Type
-                    </label>
-                    <div className="inline-flex w-full border border-border bg-background h-8 text-[12px]">
-                      <button
-                        type="button"
-                        onClick={() => setInviteReusable(false)}
-                        className={cn(
-                          'flex-1 px-2.5 transition-colors',
-                          !inviteReusable
-                            ? 'compute-selected font-medium'
-                            : 'text-muted-foreground hover:text-foreground',
-                        )}
-                      >
-                        One-time
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setInviteReusable(true)}
-                        className={cn(
-                          'flex-1 border-l border-border px-2.5 transition-colors',
-                          inviteReusable
-                            ? 'compute-selected font-medium'
-                            : 'text-muted-foreground hover:text-foreground',
-                        )}
-                      >
-                        Reusable
-                      </button>
-                    </div>
-                    {inviteReusable && (
-                      <div className="flex items-center gap-2 pt-1">
-                        <label className="text-[11px] text-muted-foreground">
-                          Max Uses (0 = unlimited):
+                    {/* Essential Fields */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[11px] text-muted-foreground mb-1">
+                          Worker Name (optional)
                         </label>
                         <input
-                          type="number"
-                          aria-label="Invite max uses"
-                          min={0}
-                          value={inviteMaxUses}
-                          onChange={(e) => setInviteMaxUses(e.target.value)}
-                          className="h-7 w-20 border border-border bg-background px-2 font-mono text-[12px] text-foreground tabular focus:border-primary focus:outline-none"
+                          type="text"
+                          aria-label="Worker name"
+                          value={inviteName}
+                          onChange={(e) => setInviteName(e.target.value)}
+                          placeholder="Auto-detected from hostname"
+                          className="h-8 w-full border border-border bg-background px-2.5 font-mono text-[12px] text-foreground focus:border-primary focus:outline-none"
                         />
                       </div>
-                    )}
-                  </div>
-
-                  <div>
-                    <label className="block text-[11px] text-muted-foreground mb-1">
-                      Expiration
-                    </label>
-                    <div className="inline-flex w-full border border-border bg-background h-8 text-[12px] font-mono">
-                      {INVITE_EXPIRY_OPTIONS.map((opt, idx) => (
-                        <button
-                          key={opt.label}
-                          type="button"
-                          onClick={() => setInviteExpiry(opt.seconds)}
-                          className={cn(
-                            'flex-1 transition-colors',
-                            idx > 0 && 'border-l border-border',
-                            inviteExpiry === opt.seconds
-                              ? 'compute-selected font-medium'
-                              : 'text-muted-foreground hover:text-foreground',
-                          )}
+                      <div>
+                        <label className="block text-[11px] text-muted-foreground mb-1">
+                          Pool
+                        </label>
+                        <select
+                          aria-label="Worker pool"
+                          value={invitePool}
+                          onChange={(e) => setInvitePool(e.target.value)}
+                          className="h-8 w-full border border-border bg-background px-2.5 font-mono text-[12px] text-foreground focus:border-primary focus:outline-none"
                         >
-                          {opt.label}
-                        </button>
-                      ))}
+                          <option value="default">default</option>
+                          {pools
+                            .filter((p) => p.name !== 'default')
+                            .map((p) => (
+                              <option key={p.id || p.name} value={p.name}>
+                                {p.name}
+                              </option>
+                            ))}
+                        </select>
+                      </div>
                     </div>
-                  </div>
-                </div>
 
-                <div>
-                  <label className="block text-[11px] text-muted-foreground mb-1.5">
-                    Runtimes
-                  </label>
-                  <div className="flex flex-wrap items-center gap-2">
-                    {INVITE_RUNTIME_OPTIONS.map((rt) => {
-                      const active = inviteRuntimes.includes(rt);
-                      return (
-                        <button
-                          key={rt}
-                          type="button"
-                          onClick={() => toggleInviteRuntime(rt)}
-                          className={cn(
-                            'inline-flex items-center gap-1.5 border px-2.5 py-1 font-mono text-[11.5px] transition-colors',
-                            active
-                              ? 'border-primary bg-primary/10 text-foreground font-medium'
-                              : 'border-border bg-background text-muted-foreground hover:text-foreground',
+                    {/* Advanced Options Collapsible Disclosure */}
+                    <div className="border border-border bg-muted/10">
+                      <button
+                        type="button"
+                        aria-expanded={inviteAdvancedOpen}
+                        aria-controls="add-worker-advanced-options"
+                        onClick={() => setInviteAdvancedOpen((v) => !v)}
+                        className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left hover:bg-muted/25 transition-colors"
+                      >
+                        <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-foreground">
+                          {inviteAdvancedOpen ? (
+                            <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
+                          ) : (
+                            <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
                           )}
-                        >
-                          {active && <Check className="h-3 w-3 text-primary" />}
-                          <span>{rt}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                  {!inviteRuntimes.includes('auto') && (
-                    <label className="mt-2 flex items-center gap-2 text-[11.5px] text-foreground">
-                      <input
-                        type="checkbox"
-                        checked={inviteAutoProvision}
-                        onChange={(e) => setInviteAutoProvision(e.target.checked)}
-                      />
-                      <span>
-                        Auto-provision missing selected runtimes when the worker enrolls
-                      </span>
-                    </label>
-                  )}
-                </div>
+                          <span>Advanced options</span>
+                        </span>
+                        <span className="font-mono text-[10.5px] text-muted-foreground truncate">
+                          {advancedSummary}
+                        </span>
+                      </button>
 
-                <div className="flex justify-end gap-2 border-t border-border pt-3">
-                  <button
-                    type="button"
-                    onClick={() => setInviteOpen(false)}
-                    className="h-8 border border-border bg-background px-3 text-[12px] text-foreground hover:bg-muted/40"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={creatingInvite}
-                    className="flex h-8 items-center gap-1.5 bg-primary hover:bg-primary-hover px-3 text-[12px] font-medium text-primary-foreground disabled:opacity-50"
-                  >
-                    {creatingInvite && (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    )}
-                    <span>
-                      {creatingInvite ? 'Generating…' : 'Generate Invite Command'}
-                    </span>
-                  </button>
-                </div>
-              </form>
+                      {inviteAdvancedOpen && (
+                        <div
+                          id="add-worker-advanced-options"
+                          className="border-t border-border p-3 space-y-3.5 bg-background/60"
+                        >
+                          <div>
+                            <label className="block text-[11px] text-muted-foreground mb-1.5">
+                              Runtimes
+                            </label>
+                            <div className="flex flex-wrap items-center gap-2">
+                              {INVITE_RUNTIME_OPTIONS.map((rt) => {
+                                const active = inviteRuntimes.includes(rt);
+                                return (
+                                  <button
+                                    key={rt}
+                                    type="button"
+                                    onClick={() => toggleInviteRuntime(rt)}
+                                    className={cn(
+                                      'inline-flex items-center gap-1.5 border px-2.5 py-1 font-mono text-[11.5px] transition-colors',
+                                      active
+                                        ? 'border-primary bg-primary/10 text-foreground font-medium'
+                                        : 'border-border bg-background text-muted-foreground hover:text-foreground',
+                                    )}
+                                  >
+                                    {active && (
+                                      <Check className="h-3 w-3 text-primary" />
+                                    )}
+                                    <span>{rt}</span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                            {!inviteRuntimes.includes('auto') && (
+                              <label className="mt-2 flex items-center gap-2 text-[11.5px] text-foreground">
+                                <input
+                                  type="checkbox"
+                                  checked={inviteAutoProvision}
+                                  onChange={(e) =>
+                                    setInviteAutoProvision(e.target.checked)
+                                  }
+                                />
+                                <span>
+                                  Auto-provision missing selected runtimes when
+                                  the worker enrolls
+                                </span>
+                              </label>
+                            )}
+                          </div>
+
+                          <div>
+                            <label className="block text-[11px] text-muted-foreground mb-1">
+                              Labels (optional,{' '}
+                              <code className="font-mono">k=v</code>{' '}
+                              comma-separated)
+                            </label>
+                            <input
+                              type="text"
+                              aria-label="Worker labels"
+                              value={inviteLabels}
+                              onChange={(e) => setInviteLabels(e.target.value)}
+                              placeholder="region=us-east, tier=gpu"
+                              className="h-8 w-full border border-border bg-background px-2.5 font-mono text-[12px] text-foreground focus:border-primary focus:outline-none"
+                            />
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            <div className="space-y-1.5">
+                              <label className="block text-[11px] text-muted-foreground">
+                                Token Usage
+                              </label>
+                              <div className="inline-flex w-full border border-border bg-background h-8 text-[12px]">
+                                <button
+                                  type="button"
+                                  onClick={() => setInviteReusable(false)}
+                                  className={cn(
+                                    'flex-1 px-2.5 transition-colors',
+                                    !inviteReusable
+                                      ? 'compute-selected font-medium'
+                                      : 'text-muted-foreground hover:text-foreground',
+                                  )}
+                                >
+                                  Single-use
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setInviteReusable(true)}
+                                  className={cn(
+                                    'flex-1 border-l border-border px-2.5 transition-colors',
+                                    inviteReusable
+                                      ? 'compute-selected font-medium'
+                                      : 'text-muted-foreground hover:text-foreground',
+                                  )}
+                                >
+                                  Reusable
+                                </button>
+                              </div>
+                              {inviteReusable && (
+                                <div className="flex items-center gap-2 pt-1">
+                                  <label className="text-[11px] text-muted-foreground">
+                                    Max Uses (0 = unlimited):
+                                  </label>
+                                  <input
+                                    type="number"
+                                    aria-label="Invite max uses"
+                                    min={0}
+                                    value={inviteMaxUses}
+                                    onChange={(e) =>
+                                      setInviteMaxUses(e.target.value)
+                                    }
+                                    className="h-7 w-20 border border-border bg-background px-2 font-mono text-[12px] text-foreground tabular focus:border-primary focus:outline-none"
+                                  />
+                                </div>
+                              )}
+                            </div>
+
+                            <div>
+                              <label className="block text-[11px] text-muted-foreground mb-1">
+                                Expiry
+                              </label>
+                              <div className="inline-flex w-full border border-border bg-background h-8 text-[12px] font-mono">
+                                {INVITE_EXPIRY_OPTIONS.map((opt, idx) => (
+                                  <button
+                                    key={opt.label}
+                                    type="button"
+                                    onClick={() => setInviteExpiry(opt.seconds)}
+                                    className={cn(
+                                      'flex-1 transition-colors',
+                                      idx > 0 && 'border-l border-border',
+                                      inviteExpiry === opt.seconds
+                                        ? 'compute-selected font-medium'
+                                        : 'text-muted-foreground hover:text-foreground',
+                                    )}
+                                  >
+                                    {opt.label}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setInviteOpen(false);
+                          setEnrollOpen(true);
+                        }}
+                        className="inline-flex items-center gap-1.5 text-[11.5px] text-muted-foreground hover:text-foreground transition-colors"
+                      >
+                        <KeyRound className="h-3 w-3" />
+                        <span className="underline underline-offset-2">
+                          Need a legacy static token?
+                        </span>
+                      </button>
+
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setInviteOpen(false)}
+                          className="h-8 border border-border bg-background px-3 text-[12px] text-foreground hover:bg-muted/40"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={creatingInvite}
+                          className="flex h-8 items-center gap-1.5 bg-primary hover:bg-primary-hover px-3 text-[12px] font-medium text-primary-foreground disabled:opacity-50"
+                        >
+                          {creatingInvite && (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          )}
+                          <span>
+                            {creatingInvite
+                              ? 'Creating…'
+                              : 'Create Join Command'}
+                          </span>
+                        </button>
+                      </div>
+                    </div>
+                  </form>
+                );
+              })()
             ) : (
               (() => {
                 const origin =
@@ -2625,23 +2892,33 @@ export function WorkersPage({
                 const rawToken = createdInvite?.token || '';
                 const pool = createdInvite?.pool_id || invitePool || 'default';
                 const name = createdInvite?.name || inviteName.trim();
-                const rtCSV =
+                const effectiveRuntimes =
                   createdInvite?.runtimes && createdInvite.runtimes.length > 0
-                    ? createdInvite.runtimes.join(',')
-                    : inviteRuntimes.join(',') || 'auto';
-                const installCmd =
-                  createdInvite?.install_command ||
-                  `curl -fsSL ${origin}/join/install.sh | sudo COMPUTE_JOIN_TOKEN="${rawToken}" sh -s -- --control-plane ${shellQuote(origin)} --pool ${shellQuote(pool)}${name ? ` --name ${shellQuote(name)}` : ''} --runtimes ${shellQuote(rtCSV)}`;
-                const composeCmd =
-                  createdInvite?.docker_compose_command ||
-                  `COMPUTE_JOIN_TOKEN="${rawToken}" COMPUTE_CONTROL_PLANE=${shellQuote(origin)} COMPUTE_POOL_ID=${shellQuote(pool)} COMPUTE_RUNTIMES=${shellQuote(rtCSV)} docker compose -f docker-compose.worker.yml up -d`;
-                const binaryCmd = `sudo COMPUTE_JOIN_TOKEN="${rawToken}" compute-worker join --control-plane ${shellQuote(origin)} --pool ${shellQuote(pool)}${name ? ` --name ${shellQuote(name)}` : ''} --runtimes ${shellQuote(rtCSV)}`;
+                    ? createdInvite.runtimes
+                    : inviteRuntimes;
+                const { installCmd, composeCmd, binaryCmd } =
+                  buildWorkerJoinCommands({
+                    origin,
+                    token: rawToken,
+                    pool,
+                    name,
+                    runtimes: effectiveRuntimes,
+                    serverInstallCommand: createdInvite?.install_command,
+                    serverComposeCommand: createdInvite?.docker_compose_command,
+                  });
                 const activeCmd =
                   inviteCmdTab === 'curl'
                     ? installCmd
                     : inviteCmdTab === 'compose'
                       ? composeCmd
                       : binaryCmd;
+
+                const joinedVcpus = joinedConfirmation?.node?.total_vcpus ?? 0;
+                const joinedMemMb = joinedConfirmation?.node?.total_mem_mb ?? 0;
+                const joinedDiskMb =
+                  joinedConfirmation?.node?.total_disk_mb ?? 0;
+                const hasJoinedHardware =
+                  joinedVcpus > 0 || joinedMemMb > 0 || joinedDiskMb > 0;
 
                 return (
                   <div className="space-y-4 text-[12px]">
@@ -2654,15 +2931,25 @@ export function WorkersPage({
                         <span>{createdInvite.reachability_warning}</span>
                       </div>
                     )}
+
                     {/* Live Join Status Banner */}
                     {joinedConfirmation ? (
                       <div
                         className="border border-success/40 bg-success/10 p-3.5 space-y-2"
                         aria-live="polite"
                       >
-                        <div className="flex items-center gap-2 text-success font-medium">
-                          <CheckCircle2 className="h-4 w-4 shrink-0" />
-                          <span>Node connected!</span>
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 text-success font-medium">
+                            <CheckCircle2 className="h-4 w-4 shrink-0" />
+                            <span>Worker Connected!</span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setInviteOpen(false)}
+                            className="h-7 bg-primary hover:bg-primary-hover px-3 text-[11.5px] font-medium text-primary-foreground"
+                          >
+                            Done
+                          </button>
                         </div>
                         <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] font-mono">
                           <div>
@@ -2684,22 +2971,16 @@ export function WorkersPage({
                             compact
                           />
                         </div>
-                        {(joinedConfirmation.node?.total_vcpus ||
-                          joinedConfirmation.node?.total_mem_mb ||
-                          joinedConfirmation.node?.total_disk_mb) && (
-                          <div className="font-mono text-[11px] text-muted-foreground">
-                            {joinedConfirmation.node.total_vcpus ?? 0} vCPU ·{' '}
-                            {formatMemory(
-                              joinedConfirmation.node.total_mem_mb ?? 0,
-                            )}{' '}
-                            RAM ·{' '}
-                            {Math.round(
-                              (joinedConfirmation.node.total_disk_mb ?? 0) /
-                                1024,
-                            )}{' '}
-                            GB disk
-                          </div>
-                        )}
+                        <div className="font-mono text-[11px] text-muted-foreground">
+                          {hasJoinedHardware ? (
+                            <>
+                              {joinedVcpus} vCPU · {formatMemory(joinedMemMb)}{' '}
+                              RAM · {Math.round(joinedDiskMb / 1024)} GB disk
+                            </>
+                          ) : (
+                            'Detecting hardware...'
+                          )}
+                        </div>
                       </div>
                     ) : (
                       <div
@@ -2709,7 +2990,7 @@ export function WorkersPage({
                         <Loader2 className="h-4 w-4 shrink-0 animate-spin text-primary" />
                         <div>
                           <div className="font-medium text-foreground">
-                            Waiting for node to connect...
+                            Waiting for worker to connect...
                           </div>
                           <div className="text-[11px] text-muted-foreground">
                             This banner switches automatically as soon as the
@@ -2719,6 +3000,191 @@ export function WorkersPage({
                       </div>
                     )}
 
+                    {/* Install Method Tabs: Primary One-line Linux Install + Secondary Tabs */}
+                    <div className="space-y-2.5">
+                      <div
+                        role="tablist"
+                        aria-label="Worker install method"
+                        className="inline-flex flex-wrap border border-border bg-background text-[11.5px]"
+                      >
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={inviteCmdTab === 'curl'}
+                          onClick={() => {
+                            setInviteCmdTab('curl');
+                            setCopiedInviteCmd(false);
+                          }}
+                          className={cn(
+                            'inline-flex items-center gap-1.5 px-3 py-1.5 transition-colors',
+                            inviteCmdTab === 'curl'
+                              ? 'bg-primary text-primary-foreground font-medium'
+                              : 'text-muted-foreground hover:text-foreground',
+                          )}
+                        >
+                          <span>One-line Linux Install</span>
+                          <span
+                            className={cn(
+                              'px-1 py-0 text-[9.5px] uppercase font-mono',
+                              inviteCmdTab === 'curl'
+                                ? 'bg-primary-foreground/20 text-primary-foreground'
+                                : 'border border-primary/40 text-primary',
+                            )}
+                          >
+                            Recommended
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={inviteCmdTab === 'compose'}
+                          onClick={() => {
+                            setInviteCmdTab('compose');
+                            setCopiedInviteCmd(false);
+                          }}
+                          className={cn(
+                            'border-l border-border px-3 py-1.5 transition-colors',
+                            inviteCmdTab === 'compose'
+                              ? 'bg-primary text-primary-foreground font-medium'
+                              : 'text-muted-foreground hover:text-foreground',
+                          )}
+                        >
+                          Docker Compose
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={inviteCmdTab === 'binary'}
+                          onClick={() => {
+                            setInviteCmdTab('binary');
+                            setCopiedInviteCmd(false);
+                          }}
+                          className={cn(
+                            'border-l border-border px-3 py-1.5 transition-colors',
+                            inviteCmdTab === 'binary'
+                              ? 'bg-primary text-primary-foreground font-medium'
+                              : 'text-muted-foreground hover:text-foreground',
+                          )}
+                        >
+                          Manual Binary
+                        </button>
+                      </div>
+
+                      {inviteCmdTab === 'curl' ? (
+                        <div
+                          role="tabpanel"
+                          aria-label="One-line Linux Install"
+                          className="border border-primary/50 bg-primary/[0.03] p-3.5 space-y-2.5"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <p className="text-[11.5px] text-foreground">
+                              Downloads{' '}
+                              <code className="font-mono">compute-worker</code>,
+                              installs the systemd service, and connects
+                              automatically.
+                            </p>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void navigator.clipboard.writeText(activeCmd);
+                                setCopiedInviteCmd(true);
+                                setTimeout(
+                                  () => setCopiedInviteCmd(false),
+                                  1500,
+                                );
+                              }}
+                              className="inline-flex h-8 items-center gap-1.5 bg-primary hover:bg-primary-hover px-3.5 text-[12px] font-medium text-primary-foreground transition-colors shrink-0"
+                            >
+                              {copiedInviteCmd ? (
+                                <Check className="h-3.5 w-3.5" />
+                              ) : (
+                                <Copy className="h-3.5 w-3.5" />
+                              )}
+                              <span>
+                                {copiedInviteCmd ? 'Copied!' : 'Copy Command'}
+                              </span>
+                            </button>
+                          </div>
+
+                          <pre className="overflow-x-auto bg-[#0a0a0b] p-3 font-mono text-[11.5px] text-[#f5f5f4] whitespace-pre-wrap break-all">
+                            {installCmd}
+                          </pre>
+                        </div>
+                      ) : (
+                        <div
+                          role="tabpanel"
+                          aria-label={
+                            inviteCmdTab === 'compose'
+                              ? 'Docker Compose'
+                              : 'Manual Binary'
+                          }
+                          className="border border-border bg-muted/10 p-3.5 space-y-2.5"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[11.5px] text-muted-foreground">
+                              {inviteCmdTab === 'compose'
+                                ? 'Run a containerized worker using docker-compose.worker.yml.'
+                                : 'Use a pre-installed compute-worker binary to enroll and start immediately.'}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void navigator.clipboard.writeText(activeCmd);
+                                setCopiedInviteCmd(true);
+                                setTimeout(
+                                  () => setCopiedInviteCmd(false),
+                                  1500,
+                                );
+                              }}
+                              className="inline-flex h-7 items-center gap-1 border border-border bg-background px-2.5 text-[11.5px] text-foreground hover:border-primary"
+                            >
+                              {copiedInviteCmd ? (
+                                <Check className="h-3.5 w-3.5 text-success" />
+                              ) : (
+                                <Copy className="h-3.5 w-3.5" />
+                              )}
+                              <span>{copiedInviteCmd ? 'Copied' : 'Copy'}</span>
+                            </button>
+                          </div>
+
+                          <pre className="overflow-x-auto bg-[#0a0a0b] p-3 font-mono text-[11.5px] text-[#f5f5f4] whitespace-pre-wrap break-all">
+                            {activeCmd}
+                          </pre>
+
+                          {inviteCmdTab === 'compose' && (
+                            <p className="text-[11px] text-muted-foreground">
+                              For non-KVM container hosts, pass{' '}
+                              <code className="font-mono text-foreground">
+                                COMPUTE_RUNTIMES=podman
+                              </code>{' '}
+                              to run Podman sandboxes without{' '}
+                              <code className="font-mono text-foreground">
+                                /dev/kvm
+                              </code>
+                              .
+                            </p>
+                          )}
+                          {inviteCmdTab === 'binary' && (
+                            <p className="text-[11px] text-muted-foreground">
+                              Passes{' '}
+                              <code className="font-mono text-foreground">
+                                --run
+                              </code>{' '}
+                              to enroll and start the worker immediately. Omit{' '}
+                              <code className="font-mono text-foreground">
+                                --run
+                              </code>{' '}
+                              to only write credentials and start later via{' '}
+                              <code className="font-mono text-foreground">
+                                compute-worker run
+                              </code>
+                              .
+                            </p>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
                     {/* Security notice */}
                     <div className="flex items-start gap-2 border border-border bg-muted/15 px-3 py-2 text-[11px] text-muted-foreground">
                       <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-primary" />
@@ -2727,89 +3193,13 @@ export function WorkersPage({
                         <code className="font-mono text-foreground">
                           {createdInvite?.token_prefix || 'cmpj_...'}
                         </code>{' '}
-                        is shown once and stored hashed server-side. It is passed
-                        via <code className="font-mono text-foreground">COMPUTE_JOIN_TOKEN</code>{' '}
+                        is shown once and stored hashed server-side. It is
+                        passed via{' '}
+                        <code className="font-mono text-foreground">
+                          COMPUTE_JOIN_TOKEN
+                        </code>{' '}
                         (never in URLs).
                       </span>
-                    </div>
-
-                    {/* Tabbed Instructions */}
-                    <div className="space-y-2">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="inline-flex border border-border bg-background text-[11.5px]">
-                          <button
-                            type="button"
-                            onClick={() => setInviteCmdTab('curl')}
-                            className={cn(
-                              'px-2.5 py-1 transition-colors',
-                              inviteCmdTab === 'curl'
-                                ? 'bg-primary text-primary-foreground font-medium'
-                                : 'text-muted-foreground hover:text-foreground',
-                            )}
-                          >
-                            Quick Install (curl | sh)
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setInviteCmdTab('compose')}
-                            className={cn(
-                              'border-l border-border px-2.5 py-1 transition-colors',
-                              inviteCmdTab === 'compose'
-                                ? 'bg-primary text-primary-foreground font-medium'
-                                : 'text-muted-foreground hover:text-foreground',
-                            )}
-                          >
-                            Docker Compose
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setInviteCmdTab('binary')}
-                            className={cn(
-                              'border-l border-border px-2.5 py-1 transition-colors',
-                              inviteCmdTab === 'binary'
-                                ? 'bg-primary text-primary-foreground font-medium'
-                                : 'text-muted-foreground hover:text-foreground',
-                            )}
-                          >
-                            Manual Binary
-                          </button>
-                        </div>
-
-                        <button
-                          type="button"
-                          onClick={() => {
-                            void navigator.clipboard.writeText(activeCmd);
-                            setCopiedInviteCmd(true);
-                            setTimeout(() => setCopiedInviteCmd(false), 1500);
-                          }}
-                          className="inline-flex items-center gap-1 border border-border px-2.5 py-1 text-[11.5px] text-foreground hover:border-primary"
-                        >
-                          {copiedInviteCmd ? (
-                            <Check className="h-3.5 w-3.5 text-success" />
-                          ) : (
-                            <Copy className="h-3.5 w-3.5" />
-                          )}
-                          <span>{copiedInviteCmd ? 'Copied' : 'Copy'}</span>
-                        </button>
-                      </div>
-
-                      <pre className="overflow-x-auto bg-[#0a0a0b] p-3 font-mono text-[11.5px] text-[#f5f5f4] whitespace-pre-wrap break-all">
-                        {activeCmd}
-                      </pre>
-
-                      {inviteCmdTab === 'compose' && (
-                        <p className="text-[11px] text-muted-foreground">
-                          For non-KVM container hosts, pass{' '}
-                          <code className="font-mono text-foreground">
-                            COMPUTE_RUNTIMES=podman
-                          </code>{' '}
-                          to run Podman sandboxes without{' '}
-                          <code className="font-mono text-foreground">
-                            /dev/kvm
-                          </code>
-                          .
-                        </p>
-                      )}
                     </div>
 
                     {/* Active Invites snapshot inside wizard */}
@@ -2921,9 +3311,9 @@ export function WorkersPage({
             </div>
 
             <p className="text-[12px] text-muted-foreground leading-relaxed">
-              This invalidates the node&apos;s bearer credential immediately and
-              disconnects it from the control plane. To rejoin this host later,
-              issue a new Invite Node command.
+              This invalidates the worker&apos;s bearer credential immediately
+              and disconnects it from the control plane. To rejoin this host
+              later, use Add Worker to generate a new join command.
             </p>
 
             <div className="flex justify-end gap-2 border-t border-border pt-3">
