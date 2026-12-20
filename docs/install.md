@@ -241,9 +241,9 @@ COMPUTE_ADMIN_SECRET=replace-with-openssl-rand-base64-32
 
 `.env` is git-ignored; never commit it. See [configuration.md](configuration.md) for every variable.
 
-### Base Images & Rebuilding (`./scripts/install.sh`)
+### Base Images & Rebuilding (`./scripts/install.sh` / `make build-images`)
 
-`./scripts/install.sh` bootstraps the kernel, root filesystem, and internal SSH key under `./data/images` (`COMPUTE_HOST_DATA_DIR/images`) before the daemon starts:
+`./scripts/install.sh` (or `make build-images`) bootstraps the kernel, root filesystem, and internal SSH key under `./data/images` (`COMPUTE_HOST_DATA_DIR/images`) before the daemon starts:
 
 ```bash
 # Run full host + image setup (idempotent; skips existing verified images):
@@ -528,7 +528,7 @@ The host bridge (`mft3br0`) and currently loaded kernel modules are not torn dow
 | Symptom | Fix |
 | --- | --- |
 | Daemon refuses startup on `0.0.0.0` | Set a non-default `COMPUTE_ADMIN_PASSWORD` in `.env`, or set `COMPUTE_ADMIN_PASSWORD=` (empty) with `COMPUTE_ADMIN_SECRET=...`. |
-| Startup preflight fails with missing `kernel`, `rootfs`, or `ssh_key` | Run `./scripts/install.sh` (or `make up`) on the host to download `vmlinux`, build `ubuntu-24.04.ext4`, and generate `./data/images/ssh/id_ed25519`, then run `docker compose up -d`. |
+| Startup preflight fails with missing `kernel`, `rootfs`, or `ssh_key` | Run `./scripts/install.sh` (or `make build-images` / `make up`) on the host to download `vmlinux`, build `ubuntu-24.04.ext4`, and generate `./data/images/ssh/id_ed25519`, then run `docker compose up -d`. |
 | Readiness fails with `kernel`/`rootfs` | Check `COMPUTE_HOST_DATA_DIR/images`, re-run `./scripts/install.sh --images-only --force`, and confirm the image files are valid ELF/ext4. |
 | Readiness fails with `kvm` | Enable virtualization/nested KVM on the host and ensure `/dev/kvm` is passed through (`chmod 666 /dev/kvm` on the host if needed). |
 | `host_network` readiness failure | `computed` must keep `network_mode: host` and set `COMPUTE_HOST_NETWORK=1`; bridge-mode networking hides the bridge/TAPs from the host. `docker run` users need the same flag. |

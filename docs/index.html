@@ -289,7 +289,8 @@ sha256sum --check --ignore-missing checksums.txt</code></pre>
               <pre><code>cd web &amp;&amp; npm ci &amp;&amp; cd ..
 make build-ui              # embeds Web UI assets into computed &amp; compute gui
 make build                 # outputs compute, computed, compute-worker, compute-bench in ./bin/
-sudo ./bin/computed service install  # installs /usr/local/bin/computed, enables on boot, and starts computed.service</code></pre>
+sudo ./bin/computed service install  # installs /usr/local/bin/computed, enables on boot, and starts computed.service
+# or in one step: make install-systemd</code></pre>
             </div>
           </div>
         </div>

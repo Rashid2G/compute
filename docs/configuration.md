@@ -122,7 +122,7 @@ rules for the sandbox subnet.
 | `COMPUTE_KERNEL_URL` | — | Custom kernel HTTPS URL (must pair with `COMPUTE_KERNEL_SHA256`). |
 | `COMPUTE_KERNEL_SHA256` | — | Expected SHA-256 hex digest for `COMPUTE_KERNEL_URL` or `COMPUTE_KERNEL_SRC`. |
 
-Base-image bootstrap runs automatically in the background after `computed` starts (`auto_bootstrap: true`; monitor with `compute setup status --wait` or trigger manually with `computed init --images`). For Docker Compose installs that prefer pre-building images before starting containers, run `./scripts/install.sh --docker` (or `./scripts/install.sh --images-only`), which downloads and SHA-256-verifies the pinned Firecracker CI kernel (`vmlinux`), generates the internal Ed25519 SSH key, and builds the Ubuntu 24.04 rootfs (`ubuntu-24.04.ext4`).
+Base-image bootstrap runs automatically in the background after `computed` starts (`auto_bootstrap: true`; monitor with `compute setup status --wait` or trigger manually with `computed init --images`). For Docker Compose installs that prefer pre-building images before starting containers, run `./scripts/install.sh --docker` (or `make build-images`), which downloads and SHA-256-verifies the pinned Firecracker CI kernel (`vmlinux`), generates the internal Ed25519 SSH key, and builds the Ubuntu 24.04 rootfs (`ubuntu-24.04.ext4`).
 
 ## DNS
 
