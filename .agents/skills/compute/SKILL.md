@@ -11,11 +11,7 @@ description: >
 
 # Compute Platform Agent Skill
 
-Compute (`on-demand-vms`) is a self-hosted Firecracker microVM platform. A control-plane
-daemon (`computed`) exposes a CLI (`compute`), a REST/WebSocket API, an embedded web UI, and
-TypeScript/Python SDKs. Agents can provision isolated Linux machines in seconds, run commands
-and services inside them, snapshot and clone them, attach storage, publish HTTP endpoints, and
-fan work out to remote worker nodes.
+Compute (`on-demand-vms`) is a self-hosted sandbox platform supporting pluggable runtimes (Firecracker, QEMU, and Podman). A control-plane daemon (`computed`) exposes a CLI (`compute`), a REST/WebSocket API, an embedded web UI, and TypeScript/Python SDKs. Agents can provision isolated Linux sandboxes in seconds, run declarative project environments (`compute.json`), run commands and services inside them, snapshot and clone them, attach storage, publish HTTP endpoints, manage isolated networks, and fan work out to remote worker nodes.
 
 This skill covers every capability an agent can drive. Use it as the operating manual, then
 open the reference files for exact flags, payloads, and SDK signatures.
@@ -37,7 +33,9 @@ open the reference files for exact flags, payloads, and SDK signatures.
 | Ingress / public previews | `compute expose/ports/url` | `/expose`, `/network/port-forwards` | `sandbox.exposePort` | Access card |
 | Distributed jobs | `compute job ...` | `/api/v1/jobs` | raw request | CI Jobs |
 | GitHub-connected CI | — | `/api/v1/ci/repos`, `/ci/webhooks/github` | — | CI Jobs |
-| Workers, pools, scheduling | `compute worker/pool` | `/api/v1/workers`, `/pools`, `/scheduler/policy` | — | Workers |
+| Workers, pools, scheduling | `compute node/worker/pool` | `/api/v1/workers`, `/api/v1/nodes/invites`, `/join/install.sh`, `/pools`, `/scheduler/policy` | — | Workers |
+| Project environments (`compute.json`) | `compute run`, `compute env` | `/api/v1/project-envs` | — | Projects |
+| Virtual networks & isolation | `compute network ...` | `/api/v1/networks` | `sandbox.setNetworkIsolation` | Network |
 | Sandbox migration | — | `/sandboxes/:id/migrate`, `/pools/:id/migrate` | — | Workers |
 | Auth, users, orgs, quotas | `compute auth ...` | `/auth/*`, `/users`, `/orgs`, `/limits` | — | Access / Settings |
 | Machine API keys | `compute auth keys ...` | `/api/v1/auth/keys` | — | Access |
@@ -89,7 +87,7 @@ this section when a daemon is already reachable and healthy.
 ### From source
 
 ```bash
-make build          # bin/compute, bin/computed, bin/compute-worker, bin/compute-bench
+make build          # bin/compute, bin/computed, bin/compute-worker, bin/compute-bench, bin/compute-agent
 make vet
 make test           # Go unit/integration tests
 make test-web       # web typecheck + tests
@@ -438,8 +436,10 @@ public IP when the host network mode supports it.
 
 ### Network isolation and diagnostics
 
-- `account` (default): sandboxes can reach other sandboxes in the same account.
-- `isolated`: the sandbox can reach only itself and egress via NAT.
+- `isolated` (default): the sandbox can reach only itself and egress via NAT (enforced via bridge isolation and atomic `nftables` / firewall rules).
+- `account`: sandboxes can reach other sandboxes in the same account.
+
+Multi-network management is available via `compute network create|list|inspect|delete|allocations` and `/api/v1/networks`.
 
 ```bash
 compute sandbox network-isolation web-1 isolated
@@ -583,7 +583,10 @@ Workers are remote KVM hosts that connect **outbound** to the control plane over
 inbound ports are needed on the worker.
 
 ```bash
-# Control plane: mint a one-time enrollment token (30 min, binds on first use or to --name)
+# Control plane: mint a one-time enrollment token or node invite
+compute node invite --pool default --name gpu-1       # returns join command using /join/install.sh
+compute node invites
+compute node revoke <node-id>
 compute worker token create --pool default --name gpu-1
 
 # Worker host:
@@ -593,7 +596,7 @@ compute-worker run \
   --pool default \
   --name gpu-1
 
-compute worker list
+compute node list                    # alias: compute worker list
 compute worker info <worker-id>
 compute worker cordon <worker-id>     # stop new placements
 compute worker drain <worker-id>      # evict running jobs and cordon
