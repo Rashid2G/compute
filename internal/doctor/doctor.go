@@ -4,6 +4,7 @@
 package doctor
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/Rashid2G/compute/internal/config"
 	"golang.org/x/crypto/ssh"
@@ -169,7 +171,11 @@ func defaultRuntimeProbes() runtimeProbes {
 		statFile: os.Stat,
 		lookPath: exec.LookPath,
 		execOutput: func(name string, args ...string) ([]byte, error) {
-			return exec.Command(name, args...).Output()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, name, args...)
+			cmd.WaitDelay = 250 * time.Millisecond
+			return cmd.Output()
 		},
 		geteuid: os.Geteuid,
 	}
