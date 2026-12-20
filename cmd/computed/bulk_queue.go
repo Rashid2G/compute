@@ -532,7 +532,7 @@ func (s *Server) executeCreateVM(ctx context.Context, isAdmin bool, req vm.Creat
 	} else {
 		return nil, &httpStatusError{
 			code: http.StatusServiceUnavailable,
-			err:  errors.New("no ready worker nodes connected; enroll a worker with `compute worker token create`"),
+			err:  errors.New("no ready worker nodes connected; invite a worker with `compute node invite --wait` (or click Add Worker in the Web Dashboard)"),
 		}
 	}
 

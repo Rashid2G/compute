@@ -451,7 +451,7 @@ test('streamlined Add Worker onboarding, Tailscale scheme, command generation, a
     await cdp.send('Page.navigate', { url: `${baseUrl}#/workers` });
     await waitFor(
       cdp,
-      `document.body.innerText.includes('Worker Nodes') && document.body.innerText.includes('Add Worker')`,
+      `(document.body?.innerText || '').includes('Worker Nodes') && (document.body?.innerText || '').includes('Add Worker')`,
       8000,
       'workers page loaded',
     );
@@ -473,7 +473,7 @@ test('streamlined Add Worker onboarding, Tailscale scheme, command generation, a
     await cdp.evalJS(`Array.from(document.querySelectorAll('button')).find((b) => b.innerText.trim() === 'Add Worker').click()`);
     await waitFor(
       cdp,
-      `document.querySelector('[role="dialog"][aria-label="Add Worker"]') !== null && document.body.innerText.includes('Reachable at')`,
+      `document.querySelector('[role="dialog"][aria-label="Add Worker"]') !== null && (document.body?.innerText || '').includes('Reachable at')`,
       5000,
       'reachable Add Worker modal',
     );
@@ -517,7 +517,7 @@ test('streamlined Add Worker onboarding, Tailscale scheme, command generation, a
     })()`);
     await waitFor(
       cdp,
-      `document.querySelector('[role="dialog"][aria-label="Add Worker"]') === null && document.body.innerText.includes('Legacy Static Worker Token')`,
+      `document.querySelector('[role="dialog"][aria-label="Add Worker"]') === null && (document.body?.innerText || '').includes('Legacy Static Worker Token')`,
       3000,
       'legacy token drawer opened',
     );
@@ -554,7 +554,7 @@ test('streamlined Add Worker onboarding, Tailscale scheme, command generation, a
     })()`);
     await waitFor(
       cdp,
-      `document.body.innerText.includes('One-line Linux Install') && document.body.innerText.includes('Waiting for worker to connect...')`,
+      `(document.body?.innerText || '').includes('One-line Linux Install') && (document.body?.innerText || '').includes('Waiting for worker to connect...')`,
       5000,
       'step 2 rendered',
     );
@@ -601,7 +601,7 @@ test('streamlined Add Worker onboarding, Tailscale scheme, command generation, a
     });
     await waitFor(
       cdp,
-      `document.body.innerText.includes('Worker Connected!') && document.body.innerText.includes('Detecting hardware...')`,
+      `(document.body?.innerText || '').includes('Worker Connected!') && (document.body?.innerText || '').includes('Detecting hardware...')`,
       5000,
       'Worker Connected banner with Detecting hardware fallback',
     );
@@ -613,7 +613,7 @@ test('streamlined Add Worker onboarding, Tailscale scheme, command generation, a
     })()`);
     await waitFor(
       cdp,
-      `document.body.innerText.includes('Advanced options')`,
+      `(document.body?.innerText || '').includes('Advanced options')`,
       3000,
       'back to step 1',
     );
@@ -638,7 +638,7 @@ test('streamlined Add Worker onboarding, Tailscale scheme, command generation, a
     })()`);
     await waitFor(
       cdp,
-      `document.body.innerText.includes('One-line Linux Install') && document.body.innerText.includes('Waiting for worker to connect...')`,
+      `(document.body?.innerText || '').includes('One-line Linux Install') && (document.body?.innerText || '').includes('Waiting for worker to connect...')`,
       5000,
       'step 2 custom runtimes',
     );
@@ -670,7 +670,7 @@ test('streamlined Add Worker onboarding, Tailscale scheme, command generation, a
     });
     await waitFor(
       cdp,
-      `document.body.innerText.includes('Worker Connected!') && document.body.innerText.includes('16 vCPU')`,
+      `(document.body?.innerText || '').includes('Worker Connected!') && (document.body?.innerText || '').includes('16 vCPU')`,
       5000,
       'Worker Connected banner with real hardware specs',
     );
