@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Loader2, Menu } from 'lucide-react';
-import { Toaster, toast } from 'sonner';
+import { toast } from 'sonner';
+
+import { Toaster } from '@/components/ui/sonner';
 
 import { resolveQueuedTask } from '@/lib/queued-task';
 
@@ -707,7 +709,7 @@ export default function App() {
             <span>Verifying session…</span>
           </div>
         </div>
-        <Toaster position="bottom-right" richColors />
+        <Toaster theme={theme} />
       </TooltipProvider>
     );
   }
@@ -732,7 +734,7 @@ export default function App() {
             setPage('instances');
           }}
         />
-        <Toaster position="bottom-right" richColors />
+        <Toaster theme={theme} />
       </TooltipProvider>
     );
   }
@@ -748,7 +750,7 @@ export default function App() {
             setTheme((t) => (t === 'light' ? 'dark' : 'light'))
           }
         />
-        <Toaster position="bottom-right" richColors />
+        <Toaster theme={theme} />
       </TooltipProvider>
     );
   }
@@ -884,7 +886,7 @@ export default function App() {
           }}
         />
 
-        <Toaster position="bottom-right" richColors />
+        <Toaster theme={theme} />
       </div>
     </TooltipProvider>
   );
