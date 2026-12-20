@@ -25,9 +25,9 @@ curl -fsSL https://raw.githubusercontent.com/Rashid2G/compute/main/scripts/insta
 Or from a local git checkout (build from source, install, enable on boot, and start):
 
 ```bash
-make install-systemd
+sudo ./scripts/install.sh --systemd --from-source
 # or:
-sudo ./scripts/install.sh --systemd
+make build && sudo ./bin/computed service install
 ```
 
 Already have `computed` installed? Manage the systemd service directly without Docker:
@@ -114,7 +114,7 @@ cd web && npm ci && cd ..
 make build-ui && make build
 ```
 
-Run `make vet`, `make test`, and `make test-web` to verify local builds (see `make help` for image and systemd targets).
+Run `make vet`, `make test`, and `make test-web` to verify local builds.
 
 ---
 
@@ -124,7 +124,8 @@ Deploy an unprivileged `compute-master` control plane (`docker-compose.master.ym
 
 ```bash
 # 1. On control-plane host (no KVM needed):
-make up-master
+mkdir -p ./data/master/data/ssh
+docker compose -f docker-compose.master.yml up -d
 
 # 2. Mint an enrollment token:
 compute worker token create --name worker-1 --pool gpu-pool

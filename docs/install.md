@@ -16,7 +16,7 @@ automatically in the background after the daemon is running:
    curl -fsSL https://raw.githubusercontent.com/Rashid2G/compute/main/scripts/install.sh | sudo bash -s -- --systemd
 
    # Or from a local checkout:
-   make install-systemd
+   sudo ./scripts/install.sh --systemd --from-source
 
    # Or directly from an existing `computed` binary:
    sudo computed service install              # loopback (127.0.0.1:18080)
@@ -87,9 +87,9 @@ curl -fsSL https://raw.githubusercontent.com/Rashid2G/compute/main/scripts/insta
 ### Option B: Build & Install from a Local Checkout
 
 ```bash
-make install-systemd
-# or:
-sudo ./scripts/install.sh --systemd
+sudo ./scripts/install.sh --systemd --from-source
+# or build and install the systemd service directly:
+make build && sudo ./bin/computed service install
 ```
 
 ### Option C: Configure Directly with `computed service` (or `compute setup systemd`)
@@ -241,9 +241,9 @@ COMPUTE_ADMIN_SECRET=replace-with-openssl-rand-base64-32
 
 `.env` is git-ignored; never commit it. See [configuration.md](configuration.md) for every variable.
 
-### Base Images & Rebuilding (`./scripts/install.sh` / `make build-images`)
+### Base Images & Rebuilding (`./scripts/install.sh`)
 
-`./scripts/install.sh` (or `make build-images`) bootstraps the kernel, root filesystem, and internal SSH key under `./data/images` (`COMPUTE_HOST_DATA_DIR/images`) before the daemon starts:
+`./scripts/install.sh` bootstraps the kernel, root filesystem, and internal SSH key under `./data/images` (`COMPUTE_HOST_DATA_DIR/images`) before the daemon starts:
 
 ```bash
 # Run full host + image setup (idempotent; skips existing verified images):
@@ -436,7 +436,7 @@ From source:
 
 ```bash
 git pull
-make build-ui && make install-systemd
+make build-ui && make build && sudo ./bin/computed service install
 ```
 
 Or re-run the single-script installer:
@@ -528,7 +528,7 @@ The host bridge (`mft3br0`) and currently loaded kernel modules are not torn dow
 | Symptom | Fix |
 | --- | --- |
 | Daemon refuses startup on `0.0.0.0` | Set a non-default `COMPUTE_ADMIN_PASSWORD` in `.env`, or set `COMPUTE_ADMIN_PASSWORD=` (empty) with `COMPUTE_ADMIN_SECRET=...`. |
-| Startup preflight fails with missing `kernel`, `rootfs`, or `ssh_key` | Run `./scripts/install.sh` (or `make build-images` / `make up`) on the host to download `vmlinux`, build `ubuntu-24.04.ext4`, and generate `./data/images/ssh/id_ed25519`, then run `docker compose up -d`. |
+| Startup preflight fails with missing `kernel`, `rootfs`, or `ssh_key` | Run `./scripts/install.sh` (or `make up`) on the host to download `vmlinux`, build `ubuntu-24.04.ext4`, and generate `./data/images/ssh/id_ed25519`, then run `docker compose up -d`. |
 | Readiness fails with `kernel`/`rootfs` | Check `COMPUTE_HOST_DATA_DIR/images`, re-run `./scripts/install.sh --images-only --force`, and confirm the image files are valid ELF/ext4. |
 | Readiness fails with `kvm` | Enable virtualization/nested KVM on the host and ensure `/dev/kvm` is passed through (`chmod 666 /dev/kvm` on the host if needed). |
 | `host_network` readiness failure | `computed` must keep `network_mode: host` and set `COMPUTE_HOST_NETWORK=1`; bridge-mode networking hides the bridge/TAPs from the host. `docker run` users need the same flag. |

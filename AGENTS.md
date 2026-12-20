@@ -47,8 +47,8 @@ Compute (`on-demand-vms`) is a Go-based platform for managing isolated microVM a
 - Go tests: `make test` (or focused `go test ./path/...` while iterating); CI also runs `go test -race -timeout 15m -count=1 ./cmd/computed ./internal/... ./pkg/...`
 - Web typecheck/build: `cd web && ( [ -d node_modules ] || npm ci ) && npm run typecheck && npm run build` (or `make build-ui`, which prefers Bun and falls back to npm)
 - Web tests: `make test-web`
-- Compose & script validation: `make validate-compose` (CI also runs `shellcheck -S error scripts/*.sh`)
-- Full integration suite: `make test-features` (requires running daemon + Linux `/dev/kvm` host).
+- Compose & script validation: `./scripts/validate-compose.sh` (CI also runs `shellcheck -S error scripts/*.sh`)
+- Full integration suite: `./scripts/test-all-features.sh ./bin/compute 127.0.0.1:18080` (requires running daemon + Linux `/dev/kvm` host).
 - Post-deploy live smoke check: `./scripts/smoke-deploy.sh` (verifies `/api/v1/health`, `/api/v1/ready`, sandbox boot, exec, DNS + internet egress, metadata isolation, and file round-trip on a live KVM host; run after deploying major changes or host-state migrations).
 - Distinguish checks actually run from checks not run (including when `/dev/kvm` or a running daemon is unavailable).
 
@@ -69,7 +69,7 @@ Compute (`on-demand-vms`) is a Go-based platform for managing isolated microVM a
      ```
      Use prefixes `feat/`, `fix/`, `chore/`, `docs/`, `refactor/` (include the issue number when applicable, e.g. `fix/42-queue-starvation`).
    - Use scoped commits (`feat: ...`, `fix: ...`, `docs: ...`); do not amend or force-push without explicit direction. Clean up the worktree (`git worktree remove`) after merge.
-3. **Test & verify**: Add/update focused tests and run the checks matching what you changed and CI (`.github/workflows/ci.yml`): `gofmt -l ./cmd ./internal ./pkg`, `make vet`, `make test` (and `-race` for Go changes when practical), `make test-web`, `cd web && npm run typecheck && npm run build` (installing `node_modules` via `npm ci` in a fresh worktree if absent, and staging rebuilt `internal/gui/assets/`), `make validate-compose` / `shellcheck -S error scripts/*.sh` for compose or script changes, and `git diff --check`.
+3. **Test & verify**: Add/update focused tests and run the checks matching what you changed and CI (`.github/workflows/ci.yml`): `gofmt -l ./cmd ./internal ./pkg`, `make vet`, `make test` (and `-race` for Go changes when practical), `make test-web`, `cd web && npm run typecheck && npm run build` (installing `node_modules` via `npm ci` in a fresh worktree if absent, and staging rebuilt `internal/gui/assets/`), `./scripts/validate-compose.sh` / `shellcheck -S error scripts/*.sh` for compose or script changes, and `git diff --check`.
 4. **Capture evidence**: Record verified command output or UI screenshots (keep screenshots out of commits unless requested).
 5. **Open PR targeting `dev`**: Commit your verified changes, push (`git push -u origin <branch>`), and open the PR (`gh pr create --base dev`). Fill out the PR template (`.github/pull_request_template.md`), including **Upgrade & Host-State Impact** whenever changing networking, storage, runtimes, migrations, or host scripts.
    - **Issue linking**: Use `Closes #<n>` when the PR fully satisfies the issue's acceptance criteria; otherwise use `Refs #<n>` and post a progress comment on the issue (`gh issue comment <n> ...`) keeping it open. Never close an issue without a linked commit/PR or written reason.
@@ -77,7 +77,7 @@ Compute (`on-demand-vms`) is a Go-based platform for managing isolated microVM a
 
 ## Local deployment & verification
 
-- **Native systemd (recommended, no Docker)**: `make install-systemd`, `sudo ./scripts/install.sh --systemd`, or `sudo computed service install` (and `computed service install --user-service` for rootless user units) installs `computed`, enables automatic startup on boot, persists `/etc/modules-load.d/compute.conf` and `/etc/sysctl.d/99-compute.conf`, starts `computed.service`, and probes `/api/v1/health`. Manage with `computed service status|logs|restart|uninstall` or `compute setup systemd`.
+- **Native systemd (recommended, no Docker)**: `sudo ./scripts/install.sh --systemd` or `sudo computed service install` (and `computed service install --user-service` for rootless user units) installs `computed`, enables automatic startup on boot, persists `/etc/modules-load.d/compute.conf` and `/etc/sysctl.d/99-compute.conf`, starts `computed.service`, and probes `/api/v1/health`. Manage with `computed service status|logs|restart|uninstall` or `compute setup systemd`.
 - **Docker Compose (optional)**: `make up` (`docker compose up -d`) starts `computed`, which bootstraps base images (`vmlinux`, `ubuntu-24.04.ext4`, and internal SSH key) in the background (or pre-build with `./scripts/install.sh --docker`); optionally copy `.env.example` to `.env` to customize settings and run `./scripts/preflight.sh`. Verify `GET /api/v1/health` and `GET /api/v1/ready`.
 - **DNS/edge (optional)**: authoritative DNS responder on port 53 (UDP+TCP) and HTTP edge listener on port 80 when `COMPUTE_DNS_ENABLED=true` and `COMPUTE_DNS_BASE_DOMAIN` is set (`docker-compose.yml` also falls back to `COMPUTE_DOMAIN` from `.env`). Sandbox hostnames are `<sandbox>.<username>.<domain>`; `api`/`gui`/`www` and the zone apex route to the daemon (see `docs/dns-ssh.md`).
 

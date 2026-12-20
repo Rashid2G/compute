@@ -53,7 +53,7 @@ func runSetupSystemd(args []string, stdout, stderr io.Writer) {
 	computedBin, err := findLocalComputedBinary()
 	if err != nil {
 		fmt.Fprintf(stderr, "Error: could not locate the `computed` daemon binary: %v\n", err)
-		fmt.Fprintln(stderr, "Install computed first (e.g. `./scripts/install.sh --systemd` or `make install-systemd`), or run `sudo computed service install` directly.")
+		fmt.Fprintln(stderr, "Install computed first (e.g. `sudo ./scripts/install.sh --systemd`), or run `sudo computed service install` directly.")
 		os.Exit(1)
 	}
 
