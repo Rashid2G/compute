@@ -310,6 +310,26 @@ func (cm *CgroupManager) Setup(vmID string, limits CgroupLimits) (string, error)
 	return cgPath, nil
 }
 
+// UpdateCPUWeight updates cpu.weight on an existing VM cgroup without tearing it down.
+// Returns nil if the cgroup directory does not exist (e.g. non-cgroup hosts).
+func (cm *CgroupManager) UpdateCPUWeight(vmID string, weight int) error {
+	cgPath, err := cm.VMPath(vmID)
+	if err != nil {
+		return fmt.Errorf("invalid cgroup path: %w", err)
+	}
+	if _, err := os.Stat(cgPath); os.IsNotExist(err) {
+		return nil
+	}
+	p := filepath.Join(cgPath, "cpu.weight")
+	if err := os.WriteFile(p, []byte(FormatCPUWeight(weight)+"\n"), 0644); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("failed to update cpu.weight: %w", err)
+	}
+	return nil
+}
+
 // Assign places a process (by PID) into the VM's cgroup.
 func (cm *CgroupManager) Assign(vmID string, pid int) error {
 	if pid <= 0 {

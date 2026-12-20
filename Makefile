@@ -75,7 +75,7 @@ up: ## Start Compute stack via Docker Compose (bootstraps host/images if missing
 	if [ -f .env ]; then set -a; . ./.env; set +a; fi; \
 	img_dir="$${COMPUTE_IMAGES_DIR:-$${COMPUTE_HOST_DATA_DIR:+$$COMPUTE_HOST_DATA_DIR/images}}"; \
 	img_dir="$${img_dir:-$(IMAGES_DIR)}"; \
-	if [ ! -f "$$img_dir/vmlinux" ] || [ ! -f "$$img_dir/ubuntu-24.04.ext4" ] || [ ! -f "$$img_dir/ssh/id_ed25519" ]; then \
+	if [ ! -f "$$img_dir/vmlinux" ] || [ ! -f "$$img_dir/ubuntu-24.04.ext4" ] || [ ! -f "$$img_dir/ssh/id_ed25519" ] || { [ ! -f "$$img_dir/ubuntu-24.04-cloudimg.img" ] && [ ! -f "$$img_dir/ubuntu-24.04-cloudimg.qcow2" ]; }; then \
 		echo "==> Base images or internal SSH key missing in $$img_dir; running ./scripts/install.sh..."; \
 		./scripts/install.sh; \
 	fi
@@ -101,7 +101,7 @@ up-worker: ## Start standalone KVM compute-worker via docker-compose.worker.yml 
 	img_dir="$${img_dir:-$(IMAGES_DIR)}"; \
 	worker_dir="$${COMPUTE_WORKER_DATA_DIR:-./data/worker}"; \
 	mkdir -p "$$worker_dir"; \
-	if [ ! -f "$$img_dir/vmlinux" ] || [ ! -f "$$img_dir/ubuntu-24.04.ext4" ] || [ ! -f "$$img_dir/ssh/id_ed25519" ]; then \
+	if [ ! -f "$$img_dir/vmlinux" ] || [ ! -f "$$img_dir/ubuntu-24.04.ext4" ] || [ ! -f "$$img_dir/ssh/id_ed25519" ] || { [ ! -f "$$img_dir/ubuntu-24.04-cloudimg.img" ] && [ ! -f "$$img_dir/ubuntu-24.04-cloudimg.qcow2" ]; }; then \
 		echo "==> Base images or internal SSH key missing in $$img_dir; running ./scripts/install.sh --worker..."; \
 		./scripts/install.sh --worker; \
 	fi

@@ -67,6 +67,9 @@ type CommandSpec struct {
 	Stdin io.Reader
 	Env   []string
 	Dir   string
+	PTY   bool
+	Rows  uint16
+	Cols  uint16
 }
 
 // CommandResult captures stdout, stderr, and exit code from a completed command.
@@ -1063,7 +1066,7 @@ func (d *Driver) Exec(ctx context.Context, inst *runtime.SandboxInstance, req ru
 // OpenConsole opens an interactive stream to a Compute-managed container using
 // `podman exec -it <container> /bin/sh` (or `podman attach <container>` when
 // inst.Metadata["console_mode"] == "attach").
-func (d *Driver) OpenConsole(ctx context.Context, inst *runtime.SandboxInstance, _ runtime.ConsoleOpts) (io.ReadWriteCloser, error) {
+func (d *Driver) OpenConsole(ctx context.Context, inst *runtime.SandboxInstance, opts runtime.ConsoleOpts) (io.ReadWriteCloser, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -1081,9 +1084,20 @@ func (d *Driver) OpenConsole(ctx context.Context, inst *runtime.SandboxInstance,
 	} else {
 		args = []string{"exec", "-it", ref, defaultConsoleShell}
 	}
+	rows := opts.Rows
+	cols := opts.Cols
+	if rows == 0 {
+		rows = 24
+	}
+	if cols == 0 {
+		cols = 80
+	}
 	stream, err := d.cfg.Runner.StartInteractive(ctx, CommandSpec{
 		Name: d.cfg.PodmanBin,
 		Args: args,
+		PTY:  true,
+		Rows: rows,
+		Cols: cols,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("open console for container %q: %w", ref, err)
@@ -1646,6 +1660,12 @@ func (r *execCommandRunner) Run(ctx context.Context, spec CommandSpec) (CommandR
 }
 
 func (r *execCommandRunner) StartInteractive(ctx context.Context, spec CommandSpec) (io.ReadWriteCloser, error) {
+	if spec.PTY {
+		if stream, err := startInteractivePTY(ctx, spec); err == nil {
+			return stream, nil
+		}
+	}
+
 	cmd := exec.CommandContext(ctx, spec.Name, spec.Args...)
 	cmd.Env = spec.Env
 	cmd.Dir = spec.Dir
