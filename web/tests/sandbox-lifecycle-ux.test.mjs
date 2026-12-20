@@ -1560,11 +1560,6 @@ test('Compute branding, self-hosted lifecycle UX, Milestone 3 Sandboxes, Raw Ter
       `);
       await waitFor(cdp, `document.getElementById("image-name").value === "node-dev"`, 2000, "preset applied");
 
-      const shotDir = "/home/rashid/.t3/userdata/providers/antigravity/00119841e3ed3a9da79333fd9191eaff304706bf66f8301d0ce65f1e68b53654/antigravity-acp/brain/c4c952ad-4281-4844-a953-1b4438c93cb2/scratch";
-      await fs.mkdir(shotDir, { recursive: true });
-      const shot1 = await cdp.send("Page.captureScreenshot", { format: "png" });
-      await fs.writeFile(shotDir + "/images-create.png", Buffer.from(shot1.data, "base64"));
-
       await cdp.evalJS(`
         Array.from(document.querySelectorAll("[role=tab]")).find((b) => b.innerText.includes("Templates")).click();
       `);
@@ -1574,8 +1569,6 @@ test('Compute branding, self-hosted lifecycle UX, Milestone 3 Sandboxes, Raw Ter
         3000,
         "templates tab loaded",
       );
-      const shot2 = await cdp.send("Page.captureScreenshot", { format: "png" });
-      await fs.writeFile(shotDir + "/images-templates.png", Buffer.from(shot2.data, "base64"));
 
       await cdp.evalJS(`
         Array.from(document.querySelectorAll("[role=tab]")).find((b) => b.innerText.includes("Builds")).click();
@@ -1586,8 +1579,6 @@ test('Compute branding, self-hosted lifecycle UX, Milestone 3 Sandboxes, Raw Ter
         3000,
         "builds tab loaded",
       );
-      const shot3 = await cdp.send("Page.captureScreenshot", { format: "png" });
-      await fs.writeFile(shotDir + "/images-builds.png", Buffer.from(shot3.data, "base64"));
     });
 
     await t.test('Image section: validates image name and adds custom packages', async () => {
