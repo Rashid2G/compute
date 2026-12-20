@@ -82,6 +82,7 @@ func TestReportAggregation(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.Server.DBPath = filepath.Join(t.TempDir(), "db", "compute.db")
 	cfg.Images.ImagesDir = t.TempDir()
+	cfg.Images.SSHKeyPath = filepath.Join(cfg.Images.ImagesDir, "ssh", "id_ed25519")
 	report := Preflight(cfg)
 	if report.OK {
 		t.Fatal("expected unready report for empty images dir")
