@@ -287,3 +287,60 @@ func TestZeroRuntimesAvailableIsUnready(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckFirewallConflictsWith(t *testing.T) {
+	t.Run("detects stale legacy per-VM DROP and COMPUTE chain rules", func(t *testing.T) {
+		probes := runtimeProbes{
+			execOutput: func(name string, args ...string) ([]byte, error) {
+				if name == "nft" {
+					return []byte("table inet compute {}"), nil
+				}
+				if name == "iptables" && len(args) == 3 && args[2] == "FORWARD" {
+					return []byte(strings.Join([]string{
+						"-P FORWARD ACCEPT",
+						"-A FORWARD -i mft3br0 ! -o mft3br0 -j COMPUTE_EGRESS",
+						"-A FORWARD -s 172.16.0.2/32 ! -o mft3br0 -j DROP",
+						"-A FORWARD -i docker0 ! -o docker0 -j ACCEPT",
+					}, "\n")), nil
+				}
+				return []byte("-P INPUT ACCEPT\n-A INPUT -j ts-input\n"), nil
+			},
+		}
+
+		c := checkFirewallConflictsWith("mft3br0", probes)
+		if c.OK {
+			t.Fatalf("expected conflict warning, got OK: %+v", c)
+		}
+		if c.Severity != Warning {
+			t.Fatalf("expected Warning severity, got %s", c.Severity)
+		}
+		if !strings.Contains(c.Detail, "2 stale legacy iptables rule(s)") {
+			t.Fatalf("unexpected detail: %s", c.Detail)
+		}
+	})
+
+	t.Run("ignores docker passthrough ACCEPT rules and unrelated rules", func(t *testing.T) {
+		probes := runtimeProbes{
+			execOutput: func(name string, args ...string) ([]byte, error) {
+				if name == "nft" {
+					return []byte("table inet compute {}"), nil
+				}
+				if name == "iptables" && len(args) == 3 && args[2] == "FORWARD" {
+					return []byte(strings.Join([]string{
+						"-P FORWARD DROP",
+						"-A FORWARD -i mft3br0 -j ACCEPT",
+						"-A FORWARD -o mft3br0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
+						"-A FORWARD -j DOCKER-USER",
+						"-A FORWARD -j ts-forward",
+					}, "\n")), nil
+				}
+				return []byte("-P INPUT ACCEPT\n-A INPUT -j ts-input\n"), nil
+			},
+		}
+
+		c := checkFirewallConflictsWith("mft3br0", probes)
+		if !c.OK {
+			t.Fatalf("expected clean check, got failure: %+v", c)
+		}
+	})
+}
