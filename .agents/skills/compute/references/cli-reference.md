@@ -393,7 +393,7 @@ compute-worker version
 ```
 
 Build and verification targets: `make build`, `make vet`, `make test`, `make test-web`,
-`./scripts/test-all-features.sh` (requires KVM + a running daemon), `./scripts/validate-compose.sh`.
+`make test-features` (requires KVM + a running daemon), `make validate-compose`.
 
 ---
 
