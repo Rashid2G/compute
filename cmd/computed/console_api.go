@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"path/filepath"
 	"strconv"
@@ -13,6 +15,10 @@ import (
 	"github.com/Rashid2G/compute/internal/vm"
 	"github.com/coder/websocket"
 )
+
+type resizableConsole interface {
+	Resize(rows, cols uint16) error
+}
 
 const (
 	defaultConsoleRows uint16 = 24
@@ -114,21 +120,10 @@ func (s *Server) handleVMConsole(w http.ResponseWriter, r *http.Request, v *db.V
 	}
 
 	ctx, cancel := context.WithCancel(r.Context())
-	var closeStreamOnce sync.Once
-	closeStream := func() {
-		closeStreamOnce.Do(func() {
-			_ = stream.Close()
-		})
-	}
+	s.touchVMActivity(ctx, v.ID)
 	defer func() {
 		cancel()
-		closeStream()
 		_ = wsConn.Close(websocket.StatusNormalClosure, "console closed")
-	}()
-
-	go func() {
-		<-ctx.Done()
-		closeStream()
 	}()
 
 	var writeMu sync.Mutex
@@ -137,6 +132,32 @@ func (s *Server) handleVMConsole(w http.ResponseWriter, r *http.Request, v *db.V
 		defer writeMu.Unlock()
 		return wsConn.Write(ctx, msgType, payload)
 	}
+
+	s.bridgeConsoleStream(ctx, cancel, wsConn, stream, safeWrite)
+}
+
+// bridgeConsoleStream pumps bidirectional I/O between a WebSocket connection and
+// a runtime console stream, intercepting JSON resize control frames so they resize
+// PTY-backed consoles instead of being written verbatim to stdin.
+func (s *Server) bridgeConsoleStream(
+	ctx context.Context,
+	cancel context.CancelFunc,
+	wsConn *websocket.Conn,
+	stream io.ReadWriteCloser,
+	safeWrite func(websocket.MessageType, []byte) error,
+) {
+	var closeStreamOnce sync.Once
+	closeStream := func() {
+		closeStreamOnce.Do(func() {
+			_ = stream.Close()
+		})
+	}
+	defer closeStream()
+
+	go func() {
+		<-ctx.Done()
+		closeStream()
+	}()
 
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -159,10 +180,11 @@ func (s *Server) handleVMConsole(w http.ResponseWriter, r *http.Request, v *db.V
 		}
 	}()
 
-	// Inbound: WebSocket binary/text frames -> runtime console stream.
+	// Inbound: WebSocket binary/text frames -> runtime console stream (with resize control handling).
 	go func() {
 		defer wg.Done()
 		defer cancel()
+		resizer, _ := stream.(resizableConsole)
 		for {
 			msgType, data, rErr := wsConn.Read(ctx)
 			if rErr != nil {
@@ -173,6 +195,19 @@ func (s *Server) handleVMConsole(w http.ResponseWriter, r *http.Request, v *db.V
 			}
 			if len(data) == 0 {
 				continue
+			}
+			if msgType == websocket.MessageText && data[0] == '{' {
+				var ctrl struct {
+					Type string `json:"type"`
+					Cols int    `json:"cols"`
+					Rows int    `json:"rows"`
+				}
+				if jErr := json.Unmarshal(data, &ctrl); jErr == nil && ctrl.Type == "resize" {
+					if resizer != nil && ctrl.Cols > 0 && ctrl.Rows > 0 && ctrl.Cols <= 65535 && ctrl.Rows <= 65535 {
+						_ = resizer.Resize(uint16(ctrl.Rows), uint16(ctrl.Cols))
+					}
+					continue
+				}
 			}
 			if _, wErr := stream.Write(data); wErr != nil {
 				return

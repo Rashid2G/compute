@@ -1630,8 +1630,8 @@ export function InstancesPage({
                 </span>
               )}
 
-              {/* Terminal User Toggle (only when running) */}
-              {selectedVM.status === 'running' && (
+              {/* Terminal User Toggle (only when running non-container sandboxes) */}
+              {selectedVM.status === 'running' && selectedVM.runtime !== 'podman' && (
                 <div className="ml-2 flex items-center gap-1.5 border-l border-border pl-2.5">
                   <span className="font-mono text-[10.5px] text-muted-foreground">
                     User:

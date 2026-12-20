@@ -3,18 +3,20 @@
 #
 # Prepares a fresh Linux host (kernel modules, sysctls, preflight checks) and
 # builds/verifies the Firecracker kernel (vmlinux), Ubuntu 24.04 ext4 rootfs
-# (ubuntu-24.04.ext4), and internal Ed25519 SSH key under ./data/images so
-# `docker compose up -d` starts `computed` immediately without an init container.
+# (ubuntu-24.04.ext4), Ubuntu 24.04 QEMU cloud image (ubuntu-24.04-cloudimg.img),
+# and internal Ed25519 SSH key under ./data/images so `docker compose up -d`
+# starts `computed` immediately without an init container.
 #
 # Usage:
 #   ./scripts/install.sh [options]
 #
 # Options:
 #   --worker              Prepare host & images for a standalone compute-worker node
-#   --images-only         Only bootstrap kernel, rootfs, and SSH key (skip preflight & host-prepare)
+#   --images-only         Only bootstrap kernel, rootfs, cloud image, and SSH key (skip preflight & host-prepare)
 #   --skip-preflight      Skip read-only preflight checks
 #   --skip-host-prepare   Skip loading kernel modules and sysctl settings
-#   --force               Force rebuild of the Ubuntu 24.04 rootfs image even if present
+#   --skip-cloudimg       Skip downloading the Ubuntu 24.04 QEMU cloud image
+#   --force               Force rebuild/re-download of Ubuntu 24.04 images even if present
 #   --up                  Start the Docker Compose stack (all-in-one, or worker when --worker is set)
 #   -h, --help            Show this help message
 set -euo pipefail
@@ -28,6 +30,7 @@ WORKER_MODE=0
 IMAGES_ONLY=0
 SKIP_PREFLIGHT=0
 SKIP_HOST_PREPARE=0
+SKIP_CLOUDIMG="${COMPUTE_SKIP_CLOUDIMG:-0}"
 FORCE_REBUILD="${FORCE_REBUILD:-0}"
 START_STACK=0
 
@@ -49,6 +52,10 @@ while [ $# -gt 0 ]; do
             SKIP_HOST_PREPARE=1
             shift
             ;;
+        --skip-cloudimg)
+            SKIP_CLOUDIMG=1
+            shift
+            ;;
         --force)
             FORCE_REBUILD=1
             shift
@@ -58,7 +65,7 @@ while [ $# -gt 0 ]; do
             shift
             ;;
         -h|--help)
-            sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+            sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -90,24 +97,24 @@ echo "==================================================================="
 
 if [ "${IMAGES_ONLY}" -eq 0 ] && [ "${SKIP_HOST_PREPARE}" -eq 0 ]; then
     echo ""
-    echo "==> [1/4] Preparing host kernel modules and sysctls..."
+    echo "==> [1/5] Preparing host kernel modules and sysctls..."
     ./scripts/host-prepare.sh
 else
     echo ""
-    echo "==> [1/4] Skipping host kernel module/sysctl preparation."
+    echo "==> [1/5] Skipping host kernel module/sysctl preparation."
 fi
 
 if [ "${IMAGES_ONLY}" -eq 0 ] && [ "${SKIP_PREFLIGHT}" -eq 0 ]; then
     echo ""
-    echo "==> [2/4] Running host preflight checks..."
+    echo "==> [2/5] Running host preflight checks..."
     ./scripts/preflight.sh
 else
     echo ""
-    echo "==> [2/4] Skipping preflight checks."
+    echo "==> [2/5] Skipping preflight checks."
 fi
 
 echo ""
-echo "==> [3/4] Installing Firecracker kernel (${IMAGES_DIR}/vmlinux)..."
+echo "==> [3/5] Installing Firecracker kernel (${IMAGES_DIR}/vmlinux)..."
 mkdir -p "${DATA_DIR}" "${IMAGES_DIR}/ssh" "${DATA_DIR}/vms" "${DATA_DIR}/containers/storage" "${COMPUTE_WORKER_DATA_DIR:-${DATA_DIR}/worker}" 2>/dev/null || sudo mkdir -p "${DATA_DIR}" "${IMAGES_DIR}/ssh" "${DATA_DIR}/vms" "${DATA_DIR}/containers/storage" "${COMPUTE_WORKER_DATA_DIR:-${DATA_DIR}/worker}"
 if [ "$(id -u)" -ne 0 ] && { [ ! -w "${IMAGES_DIR}" ] || [ ! -w "${IMAGES_DIR}/ssh" ]; }; then
     sudo chown -R "$(id -u):$(id -g)" "${IMAGES_DIR}" 2>/dev/null || true
@@ -120,16 +127,32 @@ COMPUTE_KERNEL_SHA256="${COMPUTE_KERNEL_SHA256:-}" \
 ./scripts/build-kernel.sh "${IMAGES_DIR}"
 
 echo ""
-echo "==> [4/4] Building Ubuntu 24.04 rootfs & internal SSH key (${IMAGES_DIR}/ubuntu-24.04.ext4)..."
+echo "==> [4/5] Building Ubuntu 24.04 rootfs & internal SSH key (${IMAGES_DIR}/ubuntu-24.04.ext4)..."
 FORCE_REBUILD="${FORCE_REBUILD}" ./scripts/build-rootfs.sh "${IMAGES_DIR}" "${ROOTFS_SIZE_MB}"
+
+if [ "${SKIP_CLOUDIMG}" -eq 0 ]; then
+    echo ""
+    echo "==> [5/5] Installing Ubuntu 24.04 QEMU cloud image (${IMAGES_DIR}/ubuntu-24.04-cloudimg.img)..."
+    COMPUTE_CLOUDIMG_SRC="${COMPUTE_CLOUDIMG_SRC:-}" \
+    COMPUTE_CLOUDIMG_URL="${COMPUTE_CLOUDIMG_URL:-}" \
+    COMPUTE_CLOUDIMG_SHA256="${COMPUTE_CLOUDIMG_SHA256:-}" \
+    FORCE_REBUILD="${FORCE_REBUILD}" \
+    ./scripts/build-cloudimg.sh "${IMAGES_DIR}"
+else
+    echo ""
+    echo "==> [5/5] Skipping Ubuntu 24.04 QEMU cloud image installation."
+fi
 
 echo ""
 echo "==================================================================="
 echo "  Compute Installation Complete!"
 echo "==================================================================="
-echo "  Kernel:   ${IMAGES_DIR}/vmlinux"
-echo "  Rootfs:   ${IMAGES_DIR}/ubuntu-24.04.ext4"
-echo "  SSH Key:  ${IMAGES_DIR}/ssh/id_ed25519"
+echo "  Kernel:     ${IMAGES_DIR}/vmlinux"
+echo "  Rootfs:     ${IMAGES_DIR}/ubuntu-24.04.ext4"
+if [ "${SKIP_CLOUDIMG}" -eq 0 ]; then
+    echo "  Cloud Img:  ${IMAGES_DIR}/ubuntu-24.04-cloudimg.img"
+fi
+echo "  SSH Key:    ${IMAGES_DIR}/ssh/id_ed25519"
 echo "==================================================================="
 
 if [ "${WORKER_MODE}" -eq 1 ]; then

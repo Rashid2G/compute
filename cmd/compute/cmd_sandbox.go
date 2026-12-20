@@ -1186,6 +1186,9 @@ func handleSandboxSSH(ctx context.Context, client *DaemonClient, args []string) 
 	if password != "" {
 		query.Set("password", password)
 	}
+	if forceSSH {
+		query.Set("force_ssh", "true")
+	}
 
 	wsCtx, wsCancel := context.WithCancel(context.Background())
 	defer wsCancel()

@@ -660,7 +660,9 @@ func (m *Manager) CheckMemoryCapacity(ctx context.Context, requestedMemoryMB int
 				if v.WorkerID != "" && v.WorkerID != "nod_host_local" {
 					continue
 				}
-				if v.Status == db.StatusPaused {
+				// Only running or queued sandboxes consume host RAM; stopped, created,
+				// paused (snapshotted to SSD), and failed sandboxes hold zero RAM.
+				if !v.Status.IsActiveRunning() && v.Status != db.StatusQueued {
 					continue
 				}
 				used += int64(v.MemoryMB)
@@ -2189,6 +2191,7 @@ func (m *Manager) RunVM(ctx context.Context, vmID string) error {
 	if err := m.saveVMRecord(ctx, vm); err != nil {
 		return err
 	}
+	m.rebalanceCPUWeights(ctx)
 	m.reconcileAccountNetworkIsolation(ctx, vm.OwnerID)
 	m.maybeSyncSSHKeys(vm)
 	return nil
@@ -2560,7 +2563,7 @@ func (m *Manager) evaluatePlacement(ctx context.Context, candidate *db.VM, allow
 			if v.ID == candidate.ID || IsRemoteVM(v) {
 				continue
 			}
-			if v.Status == db.StatusRunning && m.isAlive(v.PID) {
+			if v.Status.IsActiveRunning() && m.isAlive(v.PID) {
 				count++
 				vcpus += v.VCPUs
 				memMB += v.MemoryMB
@@ -2626,23 +2629,13 @@ func (m *Manager) evaluatePlacement(ctx context.Context, candidate *db.VM, allow
 			if localNode != nil && localNode.PhysicalVCPUs > 0 && localNode.PhysicalVCPUs < physCores {
 				physCores = localNode.PhysicalVCPUs
 			}
-			cpuWeight = (baseWeight * physCores) / projectedVCPUs
-			if cpuWeight < 10 {
-				cpuWeight = 10
-			}
-			if cpuWeight > 10000 {
-				cpuWeight = 10000
-			}
+			cpuWeight = computeFairCPUWeight(baseWeight, physCores, projectedVCPUs, candidate.VCPUs, runningCount+1)
 			log.Printf("[vm-manager] Soft CPU overcommit active for vm %s (%d/%d base vCPUs, hard limit %d): cpu.weight=%d", candidate.ID, projectedVCPUs, baseVCPUs, hardVCPULimit, cpuWeight)
 		} else if localNode != nil && localNode.PhysicalVCPUs > 0 && projectedVCPUs > localNode.PhysicalVCPUs {
-			cpuWeight = (baseWeight * localNode.PhysicalVCPUs) / projectedVCPUs
-			if cpuWeight < 10 {
-				cpuWeight = 10
-			}
-			if cpuWeight > 10000 {
-				cpuWeight = 10000
-			}
+			cpuWeight = computeFairCPUWeight(baseWeight, localNode.PhysicalVCPUs, projectedVCPUs, candidate.VCPUs, runningCount+1)
 			log.Printf("[vm-manager] CPU share split active for vm %s (%d vCPUs across %d physical cores): cpu.weight=%d", candidate.ID, projectedVCPUs, localNode.PhysicalVCPUs, cpuWeight)
+		} else {
+			cpuWeight = computeFairCPUWeight(baseWeight, projectedVCPUs, projectedVCPUs, candidate.VCPUs, runningCount+1)
 		}
 	}
 
@@ -2716,6 +2709,92 @@ func (m *Manager) evaluatePlacement(ctx context.Context, candidate *db.VM, allow
 	}
 
 	return cpuWeight, "", nil
+}
+
+// computeFairCPUWeight calculates a cgroups v2 cpu.weight that is strictly
+// proportional to vmVCPUs while scaling fairly under CPU overcommit.
+// When all running VMs have identical vCPUs, this simplifies to:
+//   - baseWeight * physCores / totalVCPUs when overcommitted (totalVCPUs > physCores)
+//   - baseWeight when not overcommitted
+//
+// When VMs have different vCPU sizes, their weights remain strictly proportional
+// to their vCPU counts (e.g. a 4-vCPU VM gets 4x the weight of a 1-vCPU VM).
+func computeFairCPUWeight(baseWeight, physCores, totalVCPUs, vmVCPUs, runningCount int) int {
+	if baseWeight <= 0 {
+		baseWeight = 100
+	}
+	if totalVCPUs <= 0 || runningCount <= 0 {
+		return baseWeight
+	}
+	if vmVCPUs <= 0 {
+		vmVCPUs = 1
+	}
+	effectiveCores := totalVCPUs
+	if physCores > 0 && physCores < totalVCPUs {
+		effectiveCores = physCores
+	}
+	weight := (baseWeight * effectiveCores * vmVCPUs * runningCount) / (totalVCPUs * totalVCPUs)
+	if weight < 10 {
+		weight = 10
+	}
+	if weight > 10000 {
+		weight = 10000
+	}
+	return weight
+}
+
+// rebalanceCPUWeights updates cpu.weight across all active local VMs so every
+// running VM receives a fair, proportional CPU share whenever VMs start, stop,
+// pause, or resume.
+func (m *Manager) rebalanceCPUWeights(ctx context.Context) {
+	if m.cgroupMgr == nil || m.store == nil {
+		return
+	}
+	vms, err := m.store.ListVMs(ctx)
+	if err != nil {
+		return
+	}
+	var running []*db.VM
+	totalVCPUs := 0
+	for _, v := range vms {
+		if IsRemoteVM(v) || !isFirecrackerRuntime(v) {
+			continue
+		}
+		if v.Status.IsActiveRunning() && m.isAlive(v.PID) {
+			running = append(running, v)
+			totalVCPUs += v.VCPUs
+		}
+	}
+	if len(running) == 0 || totalVCPUs <= 0 {
+		return
+	}
+
+	policy := m.effectiveSchedulingPolicy(ctx)
+	baseWeight := policy.CPUShareWeightBase
+	if baseWeight <= 0 {
+		baseWeight = 100
+	}
+
+	var localNode *db.WorkerNode
+	if n, err := m.store.GetWorkerNode(ctx, "nod_host_local"); err == nil && n != nil {
+		localNode = n
+	}
+
+	physCores := m.resourceLimits.MaxTotalVCPUs
+	if physCores <= 0 && localNode != nil && localNode.AllocatedVCPUs > 0 {
+		physCores = localNode.AllocatedVCPUs
+	}
+	if localNode != nil && localNode.PhysicalVCPUs > 0 && (physCores <= 0 || localNode.PhysicalVCPUs < physCores) {
+		physCores = localNode.PhysicalVCPUs
+	}
+	if physCores <= 0 && m.launcher == nil {
+		physCores = runtime.NumCPU()
+	}
+
+	for _, v := range running {
+		w := computeFairCPUWeight(baseWeight, physCores, totalVCPUs, v.VCPUs, len(running))
+		_ = m.cgroupMgr.UpdateCPUWeight(v.ID, w)
+	}
 }
 
 // canRunVM checks if the candidate VM can run without violating resource limits
@@ -3075,6 +3154,7 @@ func (m *Manager) saveStateInternal(ctx context.Context, vmID string, autoHibern
 		vmLock.Unlock()
 		return err
 	}
+	m.rebalanceCPUWeights(ctx)
 	m.reconcileAccountNetworkIsolation(ctx, vm.OwnerID)
 
 	vmLock.Unlock()
@@ -3141,6 +3221,7 @@ func (m *Manager) resumeVMCore(ctx context.Context, vmID string) (*db.VM, bool, 
 		if err := m.saveVMRecord(ctx, vm); err != nil {
 			return nil, false, "", 0, err
 		}
+		m.rebalanceCPUWeights(ctx)
 		m.reconcileAccountNetworkIsolation(ctx, vm.OwnerID)
 		return vm, false, "", 0, nil
 	}
@@ -3344,6 +3425,7 @@ func (m *Manager) resumeVMCore(ctx context.Context, vmID string) (*db.VM, bool, 
 	if err := m.saveVMRecord(ctx, vm); err != nil {
 		return nil, false, "", 0, err
 	}
+	m.rebalanceCPUWeights(ctx)
 	m.reconcileAccountNetworkIsolation(ctx, vm.OwnerID)
 	m.maybeSyncSSHKeys(vm)
 
@@ -3613,6 +3695,7 @@ func (m *Manager) stopVMUnlocked(ctx context.Context, vmID string, skipReconcile
 	if err := m.saveVMRecord(ctx, vm); err != nil {
 		return err
 	}
+	m.rebalanceCPUWeights(ctx)
 	if !skipReconcile {
 		m.reconcileAccountNetworkIsolation(ctx, vm.OwnerID)
 	}
@@ -5232,6 +5315,7 @@ func (m *Manager) handleProcessExit(vmID string, pid int) {
 				}
 			}
 		}
+		m.rebalanceCPUWeights(ctx)
 		m.reconcileAccountNetworkIsolation(ctx, vm.OwnerID)
 		go m.processQueue(context.Background())
 	}

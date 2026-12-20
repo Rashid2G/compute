@@ -4501,7 +4501,12 @@ func (s *Server) handleVMSSH(w http.ResponseWriter, r *http.Request, vmID string
 		return
 	}
 
-	if v.IPAddress == "" {
+	isRawStream := r.URL.Query().Get("stream") == "raw" || r.URL.Query().Get("mode") == "stdio"
+	forceSSH := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("force_ssh")), "true") ||
+		strings.TrimSpace(r.URL.Query().Get("force_ssh")) == "1"
+	usePodmanAttach := strings.EqualFold(strings.TrimSpace(v.Runtime), "podman") && !forceSSH && !isRawStream && !vm.IsRemoteVM(v) && s.sandboxSvc != nil
+
+	if v.IPAddress == "" && !usePodmanAttach {
 		if isWS {
 			opts, ok := s.checkWebSocketOrigin(w, r)
 			if !ok {
@@ -4529,7 +4534,6 @@ func (s *Server) handleVMSSH(w http.ResponseWriter, r *http.Request, vmID string
 	}
 	targetAddr := resolveVMSSHAddr(v, sshPort)
 
-	isRawStream := r.URL.Query().Get("stream") == "raw" || r.URL.Query().Get("mode") == "stdio"
 	s.touchVMActivity(r.Context(), v.ID)
 
 	// 2. Raw Stream / ProxyCommand Mode: Full-duplex WebSocket <-> TCP bridging
@@ -4679,6 +4683,49 @@ func (s *Server) handleVMSSH(w http.ResponseWriter, r *http.Request, vmID string
 			"code": code,
 		})
 		_ = safeWrite(websocket.MessageText, exitMsg)
+	}
+
+	if usePodmanAttach {
+		inst := s.buildDriverSandboxInstance(v, cruntime.KindPodman)
+		if cmd != "" {
+			res, execErr := s.sandboxSvc.Exec(ctx, inst, cruntime.ExecRequest{
+				Command: []string{"/bin/sh", "-c", cmd},
+			})
+			if execErr != nil {
+				errMsg := fmt.Sprintf("\r\n\x1b[31;1m[Compute Container Exec Failed]\x1b[0m %v\r\n", execErr)
+				_ = safeWrite(websocket.MessageText, []byte(errMsg))
+				sendExit(255)
+				_ = wsConn.Close(websocket.StatusNormalClosure, "exec failed")
+				return
+			}
+			if len(res.Stdout) > 0 {
+				_ = safeWrite(websocket.MessageBinary, res.Stdout)
+			}
+			if len(res.Stderr) > 0 {
+				_ = safeWrite(websocket.MessageBinary, res.Stderr)
+			}
+			sendExit(res.ExitCode)
+			_ = wsConn.Close(websocket.StatusNormalClosure, fmt.Sprintf("exit %d", res.ExitCode))
+			return
+		}
+
+		consoleOpts := cruntime.ConsoleOpts{
+			Rows:        parseConsoleDimension(r.URL.Query().Get("rows"), uint16(rows)),
+			Cols:        parseConsoleDimension(r.URL.Query().Get("cols"), uint16(cols)),
+			AttachStdin: true,
+		}
+		stream, openErr := s.sandboxSvc.OpenConsole(ctx, inst, consoleOpts)
+		if openErr != nil {
+			errMsg := fmt.Sprintf("\r\n\x1b[31;1m[Compute Container Attach Failed]\x1b[0m %v\r\n", openErr)
+			_ = safeWrite(websocket.MessageText, []byte(errMsg))
+			sendExit(255)
+			_ = wsConn.Close(websocket.StatusNormalClosure, "console attach failed")
+			return
+		}
+		s.bridgeConsoleStream(ctx, cancel, wsConn, stream, safeWrite)
+		sendExit(0)
+		_ = wsConn.Close(websocket.StatusNormalClosure, "exit 0")
+		return
 	}
 
 	// When the caller explicitly supplies a password (-p), restrict SSH auth to
@@ -5009,6 +5056,29 @@ func (s *Server) handleVMTerminal(w http.ResponseWriter, r *http.Request, vmID s
 		if refreshed, gErr := s.getVMRecord(ctx, vmIdentifier(v)); gErr == nil && refreshed != nil {
 			v = refreshed
 		}
+	}
+
+	forceSSH := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("force_ssh")), "true") ||
+		strings.TrimSpace(r.URL.Query().Get("force_ssh")) == "1"
+	if strings.EqualFold(strings.TrimSpace(v.Runtime), "podman") && !forceSSH && !vm.IsRemoteVM(v) && s.sandboxSvc != nil {
+		consoleOpts := cruntime.ConsoleOpts{
+			Rows:        parseConsoleDimension(r.URL.Query().Get("rows"), 30),
+			Cols:        parseConsoleDimension(r.URL.Query().Get("cols"), 100),
+			AttachStdin: true,
+		}
+		inst := s.buildDriverSandboxInstance(v, cruntime.KindPodman)
+		_ = safeWrite(websocket.MessageText, []byte(fmt.Sprintf("\x1b[36m[Compute]\x1b[0m Attaching interactive shell to container %s...\r\n", v.Name)))
+		stream, openErr := s.sandboxSvc.OpenConsole(ctx, inst, consoleOpts)
+		if openErr != nil {
+			errMsg := fmt.Sprintf("\r\n\x1b[31;1m[Compute Container Attach Failed]\x1b[0m %v\r\n", openErr)
+			_ = safeWrite(websocket.MessageText, []byte(errMsg))
+			_ = wsConn.Close(websocket.StatusNormalClosure, "console attach failed")
+			return
+		}
+		s.bridgeConsoleStream(ctx, cancel, wsConn, stream, safeWrite)
+		_ = safeWrite(websocket.MessageText, []byte("\r\n\x1b[33m[Container session closed]\x1b[0m\r\n"))
+		_ = wsConn.Close(websocket.StatusNormalClosure, "session exited")
+		return
 	}
 
 	if v.IPAddress == "" {
@@ -5763,13 +5833,13 @@ func (s *Server) enrichWorkerNodes(nodes []*db.WorkerNode) {
 				continue
 			}
 			usedDiskMB += v.DiskMB
-			if v.Status != db.StatusPaused {
+			// Only running or queued sandboxes hold host RAM and vCPUs; stopped,
+			// created, paused (SSD-snapshotted), and failed sandboxes consume disk only.
+			if v.Status.IsActiveRunning() || v.Status == db.StatusQueued {
 				usedMemMB += v.MemoryMB
-			}
-			if v.Status == db.StatusRunning || v.Status == db.StatusQueued {
 				usedVCPUs += v.VCPUs
 			}
-			if v.Status == db.StatusRunning {
+			if v.Status.IsActiveRunning() {
 				runningVMs++
 			}
 		}
