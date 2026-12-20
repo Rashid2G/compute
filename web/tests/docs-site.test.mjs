@@ -303,3 +303,24 @@ test('GitHub Pages documentation site (docs/index.html) renders, filters section
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }
 });
+
+test('Documentation URLs, worker invite flow, and firewall/API references stay consistent', async () => {
+  const readme = await fs.readFile(path.join(REPO_ROOT, 'README.md'), 'utf8');
+  const installMd = await fs.readFile(path.join(DOCS_DIR, 'install.md'), 'utf8');
+  const indexHtml = await fs.readFile(path.join(DOCS_DIR, 'index.html'), 'utf8');
+
+  // 1. No broken /releases/latest/download/*_0.1.0_* URLs
+  const brokenLatestRe = /\/releases\/latest\/download\/[^\s"')]*_0\.1\.0_/;
+  assert.doesNotMatch(readme, brokenLatestRe, 'README.md must not hardcode 0.1.0 inside /releases/latest/download/');
+  assert.doesNotMatch(installMd, brokenLatestRe, 'docs/install.md must not hardcode 0.1.0 inside /releases/latest/download/');
+  assert.doesNotMatch(indexHtml, brokenLatestRe, 'docs/index.html must not hardcode 0.1.0 inside /releases/latest/download/');
+
+  // 2. No raw relative .md hrefs in docs/index.html (GitHub Pages has .nojekyll)
+  const rawMdHrefRe = /href="(?!https?:\/\/)[^"]+\.md(?:#[^"]*)?"/;
+  assert.doesNotMatch(indexHtml, rawMdHrefRe, 'docs/index.html must use GitHub blob URLs instead of relative .md links');
+
+  // 3. docs/index.html documents golden-path node invite & nftables, not stale /bulk-actions
+  assert.match(indexHtml, /compute node invite/, 'docs/index.html must document compute node invite');
+  assert.match(indexHtml, /nftables/, 'docs/index.html must document nftables');
+  assert.doesNotMatch(indexHtml, /\/bulk-actions\b/, 'docs/index.html must not reference stale /bulk-actions');
+});

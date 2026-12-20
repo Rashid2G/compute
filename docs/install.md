@@ -5,28 +5,19 @@ Compute supports two streamlined installation paths, both of which start
 `ubuntu-24.04.ext4`, optional QEMU cloud image) and the internal SSH key
 automatically in the background after the daemon is running:
 
-1. **Native systemd service (recommended — no Docker required)** — installs
-   `computed` and `compute` CLI, creates `/var/lib/compute` (system/root) or
-   `~/.compute` (non-root user), persists boot-time kernel modules/sysctls,
-   installs and enables `computed.service` to start on boot, and starts the
-   daemon immediately:
+1. **Native systemd service (recommended — no Docker required)** — one command
+   installs `computed`, `compute` CLI, and Firecracker, creates
+   `/var/lib/compute` (system/root) or `~/.compute` (non-root user), applies
+   and persists boot-time kernel modules/sysctls, installs and enables
+   `computed.service` to start on boot, starts the daemon immediately, and
+   prints the Web Dashboard URL and credentials:
 
    ```bash
    # One-command installer:
-   curl -fsSL https://raw.githubusercontent.com/Rashid2G/compute/main/scripts/install.sh | sudo bash -s -- --systemd
+   curl -fsSL https://raw.githubusercontent.com/Rashid2G/compute/main/scripts/install.sh | sudo bash
 
    # Or from a local checkout:
    sudo ./scripts/install.sh --systemd --from-source
-
-   # Or directly from an existing `computed` binary:
-   sudo computed service install              # loopback (127.0.0.1:18080)
-   sudo computed service install --expose     # LAN/Tailscale (0.0.0.0:18080 + generated password)
-   computed service install --user-service    # non-root systemd user unit
-
-   # Inspect, follow logs, or uninstall:
-   computed service status
-   computed service logs -f
-   sudo computed service uninstall
 
    # Verify image bootstrap and host readiness:
    compute setup status --wait
@@ -39,11 +30,12 @@ automatically in the background after the daemon is running:
    and sysctls (`/etc/sysctl.d/99-compute.conf`) ensure networking is ready
    automatically after host reboots.
 
-2. **Docker Compose** — runs `computed` (with bundled Firecracker, Jailer,
-   QEMU, and Podman) via `docker compose up -d`. **No `.env` file, no host
-   `firecracker` binary, and no pre-start image build step are required.**
-   (If you prefer to pre-build images before starting containers, run
-   `./scripts/install.sh --docker`.)
+2. **Docker Compose (optional)** — requires a local git checkout; builds and
+   runs `computed` (with bundled Firecracker, Jailer, QEMU, and Podman) via
+   `docker compose up -d --build` (GHCR container images are optional and not
+   auto-published yet). **No `.env` file, no host `firecracker` binary, and no
+   pre-start image build step are required.** (If you prefer to pre-build
+   images before starting containers, run `./scripts/install.sh --docker`.)
 
 The default install runs **only the daemon** (`computed`) on the host — there
 is no separate init container. Multi-host workers and a separate GUI container
@@ -78,10 +70,10 @@ Run `computed` directly on Linux as a systemd service that starts automatically 
 
 ```bash
 # Install binaries, Firecracker, config, boot sysctls/modules, and enable + start computed.service
-curl -fsSL https://raw.githubusercontent.com/Rashid2G/compute/main/scripts/install.sh | sudo bash -s -- --systemd
+curl -fsSL https://raw.githubusercontent.com/Rashid2G/compute/main/scripts/install.sh | sudo bash
 
 # Expose beyond loopback immediately (0.0.0.0:18080 + auto-detected LAN/Tailscale URL + generated admin password)
-curl -fsSL https://raw.githubusercontent.com/Rashid2G/compute/main/scripts/install.sh | sudo bash -s -- --systemd --expose
+curl -fsSL https://raw.githubusercontent.com/Rashid2G/compute/main/scripts/install.sh | sudo bash -s -- --expose
 ```
 
 ### Option B: Build & Install from a Local Checkout
@@ -142,17 +134,17 @@ sudo computed service uninstall    # stop, disable, and remove unit (preserves d
 
 ## 2. Docker Compose (Optional Alternative)
 
-If you prefer containerized deployment over a native systemd service, start `computed` via Docker Compose:
+If you prefer containerized deployment over a native systemd service, build and start `computed` locally from a git checkout via Docker Compose (GHCR images are optional and not auto-published yet):
 
 ```bash
-docker compose up -d
+docker compose up -d --build
 ```
 
 To pre-build host base images before starting containers (or use `make up`):
 
 ```bash
 ./scripts/install.sh --docker
-docker compose up -d
+docker compose up -d --build
 ```
 
 What `./scripts/install.sh --docker` does with live progress output:
@@ -195,7 +187,7 @@ Right after installation (native systemd or Docker Compose), Compute initializes
 | **Default Guest Kernel** | `vmlinux` | Firecracker CI kernel (`./data/images/vmlinux`) |
 | **Default Sandbox Specs**| 1 vCPU, 2048 MB RAM, 50 GB disk | Tier `1vcpu` micro (configurable on create) |
 | **Sandbox Network Bridge**| `mft3br0` | Subnet `172.16.0.0/16` (or `172.20.0.0/16`), gateway `172.16.0.1` |
-| **DNS Proxy** | `127.0.0.1:53` | Embedded DNS server resolving `<sandbox>.vm` domains |
+| **DNS Proxy** | `127.0.0.1:53` | Embedded DNS server resolving `<sandbox>.<username>.<base-domain>` domains |
 
 > **Security Guardrail**: The default credentials (`admin` / `admin`) are permitted **only on loopback addresses** (`127.0.0.1` / `localhost`). If you expose Compute over LAN, Tailscale, or the public internet (`COMPUTE_BIND_ADDRESS=0.0.0.0`), `computed` **refuses to start** until you set a secure `COMPUTE_ADMIN_PASSWORD` (or `COMPUTE_ADMIN_SECRET`) in `.env`.
 
@@ -320,37 +312,36 @@ Single-host installs run sandboxes and jobs locally on `nod_host_local` without 
 
 Workers connect **outbound** via WebSocket RPC and multiplexed TCP tunnels to the control plane — **zero inbound firewall ports are needed on worker hosts**. Control-plane SSH, file sync, exec, process control, and migration disk streaming tunnel back through that connection.
 
-1. Mint an enrollment token on the control plane:
+1. **On the control plane** (CLI or **Add Worker** in the Web Dashboard), create a one-line invite:
 
    ```bash
-   compute worker token create --name worker-eu-1 --pool gpu-pool
+   compute node invite --wait
+   # Or auto-enable private Tailscale Serve for the control plane:
+   compute node invite --tailscale --wait
    ```
 
-   **Pool precedence**: When a worker enrolls, its pool resolves in order: `token.pool_id` (if set on the token) -> `--pool` / `COMPUTE_POOL_ID` -> `default`. Missing pools are auto-created on enrollment.
-
-2. Prepare each KVM worker host and start `compute-worker` (`docker-compose.worker.yml` for standalone worker hosts, `docker compose --profile worker` on the same host, or the bare-metal `compute-worker` binary):
+2. **On the target Linux KVM host** (zero git checkout required), paste the printed one-liner:
 
    ```bash
-   # Docker Compose on a dedicated KVM worker host
+   curl -fsSL "https://<control-plane>/join/install.sh?token=..." | sudo sh
+   ```
+
+   **Optional Docker Compose alternative** (requires a local git checkout on the worker host):
+
+   ```bash
    ./scripts/install.sh --worker
    COMPUTE_CONTROL_PLANE=http://<control-plane-host>:18080 \
    COMPUTE_WORKER_TOKEN=<printed-token> \
    COMPUTE_WORKER_NAME=worker-eu-1 \
    COMPUTE_POOL_ID=gpu-pool \
    docker compose -f docker-compose.worker.yml up -d
-
-   # Or standalone binary
-   compute-worker run \
-     --control-plane http://<control-plane-host>:18080 \
-     --token <printed-token> \
-     --name worker-eu-1 \
-     --pool gpu-pool \
-     --max-vcpus 16 --max-memory-mb 32768 --max-disk-mb 204800
    ```
 
-   To run an **unprivileged master-only control plane** (no `/dev/kvm` on the control-plane host), deploy `docker-compose.master.yml` (`COMPUTE_MODE=master`) as documented in [multi-node.md](multi-node.md) and [architecture.md](architecture.md).
+   > **Legacy / Deprecated**: `compute worker token create --name worker-eu-1 --pool gpu-pool` is kept for backward compatibility with older scripts.
 
-   `--name` pins the token to that worker name (without `--name`, the token binds to the first worker that enrolls). The worker may reconnect with the same name and token after restarts, even past the 30-minute enrollment window.
+   **Pool precedence**: When a worker enrolls, its pool resolves in order: `token.pool_id` (if set on the token) -> `--pool` / `COMPUTE_POOL_ID` -> `default`. Missing pools are auto-created on enrollment.
+
+   To run an **unprivileged master-only control plane** (no `/dev/kvm` on the control-plane host), deploy `--mode master` (native systemd or `docker-compose.master.yml`) as documented in [multi-node.md](multi-node.md) and [architecture.md](architecture.md).
 
 ### Node Limits & Configurable Load Balancer
 
@@ -367,7 +358,7 @@ Workers connect **outbound** via WebSocket RPC and multiplexed TCP tunnels to th
 
 ### Live Sandbox & Pool Migration, Bulk Ops & Real-Time UI Sync
 
-- **Sandbox migration** (`POST /api/v1/vms/:id/migrate`): Moves a sandbox (including chunked gzipped disk + snapshot/memory state for paused VMs) to `target_worker_id` or `target_pool_id` (pass `"force": true` to stop, migrate, and restart a running sandbox; rolls back on error).
+- **Sandbox migration** (`POST /api/v1/vms/:id/migrate`): Moves a sandbox disk (base-image COW seeding + sparse SHA-256 delta sync) to `target_worker_id` or `target_pool_id`. Running sandboxes pre-copy online, stop briefly for the final sync, and start on the target unless `"start": false` is passed (defaults to the current run state; rolls back on error).
 - **Pool migration** (`POST /api/v1/pools/:id/migrate`): Moves workers (`migrate_workers`) and/or capacity-preflighted sandboxes (`migrate_sandboxes`) out of a pool.
 - **Bulk operations**: `POST /api/v1/vms/bulk-create` (`{"items": [...]}`), `POST /api/v1/vms/bulk-clone` (`{"source_id": "...", "names": [...]}` or `{"items": [...]}`), `POST /api/v1/vms/bulk-delete` (`{"ids": [...]}`), and `POST /api/v1/vms/bulk-action` (`{"ids": [...], "action": "start|stop|restart|save-state|snapshot|resume|protect|unprotect|delete"}`) execute across up to 4 concurrent workers per request. Requests are capped at **100 items** (`400` above the cap) and rejected with **`429`** when the backend queue is full.
 - **Queued (durable) execution**: send `"async": true` to have the daemon enqueue the work and reply `202 Accepted` with `{"status": "queued", "task_id": "task_...", "requested": N, "queued": M}`. Queued work keeps running to completion even if the browser refreshes or the connection drops. Resolve the outcome with `GET /api/v1/tasks/:task_id` (`status` is `queued`, `completed`, `partial`, or `failed`, plus per-item `succeeded`/`failed`/`warnings`). `bulk-create` and `bulk-clone` default to async; `bulk-delete` and `bulk-action` default to synchronous execution unless `"async": true` is sent.
@@ -407,24 +398,24 @@ Every release publishes static Linux binaries for both `x86_64` (`amd64`) and `a
 
 | Component | Linux `amd64` (`x86_64`) | Linux `arm64` (`aarch64`) |
 | :--- | :--- | :--- |
-| **`compute` CLI** | [Download](https://github.com/Rashid2G/compute/releases/latest/download/compute_0.1.0_linux_amd64.tar.gz) | [Download](https://github.com/Rashid2G/compute/releases/latest/download/compute_0.1.0_linux_arm64.tar.gz) |
-| **`computed` Daemon** | [Download](https://github.com/Rashid2G/compute/releases/latest/download/computed_0.1.0_linux_amd64.tar.gz) | [Download](https://github.com/Rashid2G/compute/releases/latest/download/computed_0.1.0_linux_arm64.tar.gz) |
-| **`compute-worker`** | [Download](https://github.com/Rashid2G/compute/releases/latest/download/compute-worker_0.1.0_linux_amd64.tar.gz) | [Download](https://github.com/Rashid2G/compute/releases/latest/download/compute-worker_0.1.0_linux_arm64.tar.gz) |
-| **Complete Suite** | [Download](https://github.com/Rashid2G/compute/releases/latest/download/compute-suite_0.1.0_linux_amd64.tar.gz) | [Download](https://github.com/Rashid2G/compute/releases/latest/download/compute-suite_0.1.0_linux_arm64.tar.gz) |
+| **`compute` CLI** | [Download](https://github.com/Rashid2G/compute/releases/download/v0.1.0/compute_0.1.0_linux_amd64.tar.gz) | [Download](https://github.com/Rashid2G/compute/releases/download/v0.1.0/compute_0.1.0_linux_arm64.tar.gz) |
+| **`computed` Daemon** | [Download](https://github.com/Rashid2G/compute/releases/download/v0.1.0/computed_0.1.0_linux_amd64.tar.gz) | [Download](https://github.com/Rashid2G/compute/releases/download/v0.1.0/computed_0.1.0_linux_arm64.tar.gz) |
+| **`compute-worker`** | [Download](https://github.com/Rashid2G/compute/releases/download/v0.1.0/compute-worker_0.1.0_linux_amd64.tar.gz) | [Download](https://github.com/Rashid2G/compute/releases/download/v0.1.0/compute-worker_0.1.0_linux_arm64.tar.gz) |
+| **Complete Suite** | [Download](https://github.com/Rashid2G/compute/releases/download/v0.1.0/compute-suite_0.1.0_linux_amd64.tar.gz) | [Download](https://github.com/Rashid2G/compute/releases/download/v0.1.0/compute-suite_0.1.0_linux_arm64.tar.gz) |
 
 ### Install the `compute` CLI
 
 ```bash
 # Download and unpack CLI to /usr/local/bin
-curl -fsSL https://github.com/Rashid2G/compute/releases/latest/download/compute_0.1.0_linux_amd64.tar.gz | sudo tar -xz -C /usr/local/bin
+curl -fsSL https://github.com/Rashid2G/compute/releases/download/v0.1.0/compute_0.1.0_linux_amd64.tar.gz | sudo tar -xz -C /usr/local/bin
 compute --version
 ```
 
 ### Verifying Checksums
 
 ```bash
-curl -fsSLO https://github.com/Rashid2G/compute/releases/latest/download/checksums.txt
-curl -fsSLO https://github.com/Rashid2G/compute/releases/latest/download/compute_0.1.0_linux_amd64.tar.gz
+curl -fsSLO https://github.com/Rashid2G/compute/releases/download/v0.1.0/checksums.txt
+curl -fsSLO https://github.com/Rashid2G/compute/releases/download/v0.1.0/compute_0.1.0_linux_amd64.tar.gz
 sha256sum --check --ignore-missing checksums.txt
 ```
 

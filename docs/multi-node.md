@@ -26,13 +26,15 @@ By default, a fresh Compute install binds to `127.0.0.1:18080` (loopback-only) w
 
    Both commands bind to `0.0.0.0:18080`, auto-detect your Tailscale or LAN IP for `public_url`, and generate a strong random `COMPUTE_ADMIN_PASSWORD` in `/etc/compute/compute.env` (`chmod 600`) if you are still on the default `admin` password.
 
-2. **Create a one-line node invite** (CLI or **Workers -> Invite Node** in the Web Dashboard):
+2. **Create a one-line node invite** (CLI or **Add Worker** in the Web Dashboard):
 
    ```bash
    compute node invite --wait
+   # Or auto-enable private Tailscale Serve for the control plane:
+   compute node invite --tailscale --wait
    ```
 
-   The generated command embeds your reachable control-plane URL (or pass `--control-plane http://<ip>:18080` to override). Paste the printed `curl ... | sudo COMPUTE_JOIN_TOKEN="..." sh ...` or `docker compose -f docker-compose.worker.yml up -d` command onto the target machine.
+   The generated command embeds your reachable control-plane URL (or pass `--control-plane http://<ip>:18080` to override). On the target Linux machine (zero git checkout needed), paste the printed `curl ... /join/install.sh | sudo sh` one-liner.
 
 ---
 
@@ -52,6 +54,8 @@ computed service install --user-service --mode master --expose
 ```
 
 ### Docker Compose Master (Optional)
+
+Requires a local git checkout (`docker-compose.master.yml`) — see **Step 1** below.
 
 ---
 
@@ -96,22 +100,26 @@ Look for `"mode": "master"` on `/api/v1/health` and `/api/v1/version`. Until the
 
 ---
 
-## Step 2: Generate a Worker Enrollment Token
+## Step 2: Invite a Worker Node (Recommended)
 
-Using the `compute` CLI (or the **Workers -> Enroll Worker** button in the Web Dashboard):
+Use the zero-checkout invite flow from the CLI or **Add Worker** in the Web Dashboard:
 
 ```bash
 compute auth login --url https://compute.example.com --username admin
-compute worker token create --name worker-01 --pool default
+compute node invite --wait
+# Optional: auto-enable private Tailscale Serve on the control plane:
+compute node invite --tailscale --wait
 ```
 
-The command prints both a ready-to-run **Docker Compose** one-liner (`docker-compose.worker.yml`) and a bare-metal **`compute-worker run`** command.
+Paste the printed `curl ... /join/install.sh | sudo sh` one-liner on each target Linux machine.
+
+> **Legacy / Deprecated**: `compute worker token create --name worker-01 --pool default` is kept only for backward compatibility with older scripts and prints manual Docker Compose / `compute-worker run` commands.
 
 ---
 
-## Step 3: Prepare & Start Each KVM Worker Node
+## Step 3: Optional Docker Compose Worker (Requires Git Checkout)
 
-On every KVM host (`x86_64` or `arm64`):
+If you prefer running `compute-worker` in Docker instead of the zero-checkout `/join/install.sh` flow, clone the repository on each KVM host (`x86_64` or `arm64`):
 
 1. **Prepare kernel modules, sysctls, and base images** (`vmlinux`, `ubuntu-24.04.ext4`, SSH key):
 

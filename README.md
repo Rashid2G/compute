@@ -16,10 +16,10 @@ Compute is an open-source, self-hosted platform for running hardware-isolated **
 
 Requires Linux (`x86_64` or `arm64`) with `/dev/kvm` (or Podman for container sandboxes).
 
-Install `computed` (daemon) and `compute` (CLI) as a native **systemd service enabled to start on boot** — all data, disks, and base images land in `/var/lib/compute` (system install) or `~/.compute` (non-root user install), and `computed` starts immediately while bootstrapping the kernel, Ubuntu 24.04 rootfs, and internal SSH key in the background:
+One command installs `computed` (daemon), `compute` (CLI), and Firecracker, applies and persists kernel modules/sysctls across reboots, enables and starts `computed.service` on boot, and prints the Web Dashboard URL and credentials (data lands in `/var/lib/compute` for system installs or `~/.compute` for non-root user installs, and base images bootstrap automatically in the background):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Rashid2G/compute/main/scripts/install.sh | sudo bash -s -- --systemd
+curl -fsSL https://raw.githubusercontent.com/Rashid2G/compute/main/scripts/install.sh | sudo bash
 ```
 
 Or from a local git checkout (build from source, install, enable on boot, and start):
@@ -48,14 +48,14 @@ compute setup status --wait
 compute doctor
 ```
 
-### Docker Compose
+### Docker Compose (Optional Alternative)
 
-Requires Linux (`x86_64` or `arm64`) with `/dev/kvm`, cgroup v2, and rootful Docker Engine 24+ / Compose v2.20+. Firecracker and Jailer are bundled inside the daemon container.
+Requires a local git checkout on Linux (`x86_64` or `arm64`) with `/dev/kvm`, cgroup v2, and rootful Docker Engine 24+ / Compose v2.20+. Firecracker and Jailer are bundled inside the daemon container.
 
-1. **Start the daemon immediately** (`computed` bootstraps `vmlinux`, `ubuntu-24.04.ext4`, and the internal SSH key automatically in the background after startup):
+1. **Build and start the daemon locally** (GHCR container images are optional and not auto-published yet; `computed` bootstraps `vmlinux`, `ubuntu-24.04.ext4`, and the internal SSH key automatically in the background after startup):
 
    ```bash
-   docker compose up -d
+   docker compose up -d --build
    ```
 
    *(To pre-build base images before starting containers, run `./scripts/install.sh --docker`.)*
@@ -70,6 +70,14 @@ Requires Linux (`x86_64` or `arm64`) with `/dev/kvm`, cgroup v2, and rootful Doc
 
    Port `:18080` serves **both** the REST/WebSocket API and the embedded Web Dashboard (`http://127.0.0.1:18080/`, default loopback login `admin` / `admin`). The standalone `compute-gui` service (`:8080`) is strictly optional and disabled by default.
 
+3. **Configure `.env` before exposing beyond loopback**:
+
+   ```bash
+   cp .env.example .env && chmod 600 .env
+   ```
+
+   > **Important**: Setting `COMPUTE_BIND_ADDRESS=0.0.0.0` (or any non-loopback IP) without changing `COMPUTE_ADMIN_PASSWORD` from `admin` (or clearing `COMPUTE_ADMIN_PASSWORD=` and setting `COMPUTE_ADMIN_SECRET`) causes `computed` to refuse startup. See [docs/install.md](docs/install.md).
+
 ### Default Credentials & Quickstart Settings
 
 After quick installation, the following defaults are active immediately on loopback:
@@ -83,28 +91,24 @@ After quick installation, the following defaults are active immediately on loopb
 | **CLI Login** | `compute auth login --username admin --password admin` | Authenticates against `http://127.0.0.1:18080` |
 | **Sandbox Guest User** | `compute` | Non-root guest user (UID 1000) with passwordless `sudo` |
 | **Sandbox Root User** | `root` | Root account (UID 0); switch via `sudo su -` |
-| **Sandbox SSH Key** | `./data/images/ssh/id_ed25519` | Key pair generated during install; used by `compute sandbox ssh` |
+| **Sandbox SSH Key** | `/var/lib/compute/images/ssh/id_ed25519` (systemd) · `./data/images/ssh/id_ed25519` (Docker) | Key pair generated during install; used by `compute sandbox ssh` |
 | **Sandbox SSH Password** | *Disabled by default* | Opt-in per sandbox via `--ssh-password <secret>` on creation |
-| **Default Image / Kernel** | `ubuntu-24` / `vmlinux` | Ubuntu 24.04 LTS (`./data/images/ubuntu-24.04.ext4`) |
+| **Default Image / Kernel** | `ubuntu-24` / `vmlinux` | Ubuntu 24.04 LTS (`ubuntu-24.04.ext4` under the data dir `images/`) |
 | **Default VM Resources** | 1 vCPU, 2048 MB RAM, 50 GB disk | Tier `1vcpu` micro (customizable via CLI or Web UI) |
-
-4. **Configure `.env` before exposing beyond loopback**:
-
-   ```bash
-   cp .env.example .env && chmod 600 .env
-   ```
-
-   > **Important**: Setting `COMPUTE_BIND_ADDRESS=0.0.0.0` (or any non-loopback IP) without changing `COMPUTE_ADMIN_PASSWORD` from `admin` (or clearing `COMPUTE_ADMIN_PASSWORD=` and setting `COMPUTE_ADMIN_SECRET`) causes `computed` to refuse startup. See [docs/install.md](docs/install.md).
 
 ---
 
 ## CLI Install & Building from Source
 
-**Pre-built `compute` CLI** (Linux `amd64` / `arm64`, see [GitHub Releases](https://github.com/Rashid2G/compute/releases)):
+**Pre-built `compute` CLI or full suite** (Linux `amd64` / `arm64`, see [GitHub Releases](https://github.com/Rashid2G/compute/releases)):
 
 ```bash
-curl -fsSL https://github.com/Rashid2G/compute/releases/latest/download/compute_0.1.0_linux_amd64.tar.gz | sudo tar -xz -C /usr/local/bin
+# CLI only:
+curl -fsSL https://github.com/Rashid2G/compute/releases/download/v0.1.0/compute_0.1.0_linux_amd64.tar.gz | sudo tar -xz -C /usr/local/bin
 compute --version
+
+# Full Linux suite (compute, computed, compute-worker, compute-agent, compute-bench):
+curl -fsSL https://github.com/Rashid2G/compute/releases/download/v0.1.0/compute-suite_0.1.0_linux_amd64.tar.gz | sudo tar -xz -C /usr/local/bin
 ```
 
 **Build from source** (requires Go 1.26+ and Node.js 20+):
@@ -120,19 +124,19 @@ Run `make vet`, `make test`, and `make test-web` to verify local builds (see `ma
 
 ## Multi-Node Workers (Zero Inbound Ports)
 
-Deploy an unprivileged `compute-master` control plane (`docker-compose.master.yml`) and add KVM worker nodes (`docker-compose.worker.yml`) without Kubernetes or external databases:
+Add remote Linux KVM worker nodes with **zero git checkout on the worker** using the one-line invite flow (workers connect outbound over WebSocket RPC/TCP tunnels — zero inbound worker ports required):
 
 ```bash
-# 1. On control-plane host (no KVM needed):
-make up-master
+# 1. On control plane (CLI or GUI "Add Worker"):
+compute node invite --wait
+# Optional: auto-enable private Tailscale Serve for the control plane:
+compute node invite --tailscale --wait
 
-# 2. Mint an enrollment token:
-compute worker token create --name worker-1 --pool gpu-pool
-
-# 3. On each KVM worker host:
-./scripts/install.sh --worker
-COMPUTE_CONTROL_PLANE=https://<master-host>:18080 COMPUTE_WORKER_TOKEN=<token> COMPUTE_WORKER_NAME=worker-1 COMPUTE_POOL_ID=gpu-pool docker compose -f docker-compose.worker.yml up -d
+# 2. On each target Linux KVM machine, paste the printed one-liner:
+curl -fsSL "https://<control-plane>/join/install.sh?token=..." | sudo sh
 ```
+
+Prefer Docker Compose on worker hosts? See the optional `docker-compose.worker.yml` workflow (requires a git checkout) in [docs/multi-node.md](docs/multi-node.md). The older `compute worker token create` command is kept for backward compatibility (legacy/deprecated).
 
 See [docs/multi-node.md](docs/multi-node.md) and [docs/architecture.md](docs/architecture.md).
 
@@ -154,9 +158,9 @@ For comprehensive details and production checklists, see [SECURITY.md](SECURITY.
 
 ## Documentation
 
+- **Live Operator Manual & API Site**: [https://rashid2g.github.io/compute/](https://rashid2g.github.io/compute/)
 - **Architecture & Engineering Decisions**: [docs/architecture.md](docs/architecture.md)
 - **Multi-Node Master + Worker Guide**: [docs/multi-node.md](docs/multi-node.md)
-- **Operator Manual & API Site**: [docs/index.html](docs/index.html)
 - **Host Installation & Upgrade Guide**: [docs/install.md](docs/install.md)
 - **Configuration Reference**: [docs/configuration.md](docs/configuration.md)
 - **DNS & SSH Routing**: [docs/dns-ssh.md](docs/dns-ssh.md) · [docs/domain-options.md](docs/domain-options.md)

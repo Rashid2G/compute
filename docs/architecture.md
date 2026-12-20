@@ -74,7 +74,7 @@ flowchart LR
 
 ## 5. Security & Isolation Design
 
-- **Least-privilege control plane**: `compute-master` requires no kernel modules, no KVM device, no iptables capabilities, and runs non-root (`UID 1000`).
+- **Least-privilege control plane**: `compute-master` requires no kernel modules, no KVM device, no `nftables`/firewall capabilities, and runs non-root (`UID 1000`).
 - **Bootstrap secret hygiene**: `master` refuses startup on non-loopback addresses (`0.0.0.0:18080`) if the default `admin` password is unchanged; enrollment token creation audits record only `token_prefix`, never the raw bearer token; unnamed tokens bind to the first enrolled worker name and allow deterministic reconnects after restart.
 - **Tunnel SSRF defense**: `validateTunnelTarget` on `compute-worker` validates every `worker.tunnel.open` destination before dialing, rejecting invalid ports and non-unicast addresses (unspecified `0.0.0.0/::`, multicast, and link-local ranges including cloud metadata `169.254.169.254`).
 - **Hypervisor containment (worker host)**: Optional Firecracker Jailer chroot (`COMPUTE_JAILER_ENABLED=true`), per-VM cgroup v2 CPU/memory/PID enforcement (`COMPUTE_CGROUP_ENFORCE`), ARP anti-spoofing (`arptables`/`ebtables`), and configurable guest egress firewall blocking private/link-local CIDRs by default.
