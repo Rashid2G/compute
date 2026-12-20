@@ -3,6 +3,7 @@ package vm
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -30,6 +31,7 @@ import (
 	"github.com/Rashid2G/compute/internal/image"
 	"github.com/Rashid2G/compute/internal/network"
 	jailer "github.com/Rashid2G/compute/internal/node/runtime/firecracker"
+	cruntime "github.com/Rashid2G/compute/internal/runtime"
 	"github.com/Rashid2G/compute/internal/storage"
 	"github.com/Rashid2G/compute/pkg/api"
 	"github.com/google/uuid"
@@ -227,6 +229,18 @@ func (m *Manager) getVMLock(vmID string) *sync.RWMutex {
 // IsRemoteVM reports whether a VM runs on a remote worker node rather than the local host.
 func IsRemoteVM(v *db.VM) bool {
 	return v != nil && v.WorkerID != "" && v.WorkerID != "nod_host_local"
+}
+
+func isFirecrackerRuntime(v *db.VM) bool {
+	if v == nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(v.Runtime)) {
+	case "", "firecracker", "microvm":
+		return true
+	default:
+		return false
+	}
 }
 
 // WithDiskLock executes fn while holding the manager's serialized disk operation lock.
@@ -838,30 +852,35 @@ func (m *Manager) SetResourceLimits(limits config.ResourceLimits) {
 }
 
 type CreateRequest struct {
-	Name             string `json:"name"`
-	OwnerID          string `json:"owner_id,omitempty"`
-	Tier             string `json:"tier,omitempty"`      // "1vcpu", "2vcpu", "4vcpu" (or "micro", "small", "medium")
-	VCPUs            int    `json:"vcpus"`               // 1, 2, or 4
-	MemoryMB         int    `json:"memory_mb,omitempty"` // Optional: default 2048, 4096, 8192
-	DiskMB           int    `json:"disk_mb,omitempty"`   // 51200 (50GB) or 102400 (100GB)
-	DiskGB           int    `json:"disk_gb,omitempty"`   // Optional convenience override in GB
-	Description      string `json:"description,omitempty"`
-	AutoStart        bool   `json:"auto_start,omitempty"`
-	Start            *bool  `json:"start,omitempty"`      // Alias for auto_start
-	Image            string `json:"image,omitempty"`      // Custom image, template, or "ubuntu-24"
-	Template         string `json:"template,omitempty"`   // VM Template name or ID to launch from
-	CloneFrom        string `json:"clone_from,omitempty"` // VM ID to clone persistent disk from
-	IPAddress        string `json:"ip_address,omitempty"`
-	MACAddress       string `json:"mac_address,omitempty"`
-	PublicIP         *bool  `json:"public_ip,omitempty"`
-	PublicIPEnabled  *bool  `json:"public_ip_enabled,omitempty"`
-	DedicatedIP      *bool  `json:"dedicated_ip,omitempty"`
-	NetworkIsolation string `json:"network_isolation,omitempty"` // "account" (default) or "isolated"
-	Isolated         *bool  `json:"isolated,omitempty"`          // Convenience boolean alias: true => "isolated", false => "account"
-	NetworkIsolated  *bool  `json:"network_isolated,omitempty"`  // Boolean alias for isolated
-	DHCP             *bool  `json:"dhcp,omitempty"`
-	SSHKeyID         string `json:"ssh_key_id,omitempty"`
-	SSHPublicKey     string `json:"ssh_public_key,omitempty"`
+	Name             string         `json:"name"`
+	OwnerID          string         `json:"owner_id,omitempty"`
+	Tier             string         `json:"tier,omitempty"`      // "1vcpu", "2vcpu", "4vcpu" (or "micro", "small", "medium")
+	VCPUs            int            `json:"vcpus"`               // 1, 2, or 4
+	MemoryMB         int            `json:"memory_mb,omitempty"` // Optional: default 2048, 4096, 8192
+	DiskMB           int            `json:"disk_mb,omitempty"`   // 51200 (50GB) or 102400 (100GB)
+	DiskGB           int            `json:"disk_gb,omitempty"`   // Optional convenience override in GB
+	Description      string         `json:"description,omitempty"`
+	AutoStart        bool           `json:"auto_start,omitempty"`
+	Start            *bool          `json:"start,omitempty"`      // Alias for auto_start
+	Image            string         `json:"image,omitempty"`      // Custom image, template, or "ubuntu-24"
+	Template         string         `json:"template,omitempty"`   // VM Template name or ID to launch from
+	CloneFrom        string         `json:"clone_from,omitempty"` // VM ID to clone persistent disk from
+	Runtime          string         `json:"runtime,omitempty"`    // "firecracker" (default), "qemu", or "podman"
+	RuntimeConfig    map[string]any `json:"runtime_config,omitempty"`
+	NetworkID        string         `json:"network_id,omitempty"`  // Named shared subnet ID or name
+	ProjectKey       string         `json:"project_key,omitempty"` // Declarative compute.json project key
+	EnvHash          string         `json:"env_hash,omitempty"`    // Declarative compute.json env hash
+	IPAddress        string         `json:"ip_address,omitempty"`
+	MACAddress       string         `json:"mac_address,omitempty"`
+	PublicIP         *bool          `json:"public_ip,omitempty"`
+	PublicIPEnabled  *bool          `json:"public_ip_enabled,omitempty"`
+	DedicatedIP      *bool          `json:"dedicated_ip,omitempty"`
+	NetworkIsolation string         `json:"network_isolation,omitempty"` // "account" (default) or "isolated"
+	Isolated         *bool          `json:"isolated,omitempty"`          // Convenience boolean alias: true => "isolated", false => "account"
+	NetworkIsolated  *bool          `json:"network_isolated,omitempty"`  // Boolean alias for isolated
+	DHCP             *bool          `json:"dhcp,omitempty"`
+	SSHKeyID         string         `json:"ssh_key_id,omitempty"`
+	SSHPublicKey     string         `json:"ssh_public_key,omitempty"`
 	// SSHNoDefaultKey opts out of the caller's default account key. When a
 	// creation request names no key explicitly and this flag is false, the
 	// control plane injects the owner's default key automatically. Clients
@@ -1360,7 +1379,7 @@ func resolveNetworkIsolation(mode string, isolated *bool) (string, error) {
 		}
 		return db.NetworkIsolationAccount, nil
 	}
-	return db.NetworkIsolationAccount, nil
+	return db.NetworkIsolationIsolated, nil
 }
 
 func sameAccountOwners(ownerA, ownerB string) bool {
@@ -1987,12 +2006,31 @@ func (m *Manager) CreateVM(ctx context.Context, req CreateRequest) (*db.VM, erro
 		workerID = "nod_host_local"
 	}
 
+	rtKind, rtErr := cruntime.NormalizeKind(req.Runtime)
+	if rtErr != nil {
+		m.ipAllocMu.Unlock()
+		m.storMgr.CleanupVM(internalID)
+		m.storMgr.CleanupVM(externalID)
+		return nil, fmt.Errorf("invalid runtime: %w", rtErr)
+	}
+	runtimeConfigJSON := "{}"
+	if len(req.RuntimeConfig) > 0 {
+		if b, err := json.Marshal(req.RuntimeConfig); err == nil {
+			runtimeConfigJSON = string(b)
+		}
+	}
+
 	vm := &db.VM{
 		ID:                 externalID,
 		InternalID:         internalID,
 		OwnerID:            ownerID,
 		Name:               name,
 		Status:             db.StatusCreated,
+		Runtime:            string(rtKind),
+		RuntimeConfigJSON:  runtimeConfigJSON,
+		NetworkID:          strings.TrimSpace(req.NetworkID),
+		ProjectKey:         strings.TrimSpace(req.ProjectKey),
+		EnvHash:            strings.TrimSpace(req.EnvHash),
 		Protected:          protected,
 		Description:        strings.TrimSpace(req.Description),
 		StartupScript:      req.StartupScript,
@@ -3561,7 +3599,7 @@ func (m *Manager) stopVMUnlocked(ctx context.Context, vmID string, skipReconcile
 
 	// Clean up TAP interface, public IP isolation rules, and socket
 	_ = m.netMgr.RemoveTAP(ctx, vm.TAPDevice)
-	_ = m.netMgr.ConfigureVMPublicIP(ctx, vm.IPAddress, vm.TAPDevice, false)
+	_ = m.netMgr.CleanupVMPublicIP(ctx, vm.IPAddress, vm.TAPDevice)
 	if vm.SocketPath != "" {
 		_ = os.Remove(vm.SocketPath)
 	}
@@ -3657,7 +3695,7 @@ func (m *Manager) deleteVMInternal(ctx context.Context, vmID string, deferred bo
 		return fmt.Errorf("item %s is protected against deletion", displayName)
 	}
 	if vm != nil {
-		_ = m.netMgr.ConfigureVMPublicIP(ctx, vm.IPAddress, vm.TAPDevice, false)
+		_ = m.netMgr.CleanupVMPublicIP(ctx, vm.IPAddress, vm.TAPDevice)
 	}
 
 	// Always stop using the exact record we resolved. Internal IDs are unique
@@ -3767,7 +3805,7 @@ func (m *Manager) CleanupLocalVMFiles(ctx context.Context, vmID string) error {
 		}
 		if isLocalOwner {
 			if m.netMgr != nil {
-				_ = m.netMgr.ConfigureVMPublicIP(ctx, vm.IPAddress, vm.TAPDevice, false)
+				_ = m.netMgr.CleanupVMPublicIP(ctx, vm.IPAddress, vm.TAPDevice)
 				if vm.TAPDevice != "" {
 					_ = m.netMgr.RemoveTAP(ctx, vm.TAPDevice)
 				}
@@ -3852,7 +3890,7 @@ func (m *Manager) ReconcileAndPrune(ctx context.Context) ([]string, error) {
 	}
 	reconcileOwners := make(map[string]bool)
 	for _, v := range vms {
-		if IsRemoteVM(v) {
+		if IsRemoteVM(v) || !isFirecrackerRuntime(v) {
 			continue
 		}
 		if v.TAPDevice != "" {
@@ -3992,7 +4030,7 @@ func (m *Manager) StartDesiredVMs(ctx context.Context) {
 		return
 	}
 	for _, vm := range vms {
-		if IsRemoteVM(vm) {
+		if IsRemoteVM(vm) || !isFirecrackerRuntime(vm) {
 			continue
 		}
 		if !vm.DesiredRunning {
@@ -4092,8 +4130,8 @@ func (m *Manager) InspectNetworkForOwner(ctx context.Context, vmID, ownerID stri
 	if vm.PublicIPEnabled && publicIP == "" && vm.IPAddress != "" {
 		publicIP = vm.IPAddress
 	}
-	networkIsolation := db.NetworkIsolationAccount
-	if db.IsNetworkIsolated(vm) {
+	networkIsolation, ok := db.NormalizeNetworkIsolation(vm.NetworkIsolation)
+	if !ok {
 		networkIsolation = db.NetworkIsolationIsolated
 	}
 	return &NetworkInspectResult{
@@ -4213,8 +4251,8 @@ func (m *Manager) UpdateVMConfig(ctx context.Context, vmID string, req UpdateVMC
 			return nil, err
 		}
 		nextNetworkIsolation = resolved
-		currentIsolation := db.NetworkIsolationAccount
-		if db.IsNetworkIsolated(vm) {
+		currentIsolation, ok := db.NormalizeNetworkIsolation(vm.NetworkIsolation)
+		if !ok {
 			currentIsolation = db.NetworkIsolationIsolated
 		}
 		if currentIsolation != nextNetworkIsolation || vm.NetworkIsolation != nextNetworkIsolation {
@@ -4383,7 +4421,28 @@ func (m *Manager) newSSHExec(ctx context.Context, vmID string, req ExecRequest) 
 	if vm.SSHKeyPath != "" {
 		sshArgs = append(sshArgs, "-i", vm.SSHKeyPath)
 	}
-	command := `if [ -f "$HOME/.compute-env" ]; then set -a; . "$HOME/.compute-env"; set +a; elif [ -f "/home/compute/.compute-env" ]; then set -a; . "/home/compute/.compute-env"; set +a; fi; ` + req.Command
+	envInit := `if [ -f "$HOME/.compute-env" ]; then set -a; . "$HOME/.compute-env"; set +a; elif [ -f "/home/compute/.compute-env" ]; then set -a; . "/home/compute/.compute-env"; set +a; fi; `
+	var cmdParts []string
+	if len(req.Env) > 0 {
+		keys := make([]string, 0, len(req.Env))
+		for k := range req.Env {
+			if isValidShellEnvKey(k) {
+				keys = append(keys, k)
+			}
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			cmdParts = append(cmdParts, fmt.Sprintf("export %s=%s", k, shellQuoteVM(req.Env[k])))
+		}
+	}
+	if wd := strings.TrimSpace(req.WorkDir); wd != "" {
+		cmdParts = append(cmdParts, fmt.Sprintf("cd %s", shellQuoteVM(wd)))
+	}
+	command := envInit
+	if len(cmdParts) > 0 {
+		command += strings.Join(cmdParts, " && ") + " && "
+	}
+	command += req.Command
 	sshArgs = append(sshArgs, fmt.Sprintf("%s@%s", user, vm.IPAddress), command)
 
 	return exec.CommandContext(execCtx, "ssh", sshArgs...), execCtx, cancel, nil
@@ -4471,12 +4530,21 @@ func (m *Manager) ExecVMInput(ctx context.Context, vmID string, req ExecRequest,
 
 	if vm != nil {
 		if client, ok := m.tryAgent(ctx, vm); ok {
-			var stdinStr string
+			var b []byte
 			if stdin != nil {
-				b, _ := io.ReadAll(stdin)
-				stdinStr = string(b)
+				b, _ = io.ReadAll(stdin)
 			}
-			cmdArgs := []string{"sh", "-c", req.Command}
+			// JSON string fields replace invalid UTF-8 bytes with U+FFFD, which
+			// corrupts binary streams (gzip archives, binary files). Wrap binary
+			// stdin in pure ASCII base64 so any guest compute-agent version receives
+			// the exact original bytes.
+			stdinStr := string(b)
+			cmdStr := req.Command
+			if len(b) > 0 && !utf8.Valid(b) {
+				stdinStr = base64.StdEncoding.EncodeToString(b)
+				cmdStr = fmt.Sprintf("base64 -d | sh -c %s", shellQuoteVM(req.Command))
+			}
+			cmdArgs := []string{"sh", "-c", cmdStr}
 			res, err := client.Exec(ctx, agent.Request{
 				Cmd:        cmdArgs,
 				User:       req.User,
@@ -4532,6 +4600,29 @@ func (m *Manager) ExecVMInput(ctx context.Context, vmID string, req ExecRequest,
 		ExitCode:   exitCode,
 		DurationMs: durationMs,
 	}, nil
+}
+
+func shellQuoteVM(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func isValidShellEnvKey(k string) bool {
+	if k == "" {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		if i == 0 {
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') {
+				return false
+			}
+		} else {
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // ExecVMStream executes a remote command inside a running VM and emits output
@@ -5053,7 +5144,7 @@ func (m *Manager) GetVM(ctx context.Context, vmID string) (*db.VM, error) {
 		m.mu.RUnlock()
 	}
 
-	if v != nil && !IsRemoteVM(v) && v.Status.IsActiveRunning() && v.PID > 0 && !m.isAlive(v.PID) {
+	if v != nil && !IsRemoteVM(v) && isFirecrackerRuntime(v) && v.Status.IsActiveRunning() && v.PID > 0 && !m.isAlive(v.PID) {
 		m.handleProcessExit(v.ID, v.PID)
 		// Reload updated state
 		if m.store != nil {
@@ -5071,7 +5162,7 @@ func (m *Manager) ListVMs(ctx context.Context) ([]*db.VM, error) {
 		return nil, err
 	}
 	for _, v := range vms {
-		if !IsRemoteVM(v) && v.Status.IsActiveRunning() && v.PID > 0 && !m.isAlive(v.PID) {
+		if !IsRemoteVM(v) && isFirecrackerRuntime(v) && v.Status.IsActiveRunning() && v.PID > 0 && !m.isAlive(v.PID) {
 			m.handleProcessExit(v.ID, v.PID)
 			v.Status = db.StatusStopped
 			v.PID = 0
@@ -5109,7 +5200,7 @@ func (m *Manager) handleProcessExit(vmID string, pid int) {
 
 	ctx := context.Background()
 	vm, err := m.getVMUnsafe(ctx, vmID)
-	if err != nil || vm == nil || IsRemoteVM(vm) {
+	if err != nil || vm == nil || IsRemoteVM(vm) || !isFirecrackerRuntime(vm) {
 		return
 	}
 
@@ -5123,8 +5214,8 @@ func (m *Manager) handleProcessExit(vmID string, pid int) {
 		if vm.TAPDevice != "" {
 			_ = m.netMgr.RemoveTAP(ctx, vm.TAPDevice)
 		}
-		if vm.PublicIPEnabled && vm.IPAddress != "" {
-			_ = m.netMgr.ConfigureVMPublicIP(ctx, vm.IPAddress, vm.TAPDevice, false)
+		if vm.IPAddress != "" || vm.TAPDevice != "" {
+			_ = m.netMgr.CleanupVMPublicIP(ctx, vm.IPAddress, vm.TAPDevice)
 		}
 		if jProc := m.removeJailerProcess(vmID); jProc != nil {
 			_ = jProc.Cleanup()

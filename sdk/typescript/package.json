@@ -19,6 +19,7 @@
   "author": "Compute Team",
   "license": "MIT",
   "devDependencies": {
+    "@types/node": "^22.10.5",
     "typescript": "^5.0.0"
   }
 }

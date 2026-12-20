@@ -112,7 +112,7 @@ func TestSSH_ProxyCommand_RawStream(t *testing.T) {
 	cfg.Jobs.LocalExecution = false
 	withTestHostCapacity(&cfg)
 
-	serverObj := NewServer(vm.NewManager(vm.Config{}, store, netMgr, storMgr), cfg)
+	serverObj := NewServer(vm.NewManager(vm.Config{Resources: cfg.Resources}, store, netMgr, storMgr), cfg)
 	ts := httptest.NewServer(serverObj)
 	t.Cleanup(ts.Close)
 
@@ -523,7 +523,7 @@ func TestSSH_WakesPausedIdleVM(t *testing.T) {
 	cfg.Jobs.LocalExecution = false
 	withTestHostCapacity(&cfg)
 
-	serverObj := NewServer(vm.NewManager(vm.Config{}, store, netMgr, storMgr), cfg)
+	serverObj := NewServer(vm.NewManager(vm.Config{Resources: cfg.Resources}, store, netMgr, storMgr), cfg)
 	ts := httptest.NewServer(serverObj)
 	t.Cleanup(ts.Close)
 
@@ -964,5 +964,111 @@ func TestDialVMSSHWithRetry_FailsFastWhenWorkerOffline(t *testing.T) {
 	}
 	if elapsed > 500*time.Millisecond {
 		t.Fatalf("expected offline worker error to fail fast without waiting for retry budget, took %v", elapsed)
+	}
+}
+
+func TestSSHWebSocketPasswordDoesNotFallbackToPubkey(t *testing.T) {
+	root := t.TempDir()
+	store, err := db.NewStore(filepath.Join(root, "db", "test.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	imagesDir := filepath.Join(root, "images")
+	_ = os.MkdirAll(filepath.Join(imagesDir, "ssh"), 0o755)
+	_ = os.WriteFile(filepath.Join(imagesDir, "rootfs.ext4"), []byte("test rootfs"), 0o600)
+	hostKeyPath := filepath.Join(imagesDir, "ssh", "id_ed25519")
+
+	storMgr, err := storage.NewManager(storage.Config{
+		BaseImagesDir: imagesDir,
+		VMsDir:        filepath.Join(root, "vms"),
+		DefaultRootfs: "rootfs.ext4",
+		SSHKeyPath:    hostKeyPath,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	netMgr, err := network.NewManager(network.Config{SubnetCIDR: "192.168.50.0/24"}, testRunner{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.Images.ImagesDir = imagesDir
+	cfg.Images.SSHKeyPath = hostKeyPath
+	withTestHostCapacity(&cfg)
+
+	srv := NewServer(vm.NewManager(vm.Config{Resources: cfg.Resources}, store, netMgr, storMgr), cfg)
+	_, hostPubStr, err := srv.EnsureHostSSHKey()
+	if err != nil {
+		t.Fatalf("EnsureHostSSHKey: %v", err)
+	}
+	hostPub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(hostPubStr))
+	if err != nil {
+		t.Fatalf("ParseAuthorizedKey: %v", err)
+	}
+
+	// Mock guest SSH server accepts pubkey auth ONLY (PasswordCallback nil => PasswordAuthentication no).
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sshAddr := ln.Addr().String()
+	_ = ln.Close()
+	startMockGuestSSHServer(t, sshAddr, hostPub)
+	sshHost, sshPort, _ := net.SplitHostPort(sshAddr)
+
+	if err := store.SaveVM(context.Background(), &db.VM{
+		ID:         "vm-clone-pw-test",
+		InternalID: "ins_clone_pw_test",
+		Name:       "vm-clone-pw-test",
+		OwnerID:    "default",
+		Status:     db.StatusRunning,
+		IPAddress:  sshHost,
+		SSHKeyPath: hostKeyPath,
+		CreatedAt:  time.Now().UTC(),
+		UpdatedAt:  time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	// Supplying ?password=... MUST NOT silently fall back to the valid host pubkey!
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/v1/vms/vm-clone-pw-test/ssh?user=compute&port=" + sshPort + "&password=WrongPass999!&pty=false"
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	wsConn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial ssh ws: %v", err)
+	}
+	defer wsConn.Close(websocket.StatusNormalClosure, "done")
+
+	var combined strings.Builder
+	gotExitCode := -1
+	for {
+		msgType, data, rErr := wsConn.Read(ctx)
+		if rErr != nil {
+			break
+		}
+		if msgType == websocket.MessageText && len(data) > 0 && data[0] == '{' {
+			var ctrl struct {
+				Type string `json:"type"`
+				Code int    `json:"code"`
+			}
+			if json.Unmarshal(data, &ctrl) == nil && ctrl.Type == "exit" {
+				gotExitCode = ctrl.Code
+				continue
+			}
+		}
+		combined.Write(data)
+	}
+	if strings.Contains(combined.String(), "mock-guest-shell-ready") {
+		t.Fatalf("password auth silently fell back to pubkey auth and opened shell! output=%q", combined.String())
+	}
+	if gotExitCode == 0 || gotExitCode == -1 {
+		t.Fatalf("expected non-zero exit code on rejected password auth, got %d (output=%q)", gotExitCode, combined.String())
 	}
 }

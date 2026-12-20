@@ -239,15 +239,15 @@ type QuotaUsage struct {
 func (q *Queries) GetUserQuotaUsage(ctx context.Context, userID string) (*QuotaUsage, error) {
 	var usage QuotaUsage
 
-	// Compute instance counts, vCPUs, memory
+	// Compute instance counts, vCPUs, memory from unified vms table
 	err := q.db.QueryRowContext(ctx, `
 		SELECT 
 			COUNT(*),
-			COALESCE(SUM(CASE WHEN state = 'running' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(vcpus), 0),
 			COALESCE(SUM(memory_mb), 0)
-		FROM instances 
-		WHERE owner_id = ? AND desired_state != 'deleted'
+		FROM vms
+		WHERE owner_id = ? AND status != 'deleted'
 	`, userID).Scan(&usage.TotalInstances, &usage.RunningInstances, &usage.AllocatedVCPUs, &usage.AllocatedMemory)
 	if err != nil {
 		return nil, fmt.Errorf("failed to calculate instance usage: %w", err)
@@ -261,8 +261,8 @@ func (q *Queries) GetUserQuotaUsage(ctx context.Context, userID string) (*QuotaU
 		return nil, fmt.Errorf("failed to calculate storage usage: %w", err)
 	}
 
-	// Total VPCs
-	err = q.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM vpcs WHERE owner_id = ?`, userID).Scan(&usage.TotalVPCs)
+	// Total VPCs / networks
+	err = q.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM networks WHERE owner_id = ?`, userID).Scan(&usage.TotalVPCs)
 	if err != nil {
 		return nil, fmt.Errorf("failed to count vpcs: %w", err)
 	}
@@ -274,139 +274,6 @@ func (q *Queries) GetUserQuotaUsage(ctx context.Context, userID string) (*QuotaU
 	}
 
 	return &usage, nil
-}
-
-// ===== Instances =====
-
-func (q *Queries) CreateInstance(ctx context.Context, inst *Instance) error {
-	query := `
-		INSERT INTO instances (
-			id, owner_id, name, kind, image_id, template_id, vcpus, memory_mb,
-			node_id, vpc_id, desired_state, state, state_reason, idle_policy_json,
-			ports_json, env_json, cmd_json, restart_policy, last_active_at,
-			started_at, created_at, updated_at, revision
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-	`
-	_, err := q.db.ExecContext(ctx, query,
-		inst.ID, inst.OwnerID, inst.Name, inst.Kind, inst.ImageID, inst.TemplateID,
-		inst.VCPUs, inst.MemoryMB, inst.NodeID, inst.VPCID, inst.DesiredState,
-		inst.State, inst.StateReason, inst.IdlePolicyJSON, inst.PortsJSON,
-		inst.EnvJSON, inst.CmdJSON, inst.RestartPolicy, inst.LastActiveAt,
-		inst.StartedAt, inst.CreatedAt, inst.UpdatedAt, inst.Revision,
-	)
-	return err
-}
-
-func (q *Queries) GetInstance(ctx context.Context, ownerID, idOrName string) (*Instance, error) {
-	query := `
-		SELECT id, owner_id, name, kind, image_id, template_id, vcpus, memory_mb,
-		       node_id, vpc_id, desired_state, state, state_reason, idle_policy_json,
-		       ports_json, env_json, cmd_json, restart_policy, last_active_at,
-		       started_at, created_at, updated_at, revision
-		FROM instances
-		WHERE (id = ? OR (name = ? AND (owner_id = ? OR ? = '')))
-		ORDER BY CASE WHEN id = ? THEN 1 WHEN name = ? THEN 2 ELSE 3 END
-		LIMIT 1;
-	`
-	row := q.db.QueryRowContext(ctx, query, idOrName, idOrName, ownerID, ownerID, idOrName, idOrName)
-	var inst Instance
-	var templateID, nodeID, cmdJSON sql.NullString
-	var lastActiveAt, startedAt sql.NullInt64
-
-	err := row.Scan(
-		&inst.ID, &inst.OwnerID, &inst.Name, &inst.Kind, &inst.ImageID, &templateID,
-		&inst.VCPUs, &inst.MemoryMB, &nodeID, &inst.VPCID, &inst.DesiredState,
-		&inst.State, &inst.StateReason, &inst.IdlePolicyJSON, &inst.PortsJSON,
-		&inst.EnvJSON, &cmdJSON, &inst.RestartPolicy, &lastActiveAt,
-		&startedAt, &inst.CreatedAt, &inst.UpdatedAt, &inst.Revision,
-	)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, ErrNotFound
-		}
-		return nil, err
-	}
-	if templateID.Valid {
-		inst.TemplateID = &templateID.String
-	}
-	if nodeID.Valid {
-		inst.NodeID = &nodeID.String
-	}
-	if cmdJSON.Valid {
-		inst.CmdJSON = &cmdJSON.String
-	}
-	if lastActiveAt.Valid {
-		inst.LastActiveAt = &lastActiveAt.Int64
-	}
-	if startedAt.Valid {
-		inst.StartedAt = &startedAt.Int64
-	}
-	return &inst, nil
-}
-
-func (q *Queries) ListInstances(ctx context.Context, ownerID string) ([]*Instance, error) {
-	query := `
-		SELECT id, owner_id, name, kind, image_id, template_id, vcpus, memory_mb,
-		       node_id, vpc_id, desired_state, state, state_reason, idle_policy_json,
-		       ports_json, env_json, cmd_json, restart_policy, last_active_at,
-		       started_at, created_at, updated_at, revision
-		FROM instances
-		WHERE (? = '' OR owner_id = ?)
-		ORDER BY created_at DESC;
-	`
-	rows, err := q.db.QueryContext(ctx, query, ownerID, ownerID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var instances []*Instance
-	for rows.Next() {
-		var inst Instance
-		var templateID, nodeID, cmdJSON sql.NullString
-		var lastActiveAt, startedAt sql.NullInt64
-
-		err := rows.Scan(
-			&inst.ID, &inst.OwnerID, &inst.Name, &inst.Kind, &inst.ImageID, &templateID,
-			&inst.VCPUs, &inst.MemoryMB, &nodeID, &inst.VPCID, &inst.DesiredState,
-			&inst.State, &inst.StateReason, &inst.IdlePolicyJSON, &inst.PortsJSON,
-			&inst.EnvJSON, &cmdJSON, &inst.RestartPolicy, &lastActiveAt,
-			&startedAt, &inst.CreatedAt, &inst.UpdatedAt, &inst.Revision,
-		)
-		if err != nil {
-			return nil, err
-		}
-		if templateID.Valid {
-			inst.TemplateID = &templateID.String
-		}
-		if nodeID.Valid {
-			inst.NodeID = &nodeID.String
-		}
-		if cmdJSON.Valid {
-			inst.CmdJSON = &cmdJSON.String
-		}
-		if lastActiveAt.Valid {
-			inst.LastActiveAt = &lastActiveAt.Int64
-		}
-		if startedAt.Valid {
-			inst.StartedAt = &startedAt.Int64
-		}
-		instances = append(instances, &inst)
-	}
-	return instances, rows.Err()
-}
-
-func (q *Queries) DeleteInstance(ctx context.Context, ownerID, idOrName string) error {
-	query := `DELETE FROM instances WHERE (id = ? OR (name = ? AND (owner_id = ? OR ? = '')));`
-	res, err := q.db.ExecContext(ctx, query, idOrName, idOrName, ownerID, ownerID)
-	if err != nil {
-		return err
-	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return ErrNotFound
-	}
-	return nil
 }
 
 // ===== Volumes =====
@@ -521,77 +388,6 @@ func (q *Queries) ListVolumes(ctx context.Context, ownerID string) ([]*Volume, e
 
 func (q *Queries) DeleteVolume(ctx context.Context, ownerID, idOrName string) error {
 	query := `DELETE FROM volumes WHERE (id = ? OR (name = ? AND (owner_id = ? OR ? = '')));`
-	res, err := q.db.ExecContext(ctx, query, idOrName, idOrName, ownerID, ownerID)
-	if err != nil {
-		return err
-	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return ErrNotFound
-	}
-	return nil
-}
-
-// ===== VPCs =====
-
-func (q *Queries) CreateVPC(ctx context.Context, vpc *VPC) error {
-	query := `
-		INSERT INTO vpcs (id, owner_id, name, cidr, vni, is_default, egress, created_at, revision)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
-	`
-	_, err := q.db.ExecContext(ctx, query,
-		vpc.ID, vpc.OwnerID, vpc.Name, vpc.CIDR, vpc.VNI, vpc.IsDefault, vpc.Egress, vpc.CreatedAt, vpc.Revision,
-	)
-	return err
-}
-
-func (q *Queries) GetVPC(ctx context.Context, ownerID, idOrName string) (*VPC, error) {
-	query := `
-		SELECT id, owner_id, name, cidr, vni, is_default, egress, created_at, revision
-		FROM vpcs
-		WHERE (id = ? OR (name = ? AND (owner_id = ? OR ? = '')))
-		ORDER BY CASE WHEN id = ? THEN 1 WHEN name = ? THEN 2 ELSE 3 END
-		LIMIT 1;
-	`
-	row := q.db.QueryRowContext(ctx, query, idOrName, idOrName, ownerID, ownerID, idOrName, idOrName)
-	var vpc VPC
-	err := row.Scan(&vpc.ID, &vpc.OwnerID, &vpc.Name, &vpc.CIDR, &vpc.VNI, &vpc.IsDefault, &vpc.Egress, &vpc.CreatedAt, &vpc.Revision)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, ErrNotFound
-		}
-		return nil, err
-	}
-	return &vpc, nil
-}
-
-func (q *Queries) ListVPCs(ctx context.Context, ownerID string) ([]*VPC, error) {
-	query := `
-		SELECT id, owner_id, name, cidr, vni, is_default, egress, created_at, revision
-		FROM vpcs
-		WHERE (? = '' OR owner_id = ?)
-		ORDER BY created_at DESC;
-	`
-	rows, err := q.db.QueryContext(ctx, query, ownerID, ownerID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var vpcs []*VPC
-	for rows.Next() {
-		var vpc VPC
-		err := rows.Scan(&vpc.ID, &vpc.OwnerID, &vpc.Name, &vpc.CIDR, &vpc.VNI, &vpc.IsDefault, &vpc.Egress, &vpc.CreatedAt, &vpc.Revision)
-		if err != nil {
-			return nil, err
-		}
-		vpcs = append(vpcs, &vpc)
-	}
-	return vpcs, rows.Err()
-}
-
-func (q *Queries) DeleteVPC(ctx context.Context, ownerID, idOrName string) error {
-	query := `DELETE FROM vpcs WHERE (id = ? OR (name = ? AND (owner_id = ? OR ? = '')));`
 	res, err := q.db.ExecContext(ctx, query, idOrName, idOrName, ownerID, ownerID)
 	if err != nil {
 		return err

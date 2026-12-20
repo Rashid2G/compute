@@ -57,9 +57,9 @@ func BenchmarkStoreListVMs(b *testing.B) {
 	// Prepopulate with 50 VMs
 	for i := 0; i < 50; i++ {
 		vmID := fmt.Sprintf("vm-seed-%d", i)
-		_ = store.SaveVM(ctx, &VM{
+		if err := store.SaveVM(ctx, &VM{
 			ID:         vmID,
-			Name:       "seed",
+			Name:       fmt.Sprintf("seed-%d", i),
 			Status:     StatusRunning,
 			VCPUs:      2,
 			MemoryMB:   1024,
@@ -68,14 +68,16 @@ func BenchmarkStoreListVMs(b *testing.B) {
 			TAPDevice:  "tap-seed",
 			CreatedAt:  time.Now().UTC(),
 			UpdatedAt:  time.Now().UTC(),
-		})
+		}); err != nil {
+			b.Fatalf("SaveVM %s failed: %v", vmID, err)
+		}
 	}
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		vms, err := store.ListVMs(ctx)
 		if err != nil || len(vms) != 50 {
-			b.Fatalf("ListVMs failed: %v", err)
+			b.Fatalf("ListVMs failed: len=%d err=%v", len(vms), err)
 		}
 	}
 }

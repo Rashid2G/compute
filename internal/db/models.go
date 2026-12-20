@@ -20,14 +20,14 @@ const (
 )
 
 // NormalizeNetworkIsolation canonicalizes a sandbox network isolation mode.
-// Empty string defaults to NetworkIsolationAccount. Returns ("", false) for
+// Empty string defaults to NetworkIsolationIsolated. Returns ("", false) for
 // unrecognized non-empty values.
 func NormalizeNetworkIsolation(mode string) (string, bool) {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "", NetworkIsolationAccount, "shared", "all", "same-account", "same_account", "peers":
-		return NetworkIsolationAccount, true
-	case NetworkIsolationIsolated, "self", "private", "standalone", NetworkIsolationStrict:
+	case "", NetworkIsolationIsolated, "self", "private", "standalone", NetworkIsolationStrict:
 		return NetworkIsolationIsolated, true
+	case NetworkIsolationAccount, "shared", "all", "same-account", "same_account", "peers":
+		return NetworkIsolationAccount, true
 	case NetworkIsolationNoInternet, "no_internet", "airgapped", "air-gapped":
 		return NetworkIsolationNoInternet, true
 	case NetworkIsolationNone:
@@ -157,6 +157,11 @@ type VM struct {
 	PendingMigrationWorkerID    string     `json:"pending_migration_worker_id,omitempty"`
 	PendingMigrationPoolID      string     `json:"pending_migration_pool_id,omitempty"`
 	PendingMigrationRequestedAt *time.Time `json:"pending_migration_requested_at,omitempty"`
+	Runtime                     string     `json:"runtime,omitempty"`
+	RuntimeConfigJSON           string     `json:"runtime_config_json,omitempty"`
+	NetworkID                   string     `json:"network_id,omitempty"`
+	ProjectKey                  string     `json:"project_key,omitempty"`
+	EnvHash                     string     `json:"env_hash,omitempty"`
 	// Hostname is transient and response-only: the DNS-safe fully qualified
 	// sandbox name "<sandbox>.<username>.<base-domain>" populated by the API
 	// layer when DNS naming is configured. It is never persisted.
@@ -199,6 +204,9 @@ type CustomImage struct {
 	SizeMB       int         `json:"size_mb"`
 	Status       ImageStatus `json:"status"`
 	ErrorMessage string      `json:"error_message,omitempty"`
+	Runtime      string      `json:"runtime,omitempty"`
+	SourceURI    string      `json:"source_uri,omitempty"`
+	Format       string      `json:"format,omitempty"`
 	CreatedAt    time.Time   `json:"created_at"`
 	UpdatedAt    time.Time   `json:"updated_at"`
 }
@@ -233,6 +241,31 @@ type NetworkAllocation struct {
 	MACAddress       string    `json:"mac_address"`
 	TAPDevice        string    `json:"tap_device"`
 	UpdatedAt        time.Time `json:"updated_at"`
+}
+
+// Network represents an isolated virtual network overlay.
+type Network struct {
+	ID         string    `json:"id"`
+	OwnerID    string    `json:"owner_id"`
+	Name       string    `json:"name"`
+	CIDR       string    `json:"cidr"`
+	GatewayIP  string    `json:"gateway_ip"`
+	VNI        int       `json:"vni"`
+	EgressMode string    `json:"egress_mode"`
+	DNSEnabled bool      `json:"dns_enabled"`
+	CreatedAt  time.Time `json:"created_at"`
+	UpdatedAt  time.Time `json:"updated_at"`
+}
+
+// NetworkIPAllocation represents an allocated IP/MAC lease within a Network.
+type NetworkIPAllocation struct {
+	ID        string    `json:"id"`
+	NetworkID string    `json:"network_id"`
+	IP        string    `json:"ip"`
+	VMID      string    `json:"vm_id"`
+	MAC       string    `json:"mac"`
+	NodeID    string    `json:"node_id,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 // SSHKey represents a stored user public SSH key
@@ -271,6 +304,23 @@ type WorkerToken struct {
 	UsedAt     *time.Time `json:"used_at,omitempty"`
 	CreatedAt  time.Time  `json:"created_at"`
 }
+type NodeInvite struct {
+	ID           string     `json:"id"`
+	TokenHash    string     `json:"-"`
+	TokenPrefix  string     `json:"token_prefix"`
+	Name         string     `json:"name"`
+	PoolID       string     `json:"pool_id"`
+	LabelsJSON   string     `json:"labels_json"`
+	RuntimesJSON string     `json:"runtimes_json"`
+	Reusable     bool       `json:"reusable"`
+	MaxUses      int        `json:"max_uses"`
+	UseCount     int        `json:"use_count"`
+	CreatedBy    string     `json:"created_by"`
+	ExpiresAt    time.Time  `json:"expires_at"`
+	RevokedAt    *time.Time `json:"revoked_at,omitempty"`
+	CreatedAt    time.Time  `json:"created_at"`
+}
+
 type WorkerNode struct {
 	ID               string     `json:"id"`
 	Name             string     `json:"name"`
@@ -296,9 +346,17 @@ type WorkerNode struct {
 	AvailableDiskMB  int        `json:"available_disk_mb"`
 	LabelsJSON       string     `json:"labels_json"`
 	CapabilitiesJSON string     `json:"capabilities_json"`
+	RuntimesJSON     string     `json:"runtimes_json,omitempty"`
+	ProtocolVersion  int        `json:"protocol_version,omitempty"`
+	FeaturesJSON     string     `json:"features_json,omitempty"`
+	CredentialHash   string     `json:"-"`
+	WGPublicKey      string     `json:"wg_public_key,omitempty"`
+	WGEndpoint       string     `json:"wg_endpoint,omitempty"`
+	WGMeshIP         string     `json:"wg_mesh_ip,omitempty"`
 	AgentVersion     string     `json:"agent_version"`
 	FCVersion        string     `json:"fc_version"`
 	LastHeartbeat    *time.Time `json:"last_heartbeat,omitempty"`
+	RevokedAt        *time.Time `json:"revoked_at,omitempty"`
 	CreatedAt        time.Time  `json:"created_at"`
 	UpdatedAt        time.Time  `json:"updated_at"`
 }
@@ -522,6 +580,22 @@ func (e *EnvironmentProfile) UnmarshalJSON(data []byte) error {
 		e.BoatCredsEnabled = *aux.HasBoatCreds
 	}
 	return nil
+}
+
+// ProjectEnvironment represents a cached, content-addressed project environment artifact.
+type ProjectEnvironment struct {
+	ID          string    `json:"id"`
+	OwnerID     string    `json:"owner_id,omitempty"`
+	ProjectName string    `json:"project_name"`
+	EnvHash     string    `json:"env_hash"`
+	Runtime     string    `json:"runtime"`
+	Arch        string    `json:"arch"`
+	ArtifactRef string    `json:"artifact_ref,omitempty"`
+	SpecJSON    string    `json:"spec_json"`
+	SizeBytes   int64     `json:"size_bytes"`
+	Status      string    `json:"status"`
+	LastUsedAt  time.Time `json:"last_used_at"`
+	CreatedAt   time.Time `json:"created_at"`
 }
 
 // PortForward represents a port forwarding mapping

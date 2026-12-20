@@ -107,6 +107,22 @@ else
     echo "  [INFO] Jailer binary optional for root jail isolation."
 fi
 
+# Check QEMU and Podman (full-VM and container runtimes)
+QEMU_BIN="qemu-system-x86_64"
+if [ "$(uname -m)" = "aarch64" ] || [ "$(uname -m)" = "arm64" ]; then
+    QEMU_BIN="qemu-system-aarch64"
+fi
+if command -v "${QEMU_BIN}" >/dev/null 2>&1 && command -v qemu-img >/dev/null 2>&1; then
+    echo "  [OK] QEMU runtime found: $(command -v "${QEMU_BIN}"), $(command -v qemu-img)"
+else
+    echo "  [INFO] QEMU runtime not installed on host (install qemu-system-x86/qemu-system-arm + qemu-utils, or use the Docker image which bundles QEMU)."
+fi
+if command -v podman >/dev/null 2>&1; then
+    echo "  [OK] Podman runtime found: $(command -v podman)"
+else
+    echo "  [INFO] Podman runtime not installed on host (install podman, or use the Docker image which bundles Podman)."
+fi
+
 if [ "${DRY_RUN}" = "1" ] || [ "${CHECK_ONLY:-0}" = "1" ]; then
     echo ""
     echo "==> Dry run / Check-only mode complete."

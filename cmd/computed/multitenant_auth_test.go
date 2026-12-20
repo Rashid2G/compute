@@ -107,7 +107,7 @@ func newMultiTenantServer(t *testing.T) *multiTenantEnv {
 	t.Cleanup(func() { _ = metaStore.Close() })
 
 	authMgr := auth.NewManager(storeDB.New(metaStore.Writer()), mk, 24*time.Hour, multiTenantAdminSecret)
-	vmMgr := vm.NewManager(vm.Config{}, dbStore, netMgr, storMgr)
+	vmMgr := vm.NewManager(vm.Config{Resources: cfg.Resources}, dbStore, netMgr, storMgr)
 	serverObj := NewServer(vmMgr, cfg)
 	serverObj.SetAuthManager(authMgr)
 
@@ -2753,15 +2753,15 @@ func TestSandboxNetworkIsolationAPI(t *testing.T) {
 	mtSignup(t, ts, "bob-net@example.com", "bob-net", "password1234")
 	bobToken, _ := mtLogin(t, ts, "bob-net", "password1234")
 
-	// 1. Default creation uses "account"
+	// 1. Default creation uses "isolated" (isolated-by-default security model)
 	resp, vmDefault := mtCreateVM(t, ts, aliceToken, map[string]interface{}{
 		"name": "alice-net-1",
 	})
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("expected 201 for default create, got %d", resp.StatusCode)
 	}
-	if vmDefault.NetworkIsolation != db.NetworkIsolationAccount {
-		t.Fatalf("expected default network_isolation=account, got %q", vmDefault.NetworkIsolation)
+	if vmDefault.NetworkIsolation != db.NetworkIsolationIsolated {
+		t.Fatalf("expected default network_isolation=isolated, got %q", vmDefault.NetworkIsolation)
 	}
 
 	// 2. Explicit "isolated" creation

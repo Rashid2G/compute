@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"strings"
 	"sync"
 	"time"
 )
@@ -20,68 +19,52 @@ var (
 	ErrHandshake     = errors.New("firecracker vsock handshake failed")
 )
 
-// Client coordinates host-side communication with compute-agent over Firecracker's virtio-vsock UDS socket.
+// Client coordinates host-side communication with compute-agent over a Dialer
+// (Firecracker virtio-vsock UDS or Linux kernel AF_VSOCK).
 type Client struct {
-	udsPath   string
-	vsockPort int
+	dialer  Dialer
+	udsPath string
 }
 
-// NewClient creates a new host-side agent client.
+// NewClient creates a new host-side agent client backed by FirecrackerUDSDialer.
 func NewClient(udsPath string, vsockPort int) *Client {
 	if vsockPort <= 0 {
 		vsockPort = DefaultVsockPort
 	}
 	return &Client{
-		udsPath:   udsPath,
-		vsockPort: vsockPort,
+		dialer: FirecrackerUDSDialer{
+			UDSPath: udsPath,
+			Port:    vsockPort,
+		},
+		udsPath: udsPath,
 	}
 }
 
-// UDSPath returns the path to the Unix Domain Socket exposed by Firecracker.
+// NewClientWithDialer creates a new host-side agent client using the provided Dialer.
+func NewClientWithDialer(d Dialer) *Client {
+	c := &Client{dialer: d}
+	switch fd := d.(type) {
+	case FirecrackerUDSDialer:
+		c.udsPath = fd.UDSPath
+	case *FirecrackerUDSDialer:
+		if fd != nil {
+			c.udsPath = fd.UDSPath
+		}
+	}
+	return c
+}
+
+// UDSPath returns the path to the Unix Domain Socket exposed by Firecracker, if applicable.
 func (c *Client) UDSPath() string {
 	return c.udsPath
 }
 
-// Dial connects to Firecracker's host vsock UDS and completes the official host-to-guest CONNECT handshake.
+// Dial connects to the guest compute-agent using the configured Dialer.
 func (c *Client) Dial(ctx context.Context) (net.Conn, error) {
-	var d net.Dialer
-	conn, err := d.DialContext(ctx, "unix", c.udsPath)
-	if err != nil {
-		return nil, fmt.Errorf("%w (%s): %v", ErrVsockConnect, c.udsPath, err)
+	if c.dialer == nil {
+		return nil, fmt.Errorf("%w: nil dialer", ErrVsockConnect)
 	}
-
-	// Honor caller context deadline during the CONNECT handshake so a stalled
-	// hypervisor socket cannot block ReadString indefinitely.
-	if dl, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(dl)
-	}
-
-	// Step 1: Host sends "CONNECT <port>\n"
-	cmd := fmt.Sprintf("CONNECT %d\n", c.vsockPort)
-	if _, err := conn.Write([]byte(cmd)); err != nil {
-		_ = conn.Close()
-		return nil, fmt.Errorf("%w: failed to write CONNECT command: %v", ErrHandshake, err)
-	}
-
-	// Step 2: Firecracker replies "OK <local_port>\n"
-	reader := bufio.NewReader(conn)
-	ack, err := reader.ReadString('\n')
-	if err != nil {
-		_ = conn.Close()
-		return nil, fmt.Errorf("%w: failed to read CONNECT response: %v", ErrHandshake, err)
-	}
-
-	ackTrim := strings.TrimSpace(ack)
-	if !strings.HasPrefix(ackTrim, "OK") {
-		_ = conn.Close()
-		return nil, fmt.Errorf("%w: server rejected connection with '%s'", ErrHandshake, ackTrim)
-	}
-
-	// Clear handshake deadline; callers (roundTrip / ExecStream) manage stream deadlines.
-	_ = conn.SetDeadline(time.Time{})
-
-	// The connection is now a transparent, full-duplex byte stream to compute-agent in guest!
-	return conn, nil
+	return c.dialer.Dial(ctx)
 }
 
 // roundTrip opens a vsock connection, sends a JSON-framed Request, and reads the Response.

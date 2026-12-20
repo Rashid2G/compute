@@ -12,7 +12,9 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/Rashid2G/compute/internal/config"
 	"github.com/Rashid2G/compute/internal/db"
+	cruntime "github.com/Rashid2G/compute/internal/runtime"
 	"github.com/Rashid2G/compute/internal/scheduler"
 	"github.com/Rashid2G/compute/internal/vm"
 	"github.com/Rashid2G/compute/pkg/api"
@@ -293,7 +295,35 @@ func (s *Server) validateCreateItem(ctx context.Context, r *http.Request, ownerI
 		}
 		req.Template = templateIdentifier(tpl)
 	}
-	if req.Image != "" {
+	rtKind, rtErr := cruntime.NormalizeKind(req.Runtime)
+	if rtErr != nil {
+		return &httpStatusError{code: http.StatusBadRequest, err: rtErr}
+	}
+	req.Runtime = string(rtKind)
+
+	if rtKind == cruntime.KindPodman {
+		normalizedImg, imgErr := config.ValidateImageForRuntime(string(rtKind), req.Image)
+		if imgErr != nil {
+			return &httpStatusError{code: http.StatusBadRequest, err: imgErr}
+		}
+		req.Image = normalizedImg
+	} else if rtKind == cruntime.KindQEMU {
+		if req.Image != "" {
+			if img, err := s.resolveAccessibleImage(ctx, r, req.Image); err == nil && img != nil {
+				req.Image = imageIdentifier(img)
+			} else if tpl, tplErr := s.resolveAccessibleTemplate(ctx, r, req.Image); tplErr == nil && tpl != nil {
+				req.Image = templateIdentifier(tpl)
+			} else {
+				normalizedImg, imgErr := config.ValidateImageForRuntime(string(rtKind), req.Image)
+				if imgErr != nil {
+					return &httpStatusError{code: http.StatusBadRequest, err: imgErr}
+				}
+				req.Image = normalizedImg
+			}
+		} else {
+			req.Image = config.DefaultQEMUImageName
+		}
+	} else if req.Image != "" {
 		img, err := s.resolveAccessibleImage(ctx, r, req.Image)
 		if err != nil {
 			return &httpStatusError{code: http.StatusInternalServerError, err: err}
@@ -350,13 +380,36 @@ func (s *Server) reserveNodePlacement(ctx context.Context, req vm.CreateRequest,
 			}
 			applyInFlight(localNode)
 
+			reqRuntime := strings.ToLower(strings.TrimSpace(req.Runtime))
+			switch reqRuntime {
+			case "", "microvm":
+				reqRuntime = "firecracker"
+			case "full-vm", "fullvm":
+				reqRuntime = "qemu"
+			case "container", "oci":
+				reqRuntime = "podman"
+			}
+			reqProto := 0
+			var pinnedNodeID string
+			if reqRuntime != "firecracker" || strings.TrimSpace(req.NetworkID) != "" {
+				reqProto = 2
+			}
+			if strings.TrimSpace(req.NetworkID) != "" && s.ipamCtrl != nil {
+				if pNode, err := s.ipamCtrl.PinnedNodeForNetwork(ctx, strings.TrimSpace(req.NetworkID)); err == nil {
+					pinnedNodeID = pNode
+				}
+			}
 			chosen, selErr := scheduler.SelectNodeForSandbox(ctx, workers, localNode, scheduler.SandboxPlacementRequest{
-				WorkerID:     req.WorkerID,
-				PoolID:       req.PoolID,
-				VCPUs:        vcpus,
-				MemoryMB:     memoryMB,
-				DiskMB:       diskMB,
-				SkipCPUCheck: !req.AutoStart,
+				WorkerID:               req.WorkerID,
+				PoolID:                 req.PoolID,
+				VCPUs:                  vcpus,
+				MemoryMB:               memoryMB,
+				DiskMB:                 diskMB,
+				SkipCPUCheck:           !req.AutoStart,
+				Runtime:                reqRuntime,
+				RequireProtocolVersion: reqProto,
+				NetworkID:              strings.TrimSpace(req.NetworkID),
+				NetworkPinnedNodeID:    pinnedNodeID,
 			}, policy)
 			if selErr != nil {
 				var rle *api.ResourceLimitError
@@ -421,6 +474,17 @@ func (s *Server) executeCreateVM(ctx context.Context, isAdmin bool, req vm.Creat
 	if !req.AutoStart && req.Start != nil && *req.Start {
 		req.AutoStart = true
 	}
+	if netRef := strings.TrimSpace(req.NetworkID); netRef != "" && s.ipamCtrl != nil {
+		lookupOwner := req.OwnerID
+		if isAdmin {
+			lookupOwner = ""
+		}
+		netRec, netErr := s.ipamCtrl.GetNetwork(ctx, lookupOwner, netRef)
+		if netErr != nil || netRec == nil {
+			return nil, &httpStatusError{code: http.StatusNotFound, err: fmt.Errorf("network %q not found", netRef)}
+		}
+		req.NetworkID = netRec.ID
+	}
 	vcpus, memoryMB, diskMB := s.estimateRequestResources(ctx, req)
 	if err := s.enforceCreateQuotaWithAdmin(ctx, isAdmin, req.OwnerID, vcpus, memoryMB, diskMB); err != nil {
 		return nil, &httpStatusError{code: http.StatusTooManyRequests, err: err}
@@ -456,7 +520,15 @@ func (s *Server) executeCreateVM(ctx context.Context, isAdmin bool, req vm.Creat
 				req.PoolID = selectedNode.PoolID
 			}
 		}
-		created, err = s.vmMgr.CreateVM(ctx, req)
+		rtKind, rtErr := cruntime.NormalizeKind(req.Runtime)
+		if rtErr != nil {
+			return nil, &httpStatusError{code: http.StatusBadRequest, err: rtErr}
+		}
+		if isDriverManagedRuntimeKind(rtKind) {
+			created, err = s.createLocalDriverSandbox(ctx, req, rtKind)
+		} else {
+			created, err = s.vmMgr.CreateVM(ctx, req)
+		}
 	} else {
 		return nil, &httpStatusError{
 			code: http.StatusServiceUnavailable,
@@ -483,6 +555,21 @@ func (s *Server) executeCreateVM(ctx context.Context, isAdmin bool, req vm.Creat
 			return nil, &httpStatusError{code: http.StatusBadRequest, err: err}
 		}
 		return nil, err
+	}
+
+	if created != nil && created.NetworkID != "" && s.ipamCtrl != nil {
+		nodeID := created.WorkerID
+		if nodeID == "" {
+			nodeID = "nod_host_local"
+		}
+		if alloc, allocErr := s.ipamCtrl.AllocateIP(ctx, created.NetworkID, vmIdentifier(created), nodeID); allocErr == nil && alloc != nil {
+			created.IPAddress = alloc.IP
+			created.MACAddress = alloc.MAC
+			_ = s.saveVMRecord(ctx, created)
+			s.syncNetworkDNSToWorkers(ctx, created.NetworkID)
+		} else if allocErr != nil {
+			log.Printf("[computed] warning: failed to allocate IP on network %s for %s: %v", created.NetworkID, created.ID, allocErr)
+		}
 	}
 
 	// Auto-start runs outside createPlaceMu while the node placement reservation

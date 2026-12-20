@@ -15,13 +15,194 @@ import (
 
 // SandboxPlacementRequest describes the placement constraints and resource needs of a sandbox or job.
 type SandboxPlacementRequest struct {
-	WorkerID     string            `json:"worker_id,omitempty"`
-	PoolID       string            `json:"pool_id,omitempty"`
-	VCPUs        int               `json:"vcpus"`
-	MemoryMB     int               `json:"memory_mb"`
-	DiskMB       int               `json:"disk_mb"`
-	Labels       map[string]string `json:"labels,omitempty"`
-	SkipCPUCheck bool              `json:"-"`
+	WorkerID               string            `json:"worker_id,omitempty"`
+	PoolID                 string            `json:"pool_id,omitempty"`
+	Runtime                string            `json:"runtime,omitempty"`
+	RequireProtocolVersion int               `json:"require_protocol_version,omitempty"`
+	NetworkID              string            `json:"network_id,omitempty"`
+	NetworkPinnedNodeID    string            `json:"network_pinned_node_id,omitempty"`
+	AllowMultiNodeNetwork  bool              `json:"allow_multi_node_network,omitempty"`
+	VCPUs                  int               `json:"vcpus"`
+	MemoryMB               int               `json:"memory_mb"`
+	DiskMB                 int               `json:"disk_mb"`
+	Labels                 map[string]string `json:"labels,omitempty"`
+	SkipCPUCheck           bool              `json:"-"`
+}
+
+const defaultSandboxRuntime = "firecracker"
+
+type parsedNodeCapabilities struct {
+	ProtocolVersion int
+	Runtimes        map[string]api.RuntimeCapability
+	HasRuntimesMap  bool
+	Features        map[string]bool
+	HasWGMesh       bool
+	Firecracker     bool
+	HasFirecracker  bool
+	Virtualization  bool
+	HasVirt         bool
+}
+
+func effectiveRequireProtocolVersion(req SandboxPlacementRequest) int {
+	minProto := req.RequireProtocolVersion
+	if strings.TrimSpace(req.NetworkID) != "" && minProto < 2 {
+		minProto = 2
+	}
+	return minProto
+}
+
+func networkLocalityLabel(networkID string) string {
+	if networkID != "" {
+		return fmt.Sprintf("network %q", networkID)
+	}
+	return "network"
+}
+
+func normalizeRequestedRuntime(raw string) string {
+	rt := strings.ToLower(strings.TrimSpace(raw))
+	if rt == "" {
+		return defaultSandboxRuntime
+	}
+	return rt
+}
+
+func parseNodeCapabilities(n *db.WorkerNode) parsedNodeCapabilities {
+	caps := parsedNodeCapabilities{ProtocolVersion: 1}
+	if n == nil || strings.TrimSpace(n.CapabilitiesJSON) == "" {
+		return caps
+	}
+	var raw struct {
+		ProtocolVersion *int                             `json:"protocol_version"`
+		Runtimes        map[string]api.RuntimeCapability `json:"runtimes"`
+		Features        []string                         `json:"features"`
+		WGMesh          *bool                            `json:"wg_mesh"`
+		WireGuard       *bool                            `json:"wireguard"`
+		Firecracker     *bool                            `json:"firecracker"`
+		Virtualization  *bool                            `json:"virtualization"`
+	}
+	if err := json.Unmarshal([]byte(n.CapabilitiesJSON), &raw); err != nil {
+		return caps
+	}
+	if raw.Runtimes != nil {
+		caps.HasRuntimesMap = true
+		caps.ProtocolVersion = 2
+		caps.Runtimes = make(map[string]api.RuntimeCapability, len(raw.Runtimes))
+		for k, v := range raw.Runtimes {
+			caps.Runtimes[strings.ToLower(strings.TrimSpace(k))] = v
+		}
+	}
+	if len(raw.Features) > 0 {
+		caps.Features = make(map[string]bool, len(raw.Features))
+		for _, f := range raw.Features {
+			nf := strings.ToLower(strings.TrimSpace(f))
+			if nf == "" {
+				continue
+			}
+			caps.Features[nf] = true
+			if nf == "wg_mesh" || nf == "wireguard" {
+				caps.HasWGMesh = true
+			}
+		}
+	}
+	if raw.WGMesh != nil && *raw.WGMesh {
+		caps.HasWGMesh = true
+	}
+	if raw.WireGuard != nil && *raw.WireGuard {
+		caps.HasWGMesh = true
+	}
+	if raw.ProtocolVersion != nil && *raw.ProtocolVersion > 0 {
+		caps.ProtocolVersion = *raw.ProtocolVersion
+	}
+	if raw.Firecracker != nil {
+		caps.HasFirecracker = true
+		caps.Firecracker = *raw.Firecracker
+	}
+	if raw.Virtualization != nil {
+		caps.HasVirt = true
+		caps.Virtualization = *raw.Virtualization
+	}
+	return caps
+}
+
+func nodeSupportsRuntime(caps parsedNodeCapabilities, rt string) bool {
+	if caps.HasRuntimesMap {
+		rc, ok := caps.Runtimes[rt]
+		return ok && rc.Available
+	}
+	if rt != defaultSandboxRuntime {
+		return false
+	}
+	if caps.HasFirecracker && !caps.Firecracker {
+		return false
+	}
+	if caps.HasVirt && !caps.Virtualization {
+		return false
+	}
+	return true
+}
+
+func checkNodeRuntimeCompatibility(n *db.WorkerNode, req SandboxPlacementRequest, caps parsedNodeCapabilities) error {
+	rt := normalizeRequestedRuntime(req.Runtime)
+	minProto := effectiveRequireProtocolVersion(req)
+	if minProto > 0 && caps.ProtocolVersion < minProto {
+		if netID := strings.TrimSpace(req.NetworkID); netID != "" && req.RequireProtocolVersion < 2 {
+			return fmt.Errorf("worker %q speaks protocol v%d, but network %q requires protocol v%d", n.ID, caps.ProtocolVersion, netID, minProto)
+		}
+		return fmt.Errorf("worker %q speaks protocol v%d, but request requires protocol v%d", n.ID, caps.ProtocolVersion, minProto)
+	}
+	if caps.ProtocolVersion < 2 && rt != defaultSandboxRuntime {
+		return fmt.Errorf("worker %q speaks legacy protocol v%d and only supports runtime %q (cannot run %q)", n.ID, caps.ProtocolVersion, defaultSandboxRuntime, rt)
+	}
+	if caps.HasRuntimesMap {
+		rc, ok := caps.Runtimes[rt]
+		if !ok {
+			return fmt.Errorf("worker %q does not advertise runtime %q", n.ID, rt)
+		}
+		if !rc.Available {
+			if reason := strings.TrimSpace(rc.ReasonUnavailable); reason != "" {
+				return fmt.Errorf("worker %q runtime %q is unavailable: %s", n.ID, rt, reason)
+			}
+			return fmt.Errorf("worker %q runtime %q is unavailable", n.ID, rt)
+		}
+		return nil
+	}
+	if rt != defaultSandboxRuntime {
+		return fmt.Errorf("worker %q does not advertise runtime %q", n.ID, rt)
+	}
+	if caps.HasFirecracker && !caps.Firecracker {
+		return fmt.Errorf("worker %q does not support runtime %q (firecracker=false)", n.ID, rt)
+	}
+	if caps.HasVirt && !caps.Virtualization {
+		return fmt.Errorf("worker %q does not support runtime %q (virtualization=false)", n.ID, rt)
+	}
+	return nil
+}
+
+func availableRuntimesAcrossNodes(nodes []*db.WorkerNode) []string {
+	seen := make(map[string]bool)
+	for _, n := range nodes {
+		caps := parseNodeCapabilities(n)
+		if caps.HasRuntimesMap {
+			for k, v := range caps.Runtimes {
+				if v.Available {
+					seen[k] = true
+				}
+			}
+			continue
+		}
+		if nodeSupportsRuntime(caps, defaultSandboxRuntime) {
+			seen[defaultSandboxRuntime] = true
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for k := range seen {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 var roundRobinCounter atomic.Uint64
@@ -43,6 +224,53 @@ func SelectNodeForSandbox(
 
 	reqWorker := strings.TrimSpace(req.WorkerID)
 	reqPool := strings.TrimSpace(req.PoolID)
+	reqNetwork := strings.TrimSpace(req.NetworkID)
+	pinnedNode := strings.TrimSpace(req.NetworkPinnedNodeID)
+	minProto := effectiveRequireProtocolVersion(req)
+
+	// Step 3A: strict network locality pins placement to the node holding
+	// existing sandboxes in this network.
+	if pinnedNode != "" && !req.AllowMultiNodeNetwork {
+		netLabel := networkLocalityLabel(reqNetwork)
+		var pinned *db.WorkerNode
+		for _, n := range candidates {
+			if n.ID == pinnedNode {
+				pinned = n
+				break
+			}
+		}
+		if reqWorker != "" {
+			var requested *db.WorkerNode
+			for _, n := range candidates {
+				if n.ID == reqWorker || n.Name == reqWorker {
+					requested = n
+					break
+				}
+			}
+			if (pinned != nil && (requested == nil || requested.ID != pinned.ID)) || (pinned == nil && reqWorker != pinnedNode) {
+				return nil, fmt.Errorf("%s is pinned to node %q for L2/L3 locality, which conflicts with requested worker %q", netLabel, pinnedNode, reqWorker)
+			}
+		}
+		if pinned == nil {
+			return nil, fmt.Errorf("%s is pinned to node %q for L2/L3 locality, but node %q was not found", netLabel, pinnedNode, pinnedNode)
+		}
+		if reqPool != "" && pinned.PoolID != reqPool {
+			return nil, fmt.Errorf("%s is pinned to node %q for L2/L3 locality, but node %q is in pool %q (not requested pool %q)", netLabel, pinnedNode, pinned.ID, pinned.PoolID, reqPool)
+		}
+		if pinned.Status != "ready" {
+			return nil, fmt.Errorf("%s is pinned to node %q for L2/L3 locality, but node %q is not ready (status: %s)", netLabel, pinnedNode, pinned.ID, pinned.Status)
+		}
+		if !nodeMatchesLabels(pinned, req.Labels) {
+			return nil, fmt.Errorf("%s is pinned to node %q for L2/L3 locality, but node %q does not match required labels", netLabel, pinnedNode, pinned.ID)
+		}
+		if err := checkNodeRuntimeCompatibility(pinned, req, parseNodeCapabilities(pinned)); err != nil {
+			return nil, fmt.Errorf("%s is pinned to node %q for L2/L3 locality, but node %q is incompatible: %w", netLabel, pinnedNode, pinned.ID, err)
+		}
+		if err := checkNodeFits(pinned, req, policy); err != nil {
+			return nil, fmt.Errorf("%s is pinned to node %q for L2/L3 locality, but node %q cannot accept sandbox: %w", netLabel, pinnedNode, pinned.ID, err)
+		}
+		return pinned, nil
+	}
 
 	if reqWorker != "" {
 		var chosen *db.WorkerNode
@@ -63,6 +291,9 @@ func SelectNodeForSandbox(
 		}
 		if !nodeMatchesLabels(chosen, req.Labels) {
 			return nil, fmt.Errorf("worker %q does not match required labels", chosen.ID)
+		}
+		if err := checkNodeRuntimeCompatibility(chosen, req, parseNodeCapabilities(chosen)); err != nil {
+			return nil, err
 		}
 		if err := checkNodeFits(chosen, req, policy); err != nil {
 			return nil, err
@@ -96,9 +327,47 @@ func SelectNodeForSandbox(
 		return nil, fmt.Errorf("no ready worker nodes available")
 	}
 
-	eligible := make([]*db.WorkerNode, 0, len(readyNodes))
-	var lastErr error
+	rt := normalizeRequestedRuntime(req.Runtime)
+	compatibleNodes := make([]*db.WorkerNode, 0, len(readyNodes))
+	sawProtocolMismatch := false
+	sawRuntimeSupport := false
 	for _, n := range readyNodes {
+		caps := parseNodeCapabilities(n)
+		if nodeSupportsRuntime(caps, rt) {
+			sawRuntimeSupport = true
+		}
+		if err := checkNodeRuntimeCompatibility(n, req, caps); err != nil {
+			if minProto > 0 && caps.ProtocolVersion < minProto {
+				sawProtocolMismatch = true
+			}
+			continue
+		}
+		compatibleNodes = append(compatibleNodes, n)
+	}
+	if len(compatibleNodes) == 0 {
+		avail := availableRuntimesAcrossNodes(readyNodes)
+		availStr := "none"
+		if len(avail) > 0 {
+			availStr = strings.Join(avail, ", ")
+		}
+		if minProto > 0 && sawProtocolMismatch && sawRuntimeSupport {
+			if reqNetwork != "" && req.RequireProtocolVersion < 2 {
+				return nil, fmt.Errorf("no ready worker satisfies protocol v%d required for network %q and runtime %q (available runtimes: %s)", minProto, reqNetwork, rt, availStr)
+			}
+			return nil, fmt.Errorf("no ready worker satisfies protocol v%d for runtime %q (available runtimes: %s)", minProto, rt, availStr)
+		}
+		if minProto > 0 {
+			if reqNetwork != "" && req.RequireProtocolVersion < 2 {
+				return nil, fmt.Errorf("no ready worker supports network %q and runtime %q with protocol v%d (available runtimes: %s)", reqNetwork, rt, minProto, availStr)
+			}
+			return nil, fmt.Errorf("no ready worker supports runtime %q with protocol v%d (available runtimes: %s)", rt, minProto, availStr)
+		}
+		return nil, fmt.Errorf("no ready worker supports runtime %q (available runtimes: %s)", rt, availStr)
+	}
+
+	eligible := make([]*db.WorkerNode, 0, len(compatibleNodes))
+	var lastErr error
+	for _, n := range compatibleNodes {
 		if err := checkNodeFits(n, req, policy); err != nil {
 			lastErr = err
 			continue
@@ -110,6 +379,25 @@ func SelectNodeForSandbox(
 			return nil, lastErr
 		}
 		return nil, fmt.Errorf("no worker node has sufficient capacity")
+	}
+
+	// Step 3B: multi-node WireGuard mesh prefers the pinned node first if it
+	// fits, then falls back to WG-capable v2 nodes before other eligible nodes.
+	if pinnedNode != "" && req.AllowMultiNodeNetwork {
+		for _, n := range eligible {
+			if n.ID == pinnedNode {
+				return n, nil
+			}
+		}
+		wgEligible := make([]*db.WorkerNode, 0, len(eligible))
+		for _, n := range eligible {
+			if parseNodeCapabilities(n).HasWGMesh {
+				wgEligible = append(wgEligible, n)
+			}
+		}
+		if len(wgEligible) > 0 {
+			return pickNodeByStrategy(wgEligible, policy), nil
+		}
 	}
 
 	return pickNodeByStrategy(eligible, policy), nil

@@ -82,7 +82,7 @@ func newTestAuthServer(t *testing.T) (*httptest.Server, *auth.Manager) {
 	queries := storeDB.New(metaStore.Writer())
 	authMgr := auth.NewManager(queries, mk, 24*time.Hour, "admin-bootstrap-secret-999")
 
-	serverObj := NewServer(vm.NewManager(vm.Config{}, dbStore, netMgr, storMgr), cfg)
+	serverObj := NewServer(vm.NewManager(vm.Config{Resources: cfg.Resources}, dbStore, netMgr, storMgr), cfg)
 	serverObj.SetAuthManager(authMgr)
 
 	ts := httptest.NewServer(serverObj)

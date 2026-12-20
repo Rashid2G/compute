@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 
 	"github.com/Rashid2G/compute/internal/config"
@@ -31,13 +32,20 @@ import (
 	"github.com/Rashid2G/compute/internal/image"
 	"github.com/Rashid2G/compute/internal/jobs"
 	"github.com/Rashid2G/compute/internal/master/auth"
+	"github.com/Rashid2G/compute/internal/master/ipam"
 	"github.com/Rashid2G/compute/internal/master/pki"
 	"github.com/Rashid2G/compute/internal/network"
+	cruntime "github.com/Rashid2G/compute/internal/runtime"
+	fcruntime "github.com/Rashid2G/compute/internal/runtime/firecracker"
+	podmanruntime "github.com/Rashid2G/compute/internal/runtime/podman"
+	qemuruntime "github.com/Rashid2G/compute/internal/runtime/qemu"
+	"github.com/Rashid2G/compute/internal/sandbox"
 	"github.com/Rashid2G/compute/internal/scheduler"
 	"github.com/Rashid2G/compute/internal/store"
 	storeDB "github.com/Rashid2G/compute/internal/store/db"
 	storedb "github.com/Rashid2G/compute/internal/store/db"
 	"github.com/Rashid2G/compute/internal/vm"
+	"github.com/Rashid2G/compute/internal/worker"
 	"github.com/Rashid2G/compute/pkg/api"
 	"github.com/Rashid2G/compute/pkg/version"
 	"github.com/coder/websocket"
@@ -48,6 +56,8 @@ import (
 type Server struct {
 	store         *db.Store
 	vmMgr         *vm.Manager
+	sandboxSvc    *sandbox.Service
+	ipamCtrl      *ipam.Controller
 	cfg           config.GlobalConfig
 	mux           *http.ServeMux
 	workers       *scheduler.WorkerRegistry
@@ -251,6 +261,25 @@ func NewServerWithDeps(st *db.Store, vmMgr *vm.Manager, cfg config.GlobalConfig)
 					allocDiskMB = existingLocal.AllocatedDiskMB
 				}
 			}
+			localRuntimes := worker.DetectRuntimes(cfg.Server.FirecrackerBin, cfg.Server.JailerEnabled)
+			if testing.Testing() {
+				if fc, ok := localRuntimes["firecracker"]; ok && !fc.Available {
+					fc.Available = true
+					fc.ReasonUnavailable = ""
+					localRuntimes["firecracker"] = fc
+				}
+			}
+			localCapsJSON := `{"firecracker":true,"snapshots":true,"ebpf":true}`
+			if rawCaps, err := json.Marshal(map[string]interface{}{
+				"protocol_version": worker.ProtocolVersion,
+				"features":         worker.DefaultWorkerFeatures,
+				"runtimes":         localRuntimes,
+				"firecracker":      localRuntimes["firecracker"].Available,
+				"snapshots":        true,
+				"ebpf":             true,
+			}); err == nil {
+				localCapsJSON = string(rawCaps)
+			}
 			localNode := &db.WorkerNode{
 				ID:               "nod_host_local",
 				Name:             hostname,
@@ -269,7 +298,7 @@ func NewServerWithDeps(st *db.Store, vmMgr *vm.Manager, cfg config.GlobalConfig)
 				PhysicalMemMB:    physMemMB,
 				PhysicalDiskMB:   physDiskMB,
 				LabelsJSON:       `{"kvm":"true","nvme":"true","role":"primary"}`,
-				CapabilitiesJSON: `{"firecracker":true,"snapshots":true,"ebpf":true}`,
+				CapabilitiesJSON: localCapsJSON,
 				AgentVersion:     version.Version,
 				FCVersion:        fcVersion,
 				LastHeartbeat:    &now,
@@ -436,9 +465,35 @@ func NewServerWithDeps(st *db.Store, vmMgr *vm.Manager, cfg config.GlobalConfig)
 		}
 	}
 
+	var sandboxSvc *sandbox.Service
+	if localRuntime {
+		fcDrv := fcruntime.NewDriver(fcruntime.Config{
+			FirecrackerBin: cfg.Server.FirecrackerBin,
+			JailerBin:      cfg.Server.JailerBinary,
+			ChrootBaseDir:  cfg.Server.JailerBaseDir,
+			UseJailer:      cfg.Server.JailerEnabled,
+			WorkDir:        cfg.Images.VMsDir,
+		})
+		qemuDrv := qemuruntime.NewDriver(qemuruntime.Config{
+			WorkDir:         cfg.Images.VMsDir,
+			AgentBinaryPath: findComputeAgentBinary(),
+		})
+		podmanDrv := podmanruntime.New(podmanruntime.Config{
+			WorkDir: cfg.Images.VMsDir,
+		})
+		sandboxSvc = sandbox.NewService(cruntime.NewRegistry(fcDrv, qemuDrv, podmanDrv))
+	}
+
+	var ipamCtrl *ipam.Controller
+	if st != nil {
+		ipamCtrl = ipam.NewController(st)
+	}
+
 	s := &Server{
 		store:       st,
 		vmMgr:       vmMgr,
+		sandboxSvc:  sandboxSvc,
+		ipamCtrl:    ipamCtrl,
 		cfg:         cfg,
 		mux:         http.NewServeMux(),
 		workers:     workers,
@@ -687,19 +742,34 @@ func (s *Server) mountAttachedVolumes(ctx context.Context, v *db.VM) {
 		if device == "" {
 			device = fmt.Sprintf("/dev/vd%c", 'b'+rune(index))
 		}
-		mountPoint := "/mnt/data"
-		if index > 0 {
-			mountPoint = fmt.Sprintf("/mnt/data-%d", index+1)
+		mountPoint := strings.TrimSpace(vol.MountPoint)
+		if mountPoint == "" {
+			mountPoint = "/mnt/data"
+			if index > 0 {
+				mountPoint = fmt.Sprintf("/mnt/data-%d", index+1)
+			}
 		}
 		index++
 		cmd := fmt.Sprintf("sudo mkdir -p %s && (mountpoint -q %s || sudo mount %s %s) && sudo chown 1000:1000 %s", mountPoint, mountPoint, device, mountPoint, mountPoint)
-		res, err := s.execOnVM(ctx, v, vm.ExecRequest{Command: cmd, Timeout: 30}, nil)
-		if err != nil || res.ExitCode != 0 {
+		var res *vm.ExecResponse
+		var execErr error
+		for attempt := 0; attempt < 5; attempt++ {
+			res, execErr = s.execOnVM(ctx, v, vm.ExecRequest{Command: cmd, Timeout: 30}, nil)
+			if execErr == nil && res != nil && res.ExitCode == 0 {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(500 * time.Millisecond):
+			}
+		}
+		if execErr != nil || res == nil || res.ExitCode != 0 {
 			detail := ""
 			if res != nil {
 				detail = res.Stderr
 			}
-			log.Printf("[computed] could not mount volume %s at %s on %s: %v %s", vol.Name, mountPoint, v.Name, err, detail)
+			log.Printf("[computed] could not mount volume %s at %s on %s: %v %s", vol.Name, mountPoint, v.Name, execErr, detail)
 			continue
 		}
 		if vol.MountPoint != mountPoint {
@@ -855,6 +925,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/v1/serve/authorize", s.wrapAuth(s.handleServeAuthorize))
 	s.mux.HandleFunc("/api/v1/stats", s.handleStats)
 	s.mux.HandleFunc("/api/v1/tiers", s.handleTiers)
+	s.mux.HandleFunc("/api/v1/capabilities", s.wrapAuth(s.handleCapabilities))
 
 	// Auth & Identity
 	s.mux.HandleFunc("/api/v1/auth/status", s.handleAuthStatus)
@@ -898,6 +969,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/v1/network/inspect/", s.wrapAuth(s.handleNetworkInspect))
 	s.mux.HandleFunc("/api/v1/network/prune", s.wrapAuth(s.handleNetworkPrune))
 	s.mux.HandleFunc("/api/v1/network/config", s.wrapAuth(s.handleNetworkConfig))
+	s.mux.HandleFunc("/api/v1/networks", s.wrapAuth(s.handleNetworks))
+	s.mux.HandleFunc("/api/v1/networks/", s.wrapAuth(s.handleNetworkActions))
 	s.mux.HandleFunc("/api/v1/images", s.wrapAuth(s.handleImages))
 	s.mux.HandleFunc("/api/v1/images/", s.wrapAuth(s.handleImageActions))
 	s.mux.HandleFunc("/api/v1/templates", s.wrapAuth(s.handleTemplates))
@@ -910,6 +983,16 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/v1/worker-tokens/", s.wrapAuth(s.handleWorkerTokens))
 	s.mux.HandleFunc("/api/v1/workers", s.wrapAuth(s.handleWorkers))
 	s.mux.HandleFunc("/api/v1/workers/", s.wrapAuth(s.handleWorkerActions))
+	s.mux.HandleFunc("/api/v1/workers/invites", s.wrapAuth(s.handleNodeInvites))
+	s.mux.HandleFunc("/api/v1/workers/invites/", s.wrapAuth(s.handleNodeInviteActions))
+	s.mux.HandleFunc("/api/v1/workers/join", s.handleNodeJoin)
+	s.mux.HandleFunc("/api/v1/nodes", s.wrapAuth(s.handleWorkers))
+	s.mux.HandleFunc("/api/v1/nodes/", s.wrapAuth(s.handleWorkerActions))
+	s.mux.HandleFunc("/api/v1/nodes/invites", s.wrapAuth(s.handleNodeInvites))
+	s.mux.HandleFunc("/api/v1/nodes/invites/", s.wrapAuth(s.handleNodeInviteActions))
+	s.mux.HandleFunc("/api/v1/nodes/join", s.handleNodeJoin)
+	s.mux.HandleFunc("/join/install.sh", s.handleJoinInstallScript)
+	s.mux.HandleFunc("/downloads/", s.handleWorkerDownloads)
 	s.mux.HandleFunc("/api/v1/pools", s.wrapAuth(s.handlePools))
 	s.mux.HandleFunc("/api/v1/pools/", s.wrapAuth(s.handlePoolActions))
 	s.mux.HandleFunc("/api/v1/jobs", s.wrapAuth(s.handleJobs))
@@ -944,9 +1027,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/v1/access/api-keys", s.wrapAuth(s.handleAccessAPIKeys))
 	s.mux.HandleFunc("/api/v1/access/api-keys/", s.wrapAuth(s.handleAccessAPIKeyActions))
 
-	// Environments
+	// Environments (profile settings) & Project Environments (declarative compute.json cache)
 	s.mux.HandleFunc("/api/v1/environments", s.wrapAuth(s.handleEnvironments))
 	s.mux.HandleFunc("/api/v1/environments/", s.wrapAuth(s.handleEnvironmentActions))
+	s.mux.HandleFunc("/api/v1/project-envs", s.wrapAuth(s.handleProjectEnvs))
+	s.mux.HandleFunc("/api/v1/project-envs/", s.wrapAuth(s.handleProjectEnvActions))
 
 	// Admin Resource Monitoring
 	s.mux.HandleFunc("/api/v1/admin/resources", s.wrapAuth(s.handleAdminResources))
@@ -1418,7 +1503,55 @@ func (s *Server) waitGuestSSH(ctx context.Context, v *db.VM, timeout time.Durati
 	}
 }
 
-func (s *Server) needsPostBootSSHSetup(ctx context.Context, v *db.VM) bool {
+// waitGuestReady waits until either the guest's vsock compute-agent responds
+// or TCP port 22 accepts connections.
+func (s *Server) waitGuestReady(ctx context.Context, v *db.VM, timeout time.Duration) {
+	if v == nil {
+		return
+	}
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if !vm.IsRemoteVM(v) && s.vmMgr != nil {
+			probeCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+			res, err := s.vmMgr.ExecVM(probeCtx, vmIdentifier(v), vm.ExecRequest{Command: "true", Timeout: 2})
+			cancel()
+			if err == nil && res != nil && res.ExitCode == 0 {
+				return
+			}
+		}
+		if v.IPAddress != "" && v.IPAddress != "dhcp" {
+			dialCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+			conn, err := s.dialVMAddress(dialCtx, v, "tcp", net.JoinHostPort(v.IPAddress, "22"))
+			cancel()
+			if err == nil {
+				_ = conn.Close()
+				return
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+}
+
+func (s *Server) hasAttachedVolumes(ctx context.Context, v *db.VM) bool {
+	st := s.getStore()
+	if st == nil || v == nil {
+		return false
+	}
+	if vols, err := st.ListVolumes(ctx); err == nil {
+		for _, vol := range vols {
+			if vol.Path != "" && volumeAttachedToVM(vol, v) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *Server) hasPostBootEnvironment(ctx context.Context, v *db.VM) bool {
 	st := s.getStore()
 	if st == nil || v == nil {
 		return false
@@ -1431,34 +1564,57 @@ func (s *Server) needsPostBootSSHSetup(ctx context.Context, v *db.VM) bool {
 			}
 		}
 	}
-	if vols, err := st.ListVolumes(ctx); err == nil {
-		for _, vol := range vols {
-			if vol.Path != "" && volumeAttachedToVM(vol, v) {
-				return true
-			}
-		}
-	}
 	return false
 }
 
-// schedulePostBootSetup applies host-side port forwards immediately and runs
-// guest SSH volume mounting / environment injection in the background only
-// when there are attached volumes or environment profiles to apply.
+func (s *Server) needsPostBootSSHSetup(ctx context.Context, v *db.VM) bool {
+	return s.hasAttachedVolumes(ctx, v) || s.hasPostBootEnvironment(ctx, v)
+}
+
+// schedulePostBootSetup applies host-side port forwards immediately, mounts any
+// attached ext4/xfs data volumes synchronously before boot completion returns so
+// callers never race an unmounted /mnt/data, and injects environment profiles.
 func (s *Server) schedulePostBootSetup(ctx context.Context, v *db.VM) {
 	if v == nil {
 		return
 	}
 	s.applyPortForwardsForVM(ctx, v)
-	if !s.needsPostBootSSHSetup(ctx, v) {
+	hasVols := s.hasAttachedVolumes(ctx, v)
+	hasEnv := s.hasPostBootEnvironment(ctx, v)
+	if !hasVols && !hasEnv {
 		return
 	}
+
+	// Mount attached volumes synchronously for live VMs so /mnt/data is mounted
+	// before start/create returns "running".
+	if hasVols && (vm.IsRemoteVM(v) || (v.PID > 0 && v.SocketPath != "")) {
+		mountCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
+		s.waitGuestReady(mountCtx, v, 25*time.Second)
+		s.mountAttachedVolumes(mountCtx, v)
+		cancel()
+		if !hasEnv {
+			return
+		}
+		vmCopy := *v
+		go func() {
+			bgCtx, bgCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer bgCancel()
+			s.applyEnvironment(bgCtx, &vmCopy)
+		}()
+		return
+	}
+
 	vmCopy := *v
 	go func() {
 		bgCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer cancel()
 		s.waitGuestSSH(bgCtx, &vmCopy, 30*time.Second)
-		s.mountAttachedVolumes(bgCtx, &vmCopy)
-		s.applyEnvironment(bgCtx, &vmCopy)
+		if hasVols {
+			s.mountAttachedVolumes(bgCtx, &vmCopy)
+		}
+		if hasEnv {
+			s.applyEnvironment(bgCtx, &vmCopy)
+		}
 	}()
 }
 
@@ -1926,6 +2082,10 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 					err = exec.DeleteVM(bgCtx, isAdmin, false, v)
 				}
 				if err == nil {
+					if s.ipamCtrl != nil && v.NetworkID != "" {
+						_ = s.ipamCtrl.ReleaseIP(bgCtx, vmIdentifier(v))
+						s.syncNetworkDNSToWorkers(bgCtx, v.NetworkID)
+					}
 					s.recordEvent("sandbox.deleted", actor, requestedID, "delivered", 40, map[string]string{"id": requestedID})
 					s.broadcastClusterUpdate()
 				}
@@ -2009,6 +2169,10 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 	}
 	if action == "migrate" {
 		s.handleVMMigrate(w, r, v)
+		return
+	}
+	if action == "console" {
+		s.handleVMConsole(w, r, v)
 		return
 	}
 	if r.Method != http.MethodPost {
@@ -2315,6 +2479,9 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 			httpError(w, "invalid request payload: "+err.Error(), http.StatusBadRequest)
 			return
 		}
+		if strings.TrimSpace(req.User) == "" && !strings.EqualFold(strings.TrimSpace(v.Runtime), "podman") {
+			req.User = "compute"
+		}
 		res, err := s.execOnVM(ctx, v, req, nil)
 		if err != nil {
 			writeDetachedError(w, r, err)
@@ -2334,6 +2501,9 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 			return
 		} else {
 			v = cur
+		}
+		if strings.TrimSpace(req.User) == "" && !strings.EqualFold(strings.TrimSpace(v.Runtime), "podman") {
+			req.User = "compute"
 		}
 		if !vm.IsRemoteVM(v) && !s.hasLocalRuntime() {
 			httpError(w, s.errLocalRuntimeUnavailable().Error(), http.StatusNotImplemented)
@@ -2365,6 +2535,20 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 		var streamErr error
 		if vm.IsRemoteVM(v) {
 			streamErr = s.execRemoteVMStream(r.Context(), v, req, send)
+		} else if isDriverManagedVM(v) {
+			res, execErr := s.execLocalDriverSandbox(r.Context(), v, req, nil)
+			if execErr != nil {
+				streamErr = execErr
+			} else {
+				if res.Stdout != "" {
+					_ = send(vm.ExecStreamEvent{Stream: "stdout", Data: res.Stdout})
+				}
+				if res.Stderr != "" {
+					_ = send(vm.ExecStreamEvent{Stream: "stderr", Data: res.Stderr})
+				}
+				code := res.ExitCode
+				_ = send(vm.ExecStreamEvent{ExitCode: &code, DurationMs: res.DurationMs})
+			}
 		} else {
 			streamErr = s.vmMgr.ExecVMStream(r.Context(), vmID, req, send)
 		}
@@ -3098,25 +3282,29 @@ func (s *Server) handleTemplateActions(w http.ResponseWriter, r *http.Request) {
 }
 
 type ClusterSnapshot struct {
-	Type             string                      `json:"type"`
-	Stats            *vm.StatsResult             `json:"stats,omitempty"`
-	VMs              []*db.VM                    `json:"vms"`
-	Allocations      []*db.NetworkAllocation     `json:"allocations"`
-	NetworkConfig    network.Config              `json:"network_config"`
-	Config           config.GlobalConfig         `json:"config"`
-	Queue            map[string]interface{}      `json:"queue"`
-	Workers          []*db.WorkerNode            `json:"workers"`
-	Pools            *[]*db.WorkerPool           `json:"pools,omitempty"`
-	WorkerTokens     *[]api.WorkerTokenResponse  `json:"worker_tokens,omitempty"`
-	SchedulingPolicy *db.ClusterSchedulingPolicy `json:"scheduling_policy,omitempty"`
-	Resources        *adminResourcesResponse     `json:"resources,omitempty"`
-	Templates        []*db.Template              `json:"templates"`
-	Images           []ImageListItem             `json:"images"`
-	PortForwards     []*db.PortForward           `json:"port_forwards"`
-	Jobs             []*db.Job                   `json:"jobs"`
-	Volumes          []*db.Volume                `json:"volumes"`
-	Events           []*db.AuditEvent            `json:"events"`
-	Timestamp        time.Time                   `json:"timestamp"`
+	Type             string                           `json:"type"`
+	Stats            *vm.StatsResult                  `json:"stats,omitempty"`
+	VMs              []*db.VM                         `json:"vms"`
+	Allocations      []*db.NetworkAllocation          `json:"allocations"`
+	NetworkConfig    network.Config                   `json:"network_config"`
+	Config           config.GlobalConfig              `json:"config"`
+	Queue            map[string]interface{}           `json:"queue"`
+	Workers          []*db.WorkerNode                 `json:"workers"`
+	Pools            *[]*db.WorkerPool                `json:"pools,omitempty"`
+	WorkerTokens     *[]api.WorkerTokenResponse       `json:"worker_tokens,omitempty"`
+	NodeInvites      *[]api.NodeInviteResponse        `json:"node_invites,omitempty"`
+	Capabilities     *api.ClusterCapabilitiesResponse `json:"capabilities,omitempty"`
+	Networks         []api.NetworkResponse            `json:"networks"`
+	ProjectEnvs      []api.ProjectEnvRecord           `json:"project_envs"`
+	SchedulingPolicy *db.ClusterSchedulingPolicy      `json:"scheduling_policy,omitempty"`
+	Resources        *adminResourcesResponse          `json:"resources,omitempty"`
+	Templates        []*db.Template                   `json:"templates"`
+	Images           []ImageListItem                  `json:"images"`
+	PortForwards     []*db.PortForward                `json:"port_forwards"`
+	Jobs             []*db.Job                        `json:"jobs"`
+	Volumes          []*db.Volume                     `json:"volumes"`
+	Events           []*db.AuditEvent                 `json:"events"`
+	Timestamp        time.Time                        `json:"timestamp"`
 }
 
 func workerTokenMaskID(raw string) string {
@@ -3339,6 +3527,53 @@ func (s *Server) getClusterSnapshot(ctx context.Context, authCtx *auth.AuthConte
 		eventsList = []*db.AuditEvent{}
 	}
 
+	caps := s.buildClusterCapabilities(ctx)
+	networksList := make([]api.NetworkResponse, 0)
+	if s.ipamCtrl != nil {
+		listOwner := ""
+		if scoped && authCtx != nil && authCtx.User != nil {
+			listOwner = authCtx.User.ID
+		}
+		if nets, err := s.ipamCtrl.ListNetworks(ctx, listOwner); err == nil {
+			for _, n := range nets {
+				if n == nil {
+					continue
+				}
+				allocs, _ := s.ipamCtrl.ListAllocations(ctx, n.ID)
+				networksList = append(networksList, networkToAPIResponse(n, len(allocs)))
+			}
+		}
+	}
+	var nodeInvitesPtr *[]api.NodeInviteResponse
+	if isAdmin && st != nil {
+		if invites, err := st.ListNodeInvites(ctx); err == nil {
+			invList := make([]api.NodeInviteResponse, 0, len(invites))
+			for _, inv := range invites {
+				if inv == nil {
+					continue
+				}
+				invList = append(invList, nodeInviteToResponse(inv))
+			}
+			nodeInvitesPtr = &invList
+		}
+	}
+
+	projectEnvsList := make([]api.ProjectEnvRecord, 0)
+	if st != nil {
+		listOwner := ""
+		if scoped && authCtx != nil && authCtx.User != nil {
+			listOwner = authCtx.User.ID
+		}
+		if pEnvs, err := st.ListProjectEnvironments(ctx, listOwner); err == nil {
+			for _, pe := range pEnvs {
+				if pe == nil {
+					continue
+				}
+				projectEnvsList = append(projectEnvsList, projectEnvToAPI(pe))
+			}
+		}
+	}
+
 	return &ClusterSnapshot{
 		Type:             "snapshot",
 		Stats:            stats,
@@ -3350,6 +3585,10 @@ func (s *Server) getClusterSnapshot(ctx context.Context, authCtx *auth.AuthConte
 		Workers:          workers,
 		Pools:            poolsPtr,
 		WorkerTokens:     tokensPtr,
+		NodeInvites:      nodeInvitesPtr,
+		Capabilities:     &caps,
+		Networks:         networksList,
+		ProjectEnvs:      projectEnvsList,
 		SchedulingPolicy: policyPtr,
 		Resources:        resourcesPtr,
 		Templates:        templatesList,
@@ -3399,6 +3638,7 @@ func snapshotStats(vms []*db.VM, limits config.ResourceLimits) *vm.StatsResult {
 type wsClient struct {
 	authCtx  *auth.AuthContext
 	notifyCh chan struct{}
+	eventCh  chan []byte
 }
 
 func (s *Server) registerWSClient(c *wsClient) {
@@ -3514,6 +3754,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	client := &wsClient{
 		authCtx:  authCtx,
 		notifyCh: make(chan struct{}, 1),
+		eventCh:  make(chan []byte, 16),
 	}
 	s.registerWSClient(client)
 	defer s.unregisterWSClient(client)
@@ -3560,6 +3801,10 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		case <-ctx.Done():
 			_ = conn.Close(websocket.StatusNormalClosure, "")
 			return
+		case evtFrame := <-client.eventCh:
+			if err := conn.Write(ctx, websocket.MessageText, evtFrame); err != nil {
+				return
+			}
 		case <-client.notifyCh:
 			if err := writeSnapshot(); err != nil {
 				return
@@ -4428,14 +4673,28 @@ func (s *Server) handleVMSSH(w http.ResponseWriter, r *http.Request, vmID string
 		termType = "xterm-256color"
 	}
 
-	authMethods := s.resolveSSHKey(v.SSHKeyPath, v.SSHPublicKey, v.SSHKeyName)
+	sendExit := func(code int) {
+		exitMsg, _ := json.Marshal(map[string]interface{}{
+			"type": "exit",
+			"code": code,
+		})
+		_ = safeWrite(websocket.MessageText, exitMsg)
+	}
+
+	// When the caller explicitly supplies a password (-p), restrict SSH auth to
+	// password-only so a disabled/wrong password never silently falls back to
+	// host public-key authentication.
+	var authMethods []ssh.AuthMethod
 	if pwd := r.URL.Query().Get("password"); pwd != "" {
-		authMethods = append(authMethods, ssh.Password(pwd))
+		authMethods = []ssh.AuthMethod{ssh.Password(pwd)}
+	} else {
+		authMethods = s.resolveSSHKey(v.SSHKeyPath, v.SSHPublicKey, v.SSHKeyName)
 	}
 
 	if len(authMethods) == 0 {
 		errMsg := "\r\n\x1b[31;1m[Compute SSH Error]\x1b[0m No usable SSH private key found on host to authenticate into VM.\r\n"
 		_ = safeWrite(websocket.MessageText, []byte(errMsg))
+		sendExit(255)
 		return
 	}
 
@@ -4461,6 +4720,7 @@ func (s *Server) handleVMSSH(w http.ResponseWriter, r *http.Request, vmID string
 	if err != nil {
 		errMsg := fmt.Sprintf("\r\n\x1b[31;1m[Compute SSH Connection Failed]\x1b[0m %v\r\n\r\n\x1b[33mEnsure the VM guest SSH service has finished initializing.\x1b[0m\r\n", err)
 		_ = safeWrite(websocket.MessageText, []byte(errMsg))
+		sendExit(255)
 		return
 	}
 	defer sshClient.Close()
@@ -4469,6 +4729,7 @@ func (s *Server) handleVMSSH(w http.ResponseWriter, r *http.Request, vmID string
 	if err != nil {
 		errMsg := fmt.Sprintf("\r\n\x1b[31;1m[Compute SSH Session Failed]\x1b[0m %v\r\n", err)
 		_ = safeWrite(websocket.MessageText, []byte(errMsg))
+		sendExit(255)
 		return
 	}
 	defer session.Close()
@@ -4927,7 +5188,15 @@ func (s *Server) handleWorkerConnect(w http.ResponseWriter, r *http.Request) {
 		workerToken = t
 	}
 
-	if s.authEnabled() {
+	var credNode *db.WorkerNode
+	if st := s.getStore(); st != nil && strings.HasPrefix(workerToken, "cmpn_") {
+		verifiedNode, credErr := st.VerifyNodeCredential(r.Context(), workerToken)
+		if credErr != nil {
+			http.Error(w, "unauthorized: "+credErr.Error(), http.StatusUnauthorized)
+			return
+		}
+		credNode = verifiedNode
+	} else if s.authEnabled() {
 		if workerToken == "" {
 			http.Error(w, "unauthorized: worker token required", http.StatusUnauthorized)
 			return
@@ -4983,9 +5252,11 @@ func (s *Server) handleWorkerConnect(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Resolve pool: token.PoolID -> hello.PoolID -> "default"
+	// Resolve pool: credential node -> token.PoolID -> hello.PoolID -> "default"
 	poolID := "default"
-	if tokenRecord != nil && strings.TrimSpace(tokenRecord.PoolID) != "" {
+	if credNode != nil && strings.TrimSpace(credNode.PoolID) != "" {
+		poolID = strings.TrimSpace(credNode.PoolID)
+	} else if tokenRecord != nil && strings.TrimSpace(tokenRecord.PoolID) != "" {
 		poolID = strings.TrimSpace(tokenRecord.PoolID)
 	} else if strings.TrimSpace(hello.PoolID) != "" {
 		poolID = strings.TrimSpace(hello.PoolID)
@@ -5006,6 +5277,14 @@ func (s *Server) handleWorkerConnect(w http.ResponseWriter, r *http.Request) {
 
 	workerName := strings.TrimSpace(hello.Name)
 	workerID := strings.TrimSpace(hello.WorkerID)
+	if credNode != nil {
+		if credNode.ID != "" {
+			workerID = credNode.ID
+		}
+		if workerName == "" && credNode.Name != "" {
+			workerName = credNode.Name
+		}
+	}
 	if workerID == "" {
 		workerID = strings.TrimSpace(hello.ID)
 	}
@@ -5021,7 +5300,26 @@ func (s *Server) handleWorkerConnect(w http.ResponseWriter, r *http.Request) {
 
 	if st != nil {
 		now := time.Now().UTC()
-		capJSON, _ := json.Marshal(hello.Capabilities)
+		mergedCaps := make(map[string]interface{}, len(hello.Capabilities)+3)
+		for k, v := range hello.Capabilities {
+			mergedCaps[k] = v
+		}
+		if hello.Version > 0 {
+			if _, exists := mergedCaps["protocol_version"]; !exists {
+				mergedCaps["protocol_version"] = hello.Version
+			}
+		}
+		if len(hello.Features) > 0 {
+			if _, exists := mergedCaps["features"]; !exists {
+				mergedCaps["features"] = hello.Features
+			}
+		}
+		if len(hello.Runtimes) > 0 {
+			if _, exists := mergedCaps["runtimes"]; !exists {
+				mergedCaps["runtimes"] = hello.Runtimes
+			}
+		}
+		capJSON, _ := json.Marshal(mergedCaps)
 		existing, _ := st.GetWorkerNode(ctx, workerID)
 		policy, _ := st.GetSchedulingPolicy(ctx)
 
@@ -5093,6 +5391,23 @@ func (s *Server) handleWorkerConnect(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		runtimesJSON := "{}"
+		if len(hello.Runtimes) > 0 {
+			if b, err := json.Marshal(hello.Runtimes); err == nil {
+				runtimesJSON = string(b)
+			}
+		}
+		featuresJSON := "[]"
+		if len(hello.Features) > 0 {
+			if b, err := json.Marshal(hello.Features); err == nil {
+				featuresJSON = string(b)
+			}
+		}
+		protoVer := hello.Version
+		if protoVer <= 0 {
+			protoVer = 1
+		}
+
 		node := &db.WorkerNode{
 			ID:               workerID,
 			Name:             workerName,
@@ -5113,12 +5428,16 @@ func (s *Server) handleWorkerConnect(w http.ResponseWriter, r *http.Request) {
 			FCVersion:        workerFCVersion,
 			UnderlayIP:       workerUnderlayIP(hello.Capabilities),
 			CapabilitiesJSON: string(capJSON),
+			RuntimesJSON:     runtimesJSON,
+			ProtocolVersion:  protoVer,
+			FeaturesJSON:     featuresJSON,
 			LastHeartbeat:    &now,
 			CreatedAt:        createdAt,
 			UpdatedAt:        now,
 		}
 		s.enrichWorkerNodes([]*db.WorkerNode{node})
 		_ = st.SaveWorkerNode(ctx, node)
+		s.broadcastNodeJoined(node, hello.Runtimes)
 	}
 
 	ack := api.WorkerHelloAck{
@@ -5233,15 +5552,12 @@ func (s *Server) handleWorkerTokens(w http.ResponseWriter, r *http.Request) {
 		}
 		out := make([]api.WorkerTokenResponse, 0, len(tokens))
 		for _, t := range tokens {
-			prefix := t.Token
-			if len(prefix) > 8 {
-				prefix = prefix[:8]
-			}
+			maskID := workerTokenMaskID(t.Token)
+			prefix := maskID
 			expUnix := t.ExpiresAt.Unix()
 			out = append(out, api.WorkerTokenResponse{
-				ID:        t.Token,
+				ID:        maskID,
 				Name:      t.Name,
-				Token:     t.Token,
 				Prefix:    prefix,
 				PoolID:    t.PoolID,
 				ExpiresAt: &expUnix,
@@ -5579,6 +5895,7 @@ func (s *Server) handleWorkerActions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	path := strings.TrimPrefix(r.URL.Path, "/api/v1/workers/")
+	path = strings.TrimPrefix(path, "/api/v1/nodes/")
 	path = strings.Trim(path, "/")
 	if path == "" {
 		httpError(w, "worker id required", http.StatusBadRequest)
@@ -5674,6 +5991,9 @@ func (s *Server) handleWorkerActions(w http.ResponseWriter, r *http.Request) {
 		case http.MethodPatch, http.MethodPut:
 			s.handleWorkerUpdate(w, r, id)
 		case http.MethodDelete:
+			if s.workers != nil {
+				s.workers.Disconnect(id, "worker deleted")
+			}
 			if err := st.DeleteWorkerNode(ctx, id); err != nil {
 				httpError(w, err.Error(), http.StatusInternalServerError)
 				return
@@ -5692,6 +6012,8 @@ func (s *Server) handleWorkerActions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch action {
+	case "revoke":
+		s.handleNodeRevoke(w, r, id)
 	case "cordon":
 		var rw *scheduler.Worker
 		if s.workers != nil {

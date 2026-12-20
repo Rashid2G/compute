@@ -9,16 +9,65 @@ import (
 )
 
 var commandHelp = map[string]string{
-	"sandbox": `Manage isolated Firecracker sandboxes.
+	"run": `Run a command inside the project's declarative compute.json environment.
 
 Usage:
-  compute sandbox list
+  compute run [flags] [--] <cmd...>
+
+Flags:
+  --fresh                  Run in a fresh ephemeral sandbox clone and delete on exit
+  --no-internet            Disable network egress during command execution
+  --runtime <rt>           Override sandbox runtime (firecracker, qemu, podman)
+  --sync-back              Pull modified workspace files back to the host
+  --env <K=V>              Set or override a non-secret environment variable (repeatable)
+  --arch <arch>            Override target cluster architecture (amd64, arm64)
+  --json                   Output structured JSON execution summary
+
+Behavior:
+  - Discovers compute.json by walking up from the current working directory.
+  - Resolves and caches the environment via /api/v1/project-envs/resolve, reusing
+    a warm sandbox when a lease is acquired or cloning an ephemeral sandbox when
+    busy or when --fresh is set.
+  - Syncs workspace changes incrementally via .compute-sync-manifest so untracked
+    guest build caches (target/, node_modules/, .cache/) are preserved.
+  - Injects declared dependencies.secrets strictly in memory from the host
+    environment (never persisted to disk or logged).
+  - Pulls declared workspace.outputs (or modified files with --sync-back) safely
+    and propagates the guest exit code.
+
+Shorthand Dispatch:
+  When compute.json exists in the current directory (or a parent):
+    compute <script> [args...]   runs scripts.<script> via 'compute run -- sh -c ...'
+    compute <cmd> [args...]      runs 'compute run -- <cmd> [args...]'
+  Built-in commands always win; edit-distance-1 typos of built-ins prompt for
+  disambiguation instead of executing.`,
+
+	"env": `Manage declarative compute.json project environments and cache entries.
+
+Usage:
+  compute env init [--force] [--json]
+  compute env status [--arch <arch>] [--json]
+  compute env rebuild [<id>] [--arch <arch>] [--json]
+  compute env clean [<id>] [--all] [--max-cache-gb <n>] [--ttl-hours <n>] [--arch <arch>] [--json]
+
+Commands:
+  init                     Generate a starter compute.json for the current project (--force to overwrite).
+  status                   Compute the project env_hash and display daemon cache status.
+  rebuild                  Mark the project's cached environment for rebuild.
+  clean                    Delete the project's cached environment (or prune stale entries with --all).`,
+
+	"sandbox": `Manage isolated Firecracker sandboxes.
+Supports Firecracker microVMs, QEMU full VMs, and Podman containers.
+
+Usage:
+  compute sandbox list [--runtime <firecracker|qemu|podman>] [--json]
   compute sandbox create [flags]
   compute sandbox start|stop|save-state|resume|delete <name|id|pattern>...
   compute sandbox protect|unprotect <name|id>
   compute sandbox network-isolation <name|id> <account|isolated>
   compute sandbox migrate <name|id> [--worker <id|name>] [--pool <id|name>] [--start=true|false]
   compute sandbox info <name|id|hostname>
+  compute sandbox console <name|id|hostname>
   compute sandbox url [flags] <name|id|hostname>
   compute sandbox expose [flags] <name|id> <guest-port>
   compute sandbox ports <name|id>
@@ -30,8 +79,8 @@ Usage:
   compute sandbox ssh [user@]<name|id|hostname> [<command...>]
 
 Commands:
-  list, ls                 List sandboxes with their URL or SSH name.
-  create                   Create a sandbox (--name, --tier, --vcpus, --memory, --disk, --image, --template, --ssh-key <name|path>, --ssh-password, --startup-script <script|file|->, --startup-script-file <path>, --command <cmd>, --network-isolation <account|isolated>, --isolated, --protected, --start/--boot).
+  list, ls                 List sandboxes with their runtime and URL or SSH name (--runtime, --json).
+  create                   Create a sandbox (--name, --tier, --vcpus, --memory, --disk, --image, --template, --runtime <firecracker|qemu|podman>, --microvm, --full-vm, --container, --uefi, --iso <path>, --cmd <command>, --network <name>, --ssh-key <name|path>, --ssh-password, --startup-script <script|file|->, --startup-script-file <path>, --command <cmd>, --network-isolation <account|isolated>, --isolated, --protected, --start/--boot).
   start, run               Start one or more sandboxes.
   stop                     Stop one or more sandboxes.
   save-state, snapshot     Save a running sandbox snapshot.
@@ -46,13 +95,24 @@ Commands:
   file                     Interact with sandbox filesystem (read, write, list, mkdir, remove).
   cp                       Copy files between local host and sandbox.
   process, ps              Inspect and manage background processes (list, start, kill).
-  info, inspect, show      Display sandbox details, hostname, SSH command and URLs.
+  info, inspect, show      Display sandbox details, runtime, hostname, SSH command and URLs.
+  console                  Attach to a sandbox's interactive console over WebSocket (/api/v1/vms/<id>/console).
   url                      Print the best HTTP URL, or the SSH name when no URL resolves.
   expose                   Publish a sandbox port on the daemon ingress URL.
   ports                    List guest ports exposed on a sandbox.
   unexpose                 Remove a sandbox port exposure.
   exec                     Execute a command inside a sandbox, streaming output live.
-  ssh                      Open an SSH session to a sandbox.
+  ssh                      Open an SSH session to a sandbox (containers attach via console PTY unless --force-ssh).
+
+Runtime flags (create):
+  --runtime <kind>         Runtime backend: firecracker, qemu, or podman.
+  --microvm                Shorthand for --runtime firecracker.
+  --full-vm                Shorthand for --runtime qemu.
+  --container              Shorthand for --runtime podman.
+  --uefi                   Enable UEFI boot (sets runtime_config.uefi=true, QEMU full VMs).
+  --iso <path>             Attach an ISO image (sets runtime_config.iso_path, QEMU full VMs).
+  --cmd <command>          Container command override (sets runtime_config.cmd).
+  --network <name>         Attach to a named shared network (sets network_id).
 
 Exec flags (place before the sandbox target):
   --no-stream              Buffer output and print it only when the command finishes.
@@ -69,6 +129,43 @@ URL flags:
 Target patterns support shell-style matching. Quote '*' or other patterns:
   compute sandbox delete '*'
   compute sandbox stop 'dev-*'`,
+
+	"container": `Manage Podman container sandboxes (alias for 'compute sandbox' with default --runtime podman).
+
+Usage:
+  compute container list [--json]
+  compute container create [flags]
+  compute container start|stop|rm|delete <name|id|pattern>...
+  compute container exec [flags] <name|id> -- <command...>
+  compute container console <name|id|hostname>
+  compute container info <name|id|hostname>
+
+Commands:
+  list, ls                 List container sandboxes (filters to runtime=podman).
+  create                   Create a container sandbox (--name, --image, --cmd, --network, --vcpus, --memory, --start/--boot).
+  start, run               Start one or more containers.
+  stop                     Stop one or more containers.
+  delete, rm               Delete one or more containers.
+  exec                     Execute a command inside a container.
+  console                  Attach to the container's interactive console PTY over WebSocket.
+  info, inspect, show      Display container details and runtime configuration.
+
+Examples:
+  compute container create --name redis --image redis:7
+  compute container create --name app --image alpine:3.20 --cmd "sleep 3600" --network appnet
+  compute container ls
+  compute container exec redis -- redis-cli ping
+  compute container console redis
+  compute container rm redis`,
+
+	"console": `Attach to a sandbox's interactive console over WebSocket.
+
+Usage:
+  compute [vm|sandbox|container] console <name|id|hostname>
+
+Connects to /api/v1/vms/<id>/console using raw terminal mode when stdin is a
+TTY, restoring terminal state on exit. Returns a clear message if the daemon
+replies with HTTP 409 (console unavailable) or HTTP 501 (not supported).`,
 
 	"file": `Manage files and directories inside running sandboxes.
 
@@ -209,30 +306,50 @@ Run flags:
 Jobs run on a connected worker node, or in a local microVM on the daemon host
 when no worker is connected (config: jobs.local_execution).`,
 
-	"worker": `Manage worker nodes and enrollment.
+	"node": `Manage cluster nodes and node invites (aliased with 'worker').
 
 Usage:
-  compute worker list
-  compute worker token create [--pool <pool>] [--name <worker-name>]
-  compute worker info <id>
-  compute worker cordon <id>
-  compute worker uncordon <id>
-  compute worker drain <id>
-  compute worker migrate <id|name> [--target-worker <id|name>] [--target-pool <id|name>] [--cordon=true|false]
-  compute worker delete <id>
+  compute node invite [--name <name>] [--pool <pool>] [--runtimes auto|firecracker,qemu,podman] [--label k=v] [--reusable] [--max-uses N] [--expires 1h] [--wait] [--wait-timeout 5m] [--json]
+  compute node invites [list|ls|revoke <id>] [--json]
+  compute node list [--json]
+  compute node info <id>
+  compute node cordon <id>
+  compute node uncordon <id>
+  compute node drain <id>
+  compute node migrate <id|name> [--target-worker <id|name>] [--target-pool <id|name>] [--cordon=true|false]
+  compute node revoke <id|name> [--json]
+  compute node delete <id>
+  compute node token create [--pool <pool>] [--name <worker-name>]
 
 Commands:
-  list, ls                 List enrolled worker nodes and statuses.
-  token create             Generate an enrollment token for a new worker node.
-                           Unnamed tokens bind to the first worker that enrolls
-                           and are accepted again when that same worker restarts;
-                           --name pins the token to one worker name.
-  info                     Display detailed worker specifications and capabilities.
-  cordon                   Mark a worker as unschedulable.
-  uncordon                 Restore a cordoned worker to ready/schedulable state.
-  drain                    Evict running jobs and cordon worker.
-  migrate                  Migrate all sandboxes off a worker (disk sync across nodes, --cordon=true|false).
-  delete, rm               Remove a worker from the cluster.`,
+  invite                   Create a node invite with a copy-paste install command.
+                           With --wait, watches /api/v1/ws until the node joins and
+                           prints its detected runtimes and hardware specs.
+  invites                  List or revoke node invites (list, ls, revoke <id>).
+  list, ls                 List connected nodes with runtimes, CPU, MEM, DISK, and ARCH (--json).
+  info                     Display detailed node specifications and capabilities.
+  cordon                   Mark a node as unschedulable.
+  uncordon                 Restore a cordoned node to ready/schedulable state.
+  drain                    Evict running jobs and cordon a node.
+  migrate                  Migrate all sandboxes off a node (disk sync across nodes, --cordon=true|false).
+  revoke                   Revoke a node's credentials and disconnect it from the cluster.
+  delete, rm               Remove a node from the cluster.
+  token create             Legacy alias to generate a worker enrollment token.
+
+Invite flags:
+  --name <name>            Pin the invite to a node name.
+  --pool <pool>            Target pool ID (default: default).
+  --runtimes <list>        auto (default) or comma-separated: firecracker,qemu,podman.
+  --label <k=v>            Attach a node label (repeatable).
+  --reusable               Allow multiple nodes to join with this invite.
+  --max-uses <n>           Maximum number of joins allowed (0 = default/unlimited if reusable).
+  --expires <duration>     Invite expiry duration, e.g. 15m, 1h, 24h, 7d (default: 1h).
+  --wait                   Wait on /api/v1/ws for node.joined and print summary.
+  --wait-timeout <dur>     Timeout when waiting for node.joined (default: 5m).
+  --json                   Output result as JSON.
+
+Aliases:
+  compute worker, compute workers, compute nodes`,
 
 	"pool": `Manage worker pools.
 
@@ -290,6 +407,38 @@ Commands:
   inspect, show            Display template details and hardware specs.
   delete, rm               Delete a template.`,
 
+	"network": `Manage named shared virtual networks and inspect cluster networking.
+
+Usage:
+  compute network create <name> [--cidr <cidr>] [--egress nat|none] [--no-dns] [--json]
+  compute network list [--json]
+  compute network inspect <name|id> [--json]
+  compute network delete <name|id> [--force] [--json]
+  compute network allocations [<network>] [--json]
+  compute network info
+  compute network prune
+  compute network config [--json]
+  compute network port-forward [list] [--vm <name|id>] [--json]
+
+Commands:
+  create                   Create a named shared subnet (--cidr, --egress nat|none, --no-dns, --json).
+  list, ls                 List named shared networks (ID, NAME, CIDR, GATEWAY, EGRESS, DNS, ATTACHED).
+  inspect                  Show named network details, attached sandboxes, and DNS names (falls back to legacy VM inspect on 404).
+  delete, rm               Delete a named network (--force, --json).
+  allocations              List IP allocations for a named network, or cluster-wide VM IP leases when omitted.
+  info, status, show       Display host bridge/NAT network status.
+  prune                    Clean up orphaned TAP devices and stale allocations.
+  config                   Display daemon network configuration.
+  port-forward             List ingress port-forward records (--vm, --json).
+
+Examples:
+  compute network create appnet --cidr 10.200.1.0/24
+  compute net create isolated-net --egress none --no-dns
+  compute net ls
+  compute network inspect appnet
+  compute network allocations appnet
+  compute network rm appnet --force`,
+
 	"gui": `Launch the Compute Web UI dashboard.
 
 Usage:
@@ -310,6 +459,18 @@ Flags:
   --short                  Print version string only
   --json                   Output version information in JSON format`,
 
+	"capabilities": `Display cluster-wide runtime capabilities, default images, and scheduling policy.
+
+Usage:
+  compute capabilities [--json]
+  compute --json capabilities
+
+Flags:
+  --json                   Output raw ClusterCapabilitiesResponse JSON
+
+Global flag:
+  --json                   Accepted before or after subcommands (e.g. compute --json vm ls).`,
+
 	"completion": `Generate shell autocompletion script.
 
 Usage:
@@ -323,12 +484,17 @@ Commands:
 
 	"ssh": `Connect to a sandbox via SSH over WebSocket.
 
+For Podman container sandboxes (runtime=podman), interactive sessions
+transparently attach via the console PTY (/api/v1/vms/<id>/console) instead
+of requiring sshd unless --force-ssh is passed.
+
 Usage:
   compute [sandbox] ssh [options] [user@]<name|id> [-- <cmd...>]
 
 Options:
   -u, --user <username>       SSH user (default: compute)
   -p, --password <password>   SSH password
+      --force-ssh             Force SSH even for container sandboxes
   -t                          Force pseudo-terminal allocation
   -T                          Disable pseudo-terminal allocation`,
 
@@ -364,8 +530,11 @@ Without --all, a key is only embedded when you select it at creation time with
 
 func init() {
 	commandHelp["vm"] = commandHelp["sandbox"]
+	commandHelp["containers"] = commandHelp["container"]
 	commandHelp["jobs"] = commandHelp["job"]
-	commandHelp["workers"] = commandHelp["worker"]
+	commandHelp["nodes"] = commandHelp["node"]
+	commandHelp["worker"] = commandHelp["node"]
+	commandHelp["workers"] = commandHelp["node"]
 	commandHelp["pools"] = commandHelp["pool"]
 	commandHelp["images"] = commandHelp["image"]
 	commandHelp["templates"] = commandHelp["template"]
@@ -374,6 +543,8 @@ func init() {
 	commandHelp["web"] = commandHelp["gui"]
 	commandHelp["key"] = commandHelp["keys"]
 	commandHelp["ssh-keys"] = commandHelp["keys"]
+	commandHelp["net"] = commandHelp["network"]
+	commandHelp["networks"] = commandHelp["network"]
 }
 
 func printCommandError(reason string, usage string, group string) {

@@ -452,23 +452,50 @@ func (m *Manager) StartProcess(ctx context.Context, vmID string, cmd []string, e
 }
 
 // KillProcess sends an OS signal to a process inside the VM.
+var allowedKillSignals = map[string]struct{}{
+	"HUP": {}, "INT": {}, "QUIT": {}, "ILL": {}, "TRAP": {}, "ABRT": {},
+	"BUS": {}, "FPE": {}, "KILL": {}, "USR1": {}, "SEGV": {}, "USR2": {},
+	"PIPE": {}, "ALRM": {}, "TERM": {}, "CONT": {}, "STOP": {}, "TSTP": {},
+	"TTIN": {}, "TTOU": {}, "URG": {}, "XCPU": {}, "XFSZ": {}, "VTALRM": {},
+	"PROF": {}, "WINCH": {}, "IO": {}, "PWR": {}, "SYS": {},
+}
+
+// NormalizeKillSignal validates a POSIX signal name or number and returns the
+// portable form accepted by dash/bash/busybox `kill -s` (without leading "SIG").
+func NormalizeKillSignal(raw string) (string, error) {
+	sig := strings.ToUpper(strings.TrimSpace(raw))
+	if sig == "" {
+		return "TERM", nil
+	}
+	sig = strings.TrimPrefix(sig, "SIG")
+	if _, ok := allowedKillSignals[sig]; ok {
+		return sig, nil
+	}
+	if n, err := strconv.Atoi(sig); err == nil && n >= 1 && n <= 64 {
+		return strconv.Itoa(n), nil
+	}
+	return "", fmt.Errorf("invalid signal %q", raw)
+}
+
 func (m *Manager) KillProcess(ctx context.Context, vmID string, pid int, signal string) error {
 	vmLock := m.getVMLock(vmID)
 	vmLock.RLock()
 	vm, _ := m.getVMUnsafe(ctx, vmID)
 	vmLock.RUnlock()
 
+	normSig, err := NormalizeKillSignal(signal)
+	if err != nil {
+		return err
+	}
+
 	if vm != nil {
 		if client, ok := m.tryAgent(ctx, vm); ok {
-			return client.ProcKill(ctx, pid, signal)
+			return client.ProcKill(ctx, pid, "SIG"+normSig)
 		}
 	}
 
-	// SSH Fallback
-	if signal == "" {
-		signal = "SIGTERM"
-	}
-	killCmd := fmt.Sprintf("kill -s %s %d", signal, pid)
+	// SSH Fallback (dash /bin/sh requires signal names without SIG prefix)
+	killCmd := fmt.Sprintf("kill -s %s %d", normSig, pid)
 	res, err := m.ExecVM(ctx, vmID, ExecRequest{
 		Command: killCmd,
 		Timeout: 10,

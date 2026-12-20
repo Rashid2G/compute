@@ -428,3 +428,152 @@ func TestModeNormalizationAndConfigFile(t *testing.T) {
 		t.Fatal("expected error for invalid server.mode in JSON config")
 	}
 }
+
+func TestValidateAndNormalizeSpecsForRuntime(t *testing.T) {
+	t.Run("firecracker preserves legacy behavior", func(t *testing.T) {
+		for _, rt := range []string{"", "firecracker", "microvm", "Firecracker"} {
+			v, m, d, err := ValidateAndNormalizeSpecsForRuntime(rt, 0, 0, 0)
+			if err != nil || v != 1 || m != 2048 || d != DiskSize50GB {
+				t.Fatalf("rt=%q defaults mismatch: v=%d m=%d d=%d err=%v", rt, v, m, d, err)
+			}
+			v, m, d, err = ValidateAndNormalizeSpecsForRuntime(rt, 4, 0, 20)
+			if err != nil || v != 4 || m != 8192 || d != 20480 {
+				t.Fatalf("rt=%q tier4 mismatch: v=%d m=%d d=%d err=%v", rt, v, m, d, err)
+			}
+			if _, _, _, err := ValidateAndNormalizeSpecsForRuntime(rt, 3, 0, 0); err == nil {
+				t.Fatalf("rt=%q expected error for 3 vcpus", rt)
+			}
+			if _, _, _, err := ValidateAndNormalizeSpecsForRuntime(rt, 1, 64, 0); err == nil {
+				t.Fatalf("rt=%q expected error for 64 MB RAM", rt)
+			}
+		}
+	})
+
+	t.Run("qemu flexible specs", func(t *testing.T) {
+		for _, rt := range []string{"qemu", "full-vm", "fullvm"} {
+			v, m, d, err := ValidateAndNormalizeSpecsForRuntime(rt, 0, 0, 0)
+			if err != nil || v != 2 || m != 2048 || d != 20480 {
+				t.Fatalf("rt=%q defaults mismatch: v=%d m=%d d=%d err=%v", rt, v, m, d, err)
+			}
+		}
+		v, m, d, err := ValidateAndNormalizeSpecsForRuntime("qemu", 3, 0, 40)
+		if err != nil || v != 3 || m != 3072 || d != 40960 {
+			t.Fatalf("qemu 3vcpu mismatch: v=%d m=%d d=%d err=%v", v, m, d, err)
+		}
+		v, m, d, err = ValidateAndNormalizeSpecsForRuntime("qemu", 1, 256, 1)
+		if err != nil || v != 1 || m != 256 || d != 1024 {
+			t.Fatalf("qemu min valid mismatch: v=%d m=%d d=%d err=%v", v, m, d, err)
+		}
+		if _, _, _, err := ValidateAndNormalizeSpecsForRuntime("qemu", 1, 128, 0); err == nil {
+			t.Fatal("expected error for qemu 128 MB RAM")
+		}
+		if _, _, _, err := ValidateAndNormalizeSpecsForRuntime("qemu", 1, 512, 512); err == nil {
+			t.Fatal("expected error for qemu 512 MB disk")
+		}
+		if _, _, _, err := ValidateAndNormalizeSpecsForRuntime("qemu", MaxVCPUsPerVM+1, 0, 0); err == nil {
+			t.Fatal("expected error for qemu vcpus above max")
+		}
+	})
+
+	t.Run("podman container specs", func(t *testing.T) {
+		for _, rt := range []string{"podman", "container", "oci"} {
+			v, m, d, err := ValidateAndNormalizeSpecsForRuntime(rt, 0, 0, 0)
+			if err != nil || v != 1 || m != 512 || d != 0 {
+				t.Fatalf("rt=%q defaults mismatch: v=%d m=%d d=%d err=%v", rt, v, m, d, err)
+			}
+		}
+		v, m, d, err := ValidateAndNormalizeSpecsForRuntime("podman", 3, 64, 0)
+		if err != nil || v != 3 || m != 64 || d != 0 {
+			t.Fatalf("podman 64MB RAM / 0 disk failed: v=%d m=%d d=%d err=%v", v, m, d, err)
+		}
+		v, m, d, err = ValidateAndNormalizeSpecsForRuntime("podman", 2, 256, 10)
+		if err != nil || v != 2 || m != 256 || d != 10240 {
+			t.Fatalf("podman GB disk conversion failed: v=%d m=%d d=%d err=%v", v, m, d, err)
+		}
+		v, m, d, err = ValidateAndNormalizeSpecsForRuntime("podman", 2, 256, -5)
+		if err != nil || v != 2 || m != 256 || d != 0 {
+			t.Fatalf("podman negative disk should normalize to 0: v=%d m=%d d=%d err=%v", v, m, d, err)
+		}
+		v, m, d, err = ValidateAndNormalizeSpecsForRuntime("podman", 1, 128, 1024)
+		if err != nil || v != 1 || m != 128 || d != 1024 {
+			t.Fatalf("podman MB disk mismatch: v=%d m=%d d=%d err=%v", v, m, d, err)
+		}
+		if _, _, _, err := ValidateAndNormalizeSpecsForRuntime("podman", 1, 32, 0); err == nil {
+			t.Fatal("expected error for podman 32 MB RAM")
+		}
+		if _, _, _, err := ValidateAndNormalizeSpecsForRuntime("podman", MaxVCPUsPerVM+1, 0, 0); err == nil {
+			t.Fatal("expected error for podman vcpus above max")
+		}
+	})
+
+	t.Run("unknown runtime rejected", func(t *testing.T) {
+		if _, _, _, err := ValidateAndNormalizeSpecsForRuntime("docker-swarm", 1, 512, 0); err == nil {
+			t.Fatal("expected error for unknown runtime")
+		}
+	})
+}
+
+func TestValidateImageForRuntime(t *testing.T) {
+	cases := []struct {
+		name    string
+		rt      string
+		in      string
+		want    string
+		wantErr bool
+	}{
+		// Firecracker defaults and custom images
+		{"fc empty", "", "", DefaultImageName, false},
+		{"fc ubuntu alias", "firecracker", "ubuntu-24.04", DefaultImageName, false},
+		{"fc custom name", "microvm", "team/dev_base:v1.2-rc1", "team/dev_base:v1.2-rc1", false},
+		{"fc traversal", "firecracker", "../escape", "", true},
+		{"fc shell meta", "firecracker", "ubuntu;rm -rf /", "", true},
+		{"fc too long", "firecracker", string(make([]byte, 129)), "", true},
+
+		// QEMU defaults, names, URIs, and local image files
+		{"qemu empty", "qemu", "", DefaultQEMUImageName, false},
+		{"qemu name", "full-vm", "debian-12-cloudimg", "debian-12-cloudimg", false},
+		{"qemu local qcow2", "qemu", "/var/lib/compute/images/fedora.qcow2", "/var/lib/compute/images/fedora.qcow2", false},
+		{"qemu local img", "qemu", "images/rootfs.img", "images/rootfs.img", false},
+		{"qemu local iso", "qemu", "/isos/installer.iso", "/isos/installer.iso", false},
+		{"qemu https uri", "qemu", "https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img", "https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img", false},
+		{"qemu file uri", "qemu", "file:///var/lib/compute/base.qcow2", "file:///var/lib/compute/base.qcow2", false},
+		{"qemu bad file uri ext", "qemu", "file:///etc/passwd", "", true},
+		{"qemu unsupported scheme", "qemu", "ftp://example.com/disk.qcow2", "", true},
+		{"qemu traversal", "qemu", "/var/lib/../../etc/passwd.qcow2", "", true},
+		{"qemu shell meta", "qemu", "debian.qcow2$(id)", "", true},
+
+		// Podman OCI references
+		{"podman empty", "podman", "", DefaultPodmanImageName, false},
+		{"podman short name", "container", "alpine", "alpine", false},
+		{"podman name tag", "oci", "ubuntu:24.04", "ubuntu:24.04", false},
+		{"podman registry port", "podman", "localhost:5000/org/app:v1.0", "localhost:5000/org/app:v1.0", false},
+		{"podman ghcr digest", "podman", "ghcr.io/example/my_app:1.0@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "ghcr.io/example/my_app:1.0@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", false},
+		{"podman digest only", "podman", "docker.io/library/nginx@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "docker.io/library/nginx@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", false},
+		{"podman whitespace", "podman", "ubuntu:24.04 --privileged", "", true},
+		{"podman traversal", "podman", "registry.local/a/../b:latest", "", true},
+		{"podman shell meta", "podman", "ubuntu:24.04;whoami", "", true},
+		{"podman empty tag", "podman", "ubuntu:", "", true},
+		{"podman bad digest", "podman", "ubuntu@sha256:nothex", "", true},
+		{"podman empty segment", "podman", "docker.io//ubuntu:24.04", "", true},
+
+		// Unknown runtime
+		{"unknown runtime", "kata", "ubuntu:24.04", "", true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ValidateImageForRuntime(tc.rt, tc.in)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("ValidateImageForRuntime(%q, %q) got=%q err=%v wantErr=%v", tc.rt, tc.in, got, err, tc.wantErr)
+			}
+			if !tc.wantErr && got != tc.want {
+				t.Fatalf("ValidateImageForRuntime(%q, %q) = %q, want %q", tc.rt, tc.in, got, tc.want)
+			}
+		})
+	}
+
+	// Backward compatibility: legacy ValidateImage must still reject non-Ubuntu-24 names.
+	if _, err := ValidateImage("team/dev_base:v1.2-rc1"); err == nil {
+		t.Fatal("expected legacy ValidateImage to remain restricted to Ubuntu 24 aliases")
+	}
+}

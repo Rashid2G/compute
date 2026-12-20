@@ -747,7 +747,7 @@ const again = Sandbox.connect(sandbox.id);
 ```python
 from compute import Sandbox
 
-with Sandbox.create(template="ubuntu-24", tier="2vcpu", name="agent-box") as sandbox:
+with Sandbox.create(image="ubuntu-24", tier="2vcpu", name="agent-box") as sandbox:
     result = sandbox.commands.run("python3 --version")
     sandbox.files.write("/workspace/app.py", "print('hi')")
     pid = sandbox.process.start("python3 /workspace/app.py", cwd="/workspace")

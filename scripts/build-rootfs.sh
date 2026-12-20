@@ -322,7 +322,8 @@ COPY init /sbin/init
 
 RUN chmod 700 /root/.ssh /home/compute/.ssh && \
     chmod 600 /root/.ssh/authorized_keys /home/compute/.ssh/authorized_keys && \
-    chown -R 1000:1000 /home/compute && \
+    mkdir -p /workspace && \
+    chown -R 1000:1000 /home/compute /workspace && \
     chmod +x /sbin/init
 DOCKERFILE
 

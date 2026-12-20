@@ -11,22 +11,29 @@ RUN go mod download
 
 COPY . .
 
-# Build central daemon, CLI, and worker binaries
+# Build central daemon, CLI, worker, and in-guest agent binaries
 RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /bin/computed ./cmd/computed
 RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /bin/compute ./cmd/compute
 RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /bin/compute-worker ./cmd/compute-worker
+RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /bin/compute-agent ./cmd/compute-agent
 
-# Final minimal runtime image with Firecracker & network tooling
+# Final runtime image with Firecracker, QEMU, Podman, & network tooling
 FROM alpine:3.21
 
 # e2fsprogs provides mkfs.ext4/e2fsck/resize2fs, e2fsprogs-extra provides
 # debugfs, mount/losetup provide the loop mount fallback, xfsprogs provides
-# mkfs.xfs for XFS volumes, and Alpine's iptables package bundles arptables and
-# ebtables for ARP anti-spoofing and L2 bridge filtering; together they
-# bootstrap rootfs, format disks, and secure VM networking.
-RUN apk add --no-cache ca-certificates curl iproute2 iptables ebtables xfsprogs openssh-client bash socat tar gzip e2fsprogs e2fsprogs-extra mount losetup
+# mkfs.xfs for XFS volumes, nftables + wireguard-tools provide Phase 3 atomic
+# firewalling and L3 mesh networking, iptables/ebtables provide legacy fallback,
+# and podman + crun + conmon + netavark + aardvark-dns + fuse-overlayfs +
+# slirp4netns + qemu-img provide container and full-VM runtimes out of the box.
+RUN apk add --no-cache \
+    ca-certificates curl iproute2 nftables wireguard-tools iptables ebtables \
+    xfsprogs openssh-client bash socat tar gzip e2fsprogs e2fsprogs-extra \
+    mount losetup \
+    podman crun conmon netavark aardvark-dns fuse-overlayfs slirp4netns containers-common \
+    qemu-img
 
-# Install Firecracker & Jailer static binaries with pinned SHA-256 verification
+# Install arch-specific QEMU system emulator (+ UEFI firmware) and Firecracker/Jailer
 ARG FIRECRACKER_VERSION=v1.17.0
 ARG FIRECRACKER_SHA256_X86_64=06094a1108ae9e82aa4c23a775aa92758f53f1175d422270d9d6162cb9ade558
 ARG FIRECRACKER_SHA256_AARCH64=e351ebe4f7a16b5873bbd51005d2e6767103cff4d5ebc829df2d3f95a93e2256
@@ -35,9 +42,12 @@ RUN set -eux; \
     if [ "${ARCH}" = "x86_64" ]; then \
         FC_ARCH="x86_64"; \
         FC_SHA256="${FIRECRACKER_SHA256_X86_64}"; \
+        apk add --no-cache qemu-system-x86_64 ovmf; \
     elif [ "${ARCH}" = "aarch64" ]; then \
         FC_ARCH="aarch64"; \
         FC_SHA256="${FIRECRACKER_SHA256_AARCH64}"; \
+        apk add --no-cache qemu-system-aarch64; \
+        apk add --no-cache aavmf || apk add --no-cache ovmf || true; \
     else \
         echo "Unsupported architecture: ${ARCH}" >&2; \
         exit 1; \
@@ -51,14 +61,24 @@ RUN set -eux; \
     chmod +x /usr/local/bin/firecracker /usr/local/bin/jailer; \
     rm -rf "release-${FIRECRACKER_VERSION}-${FC_ARCH}" "${TGZ}"
 
+# Configure rootful Podman to store container layers on the host-mounted
+# /var/lib/compute volume (avoiding overlay-on-overlay failures inside Docker),
+# use cgroupfs in non-systemd containers, and resolve short OCI image names
+# (e.g. ubuntu:24.04) non-interactively against Docker Hub.
+RUN mkdir -p /etc/containers/containers.conf.d /etc/containers/registries.conf.d /var/run/netns && \
+    printf '[storage]\ndriver = "overlay"\nrunroot = "/run/containers/storage"\ngraphroot = "/var/lib/compute/containers/storage"\n\n[storage.options.overlay]\nmountopt = "nodev"\n' > /etc/containers/storage.conf && \
+    printf '[engine]\ncgroup_manager = "cgroupfs"\nevents_logger = "file"\nruntime = "crun"\n' > /etc/containers/containers.conf.d/50-compute.conf && \
+    printf 'unqualified-search-registries = ["docker.io"]\nshort-name-mode = "permissive"\n' > /etc/containers/registries.conf.d/50-compute.conf
+
 WORKDIR /var/lib/compute
 
-# Pre-create data and image directories
-RUN mkdir -p /var/lib/compute/data /var/lib/compute/images/ssh /var/lib/compute/vms /etc/compute /usr/local/share/compute
+# Pre-create data, container storage, and image directories
+RUN mkdir -p /var/lib/compute/data /var/lib/compute/images/ssh /var/lib/compute/vms /var/lib/compute/containers/storage /etc/compute /usr/local/share/compute
 
 COPY --from=builder /bin/computed /usr/local/bin/computed
 COPY --from=builder /bin/compute /usr/local/bin/compute
 COPY --from=builder /bin/compute-worker /usr/local/bin/compute-worker
+COPY --from=builder /bin/compute-agent /usr/local/bin/compute-agent
 COPY config/daemon.json /etc/compute/daemon.json
 COPY scripts/build-rootfs-chroot.sh /usr/local/share/compute/build-rootfs-chroot.sh
 RUN chmod +x /usr/local/share/compute/build-rootfs-chroot.sh

@@ -194,19 +194,27 @@ func sandboxAccessLines(a SandboxAccess) []string {
 	return lines
 }
 
-// writeSandboxList renders the `compute sandbox list` table. The URL/SSH
-// column is appended so existing columns keep their positions.
+// vmRuntimeLabel returns the display runtime for a VM, defaulting empty to
+// "firecracker" for backwards compatibility with pre-runtime records.
+func vmRuntimeLabel(v *db.VM) string {
+	if v == nil || strings.TrimSpace(v.Runtime) == "" {
+		return "firecracker"
+	}
+	return strings.TrimSpace(v.Runtime)
+}
+
+// writeSandboxList renders the `compute sandbox list` table.
 func writeSandboxList(w io.Writer, vms []*db.VM) {
 	tw := tabwriter.NewWriter(w, 0, 0, 3, ' ', 0)
-	fmt.Fprintln(tw, "ID\tNAME\tSTATUS\tVCPUS\tMEM(MB)\tIP ADDRESS\tURL / SSH NAME\tPROTECTED")
+	fmt.Fprintln(tw, "ID\tNAME\tRUNTIME\tSTATUS\tVCPUS\tMEM(MB)\tIP ADDRESS\tURL / SSH NAME\tPROTECTED")
 	for _, v := range vms {
 		prot := "no"
 		if v.Protected {
 			prot = "yes"
 		}
 		primary := valueOrDash(sandboxAccessForVM(v, "compute", 0).Primary())
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%d\t%s\t%s\t%s\n",
-			v.ID, v.Name, v.Status, v.VCPUs, v.MemoryMB, v.IPAddress, primary, prot)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%d\t%s\t%s\t%s\n",
+			v.ID, v.Name, vmRuntimeLabel(v), v.Status, v.VCPUs, v.MemoryMB, v.IPAddress, primary, prot)
 	}
 	tw.Flush()
 }

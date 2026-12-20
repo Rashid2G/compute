@@ -574,6 +574,9 @@ func vmCreateRequestFromWorkerPayload(payload api.WorkerVMCreateRequest) vm.Crea
 		AutoStart:         payload.AutoStart,
 		Image:             payload.Image,
 		Template:          payload.Template,
+		Runtime:           payload.Runtime,
+		RuntimeConfig:     payload.RuntimeConfig,
+		NetworkID:         payload.NetworkID,
 		IPAddress:         payload.IPAddress,
 		MACAddress:        payload.MACAddress,
 		PublicIP:          payload.PublicIP,
@@ -787,9 +790,9 @@ func (c *Client) handleVMProcessesRPC(ctx context.Context, mgr *vm.Manager, payl
 		if payload.PID <= 0 {
 			return nil, fmt.Errorf("invalid pid")
 		}
-		sig := payload.Signal
-		if sig == "" {
-			sig = "SIGTERM"
+		sig, sigErr := vm.NormalizeKillSignal(payload.Signal)
+		if sigErr != nil {
+			return nil, sigErr
 		}
 		res, err := mgr.ExecVM(ctx, payload.VMID, vm.ExecRequest{
 			Command: fmt.Sprintf("kill -s %s %d", sig, payload.PID),

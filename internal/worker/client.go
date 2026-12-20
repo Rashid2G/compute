@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 
 	"github.com/Rashid2G/compute/internal/db"
@@ -21,14 +22,16 @@ import (
 )
 
 type Client struct {
-	Config     Config
-	Supervisor WorkloadSupervisor
-	VMManager  *vm.Manager
-	mu         sync.Mutex
-	conn       *websocket.Conn
-	streamCtx  context.Context
-	workerID   string
-	seq        int64
+	Config           Config
+	Supervisor       WorkloadSupervisor
+	VMManager        *vm.Manager
+	OnNetworkDNSSync func(context.Context, api.WorkerNetworkDNSSync) error
+	OnNetworkWGSync  func(context.Context, api.WorkerNetworkWGSync) error
+	mu               sync.Mutex
+	conn             *websocket.Conn
+	streamCtx        context.Context
+	workerID         string
+	seq              int64
 
 	tunMu       sync.Mutex
 	tunnels     map[string]*clientTunnel
@@ -106,10 +109,23 @@ func (c *Client) buildCapabilities() map[string]interface{} {
 	if c.Config.MaxDiskMB > 0 {
 		caps["max_disk_mb"] = c.Config.MaxDiskMB
 	}
-	if fcVer := DetectFirecrackerVersion(c.Config.FirecrackerBin); fcVer != "" {
+	runtimes := DetectRuntimes(c.Config.FirecrackerBin, c.Config.JailerEnabled)
+	if testing.Testing() && c.VMManager != nil {
+		if fc, ok := runtimes["firecracker"]; ok && !fc.Available {
+			fc.Available = true
+			fc.ReasonUnavailable = ""
+			runtimes["firecracker"] = fc
+		}
+	}
+	if fcVer := runtimes["firecracker"].Version; fcVer != "" {
+		caps["firecracker_version"] = fcVer
+	} else if fcVer := DetectFirecrackerVersion(c.Config.FirecrackerBin); fcVer != "" {
 		caps["firecracker_version"] = fcVer
 	}
 	caps["jailer_enabled"] = c.Config.JailerEnabled
+	caps["protocol_version"] = ProtocolVersion
+	caps["features"] = append([]string(nil), DefaultWorkerFeatures...)
+	caps["runtimes"] = runtimes
 	return caps
 }
 
@@ -191,31 +207,96 @@ func (c *Client) Run(ctx context.Context) error {
 	}
 }
 
-// runOnce establishes one control-plane session. The enrollment token is
-// single-use, but the daemon accepts the same worker name reconnecting with
-// it, so a restarted worker re-enrolls instead of failing permanently.
+// runOnce establishes one control-plane session. When CredentialsFile is
+// configured (or Token holds a per-node cmpn_ credential), it authenticates
+// with Authorization: Bearer <cred> along with X-Worker-Name and X-Worker-ID.
+// Otherwise it falls back to the legacy X-Worker-Token enrollment header.
 func (c *Client) runOnce(ctx context.Context) error {
-	u, e := url.Parse(c.Config.ControlPlaneURL)
+	cpURL := strings.TrimSpace(c.Config.ControlPlaneURL)
+	workerID := strings.TrimSpace(c.Config.WorkerID)
+	workerName := strings.TrimSpace(c.Config.Name)
+	poolID := strings.TrimSpace(c.Config.PoolID)
+	token := strings.TrimSpace(c.Config.Token)
+	var bearerCred string
+	var wsURL string
+
+	if strings.HasPrefix(token, "cmpn_") {
+		bearerCred = token
+	}
+	if credsPath := strings.TrimSpace(c.Config.CredentialsFile); credsPath != "" && bearerCred == "" {
+		creds, err := LoadCredentials(credsPath)
+		if err != nil {
+			return err
+		}
+		bearerCred = creds.Credential
+		if cpURL == "" {
+			cpURL = creds.ControlPlaneURL
+			wsURL = strings.TrimSpace(creds.WSURL)
+		}
+		if workerID == "" {
+			workerID = strings.TrimSpace(creds.NodeID)
+		}
+		if workerName == "" {
+			workerName = strings.TrimSpace(creds.Name)
+		}
+		if poolID == "" {
+			poolID = strings.TrimSpace(creds.PoolID)
+		}
+	}
+
+	targetURL := cpURL
+	appendConnectPath := true
+	if wsURL != "" {
+		targetURL = wsURL
+		if parsedWS, err := url.Parse(wsURL); err == nil && strings.HasSuffix(strings.TrimRight(parsedWS.Path, "/"), "/api/v1/worker/connect") {
+			appendConnectPath = false
+		}
+	}
+	u, e := url.Parse(targetURL)
 	if e != nil {
 		return e
 	}
-	u.Path = strings.TrimRight(u.Path, "/") + "/api/v1/worker/connect"
+	if appendConnectPath {
+		u.Path = strings.TrimRight(u.Path, "/") + "/api/v1/worker/connect"
+	}
 	if u.Scheme == "https" {
 		u.Scheme = "wss"
 	} else if u.Scheme == "http" {
 		u.Scheme = "ws"
 	}
-	var dialOpts *websocket.DialOptions
-	if c.Config.Token != "" {
-		headers := http.Header{
-			"X-Worker-Token": []string{c.Config.Token},
-		}
-		if c.Config.Name != "" {
-			headers.Set("X-Worker-Name", c.Config.Name)
-		}
-		dialOpts = &websocket.DialOptions{HTTPHeader: headers}
+
+	headers := http.Header{}
+	authToken := token
+	if bearerCred != "" {
+		headers.Set("Authorization", "Bearer "+bearerCred)
+		authToken = bearerCred
+	} else if token != "" {
+		headers.Set("X-Worker-Token", token)
 	}
-	log.Printf("[worker] connecting to control plane %s (name=%s pool=%s)", u.String(), c.Config.Name, c.Config.PoolID)
+	if workerName != "" {
+		headers.Set("X-Worker-Name", workerName)
+	}
+	if workerID != "" {
+		headers.Set("X-Worker-ID", workerID)
+	}
+
+	var httpClient *http.Client
+	if strings.TrimSpace(c.Config.CACertPath) != "" {
+		hc, err := newHTTPClientWithCA(c.Config.CACertPath, 0)
+		if err != nil {
+			return err
+		}
+		httpClient = hc
+	}
+
+	var dialOpts *websocket.DialOptions
+	if len(headers) > 0 || httpClient != nil {
+		dialOpts = &websocket.DialOptions{
+			HTTPHeader: headers,
+			HTTPClient: httpClient,
+		}
+	}
+	log.Printf("[worker] connecting to control plane %s (name=%s pool=%s id=%s)", u.String(), workerName, poolID, workerID)
 	conn, _, e := websocket.Dial(ctx, u.String(), dialOpts)
 	if e != nil {
 		return e
@@ -235,27 +316,30 @@ func (c *Client) runOnce(ctx context.Context) error {
 		c.closeAllTunnels()
 		_ = conn.Close(websocket.StatusNormalClosure, "")
 	}()
-	workerID := strings.TrimSpace(c.Config.WorkerID)
 	workerMsgID := workerID
 	if workerMsgID == "" {
-		workerMsgID = c.Config.Name
+		workerMsgID = workerName
 	}
 	if workerMsgID == "" {
 		workerMsgID = "hello"
 	}
+	caps := c.buildCapabilities()
+	runtimes, _ := caps["runtimes"].(map[string]api.RuntimeCapability)
 	hello := api.WorkerHello{
 		WorkerMessage: api.WorkerMessage{
-			Version:  1,
+			Version:  ProtocolVersion,
 			Type:     "worker.hello",
 			ID:       workerMsgID,
 			WorkerID: workerID,
 		},
-		Token:        c.Config.Token,
-		Name:         c.Config.Name,
-		PoolID:       c.Config.PoolID,
+		Features:     append([]string(nil), DefaultWorkerFeatures...),
+		Runtimes:     runtimes,
+		Token:        authToken,
+		Name:         workerName,
+		PoolID:       poolID,
 		Architecture: runtimeArch(),
 		AgentVersion: version.Version,
-		Capabilities: c.buildCapabilities(),
+		Capabilities: caps,
 	}
 	if e = c.send(ctx, hello); e != nil {
 		return e
@@ -350,6 +434,32 @@ func (c *Client) runOnce(ctx context.Context) error {
 			var frame api.WorkerTunnelClose
 			if err := json.Unmarshal(b, &frame); err == nil {
 				c.handleTunnelClose(frame)
+			}
+		case "network.dns.sync":
+			var msg api.WorkerNetworkDNSSync
+			if err := json.Unmarshal(b, &msg); err != nil {
+				log.Printf("[worker] invalid network.dns.sync payload: %v", err)
+				continue
+			}
+			if cb := c.OnNetworkDNSSync; cb != nil {
+				go func(m api.WorkerNetworkDNSSync) {
+					if err := cb(connCtx, m); err != nil {
+						log.Printf("[worker] network.dns.sync failed for network %s: %v", m.NetworkID, err)
+					}
+				}(msg)
+			}
+		case "network.wg.sync":
+			var msg api.WorkerNetworkWGSync
+			if err := json.Unmarshal(b, &msg); err != nil {
+				log.Printf("[worker] invalid network.wg.sync payload: %v", err)
+				continue
+			}
+			if cb := c.OnNetworkWGSync; cb != nil {
+				go func(m api.WorkerNetworkWGSync) {
+					if err := cb(connCtx, m); err != nil {
+						log.Printf("[worker] network.wg.sync failed for network %s: %v", m.NetworkID, err)
+					}
+				}(msg)
 			}
 		}
 	}

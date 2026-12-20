@@ -3,7 +3,6 @@ package worker
 import (
 	"archive/tar"
 	"bufio"
-	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/base64"
@@ -140,8 +139,11 @@ func (s *MicroVMSupervisor) Execute(ctx context.Context, a api.WorkerAssignment,
 		if err != nil {
 			return 1, fmt.Errorf("invalid files archive: %w", err)
 		}
-		tarCmd := fmt.Sprintf("tar -xzf - -C %s", shellQuoteSupervisor(cwd))
-		res, err := s.vmMgr.ExecVMInput(ctx, created.ID, vm.ExecRequest{Command: tarCmd, User: "compute", Timeout: 60}, bytes.NewReader(archive))
+		// Pipe ASCII base64 rather than raw gzip bytes so JSON-based guest agent
+		// transports never mangle non-UTF-8 bytes into U+FFFD.
+		encoded := base64.StdEncoding.EncodeToString(archive)
+		tarCmd := fmt.Sprintf("base64 -d | tar -xzf - -C %s", shellQuoteSupervisor(cwd))
+		res, err := s.vmMgr.ExecVMInput(ctx, created.ID, vm.ExecRequest{Command: tarCmd, User: "compute", Timeout: 60}, strings.NewReader(encoded))
 		if err != nil || res.ExitCode != 0 {
 			return 1, fmt.Errorf("failed to extract input files: %w", err)
 		}

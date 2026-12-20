@@ -16,12 +16,14 @@ type WorkerMessage struct {
 
 type WorkerHello struct {
 	WorkerMessage
-	Token        string                 `json:"token,omitempty"`
-	Name         string                 `json:"name"`
-	PoolID       string                 `json:"pool_id,omitempty"`
-	Architecture string                 `json:"architecture"`
-	AgentVersion string                 `json:"agent_version,omitempty"`
-	Capabilities map[string]interface{} `json:"capabilities,omitempty"`
+	Features     []string                     `json:"features,omitempty"`
+	Runtimes     map[string]RuntimeCapability `json:"runtimes,omitempty"`
+	Token        string                       `json:"token,omitempty"`
+	Name         string                       `json:"name"`
+	PoolID       string                       `json:"pool_id,omitempty"`
+	Architecture string                       `json:"architecture"`
+	AgentVersion string                       `json:"agent_version,omitempty"`
+	Capabilities map[string]interface{}       `json:"capabilities,omitempty"`
 }
 type WorkerHelloAck struct {
 	WorkerMessage
@@ -43,7 +45,9 @@ type WorkerHeartbeatAck struct {
 }
 type WorkerCapabilities struct {
 	WorkerMessage
-	Capabilities map[string]interface{} `json:"capabilities"`
+	Features     []string                     `json:"features,omitempty"`
+	Runtimes     map[string]RuntimeCapability `json:"runtimes,omitempty"`
+	Capabilities map[string]interface{}       `json:"capabilities"`
 }
 type WorkerAssignment struct {
 	WorkerMessage
@@ -208,36 +212,39 @@ type WorkerTunnelClose struct {
 
 // WorkerVMCreateRequest carries sandbox creation fields plus resolved control-plane SSH keys.
 type WorkerVMCreateRequest struct {
-	Name              string   `json:"name"`
-	OwnerID           string   `json:"owner_id,omitempty"`
-	Tier              string   `json:"tier,omitempty"`
-	VCPUs             int      `json:"vcpus"`
-	MemoryMB          int      `json:"memory_mb,omitempty"`
-	DiskMB            int      `json:"disk_mb,omitempty"`
-	DiskGB            int      `json:"disk_gb,omitempty"`
-	Description       string   `json:"description,omitempty"`
-	AutoStart         bool     `json:"auto_start,omitempty"`
-	Image             string   `json:"image,omitempty"`
-	Template          string   `json:"template,omitempty"`
-	IPAddress         string   `json:"ip_address,omitempty"`
-	MACAddress        string   `json:"mac_address,omitempty"`
-	PublicIP          *bool    `json:"public_ip,omitempty"`
-	PublicIPEnabled   *bool    `json:"public_ip_enabled,omitempty"`
-	DedicatedIP       *bool    `json:"dedicated_ip,omitempty"`
-	NetworkIsolation  string   `json:"network_isolation,omitempty"`
-	Isolated          *bool    `json:"isolated,omitempty"`
-	NetworkIsolated   *bool    `json:"network_isolated,omitempty"`
-	DHCP              *bool    `json:"dhcp,omitempty"`
-	SSHPublicKey      string   `json:"ssh_public_key,omitempty"`
-	AuthorizedSSHKeys []string `json:"authorized_ssh_keys,omitempty"`
-	SSHPassword       string   `json:"ssh_password,omitempty"`
-	Protected         *bool    `json:"protected,omitempty"`
-	StartupScript     string   `json:"startup_script,omitempty"`
-	Command           string   `json:"command,omitempty"`
-	BuildCommand      string   `json:"build_command,omitempty"`
-	ExecUser          string   `json:"exec_user,omitempty"`
-	PoolID            string   `json:"pool_id,omitempty"`
-	WorkerID          string   `json:"worker_id,omitempty"`
+	Name              string         `json:"name"`
+	OwnerID           string         `json:"owner_id,omitempty"`
+	Tier              string         `json:"tier,omitempty"`
+	VCPUs             int            `json:"vcpus"`
+	MemoryMB          int            `json:"memory_mb,omitempty"`
+	DiskMB            int            `json:"disk_mb,omitempty"`
+	DiskGB            int            `json:"disk_gb,omitempty"`
+	Description       string         `json:"description,omitempty"`
+	AutoStart         bool           `json:"auto_start,omitempty"`
+	Image             string         `json:"image,omitempty"`
+	Template          string         `json:"template,omitempty"`
+	IPAddress         string         `json:"ip_address,omitempty"`
+	MACAddress        string         `json:"mac_address,omitempty"`
+	PublicIP          *bool          `json:"public_ip,omitempty"`
+	PublicIPEnabled   *bool          `json:"public_ip_enabled,omitempty"`
+	DedicatedIP       *bool          `json:"dedicated_ip,omitempty"`
+	NetworkIsolation  string         `json:"network_isolation,omitempty"`
+	Isolated          *bool          `json:"isolated,omitempty"`
+	NetworkIsolated   *bool          `json:"network_isolated,omitempty"`
+	DHCP              *bool          `json:"dhcp,omitempty"`
+	SSHPublicKey      string         `json:"ssh_public_key,omitempty"`
+	AuthorizedSSHKeys []string       `json:"authorized_ssh_keys,omitempty"`
+	SSHPassword       string         `json:"ssh_password,omitempty"`
+	Protected         *bool          `json:"protected,omitempty"`
+	StartupScript     string         `json:"startup_script,omitempty"`
+	Command           string         `json:"command,omitempty"`
+	BuildCommand      string         `json:"build_command,omitempty"`
+	ExecUser          string         `json:"exec_user,omitempty"`
+	PoolID            string         `json:"pool_id,omitempty"`
+	WorkerID          string         `json:"worker_id,omitempty"`
+	Runtime           string         `json:"runtime,omitempty"`
+	RuntimeConfig     map[string]any `json:"runtime_config,omitempty"`
+	NetworkID         string         `json:"network_id,omitempty"`
 }
 
 // WorkerVMIDRequest identifies a sandbox for lifecycle RPCs.
@@ -368,4 +375,31 @@ type WorkerVMUpdateConfigRequest struct {
 	Description        *string `json:"description,omitempty"`
 	SSHPasswordEnabled *bool   `json:"ssh_password_enabled,omitempty"`
 	PoolID             *string `json:"pool_id,omitempty"`
+}
+
+// WorkerNetworkDNSSync pushes authoritative DNS records for a virtual network
+// to a connected worker (type: "network.dns.sync").
+type WorkerNetworkDNSSync struct {
+	WorkerMessage
+	NetworkID   string            `json:"network_id"`
+	NetworkName string            `json:"network_name"`
+	GatewayIP   string            `json:"gateway_ip,omitempty"`
+	EgressMode  string            `json:"egress_mode,omitempty"`
+	Records     map[string]string `json:"records,omitempty"`
+}
+
+// WorkerWGPeer describes a remote WireGuard peer participating in a mesh network.
+type WorkerWGPeer struct {
+	NodeID     string   `json:"node_id"`
+	PublicKey  string   `json:"public_key"`
+	Endpoint   string   `json:"endpoint"`
+	AllowedIPs []string `json:"allowed_ips,omitempty"`
+}
+
+// WorkerNetworkWGSync pushes WireGuard peer state for a virtual network
+// to a connected worker (type: "network.wg.sync").
+type WorkerNetworkWGSync struct {
+	WorkerMessage
+	NetworkID string         `json:"network_id"`
+	Peers     []WorkerWGPeer `json:"peers,omitempty"`
 }

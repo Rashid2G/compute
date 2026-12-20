@@ -1,9 +1,12 @@
 package vm
 
 import (
+	"archive/tar"
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
+	"encoding/base64"
 	"net"
 	"os"
 	"path/filepath"
@@ -196,6 +199,54 @@ func TestManagerVsockAgentOperations(t *testing.T) {
 	}
 	if !strings.Contains(streamOut.String(), "stream hello") {
 		t.Fatalf("ExecVMStream unexpected stdout: %q", streamOut.String())
+	}
+
+	// 2b. ExecVMInput with binary tar.gz stream (non-UTF-8 bytes) via vsock agent
+	var tarGzBuf bytes.Buffer
+	gw := gzip.NewWriter(&tarGzBuf)
+	tw := tar.NewWriter(gw)
+	payload := []byte("hello from binary tar.gz\n")
+	if err := tw.WriteHeader(&tar.Header{Name: "synced.txt", Mode: 0o644, Size: int64(len(payload))}); err != nil {
+		t.Fatalf("tar WriteHeader: %v", err)
+	}
+	if _, err := tw.Write(payload); err != nil {
+		t.Fatalf("tar Write: %v", err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("tar Close: %v", err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatalf("gzip Close: %v", err)
+	}
+
+	extractDir := filepath.Join(t.TempDir(), "extract-raw")
+	if err := os.MkdirAll(extractDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	rawRes, err := m.ExecVMInput(ctx, vm.ID, ExecRequest{
+		Command: "tar -xzf - -C " + shellQuoteVM(extractDir),
+	}, bytes.NewReader(tarGzBuf.Bytes()))
+	if err != nil || rawRes.ExitCode != 0 {
+		t.Fatalf("ExecVMInput raw tar.gz failed: err=%v res=%+v", err, rawRes)
+	}
+	gotSynced, err := os.ReadFile(filepath.Join(extractDir, "synced.txt"))
+	if err != nil || string(gotSynced) != string(payload) {
+		t.Fatalf("extracted synced.txt = %q (err=%v), want %q", string(gotSynced), err, string(payload))
+	}
+
+	extractB64Dir := filepath.Join(t.TempDir(), "extract-b64")
+	if err := os.MkdirAll(extractB64Dir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	b64Res, err := m.ExecVMInput(ctx, vm.ID, ExecRequest{
+		Command: "base64 -d | tar -xzf - -C " + shellQuoteVM(extractB64Dir),
+	}, strings.NewReader(base64.StdEncoding.EncodeToString(tarGzBuf.Bytes())))
+	if err != nil || b64Res.ExitCode != 0 {
+		t.Fatalf("ExecVMInput base64 tar.gz failed: err=%v res=%+v", err, b64Res)
+	}
+	gotSyncedB64, err := os.ReadFile(filepath.Join(extractB64Dir, "synced.txt"))
+	if err != nil || string(gotSyncedB64) != string(payload) {
+		t.Fatalf("extracted base64 synced.txt = %q (err=%v), want %q", string(gotSyncedB64), err, string(payload))
 	}
 
 	// 3. File Operations: Write, Read, Stat, List, Mkdir, Remove

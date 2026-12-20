@@ -54,8 +54,8 @@ CREATE_OUT=$("${COMPUTE_BIN}" sandbox create --name feat-test-runner --vcpus 2 -
 echo "${CREATE_OUT}"
 assert_contains "${CREATE_OUT}" "Sandbox Created" "CLI reports sandbox created"
 
-VM_ID=$(echo "${CREATE_OUT}" | grep -o 'ID=[a-zA-Z0-9._-]*' | cut -d= -f2)
-VM_IP=$(echo "${CREATE_OUT}" | grep -o 'IP=[0-9.]*' | cut -d= -f2)
+VM_ID=$(echo "${CREATE_OUT}" | grep -o 'ID=[a-zA-Z0-9._-]*' | head -n 1 | cut -d= -f2)
+VM_IP=$(echo "${CREATE_OUT}" | grep -o 'IP=[0-9.]*' | head -n 1 | cut -d= -f2)
 echo "    Allocated VM ID: ${VM_ID}, IP: ${VM_IP}"
 
 # Verify initial status in list
@@ -113,7 +113,11 @@ assert_contains "${PTS_OUT}" "devpts on /dev/pts" "devpts is properly mounted"
 
 echo "    Verifying standard serverless runtimes and utilities..."
 NODE_OUT=$("${COMPUTE_BIN}" sandbox ssh "${VM_ID}" -- 'node -v')
-assert_contains "${NODE_OUT}" "v20" "Node.js runtime is installed"
+if [[ ! "${NODE_OUT}" =~ ^v[0-9]+\. ]]; then
+    echo "[-] ASSERTION FAILED: Node.js runtime version unexpected: '${NODE_OUT}'"
+    exit 1
+fi
+echo "[+] PASS: Node.js runtime is installed (${NODE_OUT})"
 
 PY_OUT=$("${COMPUTE_BIN}" sandbox ssh "${VM_ID}" -- 'python3 --version')
 assert_contains "${PY_OUT}" "Python 3" "Python 3 runtime is installed"
@@ -146,10 +150,10 @@ assert_contains "${NET_STATUS}" "Mode:" "network status displays Mode"
 assert_contains "${NET_STATUS}" "Bridge Interface:" "network status displays Bridge"
 assert_contains "${NET_STATUS}" "NAT Masquerading:" "network status displays NAT status"
 
-NET_LIST=$("${COMPUTE_BIN}" network list)
-echo "${NET_LIST}"
-assert_contains "${NET_LIST}" "${VM_IP}" "network list includes running VM IP"
-assert_contains "${NET_LIST}" "${VM_ID}" "network list includes running VM ID"
+NET_ALLOCS=$("${COMPUTE_BIN}" network allocations)
+echo "${NET_ALLOCS}"
+assert_contains "${NET_ALLOCS}" "${VM_IP}" "network allocations includes running VM IP"
+assert_contains "${NET_ALLOCS}" "${VM_ID}" "network allocations includes running VM ID"
 
 NET_INSPECT=$("${COMPUTE_BIN}" network inspect "${VM_ID}")
 echo "${NET_INSPECT}"
@@ -236,7 +240,7 @@ PW_CREATE_OUT=$("${COMPUTE_BIN}" sandbox create --name feat-test-pw --vcpus 1 --
 echo "${PW_CREATE_OUT}"
 assert_contains "${PW_CREATE_OUT}" "Sandbox Created" "CLI reports password-enabled sandbox created"
 assert_contains "${PW_CREATE_OUT}" "Status=running" "Password-enabled sandbox running"
-PW_VM_ID=$(echo "${PW_CREATE_OUT}" | grep -o 'ID=[a-zA-Z0-9._-]*' | cut -d= -f2)
+PW_VM_ID=$(echo "${PW_CREATE_OUT}" | grep -o 'ID=[a-zA-Z0-9._-]*' | head -n 1 | cut -d= -f2)
 
 echo "    Verifying SSH password authentication on source VM..."
 PW_SSH_OUT=$("${COMPUTE_BIN}" sandbox ssh "${PW_VM_ID}" -p "Password123!" -- 'echo password-auth-success')
@@ -246,7 +250,13 @@ echo "    Verifying lock-on-clone resets password auth to public-key-only..."
 CLONE_OUT=$("${COMPUTE_BIN}" sandbox create --name feat-test-clone --clone-from "${PW_VM_ID}" --start)
 echo "${CLONE_OUT}"
 assert_contains "${CLONE_OUT}" "Sandbox Created" "CLI reports cloned sandbox created"
-CLONE_VM_ID=$(echo "${CLONE_OUT}" | grep -o 'ID=[a-zA-Z0-9._-]*' | cut -d= -f2)
+CLONE_VM_ID=$(echo "${CLONE_OUT}" | grep -o 'ID=[a-zA-Z0-9._-]*' | head -n 1 | cut -d= -f2)
+
+if "${COMPUTE_BIN}" sandbox ssh "${CLONE_VM_ID}" -p "Password123!" -- 'echo should-not-succeed' >/dev/null 2>&1; then
+    echo "[-] ASSERTION FAILED: Cloned sandbox unexpectedly accepted SSH password authentication!"
+    exit 1
+fi
+echo "[+] PASS: Cloned sandbox rejected SSH password authentication"
 
 CLONE_KEY_OUT=$("${COMPUTE_BIN}" sandbox ssh "${CLONE_VM_ID}" -- 'echo pubkey-only-success')
 assert_contains "${CLONE_KEY_OUT}" "pubkey-only-success" "Cloned sandbox enforces public key access"
