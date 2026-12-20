@@ -22,6 +22,10 @@
 #   --config-dir <dir>    Override config directory (default: /etc/compute or ~/.compute)
 #   --share-dir <dir>     Override helper scripts directory
 #   --skip-firecracker    Skip installing Firecracker/Jailer binaries if missing
+#   --expose              Expose API on 0.0.0.0:18080 with auto-detected LAN/Tailscale URL & generated admin password
+#   --listen <addr>       Override daemon listen address (default: 127.0.0.1:18080, or 0.0.0.0:18080 with --expose)
+#   --public-url <url>    Set externally reachable control-plane URL for worker invites & previews
+#   --admin-password <pw> Set initial administrator password (auto-generated when --expose is used)
 #   --no-start            Install files and unit, but do not start computed
 #   --wait                Wait for background image bootstrap to complete after starting
 #   --docker              Legacy Docker Compose bootstrap mode (prepare host/images in ./data)
@@ -62,6 +66,11 @@ DATA_DIR=""
 CONFIG_DIR=""
 SHARE_DIR=""
 SKIP_FIRECRACKER=0
+EXPOSE_NETWORK=0
+LISTEN_ADDR="${COMPUTE_LISTEN:-}"
+PUBLIC_URL="${COMPUTE_PUBLIC_URL:-}"
+ADMIN_PASSWORD="${COMPUTE_ADMIN_PASSWORD:-}"
+GENERATED_ADMIN_PASSWORD=""
 NO_START=0
 WAIT_READY=0
 
@@ -118,6 +127,22 @@ while [ $# -gt 0 ]; do
             SKIP_FIRECRACKER=1
             shift
             ;;
+        --expose)
+            EXPOSE_NETWORK=1
+            shift
+            ;;
+        --listen)
+            LISTEN_ADDR="${2:?--listen requires a value}"
+            shift 2
+            ;;
+        --public-url)
+            PUBLIC_URL="${2:?--public-url requires a value}"
+            shift 2
+            ;;
+        --admin-password)
+            ADMIN_PASSWORD="${2:?--admin-password requires a value}"
+            shift 2
+            ;;
         --no-start)
             NO_START=1
             shift
@@ -162,7 +187,7 @@ while [ $# -gt 0 ]; do
             shift
             ;;
         -h|--help)
-            sed -n '2,36p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+            sed -n '2,40p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -346,6 +371,16 @@ install_binaries_from_dir() {
             install -m 0755 "${src_dir}/${opt_bin}" "${BIN_DIR}/${opt_bin}"
         fi
     done
+    # Populate the control-plane /downloads/ mirror so remote nodes can download
+    # compute-worker directly from this instance without relying on GitHub Releases.
+    if [ -f "${BIN_DIR}/compute-worker" ]; then
+        mkdir -p "${DATA_DIR}/data/downloads"
+        dl_name="compute-worker-linux-${ARCH}"
+        install -m 0755 "${BIN_DIR}/compute-worker" "${DATA_DIR}/data/downloads/${dl_name}"
+        if command -v sha256sum >/dev/null 2>&1; then
+            (cd "${DATA_DIR}/data/downloads" && sha256sum "${dl_name}" > "${dl_name}.sha256")
+        fi
+    fi
 }
 
 if [ -n "${BINARY_DIR}" ]; then
@@ -428,6 +463,90 @@ fi
 
 echo ""
 echo "==> [4/5] Writing default configuration (${CONFIG_DIR}/daemon.json)..."
+
+detect_host_ip() {
+    # Prefer Tailscale IPv4 (100.64.0.0/10) if available, else primary outbound LAN IP.
+    if command -v tailscale >/dev/null 2>&1; then
+        ts_ip="$(tailscale ip -4 2>/dev/null | head -n1 || true)"
+        if [ -n "${ts_ip}" ]; then
+            printf '%s\n' "${ts_ip}"
+            return 0
+        fi
+    fi
+    if command -v ip >/dev/null 2>&1; then
+        lan_ip="$(ip -4 route get 8.8.8.8 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}' || true)"
+        if [ -n "${lan_ip}" ]; then
+            printf '%s\n' "${lan_ip}"
+            return 0
+        fi
+    fi
+    if command -v hostname >/dev/null 2>&1; then
+        hn_ip="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+        if [ -n "${hn_ip}" ]; then
+            printf '%s\n' "${hn_ip}"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+is_loopback_listen_addr() {
+    case "$1" in
+        127.*|localhost:*|"[::1]:"*|unix://*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+if [ "${EXPOSE_NETWORK}" -eq 1 ] && [ -z "${LISTEN_ADDR}" ]; then
+    LISTEN_ADDR="0.0.0.0:18080"
+fi
+if [ -z "${LISTEN_ADDR}" ]; then
+    LISTEN_ADDR="127.0.0.1:18080"
+fi
+
+LISTEN_PORT="${LISTEN_ADDR##*:}"
+case "${LISTEN_PORT}" in
+    *[!0-9]*|"") LISTEN_PORT="18080" ;;
+esac
+
+if ! is_loopback_listen_addr "${LISTEN_ADDR}"; then
+    EXPOSE_NETWORK=1
+fi
+
+if [ "${EXPOSE_NETWORK}" -eq 1 ] && [ -z "${PUBLIC_URL}" ]; then
+    DETECTED_IP="$(detect_host_ip || true)"
+    if [ -n "${DETECTED_IP}" ]; then
+        PUBLIC_URL="http://${DETECTED_IP}:${LISTEN_PORT}"
+    fi
+fi
+
+ENV_FILE="${CONFIG_DIR}/compute.env"
+if [ "${EXPOSE_NETWORK}" -eq 1 ]; then
+    if [ -z "${ADMIN_PASSWORD}" ] || [ "${ADMIN_PASSWORD}" = "admin" ]; then
+        if [ -f "${ENV_FILE}" ] && grep -qE '^COMPUTE_ADMIN_PASSWORD=.+' "${ENV_FILE}" && ! grep -qE '^COMPUTE_ADMIN_PASSWORD=admin$' "${ENV_FILE}"; then
+            echo "  preserving existing strong admin password in ${ENV_FILE}"
+        else
+            if command -v openssl >/dev/null 2>&1; then
+                GENERATED_ADMIN_PASSWORD="$(openssl rand -base64 24 | tr '+/' '-_' | tr -d '=')"
+            else
+                GENERATED_ADMIN_PASSWORD="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+            fi
+            ADMIN_PASSWORD="${GENERATED_ADMIN_PASSWORD}"
+        fi
+    fi
+fi
+
+if [ -n "${ADMIN_PASSWORD}" ] && [ "${ADMIN_PASSWORD}" != "admin" ]; then
+    touch "${ENV_FILE}"
+    chmod 0600 "${ENV_FILE}"
+    if grep -qE '^COMPUTE_ADMIN_PASSWORD=' "${ENV_FILE}"; then
+        sed -i "s|^COMPUTE_ADMIN_PASSWORD=.*|COMPUTE_ADMIN_PASSWORD=${ADMIN_PASSWORD}|" "${ENV_FILE}"
+    else
+        printf 'COMPUTE_ADMIN_PASSWORD=%s\n' "${ADMIN_PASSWORD}" >> "${ENV_FILE}"
+    fi
+    echo "  saved admin password override to ${ENV_FILE} (mode 0600)"
+fi
+
 DAEMON_CONFIG="${CONFIG_DIR}/daemon.json"
 if [ -f "${DAEMON_CONFIG}" ]; then
     echo "  preserving existing ${DAEMON_CONFIG}"
@@ -436,10 +555,15 @@ else
     if [ ! -x "${FIRECRACKER_PATH}" ] && command -v firecracker >/dev/null 2>&1; then
         FIRECRACKER_PATH="$(command -v firecracker)"
     fi
+    PUBLIC_URL_JSON_LINE=""
+    if [ -n "${PUBLIC_URL}" ]; then
+        PUBLIC_URL_JSON_LINE="    \"public_url\": \"${PUBLIC_URL}\","
+    fi
     cat > "${DAEMON_CONFIG}" <<EOF
 {
   "server": {
-    "listen": "127.0.0.1:18080",
+    "listen": "${LISTEN_ADDR}",
+${PUBLIC_URL_JSON_LINE}
     "db_path": "${DATA_DIR}/data/state.db",
     "firecracker_bin": "${FIRECRACKER_PATH}",
     "auth_enabled": true,
@@ -542,13 +666,28 @@ echo "  Daemon:        ${BIN_DIR}/computed"
 echo "  CLI:           ${BIN_DIR}/compute"
 echo "  Data dir:      ${DATA_DIR}"
 echo "  Config:        ${DAEMON_CONFIG}"
-echo "  Web Dashboard: http://127.0.0.1:18080/  (default login: admin / admin)"
+if [ -n "${PUBLIC_URL}" ]; then
+    echo "  Web Dashboard: ${PUBLIC_URL}/  (listen: ${LISTEN_ADDR})"
+else
+    echo "  Web Dashboard: http://${LISTEN_ADDR}/"
+fi
+if [ -n "${GENERATED_ADMIN_PASSWORD}" ]; then
+    echo "  Admin Login:   admin / ${GENERATED_ADMIN_PASSWORD}"
+    echo "                 (saved to ${ENV_FILE} with mode 0600)"
+elif [ "${EXPOSE_NETWORK}" -eq 0 ]; then
+    echo "  Admin Login:   admin / admin (local-only default)"
+fi
 echo ""
 echo "  Base images (kernel, Ubuntu 24.04 rootfs, SSH key) are installed"
 echo "  automatically by computed after startup."
 echo ""
 echo "  Check progress:  compute setup status --wait"
 echo "  Check readiness: compute doctor"
+if [ "${EXPOSE_NETWORK}" -eq 1 ]; then
+    echo "  Invite a node:   compute node invite --wait"
+else
+    echo "  Invite nodes:    sudo computed expose --restart   # expose on LAN/Tailscale first"
+fi
 if [ "${INSTALL_SCOPE}" = "user" ]; then
     case ":${PATH}:" in
         *":${BIN_DIR}:"*) ;;
