@@ -44,6 +44,7 @@ import (
 	"github.com/Rashid2G/compute/internal/store"
 	storeDB "github.com/Rashid2G/compute/internal/store/db"
 	storedb "github.com/Rashid2G/compute/internal/store/db"
+	"github.com/Rashid2G/compute/internal/tailscale"
 	"github.com/Rashid2G/compute/internal/vm"
 	"github.com/Rashid2G/compute/internal/worker"
 	"github.com/Rashid2G/compute/pkg/api"
@@ -85,6 +86,10 @@ type Server struct {
 	tailnetDomainMu     sync.RWMutex
 	tailnetDomain       string
 	tailnetDomainExpiry time.Time
+
+	tailscaleMu   sync.Mutex
+	tailscaleOpMu sync.Mutex
+	tailscaleMgr  *tailscale.Manager
 
 	eventMu             sync.RWMutex
 	eventSubs           map[chan *db.AuditEvent]struct{}
@@ -989,12 +994,16 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/v1/workers/invites", s.wrapAuth(s.handleNodeInvites))
 	s.mux.HandleFunc("/api/v1/workers/invites/", s.wrapAuth(s.handleNodeInviteActions))
 	s.mux.HandleFunc("/api/v1/workers/reachability", s.wrapAuth(s.handleNodeReachability))
+	s.mux.HandleFunc("/api/v1/workers/tailscale", s.wrapAuth(s.handleTailscaleStatus))
+	s.mux.HandleFunc("/api/v1/workers/tailscale/serve", s.wrapAuth(s.handleTailscaleServeToggle))
 	s.mux.HandleFunc("/api/v1/workers/join", s.handleNodeJoin)
 	s.mux.HandleFunc("/api/v1/nodes", s.wrapAuth(s.handleWorkers))
 	s.mux.HandleFunc("/api/v1/nodes/", s.wrapAuth(s.handleWorkerActions))
 	s.mux.HandleFunc("/api/v1/nodes/invites", s.wrapAuth(s.handleNodeInvites))
 	s.mux.HandleFunc("/api/v1/nodes/invites/", s.wrapAuth(s.handleNodeInviteActions))
 	s.mux.HandleFunc("/api/v1/nodes/reachability", s.wrapAuth(s.handleNodeReachability))
+	s.mux.HandleFunc("/api/v1/nodes/tailscale", s.wrapAuth(s.handleTailscaleStatus))
+	s.mux.HandleFunc("/api/v1/nodes/tailscale/serve", s.wrapAuth(s.handleTailscaleServeToggle))
 	s.mux.HandleFunc("/api/v1/nodes/join", s.handleNodeJoin)
 	s.mux.HandleFunc("/join/install.sh", s.handleJoinInstallScript)
 	s.mux.HandleFunc("/downloads/", s.handleWorkerDownloads)

@@ -356,11 +356,31 @@ func (s *Server) nodeReachability(r *http.Request) api.NodeReachabilityResponse 
 		candidates = append(candidates, u)
 	}
 
+	reqCtx := context.Background()
+	if r != nil {
+		reqCtx = r.Context()
+	}
+	tsStatus := s.tailscaleStatus(reqCtx)
+	var tsPtr *api.TailscaleStatusResponse
+	if tsStatus.Available || tsStatus.Error != "" || tsStatus.SecurityBlockReason != "" {
+		tsCopy := tsStatus
+		tsPtr = &tsCopy
+	}
+
 	if publicURL != "" {
 		addCandidate(publicURL)
 	}
+	if tsStatus.ServeActive && tsStatus.ServeURL != "" {
+		addCandidate(tsStatus.ServeURL)
+	}
 	if reqHost != "" && !isLoopbackHostString(reqHost) {
 		addCandidate(scheme + "://" + reqHost)
+	}
+	if tsStatus.DNSName != "" && !loopbackOnly {
+		addCandidate(fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(tsStatus.DNSName, port)))
+	}
+	if tsStatus.TailscaleIP != "" {
+		addCandidate(fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(tsStatus.TailscaleIP, port)))
 	}
 	for _, ip := range hostReachableIPsFunc() {
 		addCandidate(fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(ip, port)))
@@ -370,6 +390,8 @@ func (s *Server) nodeReachability(r *http.Request) api.NodeReachabilityResponse 
 	switch {
 	case publicURL != "":
 		recommended = publicURL
+	case tsStatus.ServeActive && tsStatus.ServeURL != "":
+		recommended = tsStatus.ServeURL
 	case reqHost != "" && !isLoopbackHostString(reqHost):
 		recommended = scheme + "://" + reqHost
 	case !loopbackOnly && len(candidates) > 0:
@@ -386,11 +408,12 @@ func (s *Server) nodeReachability(r *http.Request) api.NodeReachabilityResponse 
 		PublicURL:      publicURL,
 		RecommendedURL: strings.TrimRight(recommended, "/"),
 		CandidateURLs:  candidates,
+		Tailscale:      tsPtr,
 	}
 
-	if loopbackOnly && publicURL == "" {
+	if loopbackOnly && publicURL == "" && !(tsStatus.ServeActive && tsStatus.ServeURL != "") {
 		resp.Warning = fmt.Sprintf(
-			"Control plane is listening on loopback only (%s). Remote nodes cannot connect until Compute listens on a LAN or Tailscale address.",
+			"Control plane is listening on loopback only (%s). Remote nodes cannot connect until Compute listens on a LAN or Tailscale address or enables Tailscale Serve.",
 			listenAddr,
 		)
 		resp.Remediation = "sudo computed expose --restart"
@@ -696,8 +719,8 @@ func (s *Server) handleNodeInvites(w http.ResponseWriter, r *http.Request) {
 		resp := nodeInviteToResponse(inv)
 		resp.Token = rawToken
 		resp.ControlPlaneURL = baseURL
-		if reach.LoopbackOnly && overrideURL == "" && reach.PublicURL == "" {
-			resp.ReachabilityWarning = reach.Warning + " Run `sudo computed expose --restart` (or set COMPUTE_BIND_ADDRESS=0.0.0.0 and a strong COMPUTE_ADMIN_PASSWORD in .env for Docker)."
+		if reach.LoopbackOnly && overrideURL == "" && reach.PublicURL == "" && reach.Warning != "" {
+			resp.ReachabilityWarning = reach.Warning + " Run `sudo computed expose --restart` or enable Tailscale Serve."
 		} else if isLoopbackURL(baseURL) {
 			resp.ReachabilityWarning = fmt.Sprintf(
 				"The invite command points to a loopback address (%s), which only works on this same machine. Specify a reachable LAN, Tailscale, or public control-plane URL for remote nodes.",
