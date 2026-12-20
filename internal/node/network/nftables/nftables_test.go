@@ -417,6 +417,85 @@ func TestTeardownLegacyRules(t *testing.T) {
 	}
 }
 
+func TestTeardownLegacyBridgeRules(t *testing.T) {
+	var deleted []string
+	var flushed []string
+	runner := func(name string, args ...string) ([]byte, error) {
+		cmd := name + " " + strings.Join(args, " ")
+		if name == "iptables" && len(args) >= 3 && args[0] == "-w" && args[1] == "-S" {
+			switch args[2] {
+			case "INPUT":
+				return []byte(strings.Join([]string{
+					"-P INPUT ACCEPT",
+					"-A INPUT -i mft3br0 -j COMPUTE_HOST_IN",
+					"-A INPUT -j ts-input",
+				}, "\n")), nil
+			case "FORWARD":
+				return []byte(strings.Join([]string{
+					"-P FORWARD ACCEPT",
+					"-A FORWARD -i mft3br0 ! -o mft3br0 -j COMPUTE_EGRESS",
+					"-A FORWARD -d 169.254.0.0/16 -i mft3br0 -j DROP",
+					"-A FORWARD -s 172.16.0.2/32 ! -o mft3br0 -j DROP",
+					"-A FORWARD -d 172.16.0.2/32 ! -i mft3br0 -j DROP",
+					"-A FORWARD -i mftap-abc123 -o mftap-+ -j DROP",
+					"-A FORWARD -o mft3br0 -m state --state RELATED,ESTABLISHED -j ACCEPT",
+					"-A FORWARD -j DOCKER-USER",
+					"-A FORWARD -i docker0 ! -o docker0 -j ACCEPT",
+					"-A FORWARD -j ts-forward",
+				}, "\n")), nil
+			}
+		}
+		if name == "iptables" && len(args) >= 5 && args[0] == "-w" && args[1] == "-t" && args[2] == "nat" && args[3] == "-S" && args[4] == "POSTROUTING" {
+			return []byte(strings.Join([]string{
+				"-P POSTROUTING ACCEPT",
+				"-A POSTROUTING -s 172.17.0.0/16 ! -o docker0 -j MASQUERADE",
+				"-A POSTROUTING -j ts-postrouting",
+				"-A POSTROUTING -s 172.16.0.0/16 ! -o mft3br0 -j MASQUERADE",
+			}, "\n")), nil
+		}
+		if strings.Contains(cmd, " -D ") {
+			deleted = append(deleted, cmd)
+		}
+		if strings.Contains(cmd, " -X ") {
+			flushed = append(flushed, cmd)
+		}
+		return nil, nil
+	}
+
+	if err := TeardownLegacyBridgeRules("mft3br0", runner); err != nil {
+		t.Fatalf("TeardownLegacyBridgeRules failed: %v", err)
+	}
+
+	deletedJoined := strings.Join(deleted, "\n")
+	for _, want := range []string{
+		"iptables -w -D INPUT -i mft3br0 -j COMPUTE_HOST_IN",
+		"iptables -w -D FORWARD -i mft3br0 ! -o mft3br0 -j COMPUTE_EGRESS",
+		"iptables -w -D FORWARD -d 169.254.0.0/16 -i mft3br0 -j DROP",
+		"iptables -w -D FORWARD -s 172.16.0.2/32 ! -o mft3br0 -j DROP",
+		"iptables -w -D FORWARD -d 172.16.0.2/32 ! -i mft3br0 -j DROP",
+		"iptables -w -D FORWARD -i mftap-abc123 -o mftap-+ -j DROP",
+		"iptables -w -D FORWARD -o mft3br0 -m state --state RELATED,ESTABLISHED -j ACCEPT",
+		"iptables -w -t nat -D POSTROUTING -s 172.16.0.0/16 ! -o mft3br0 -j MASQUERADE",
+	} {
+		if !strings.Contains(deletedJoined, want) {
+			t.Errorf("expected delete command %q, got:\n%s", want, deletedJoined)
+		}
+	}
+
+	for _, forbidden := range []string{"docker0", "DOCKER-USER", "ts-input", "ts-forward", "ts-postrouting"} {
+		if strings.Contains(deletedJoined, forbidden) {
+			t.Errorf("TeardownLegacyBridgeRules must not delete unrelated rule containing %q; got:\n%s", forbidden, deletedJoined)
+		}
+	}
+
+	flushedJoined := strings.Join(flushed, "\n")
+	for _, chain := range []string{"COMPUTE_EGRESS", "COMPUTE_HOST_IN"} {
+		if !strings.Contains(flushedJoined, chain) {
+			t.Errorf("expected legacy chain %q to be removed, got:\n%s", chain, flushedJoined)
+		}
+	}
+}
+
 func TestFirewall_ApplyAtomicIntegration(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("skipping nftables test requiring root/CAP_NET_ADMIN privileges")

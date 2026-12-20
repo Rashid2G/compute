@@ -130,9 +130,8 @@ func (m *Manager) reconcileNFTablesLocked(ctx context.Context) error {
 	}
 	if !m.legacyCleaned {
 		m.legacyCleaned = true
-		_ = nftfw.TeardownLegacyRules(func(name string, args ...string) error {
-			_, err := m.runner.Run(ctx, name, args...)
-			return err
+		_ = nftfw.TeardownLegacyBridgeRules(m.cfg.BridgeName, func(name string, args ...string) ([]byte, error) {
+			return m.runner.Run(ctx, name, args...)
 		})
 	}
 	cfg := m.buildNFTablesConfigLocked()
