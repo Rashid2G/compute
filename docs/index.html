@@ -239,6 +239,8 @@
             <div class="code-block">
               <div class="code-header"><span>1. install computed + CLI and enable computed.service on boot (no Docker required)</span><button class="copy-btn" type="button">Copy</button></div>
               <pre><code>curl -fsSL https://raw.githubusercontent.com/Rashid2G/compute/main/scripts/install.sh | sudo bash -s -- --systemd
+# or from a local checkout:
+sudo ./scripts/install.sh --systemd
 compute setup status --wait
 compute doctor</code></pre>
             </div>
