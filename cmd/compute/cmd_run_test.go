@@ -654,3 +654,122 @@ func TestComputeRunEphemeralCloneCleanup(t *testing.T) {
 		t.Fatal("ephemeral run should not overwrite host .compute-sync-manifest")
 	}
 }
+
+func TestComputeRun_ScanBeforeResolveAndRootAptAndRuntimeOverride(t *testing.T) {
+	t.Run("workspace scan error fails before calling daemon", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "compute.json"), []byte(`{"name":"scan-fail","runtime":"firecracker"}`), 0o644); err != nil {
+			t.Fatalf("write compute.json: %v", err)
+		}
+		outside := filepath.Join(t.TempDir(), "outside.txt")
+		if err := os.WriteFile(outside, []byte("x"), 0o644); err != nil {
+			t.Fatalf("write outside: %v", err)
+		}
+		if err := os.Symlink(outside, filepath.Join(dir, "badlink")); err != nil {
+			t.Fatalf("symlink: %v", err)
+		}
+
+		var daemonCalls int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			daemonCalls++
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+
+		c := NewDaemonClientWithAuth(srv.URL, "test-key")
+		var out, errBuf bytes.Buffer
+		code := runProjectCommand(context.Background(), c, dir, []string{"--", "echo", "hi"}, &out, &errBuf)
+		if code == 0 {
+			t.Fatal("expected non-zero exit code on workspace scan failure")
+		}
+		if daemonCalls != 0 {
+			t.Fatalf("expected zero daemon calls when workspace scan fails, got %d", daemonCalls)
+		}
+	})
+
+	t.Run("apt installs run as root with generous timeout and --runtime podman clears ubuntu-24", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgJSON := `{
+  "name": "pkg-demo",
+  "runtime": "firecracker",
+  "image": "ubuntu-24",
+  "dependencies": {
+    "apt": ["make"],
+    "setup": ["echo user-setup"]
+  },
+  "lifecycle": "warm"
+}`
+		if err := os.WriteFile(filepath.Join(dir, "compute.json"), []byte(cfgJSON), 0o644); err != nil {
+			t.Fatalf("write compute.json: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "main.txt"), []byte("hi\n"), 0o644); err != nil {
+			t.Fatalf("write main.txt: %v", err)
+		}
+
+		var (
+			createdReq vm.CreateRequest
+			execReqs   []vm.ExecRequest
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/workers":
+				_ = json.NewEncoder(w).Encode([]*db.WorkerNode{{ID: "n1", Status: "ready", Arch: "amd64"}})
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/project-envs/resolve":
+				_ = json.NewEncoder(w).Encode(ProjectEnvResolveResponse{
+					Environment:   &ProjectEnvRecord{ID: "penv_1", Status: "building"},
+					CacheHit:      false,
+					LeaseAcquired: true,
+					LeaseToken:    "tok-1",
+					TargetArch:    "amd64",
+				})
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/vms":
+				_ = json.NewDecoder(r.Body).Decode(&createdReq)
+				_ = json.NewEncoder(w).Encode(&db.VM{ID: "vm-pod-1", Status: "running", Runtime: "podman"})
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/files/mkdir"):
+				w.WriteHeader(http.StatusOK)
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/files/write"):
+				w.WriteHeader(http.StatusOK)
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/vms/vm-pod-1/exec":
+				var req vm.ExecRequest
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				execReqs = append(execReqs, req)
+				_ = json.NewEncoder(w).Encode(vm.ExecResponse{Stdout: "ok\n", ExitCode: 0})
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/ready"):
+				_ = json.NewEncoder(w).Encode(ProjectEnvRecord{ID: "penv_1", Status: "ready"})
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/release-lease"):
+				w.WriteHeader(http.StatusOK)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		c := NewDaemonClientWithAuth(srv.URL, "test-key")
+		var out, errBuf bytes.Buffer
+		if code := runProjectCommand(context.Background(), c, dir, []string{"--runtime", "podman", "--", "echo", "ok"}, &out, &errBuf); code != 0 {
+			t.Fatalf("run failed (%d): %s", code, errBuf.String())
+		}
+		if createdReq.Runtime != "podman" || createdReq.Image != "" {
+			t.Fatalf("expected runtime=podman with cleared firecracker default image, got runtime=%q image=%q", createdReq.Runtime, createdReq.Image)
+		}
+		var sawAptRoot, sawUserSetup bool
+		for _, er := range execReqs {
+			if strings.Contains(er.Command, "apt-get install") {
+				if er.User != "root" || er.Timeout < 300 {
+					t.Fatalf("expected apt-get install to run as root with timeout >= 300, got user=%q timeout=%d", er.User, er.Timeout)
+				}
+				sawAptRoot = true
+			}
+			if er.Command == "echo user-setup" {
+				if er.User != "" || er.Timeout < 300 {
+					t.Fatalf("expected user setup to run as default user with timeout >= 300, got user=%q timeout=%d", er.User, er.Timeout)
+				}
+				sawUserSetup = true
+			}
+		}
+		if !sawAptRoot || !sawUserSetup {
+			t.Fatalf("expected both apt root (%v) and user setup (%v) steps; execs=%+v", sawAptRoot, sawUserSetup, execReqs)
+		}
+	})
+}

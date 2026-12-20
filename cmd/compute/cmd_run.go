@@ -118,7 +118,16 @@ func runProjectCommand(ctx context.Context, client *DaemonClient, cwd string, ar
 			fmt.Fprintf(stderr, "Error: invalid --runtime %q: %v\n", *runtimeOverride, normErr)
 			return 2
 		}
+		prevRuntime := cfg.Runtime
 		cfg.Runtime = string(kind)
+		// If overriding away from Firecracker while using its default image name,
+		// clear the image so the daemon applies the target runtime's default image.
+		if prevRuntime != cfg.Runtime {
+			imgLower := strings.ToLower(strings.TrimSpace(cfg.Image))
+			if prevRuntime == string(runtime.KindFirecracker) && (imgLower == "ubuntu-24" || imgLower == "ubuntu-24.04") {
+				cfg.Image = ""
+			}
+		}
 	}
 	if *noInternet {
 		cfg.Network.EgressDuringRun = "none"
@@ -134,6 +143,14 @@ func runProjectCommand(ctx context.Context, client *DaemonClient, cwd string, ar
 			k, v, _ := strings.Cut(kv, "=")
 			cfg.Dependencies.Env[strings.TrimSpace(k)] = v
 		}
+	}
+
+	// Scan the local workspace before acquiring a lease or creating a sandbox so
+	// local workspace errors fail fast without leaking daemon resources.
+	currManifest, err := project.ScanWorkspace(projectRoot, cfg.Workspace)
+	if err != nil {
+		fmt.Fprintf(stderr, "Error scanning workspace: %v\n", err)
+		return 1
 	}
 
 	targetArch := resolveProjectTargetArch(ctx, client, *archOverride)
@@ -190,7 +207,7 @@ func runProjectCommand(ctx context.Context, client *DaemonClient, cwd string, ar
 	var vmID string
 	reuseWarmVM := false
 	cleanupVM := false
-	createdNewVM := false
+	freshlyStarted := false
 
 	createReq := vm.CreateRequest{
 		Name:             sandboxNameForProject(cfg.Name, envHash, *fresh || resolveRes.EphemeralCloneRequired),
@@ -217,11 +234,13 @@ func runProjectCommand(ctx context.Context, client *DaemonClient, cwd string, ar
 					fmt.Fprintf(stderr, "Error starting warm sandbox %s: %v\n", vmID, err)
 					return 1
 				}
+				freshlyStarted = true
 			case "saved":
 				if _, err := client.ResumeVM(ctx, vmID); err != nil {
 					fmt.Fprintf(stderr, "Error resuming warm sandbox %s: %v\n", vmID, err)
 					return 1
 				}
+				freshlyStarted = true
 			}
 		}
 
@@ -233,6 +252,7 @@ func runProjectCommand(ctx context.Context, client *DaemonClient, cwd string, ar
 		}
 		vmID = cloned.ID
 		cleanupVM = true
+		freshlyStarted = true
 
 	default:
 		created, createErr := client.CreateVM(ctx, createReq)
@@ -241,7 +261,7 @@ func runProjectCommand(ctx context.Context, client *DaemonClient, cwd string, ar
 			return 1
 		}
 		vmID = created.ID
-		createdNewVM = true
+		freshlyStarted = true
 		if *fresh || resolveRes.EphemeralCloneRequired || strings.EqualFold(cfg.Lifecycle, "ephemeral") || !resolveRes.LeaseAcquired {
 			cleanupVM = true
 		}
@@ -267,11 +287,6 @@ func runProjectCommand(ctx context.Context, client *DaemonClient, cwd string, ar
 		prevManifest = project.SyncManifest{Files: map[string]string{}}
 	}
 
-	currManifest, err := project.ScanWorkspace(projectRoot, cfg.Workspace)
-	if err != nil {
-		fmt.Fprintf(stderr, "Error scanning workspace: %v\n", err)
-		return 1
-	}
 	changed, deleted := project.ComputeSyncDelta(prevManifest, currManifest)
 
 	workdir := cfg.Workspace.Workdir
@@ -279,7 +294,7 @@ func runProjectCommand(ctx context.Context, client *DaemonClient, cwd string, ar
 		workdir = project.DefaultWorkdir
 	}
 
-	if err := syncWorkspaceDelta(ctx, client, vmID, projectRoot, workdir, changed, deleted); err != nil {
+	if err := syncWorkspaceDelta(ctx, client, vmID, projectRoot, workdir, changed, deleted, freshlyStarted); err != nil {
 		fmt.Fprintf(stderr, "Error syncing workspace: %v\n", err)
 		return 1
 	}
@@ -292,8 +307,8 @@ func runProjectCommand(ctx context.Context, client *DaemonClient, cwd string, ar
 		}
 	}
 
-	// Provision dependencies on a freshly created warm/new cache-miss sandbox.
-	if createdNewVM && !resolveRes.CacheHit {
+	// Provision dependencies on a freshly created or unready cache-miss sandbox.
+	if !resolveRes.CacheHit {
 		if err := runProjectSetup(ctx, client, vmID, workdir, cfg, stderr); err != nil {
 			fmt.Fprintf(stderr, "Error provisioning environment: %v\n", err)
 			return 1
@@ -324,6 +339,7 @@ func runProjectCommand(ctx context.Context, client *DaemonClient, cwd string, ar
 		Command: execCmd,
 		WorkDir: workdir,
 		Env:     execEnv,
+		Timeout: 1800,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "Error executing command in sandbox %s: %v\n", vmID, err)
@@ -371,9 +387,52 @@ func runProjectCommand(ctx context.Context, client *DaemonClient, cwd string, ar
 	return execResp.ExitCode
 }
 
-func syncWorkspaceDelta(ctx context.Context, client *DaemonClient, vmID, projectRoot, workdir string, changed, deleted []string) error {
-	if err := client.MkdirFile(ctx, vmID, workdir); err != nil {
-		return fmt.Errorf("ensure workdir %s: %w", workdir, err)
+func isTransientGuestBootError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"connection refused",
+		"connection reset",
+		"no route to host",
+		"timed out",
+		"timeout",
+		"not ready",
+		"broken pipe",
+		"eof",
+		"ssh_exchange_identification",
+		"banner exchange",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func syncWorkspaceDelta(ctx context.Context, client *DaemonClient, vmID, projectRoot, workdir string, changed, deleted []string, waitBoot bool) error {
+	mkdirErr := client.MkdirFile(ctx, vmID, workdir)
+	if mkdirErr != nil && waitBoot && isTransientGuestBootError(mkdirErr) {
+		deadline := time.Now().Add(45 * time.Second)
+		delay := 500 * time.Millisecond
+		for time.Now().Before(deadline) {
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("ensure workdir %s: %w", workdir, ctx.Err())
+			case <-time.After(delay):
+			}
+			mkdirErr = client.MkdirFile(ctx, vmID, workdir)
+			if mkdirErr == nil || !isTransientGuestBootError(mkdirErr) {
+				break
+			}
+			if delay < 2*time.Second {
+				delay += 250 * time.Millisecond
+			}
+		}
+	}
+	if mkdirErr != nil {
+		return fmt.Errorf("ensure workdir %s: %w", workdir, mkdirErr)
 	}
 
 	if len(changed) > 0 {
@@ -390,6 +449,7 @@ func syncWorkspaceDelta(ctx context.Context, client *DaemonClient, vmID, project
 		resp, err := client.ExecVM(ctx, vmID, vm.ExecRequest{
 			Command: extractCmd,
 			WorkDir: workdir,
+			Timeout: 600,
 		})
 		if err != nil {
 			return fmt.Errorf("extract delta archive: %w", err)
@@ -412,6 +472,7 @@ func syncWorkspaceDelta(ctx context.Context, client *DaemonClient, vmID, project
 		resp, err := client.ExecVM(ctx, vmID, vm.ExecRequest{
 			Command: rmCmd,
 			WorkDir: workdir,
+			Timeout: 300,
 		})
 		if err != nil {
 			return fmt.Errorf("remove deleted files: %w", err)
@@ -424,32 +485,48 @@ func syncWorkspaceDelta(ctx context.Context, client *DaemonClient, vmID, project
 	return nil
 }
 
+type setupStep struct {
+	command string
+	asRoot  bool
+}
+
 func runProjectSetup(ctx context.Context, client *DaemonClient, vmID, workdir string, cfg *project.Config, stderr io.Writer) error {
-	var cmds []string
+	var steps []setupStep
 	if len(cfg.Dependencies.Apt) > 0 {
 		pkgs := make([]string, 0, len(cfg.Dependencies.Apt))
 		for _, p := range cfg.Dependencies.Apt {
 			pkgs = append(pkgs, shellQuote(p))
 		}
-		cmds = append(cmds, "DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "+strings.Join(pkgs, " "))
+		steps = append(steps, setupStep{
+			command: "DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq " + strings.Join(pkgs, " "),
+			asRoot:  true,
+		})
 	}
 	if len(cfg.Dependencies.Apk) > 0 {
 		pkgs := make([]string, 0, len(cfg.Dependencies.Apk))
 		for _, p := range cfg.Dependencies.Apk {
 			pkgs = append(pkgs, shellQuote(p))
 		}
-		cmds = append(cmds, "apk add --no-cache "+strings.Join(pkgs, " "))
+		steps = append(steps, setupStep{
+			command: "apk add --no-cache " + strings.Join(pkgs, " "),
+			asRoot:  true,
+		})
 	}
 	if len(cfg.Dependencies.Dnf) > 0 {
 		pkgs := make([]string, 0, len(cfg.Dependencies.Dnf))
 		for _, p := range cfg.Dependencies.Dnf {
 			pkgs = append(pkgs, shellQuote(p))
 		}
-		cmds = append(cmds, "dnf install -y "+strings.Join(pkgs, " "))
+		steps = append(steps, setupStep{
+			command: "dnf install -y " + strings.Join(pkgs, " "),
+			asRoot:  true,
+		})
 	}
-	cmds = append(cmds, cfg.Dependencies.Setup...)
+	for _, cmd := range cfg.Dependencies.Setup {
+		steps = append(steps, setupStep{command: cmd, asRoot: false})
+	}
 
-	if len(cmds) == 0 {
+	if len(steps) == 0 {
 		return nil
 	}
 
@@ -466,21 +543,30 @@ func runProjectSetup(ctx context.Context, client *DaemonClient, vmID, workdir st
 		setupEnv[k] = v
 	}
 
-	for _, cmd := range cmds {
-		trimmed := strings.TrimSpace(cmd)
+	for _, step := range steps {
+		trimmed := strings.TrimSpace(step.command)
 		if trimmed == "" {
 			continue
 		}
-		resp, err := client.ExecVM(ctx, vmID, vm.ExecRequest{
+		req := vm.ExecRequest{
 			Command: trimmed,
 			WorkDir: workdir,
 			Env:     setupEnv,
-		})
+			Timeout: 600,
+		}
+		if step.asRoot {
+			req.User = "root"
+		}
+		resp, err := client.ExecVM(ctx, vmID, req)
 		if err != nil {
 			return fmt.Errorf("setup command failed: %w", err)
 		}
 		if resp.ExitCode != 0 {
-			return fmt.Errorf("setup command exited %d: %s", resp.ExitCode, strings.TrimSpace(resp.Stderr))
+			detail := strings.TrimSpace(resp.Stderr)
+			if detail == "" {
+				detail = strings.TrimSpace(resp.Stdout)
+			}
+			return fmt.Errorf("setup command exited %d: %s", resp.ExitCode, detail)
 		}
 		if resp.Stderr != "" && stderr != nil {
 			// Keep setup output quiet unless errors occur; no secrets are present here.
@@ -529,6 +615,7 @@ func pullProjectOutputs(ctx context.Context, client *DaemonClient, vmID, workdir
 	resp, err := client.ExecVM(ctx, vmID, vm.ExecRequest{
 		Command: tarCmd,
 		WorkDir: workdir,
+		Timeout: 600,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("archive outputs: %w", err)

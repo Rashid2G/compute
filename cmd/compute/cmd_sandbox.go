@@ -1287,7 +1287,7 @@ func handleExecCommand(ctx context.Context, client *DaemonClient, args []string)
 	noStream := execCmd.Bool("no-stream", false, "Buffer output and print it only when the command finishes")
 	jsonOut := execCmd.Bool("json", false, "Print the buffered result as JSON (implies --no-stream)")
 	timeout := execCmd.Int("timeout", 0, "Command timeout in seconds (0 = no timeout while streaming)")
-	userFlag := execCmd.String("user", "", "SSH user (default: compute)")
+	userFlag := execCmd.String("user", "", "Guest user (default: compute for VMs, image default for containers)")
 
 	const usage = "Usage: compute sandbox exec [flags] [user@]<name|id> [--] <command...>"
 	if err := execCmd.Parse(args); err != nil {
@@ -1299,7 +1299,7 @@ func handleExecCommand(ctx context.Context, client *DaemonClient, args []string)
 	}
 
 	target := rest[0]
-	user := "compute"
+	user := ""
 	if *userFlag != "" {
 		user = *userFlag
 	}

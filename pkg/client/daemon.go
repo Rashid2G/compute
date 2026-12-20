@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -77,18 +76,12 @@ func normalizeDaemonEndpoint(endpoint string) (string, *http.Transport) {
 }
 
 func loadDefaultAPIKey() string {
-	if key := os.Getenv("COMPUTE_API_KEY"); key != "" {
+	if key := strings.TrimSpace(os.Getenv("COMPUTE_API_KEY")); key != "" {
 		return key
 	}
-	if home, err := os.UserHomeDir(); err == nil {
-		cfgFile := filepath.Join(home, ".compute", "config.json")
-		if data, err := os.ReadFile(cfgFile); err == nil {
-			var conf struct {
-				APIKey string `json:"api_key"`
-			}
-			if json.Unmarshal(data, &conf) == nil && conf.APIKey != "" {
-				return conf.APIKey
-			}
+	for _, cfgFile := range ResolveCLIConfigReadPaths() {
+		if key := readAPIKeyFromFile(cfgFile); key != "" {
+			return key
 		}
 	}
 	return ""
@@ -221,13 +214,13 @@ func (c *DaemonClient) GetCapabilities(ctx context.Context) (*api.ClusterCapabil
 
 func (c *DaemonClient) CreateVM(ctx context.Context, req vm.CreateRequest) (*db.VM, error) {
 	var v db.VM
-	err := c.doRequest(ctx, http.MethodPost, "/api/v1/vms", req, &v)
+	err := c.doRequestWithClient(ctx, c.streamClient, http.MethodPost, "/api/v1/vms", req, &v)
 	return &v, err
 }
 
 func (c *DaemonClient) CloneVM(ctx context.Context, id string, req vm.CreateRequest) (*db.VM, error) {
 	var v db.VM
-	err := c.doRequest(ctx, http.MethodPost, "/api/v1/vms/"+id+"/clone", req, &v)
+	err := c.doRequestWithClient(ctx, c.streamClient, http.MethodPost, "/api/v1/vms/"+id+"/clone", req, &v)
 	return &v, err
 }
 
@@ -251,7 +244,7 @@ func (c *DaemonClient) GetVM(ctx context.Context, id string) (*db.VM, error) {
 
 func (c *DaemonClient) RunVM(ctx context.Context, id string) (*db.VM, error) {
 	var v db.VM
-	err := c.doRequest(ctx, http.MethodPost, "/api/v1/vms/"+id+"/run", nil, &v)
+	err := c.doRequestWithClient(ctx, c.streamClient, http.MethodPost, "/api/v1/vms/"+id+"/run", nil, &v)
 	return &v, err
 }
 
@@ -477,7 +470,7 @@ func (c *DaemonClient) GetQueue(ctx context.Context) (*QueueResponse, error) {
 
 func (c *DaemonClient) ExecVM(ctx context.Context, id string, req vm.ExecRequest) (*vm.ExecResponse, error) {
 	var res vm.ExecResponse
-	err := c.doRequest(ctx, http.MethodPost, "/api/v1/vms/"+id+"/exec", req, &res)
+	err := c.doRequestWithClient(ctx, c.streamClient, http.MethodPost, "/api/v1/vms/"+id+"/exec", req, &res)
 	return &res, err
 }
 
@@ -1261,7 +1254,7 @@ func (c *DaemonClient) WriteFile(ctx context.Context, sandboxID, path, content, 
 		"content": content,
 		"format":  format,
 	}
-	return c.doRequest(ctx, http.MethodPost, "/api/v1/sandboxes/"+sandboxID+"/files/write", req, nil)
+	return c.doRequestWithClient(ctx, c.streamClient, http.MethodPost, "/api/v1/sandboxes/"+sandboxID+"/files/write", req, nil)
 }
 
 func (c *DaemonClient) MkdirFile(ctx context.Context, sandboxID, path string) error {
@@ -1286,7 +1279,7 @@ func (c *DaemonClient) ReadFileDetails(ctx context.Context, sandboxID, path, for
 		q.Set("format", format)
 	}
 	var res SandboxFileReadResult
-	err := c.doRequest(ctx, http.MethodGet, "/api/v1/sandboxes/"+sandboxID+"/files/read?"+q.Encode(), nil, &res)
+	err := c.doRequestWithClient(ctx, c.streamClient, http.MethodGet, "/api/v1/sandboxes/"+sandboxID+"/files/read?"+q.Encode(), nil, &res)
 	if err != nil {
 		return nil, err
 	}

@@ -850,3 +850,54 @@ func TestExportTemplateAndSuspendResume(t *testing.T) {
 		}
 	})
 }
+
+func TestDriverStart_CgroupfsNormalizationAndStringCmd(t *testing.T) {
+	var runArgs []string
+	runner := &fakeRunner{
+		runFn: func(_ context.Context, spec CommandSpec) (CommandResult, error) {
+			switch spec.Args[0] {
+			case "info":
+				return CommandResult{Stdout: []byte(`{"host":{"cgroupManager":"cgroupfs","security":{"rootless":false}},"store":{"graphRoot":"/var/lib/compute/containers/storage"}}`)}, nil
+			case "run":
+				runArgs = append([]string(nil), spec.Args...)
+				return CommandResult{Stdout: []byte("cid-cgfs\n")}, nil
+			case "inspect":
+				return CommandResult{Stdout: managedInspectJSON("cid-cgfs", "sb-cgfs", "running", true, false, 4321)}, nil
+			}
+			return CommandResult{}, nil
+		},
+	}
+
+	// Do NOT call Probe before Start — verify lazy ensureHostInfo detects cgroupfs
+	// and normalizes /compute.slice -> /compute, and accepts string runtime_config.cmd.
+	d := New(Config{
+		Runner:  runner,
+		NetNS:   &fakeNetNS{},
+		GetEUID: func() int { return 0 },
+	})
+	prep := &runtime.PreparedSandbox{
+		ID:   "sb-cgfs",
+		Kind: runtime.KindPodman,
+		Metadata: map[string]string{
+			metaImage:         "ubuntu:24.04",
+			metaRuntimeConfig: `{"cmd":"echo hello && sleep 60"}`,
+		},
+	}
+	handle, err := d.Start(context.Background(), prep, nil)
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	if handle.RuntimeID != "cid-cgfs" || handle.PID != 4321 {
+		t.Fatalf("unexpected handle: %+v", handle)
+	}
+	joined := strings.Join(runArgs, " ")
+	if !strings.Contains(joined, "--cgroup-parent=/compute ") && !strings.HasSuffix(joined, "--cgroup-parent=/compute") {
+		t.Fatalf("expected cgroupfs-normalized --cgroup-parent=/compute, got: %s", joined)
+	}
+	if strings.Contains(joined, ".slice") {
+		t.Fatalf("cgroupfs run args must not pass a .slice parent: %s", joined)
+	}
+	if !strings.Contains(joined, "ubuntu:24.04 /bin/sh -c echo hello && sleep 60") {
+		t.Fatalf("expected normalized string cmd in run args, got: %s", joined)
+	}
+}

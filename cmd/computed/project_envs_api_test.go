@@ -97,7 +97,19 @@ func TestProjectEnv_ResolveReadyCacheHitRebuildDelete(t *testing.T) {
 	if missResp.Environment.Status != "building" {
 		t.Fatalf("expected status=building, got %q", missResp.Environment.Status)
 	}
+	if !missResp.LeaseAcquired || missResp.LeaseToken == "" || missResp.EphemeralCloneRequired {
+		t.Fatalf("expected first-run warm resolve to acquire lease, got %+v", missResp)
+	}
 	envID := missResp.Environment.ID
+
+	// Release first-run lease before subsequent resolves.
+	recFirstRel := doProjectEnvJSON(t, h, http.MethodPost, "/api/v1/project-envs/"+envID+"/release-lease", api.ProjectEnvReleaseLeaseRequest{
+		ProjectKey: "github.com/acme/demo-app",
+		LeaseToken: missResp.LeaseToken,
+	})
+	if recFirstRel.Code != http.StatusOK {
+		t.Fatalf("first release status=%d body=%s", recFirstRel.Code, recFirstRel.Body.String())
+	}
 
 	// Record an older last_used_at so we can verify touch on cache hit.
 	oldTime := time.Now().UTC().Add(-2 * time.Hour)

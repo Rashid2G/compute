@@ -570,6 +570,64 @@ func TestSyncScanDeltaAndCreateTar(t *testing.T) {
 	}
 }
 
+func TestScanWorkspace_GitignoreNegationSkipsIgnoredDirsAndUnreadableChildren(t *testing.T) {
+	dir := t.TempDir()
+	mustWrite := func(rel, content string) {
+		full := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir for %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+
+	// Mirrors this repository's real .gitignore: an unanchored negation
+	// `!.env.example` alongside `/data/` and `.venv/`.
+	mustWrite(".gitignore", ".env\n.env.*\n!.env.example\n/data/\n.venv/\n")
+	mustWrite(".env", "SECRET=1\n")
+	mustWrite(".env.example", "SECRET=\n")
+	mustWrite("src/app.go", "package main\n")
+	mustWrite("data/data/state.db", "root-owned-db\n")
+
+	// Simulate root-owned 0700 directory inside ignored /data/ by removing
+	// permissions on data/data (skip chmod assertion if running as root).
+	unreadableDir := filepath.Join(dir, "data", "data")
+	if err := os.Chmod(unreadableDir, 0o000); err != nil {
+		t.Fatalf("chmod unreadable dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(unreadableDir, 0o700) })
+
+	// Also place an external symlink inside an ignored .venv directory (like Python venvs).
+	outsideBin := filepath.Join(t.TempDir(), "python3")
+	if err := os.WriteFile(outsideBin, []byte("bin"), 0o755); err != nil {
+		t.Fatalf("write outside bin: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, ".venv", "bin"), 0o755); err != nil {
+		t.Fatalf("mkdir .venv/bin: %v", err)
+	}
+	if err := os.Symlink(outsideBin, filepath.Join(dir, ".venv", "bin", "python")); err != nil {
+		t.Fatalf("symlink venv python: %v", err)
+	}
+
+	manifest, err := ScanWorkspace(dir, WorkspaceSpec{})
+	if err != nil {
+		t.Fatalf("ScanWorkspace failed on ignored unreadable dir / venv symlink: %v", err)
+	}
+	if _, ok := manifest.Files["src/app.go"]; !ok {
+		t.Fatalf("expected src/app.go in manifest: %+v", manifest.Files)
+	}
+	if _, ok := manifest.Files[".env.example"]; !ok {
+		t.Fatalf("expected !.env.example to remain unignored: %+v", manifest.Files)
+	}
+	if _, ok := manifest.Files[".env"]; ok {
+		t.Fatalf("expected .env to be ignored")
+	}
+	if _, ok := manifest.Files["data/data/state.db"]; ok {
+		t.Fatalf("expected /data/ to be ignored")
+	}
+}
+
 func TestSafeExtractOutputs(t *testing.T) {
 	buildTar := func(entries ...tarEntry) []byte {
 		var buf bytes.Buffer

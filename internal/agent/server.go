@@ -159,6 +159,9 @@ func (s *Server) handleExec(req Request) Response {
 			exitCode = exitErr.ExitCode()
 		} else {
 			exitCode = 1
+			if stderrBuf.Len() == 0 {
+				stderrBuf.WriteString(err.Error())
+			}
 		}
 	}
 

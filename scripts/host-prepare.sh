@@ -22,7 +22,7 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 echo "==> Loading kernel modules"
-for module in tun bridge br_netfilter vhost_net nf_nat; do
+for module in tun bridge br_netfilter vhost_net vhost_vsock nf_nat; do
     if [ -d "/sys/module/${module}" ]; then
         echo "  already loaded: ${module}"
         continue

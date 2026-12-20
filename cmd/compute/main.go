@@ -87,6 +87,8 @@ func main() {
 	client := NewDaemonClient(daemonAddr)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
+	sigCtx, sigCancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer sigCancel()
 
 	switch cmd {
 	case "version", "-v", "--version", "-version":
@@ -98,7 +100,7 @@ func main() {
 		return
 
 	case "run":
-		handleRunCommand(ctx, client, cmdArgs)
+		handleRunCommand(sigCtx, client, cmdArgs)
 		return
 
 	case "env":
@@ -110,7 +112,7 @@ func main() {
 		return
 
 	case "exec":
-		handleExecCommand(ctx, client, cmdArgs)
+		handleExecCommand(sigCtx, client, cmdArgs)
 		return
 
 	case "url":
@@ -141,23 +143,23 @@ func main() {
 		return
 
 	case "sandbox", "vm":
-		handleSandboxCommand(ctx, client, cmdArgs)
+		handleSandboxCommand(sigCtx, client, cmdArgs)
 		return
 
 	case "container", "containers":
-		handleSandboxCommandWithDefaults(ctx, client, cmdArgs, "podman")
+		handleSandboxCommandWithDefaults(sigCtx, client, cmdArgs, "podman")
 		return
 
 	case "file", "files":
-		handleSandboxFileCommand(ctx, client, cmdArgs)
+		handleSandboxFileCommand(sigCtx, client, cmdArgs)
 		return
 
 	case "cp":
-		handleSandboxCpCommand(ctx, client, cmdArgs)
+		handleSandboxCpCommand(sigCtx, client, cmdArgs)
 		return
 
 	case "scp":
-		handleSandboxScpCommand(ctx, client, cmdArgs)
+		handleSandboxScpCommand(sigCtx, client, cmdArgs)
 		return
 
 	case "process", "processes", "ps":
@@ -165,7 +167,7 @@ func main() {
 		return
 
 	case "job", "jobs":
-		handleJobCommand(ctx, client, cmdArgs)
+		handleJobCommand(sigCtx, client, cmdArgs)
 		return
 
 	case "network", "net":
@@ -173,7 +175,7 @@ func main() {
 		return
 
 	case "node", "nodes", "worker", "workers":
-		handleWorkerCommand(ctx, client, cmdArgs)
+		handleWorkerCommand(sigCtx, client, cmdArgs)
 		return
 
 	case "pool", "pools":
@@ -181,7 +183,7 @@ func main() {
 		return
 
 	case "image", "images":
-		handleImageCommand(ctx, client, cmdArgs)
+		handleImageCommand(sigCtx, client, cmdArgs)
 		return
 
 	case "doctor", "check":
@@ -344,7 +346,7 @@ func main() {
 			action, target, hint := resolveFallbackDispatch(cmd, cmdArgs, cwd)
 			switch action {
 			case "script", "run":
-				exitCode := runProjectCommand(ctx, client, cwd, target, os.Stdout, os.Stderr)
+				exitCode := runProjectCommand(sigCtx, client, cwd, target, os.Stdout, os.Stderr)
 				if exitCode != 0 {
 					os.Exit(exitCode)
 				}

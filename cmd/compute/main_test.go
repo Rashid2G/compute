@@ -117,7 +117,8 @@ func TestCLIValidation(t *testing.T) {
 	for _, args := range [][]string{{"sandbox", "start"}, {"sandbox", "delete"}, {"bogus"}} {
 		t.Run(strings.Join(args, "_"), func(t *testing.T) {
 			cmd := exec.Command(os.Args[0], "-test.run=TestCLIHelperProcess", "--", strings.Join(args, " "))
-			cmd.Env = append(os.Environ(), "COMPUTE_TEST_HELPER=1")
+			cmd.Dir = t.TempDir()
+			cmd.Env = append(os.Environ(), "COMPUTE_TEST_HELPER=1", "COMPUTE_DAEMON=127.0.0.1:1")
 			out, err := cmd.CombinedOutput()
 			if err == nil {
 				t.Fatalf("command unexpectedly succeeded: %s", out)
@@ -855,7 +856,8 @@ func TestCLIErrorExplanationAndAvailableCommands(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			cmd := exec.Command(os.Args[0], "-test.run=TestCLIHelperProcess", "--", tc.args)
-			cmd.Env = append(os.Environ(), "COMPUTE_TEST_HELPER=1")
+			cmd.Dir = t.TempDir()
+			cmd.Env = append(os.Environ(), "COMPUTE_TEST_HELPER=1", "COMPUTE_DAEMON=127.0.0.1:1")
 			out, err := cmd.CombinedOutput()
 			if err == nil {
 				t.Fatalf("expected error exit, got success: %s", out)

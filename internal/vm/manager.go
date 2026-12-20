@@ -4421,7 +4421,28 @@ func (m *Manager) newSSHExec(ctx context.Context, vmID string, req ExecRequest) 
 	if vm.SSHKeyPath != "" {
 		sshArgs = append(sshArgs, "-i", vm.SSHKeyPath)
 	}
-	command := `if [ -f "$HOME/.compute-env" ]; then set -a; . "$HOME/.compute-env"; set +a; elif [ -f "/home/compute/.compute-env" ]; then set -a; . "/home/compute/.compute-env"; set +a; fi; ` + req.Command
+	envInit := `if [ -f "$HOME/.compute-env" ]; then set -a; . "$HOME/.compute-env"; set +a; elif [ -f "/home/compute/.compute-env" ]; then set -a; . "/home/compute/.compute-env"; set +a; fi; `
+	var cmdParts []string
+	if len(req.Env) > 0 {
+		keys := make([]string, 0, len(req.Env))
+		for k := range req.Env {
+			if isValidShellEnvKey(k) {
+				keys = append(keys, k)
+			}
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			cmdParts = append(cmdParts, fmt.Sprintf("export %s=%s", k, shellQuoteVM(req.Env[k])))
+		}
+	}
+	if wd := strings.TrimSpace(req.WorkDir); wd != "" {
+		cmdParts = append(cmdParts, fmt.Sprintf("cd %s", shellQuoteVM(wd)))
+	}
+	command := envInit
+	if len(cmdParts) > 0 {
+		command += strings.Join(cmdParts, " && ") + " && "
+	}
+	command += req.Command
 	sshArgs = append(sshArgs, fmt.Sprintf("%s@%s", user, vm.IPAddress), command)
 
 	return exec.CommandContext(execCtx, "ssh", sshArgs...), execCtx, cancel, nil
@@ -4583,6 +4604,25 @@ func (m *Manager) ExecVMInput(ctx context.Context, vmID string, req ExecRequest,
 
 func shellQuoteVM(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func isValidShellEnvKey(k string) bool {
+	if k == "" {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		if i == 0 {
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') {
+				return false
+			}
+		} else {
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // ExecVMStream executes a remote command inside a running VM and emits output

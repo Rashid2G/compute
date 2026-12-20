@@ -118,10 +118,10 @@ func (s *Server) handleVMFiles(w http.ResponseWriter, r *http.Request, vmID stri
 		}
 
 		// Stream data into file cleanly via stdin (routes through Firecracker, Podman, or QEMU)
-		writeCmd := fmt.Sprintf("sh -c 'mkdir -p \"$(dirname \"$1\")\" && cat > \"$1\"' _ %q", req.Path)
+		writeCmd := fmt.Sprintf("sh -c 'mkdir -p \"$(dirname \"$1\")\" && cat > \"$1\"' _ %s", shellQuote(req.Path))
 		res, err := s.execOnVM(ctx, v, vm.ExecRequest{
 			Command: writeCmd,
-			Timeout: 30,
+			Timeout: 120,
 		}, bytes.NewReader(data))
 		if err != nil {
 			httpError(w, "failed to write file: "+err.Error(), http.StatusInternalServerError)
@@ -149,11 +149,20 @@ func (s *Server) handleVMFiles(w http.ResponseWriter, r *http.Request, vmID stri
 			return
 		}
 
-		mkdirCmd := fmt.Sprintf("mkdir -p %q", req.Path)
-		res, err := s.execOnVM(ctx, v, vm.ExecRequest{
-			Command: mkdirCmd,
-			Timeout: 10,
-		}, nil)
+		mkdirReq := vm.ExecRequest{
+			Command: fmt.Sprintf("mkdir -p %s", shellQuote(req.Path)),
+			Timeout: 15,
+		}
+		if !strings.EqualFold(strings.TrimSpace(v.Runtime), "podman") {
+			// Ensure directories like /workspace can be created at / and remain
+			// writable by the default non-root guest user `compute`.
+			mkdirReq.User = "root"
+			mkdirReq.Command = fmt.Sprintf(
+				`sh -c 'p="$1"; existed=0; [ -e "$p" ] && existed=1; mkdir -p "$p" && if id compute >/dev/null 2>&1; then case "$p" in /workspace|/workspace/*|/home/compute|/home/compute/*) chown compute:compute "$p" ;; *) if [ "$existed" -eq 0 ]; then chown compute:compute "$p"; fi ;; esac; fi' _ %s`,
+				shellQuote(req.Path),
+			)
+		}
+		res, err := s.execOnVM(ctx, v, mkdirReq, nil)
 		if err != nil {
 			httpError(w, "failed to create directory: "+err.Error(), http.StatusInternalServerError)
 			return
@@ -184,10 +193,10 @@ func (s *Server) handleVMFiles(w http.ResponseWriter, r *http.Request, vmID stri
 			return
 		}
 
-		rmCmd := fmt.Sprintf("rm -rf %q", path)
+		rmCmd := fmt.Sprintf("rm -rf %s", shellQuote(path))
 		res, err := s.execOnVM(ctx, v, vm.ExecRequest{
 			Command: rmCmd,
-			Timeout: 15,
+			Timeout: 30,
 		}, nil)
 		if err != nil {
 			httpError(w, "failed to delete: "+err.Error(), http.StatusInternalServerError)

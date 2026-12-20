@@ -112,13 +112,33 @@ func ScanWorkspace(root string, cfg WorkspaceSpec) (SyncManifest, error) {
 	ignoredDirs := map[string]bool{}
 
 	err = filepath.WalkDir(absRoot, func(currPath string, d fs.DirEntry, walkErr error) error {
+		relOS, relErr := filepath.Rel(absRoot, currPath)
 		if walkErr != nil {
+			if relErr == nil && relOS != "." {
+				rel := filepath.ToSlash(relOS)
+				base := path.Base(rel)
+				if base == ".git" || rel == ManifestFileName {
+					if d != nil && d.IsDir() {
+						return filepath.SkipDir
+					}
+					return nil
+				}
+				isDir := d != nil && d.IsDir()
+				parentRel := path.Dir(rel)
+				if parentRel == "." {
+					parentRel = ""
+				}
+				if matcher.isIgnored(rel, isDir) || ignoredDirs[parentRel] || isUnderIgnoredDir(rel, ignoredDirs) {
+					if isDir {
+						return filepath.SkipDir
+					}
+					return nil
+				}
+			}
 			return walkErr
 		}
-
-		relOS, err := filepath.Rel(absRoot, currPath)
-		if err != nil {
-			return err
+		if relErr != nil {
+			return relErr
 		}
 		if relOS == "." {
 			if respectGitignore {
@@ -143,14 +163,6 @@ func ScanWorkspace(root string, cfg WorkspaceSpec) (SyncManifest, error) {
 			return nil
 		}
 
-		// Reject symlink escapes; never follow or manifest in-root symlinks.
-		if d.Type()&os.ModeSymlink != 0 {
-			if err := checkSymlinkEscape(absRoot, currPath, rel); err != nil {
-				return err
-			}
-			return nil
-		}
-
 		parentRel := path.Dir(rel)
 		if parentRel == "." {
 			parentRel = ""
@@ -172,6 +184,14 @@ func ScanWorkspace(root string, cfg WorkspaceSpec) (SyncManifest, error) {
 				if !matcher.mayUnignoreUnder(rel) {
 					return filepath.SkipDir
 				}
+			}
+			return nil
+		}
+
+		// Reject symlink escapes on non-ignored paths; never follow or manifest in-root symlinks.
+		if d.Type()&os.ModeSymlink != 0 {
+			if err := checkSymlinkEscape(absRoot, currPath, rel); err != nil {
+				return err
 			}
 			return nil
 		}
@@ -602,11 +622,12 @@ func hashRegularFile(fullPath string) (string, error) {
 }
 
 type ignoreRule struct {
-	baseDir  string
-	negated  bool
-	dirOnly  bool
-	anchored bool
-	regex    *regexp.Regexp
+	baseDir    string
+	rawPattern string
+	negated    bool
+	dirOnly    bool
+	anchored   bool
+	regex      *regexp.Regexp
 }
 
 type ignoreMatcher struct {
@@ -662,11 +683,12 @@ func (m *ignoreMatcher) addPattern(baseDir, rawLine string) {
 	}
 
 	m.rules = append(m.rules, ignoreRule{
-		baseDir:  baseDir,
-		negated:  negated,
-		dirOnly:  dirOnly,
-		anchored: anchored,
-		regex:    re,
+		baseDir:    baseDir,
+		rawPattern: line,
+		negated:    negated,
+		dirOnly:    dirOnly,
+		anchored:   anchored,
+		regex:      re,
 	})
 }
 
@@ -720,14 +742,37 @@ func (m *ignoreMatcher) isExplicitlyUnignored(rel string, isDir bool) bool {
 	return matched && negated
 }
 
+func isUnderIgnoredDir(rel string, ignoredDirs map[string]bool) bool {
+	for dir := path.Dir(rel); dir != "." && dir != "" && dir != "/"; dir = path.Dir(dir) {
+		if ignoredDirs[dir] {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *ignoreMatcher) mayUnignoreUnder(dirRel string) bool {
-	// If any negation rule exists scoped inside or above dirRel, walk inside
-	// so explicit re-includes are evaluated accurately.
+	// Following gitignore semantics, an excluded directory cannot have files
+	// re-included by an unrelated unanchored negation rule (e.g. `!.env.example`
+	// at repo root must never force descending into `/data/` or `node_modules/`).
+	// Only descend when a negation rule explicitly targets a path beneath dirRel
+	// (e.g. `!build/keep.txt` or a recursive `**` negation scoped to dirRel).
+	prefix := dirRel + "/"
 	for _, r := range m.rules {
 		if !r.negated {
 			continue
 		}
-		if r.baseDir == "" || r.baseDir == dirRel || strings.HasPrefix(r.baseDir, dirRel+"/") || strings.HasPrefix(dirRel, r.baseDir+"/") {
+		if r.baseDir == dirRel || strings.HasPrefix(r.baseDir, prefix) {
+			return true
+		}
+		if !r.anchored {
+			continue
+		}
+		fullPat := r.rawPattern
+		if r.baseDir != "" {
+			fullPat = r.baseDir + "/" + fullPat
+		}
+		if strings.HasPrefix(fullPat, prefix) || strings.HasPrefix(fullPat, "**/") {
 			return true
 		}
 	}

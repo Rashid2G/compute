@@ -154,20 +154,18 @@ func buildUserDataYAML(cfg CloudInitConfig, hostname string, hasAgent bool) stri
 
 	keys := collectSSHKeys(cfg.SSHPublicKey, cfg.SSHPublicKeys)
 	username := strings.TrimSpace(cfg.Username)
-	if username != "" || len(keys) > 0 {
-		if username == "" {
-			username = "compute"
-		}
-		b.WriteString("users:\n")
-		b.WriteString("  - default\n")
-		fmt.Fprintf(&b, "  - name: %s\n", yamlQuote(username))
-		b.WriteString("    sudo: ALL=(ALL) NOPASSWD:ALL\n")
-		b.WriteString("    shell: /bin/bash\n")
-		if len(keys) > 0 {
-			b.WriteString("    ssh_authorized_keys:\n")
-			for _, k := range keys {
-				fmt.Fprintf(&b, "      - %s\n", yamlQuote(k))
-			}
+	if username == "" {
+		username = "compute"
+	}
+	b.WriteString("users:\n")
+	b.WriteString("  - default\n")
+	fmt.Fprintf(&b, "  - name: %s\n", yamlQuote(username))
+	b.WriteString("    sudo: ALL=(ALL) NOPASSWD:ALL\n")
+	b.WriteString("    shell: /bin/bash\n")
+	if len(keys) > 0 {
+		b.WriteString("    ssh_authorized_keys:\n")
+		for _, k := range keys {
+			fmt.Fprintf(&b, "      - %s\n", yamlQuote(k))
 		}
 	}
 
@@ -268,16 +266,18 @@ func buildNetworkConfigYAML(cfg CloudInitConfig) (string, error) {
 func collectSSHKeys(single string, list []string) []string {
 	seen := make(map[string]struct{})
 	out := make([]string, 0, len(list)+1)
-	add := func(k string) {
-		k = strings.TrimSpace(k)
-		if k == "" {
-			return
+	add := func(raw string) {
+		for _, k := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
+			k = strings.TrimSpace(k)
+			if k == "" {
+				continue
+			}
+			if _, ok := seen[k]; ok {
+				continue
+			}
+			seen[k] = struct{}{}
+			out = append(out, k)
 		}
-		if _, ok := seen[k]; ok {
-			return
-		}
-		seen[k] = struct{}{}
-		out = append(out, k)
 	}
 	add(single)
 	for _, k := range list {

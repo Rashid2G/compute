@@ -309,7 +309,7 @@ func (s *Server) resolveQEMUImagePath(ctx context.Context, req vm.CreateRequest,
 	}
 	return "", &httpStatusError{
 		code: http.StatusNotFound,
-		err:  fmt.Errorf("qemu image %q not found in %s (place a .qcow2/.img cloud image there or pass runtime_config.iso_path)", normalizedImage, baseDir),
+		err:  fmt.Errorf("qemu image %q not found in %s (download a cloud image e.g. `curl -fSL -o %s/ubuntu-24.04-cloudimg.img https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img` or pass runtime_config.iso_path)", normalizedImage, baseDir, baseDir),
 	}
 }
 
@@ -477,6 +477,22 @@ func (s *Server) createLocalDriverSandbox(ctx context.Context, req vm.CreateRequ
 		sandboxDir = filepath.Join(s.cfg.Images.VMsDir, internalID)
 	}
 
+	// For QEMU sandboxes, also include the daemon's internal SSH public key so
+	// `compute ssh` and SSH-backed guest operations work without requiring a user key.
+	sshPubKey := embeddedPubKey
+	if kind == cruntime.KindQEMU && strings.TrimSpace(s.cfg.Images.SSHKeyPath) != "" {
+		if pubBytes, err := os.ReadFile(s.cfg.Images.SSHKeyPath + ".pub"); err == nil {
+			internalPub := strings.TrimSpace(string(pubBytes))
+			if internalPub != "" {
+				if sshPubKey == "" {
+					sshPubKey = internalPub
+				} else if !strings.Contains(sshPubKey, internalPub) {
+					sshPubKey = sshPubKey + "\n" + internalPub
+				}
+			}
+		}
+	}
+
 	tmpVM := &db.VM{
 		ID:         externalID,
 		InternalID: internalID,
@@ -493,7 +509,7 @@ func (s *Server) createLocalDriverSandbox(ctx context.Context, req vm.CreateRequ
 		Image:        normalizedImage,
 		RootfsPath:   qemuBasePath,
 		RootDir:      sandboxDir,
-		SSHPublicKey: embeddedPubKey,
+		SSHPublicKey: sshPubKey,
 		Net:          s.buildDriverNetAttachment(tmpVM, kind),
 		Metadata:     buildDriverMetadata(kind, userCfg, driverRuntimeState{Image: normalizedImage}, req.StartupScript),
 	}

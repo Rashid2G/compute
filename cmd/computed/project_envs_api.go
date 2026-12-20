@@ -414,20 +414,20 @@ func (s *Server) handleProjectEnvResolve(w http.ResponseWriter, r *http.Request,
 			httpError(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		holder := getActor(r)
+		if holder == "" {
+			holder = ownerID
+		}
+		token, acquired := projectLeaseManagerFor(s).TryAcquire(ownerID, projectKey, holder, projectEnvLeaseTTL)
 		if warmVM != nil {
-			holder := getActor(r)
-			if holder == "" {
-				holder = ownerID
-			}
-			token, acquired := projectLeaseManagerFor(s).TryAcquire(ownerID, projectKey, holder, projectEnvLeaseTTL)
 			resp.WarmVMID = warmVM.ID
-			if acquired {
-				resp.LeaseAcquired = true
-				resp.LeaseToken = token
-			} else {
-				resp.EphemeralCloneRequired = true
-				resp.LeaseAcquired = false
-			}
+		}
+		if acquired {
+			resp.LeaseAcquired = true
+			resp.LeaseToken = token
+		} else {
+			resp.EphemeralCloneRequired = true
+			resp.LeaseAcquired = false
 		}
 	}
 

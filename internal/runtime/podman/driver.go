@@ -128,9 +128,10 @@ type Config struct {
 type Driver struct {
 	cfg Config
 
-	mu       sync.RWMutex
-	probed   bool
-	lastCaps runtime.Capabilities
+	mu            sync.RWMutex
+	probed        bool
+	lastCaps      runtime.Capabilities
+	cgroupManager string
 }
 
 var _ runtime.Driver = (*Driver)(nil)
@@ -202,13 +203,14 @@ func (d *Driver) Probe(ctx context.Context) runtime.Capabilities {
 	if err != nil || verRes.ExitCode != 0 {
 		detail := commandFailureDetail(verRes, err)
 		caps.ReasonUnavailable = fmt.Sprintf("podman unavailable: %s", detail)
-		d.storeCaps(caps)
+		d.storeCaps(caps, "")
 		return caps
 	}
 	caps.Version = firstLine(string(verRes.Stdout))
 
 	rootless := d.cfg.GetEUID() != 0
 	graphRoot := defaultGraphRoot
+	cgroupManager := ""
 
 	infoRes, infoErr := d.cfg.Runner.Run(ctx, CommandSpec{
 		Name: d.cfg.PodmanBin,
@@ -218,6 +220,7 @@ func (d *Driver) Probe(ctx context.Context) runtime.Capabilities {
 		var info podmanInfoJSON
 		if jErr := json.Unmarshal(infoRes.Stdout, &info); jErr == nil {
 			rootless = info.Host.Security.Rootless
+			cgroupManager = strings.TrimSpace(info.Host.CgroupManager)
 			if gr := strings.TrimSpace(info.Store.GraphRoot); gr != "" {
 				graphRoot = gr
 			}
@@ -234,7 +237,7 @@ func (d *Driver) Probe(ctx context.Context) runtime.Capabilities {
 		caps.SupportsBridgeNet = false
 		caps.Available = false
 		caps.ReasonUnavailable = "podman is running in rootless mode; rootful podman is required for bridge networking and pre-created netns"
-		d.storeCaps(caps)
+		d.storeCaps(caps, cgroupManager)
 		return caps
 	}
 
@@ -242,15 +245,81 @@ func (d *Driver) Probe(ctx context.Context) runtime.Capabilities {
 	caps.Features["rootless"] = false
 	caps.SupportsBridgeNet = true
 	caps.Available = true
-	d.storeCaps(caps)
+	d.storeCaps(caps, cgroupManager)
 	return caps
 }
 
-func (d *Driver) storeCaps(caps runtime.Capabilities) {
+func (d *Driver) storeCaps(caps runtime.Capabilities, cgroupManager string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.probed = true
 	d.lastCaps = caps
+	if cgroupManager != "" {
+		d.cgroupManager = cgroupManager
+	}
+}
+
+func (d *Driver) ensureHostInfo(ctx context.Context) {
+	d.mu.RLock()
+	alreadyProbed := d.probed
+	d.mu.RUnlock()
+	if alreadyProbed {
+		return
+	}
+	infoRes, infoErr := d.cfg.Runner.Run(ctx, CommandSpec{
+		Name: d.cfg.PodmanBin,
+		Args: []string{"info", "--format", "json"},
+	})
+	graphRoot := defaultGraphRoot
+	cgroupManager := ""
+	if infoErr == nil && infoRes.ExitCode == 0 && len(bytes.TrimSpace(infoRes.Stdout)) > 0 {
+		var info podmanInfoJSON
+		if jErr := json.Unmarshal(infoRes.Stdout, &info); jErr == nil {
+			cgroupManager = strings.TrimSpace(info.Host.CgroupManager)
+			if gr := strings.TrimSpace(info.Store.GraphRoot); gr != "" {
+				graphRoot = gr
+			}
+		}
+	}
+	xfsPQuota := d.detectXFSPQuota(graphRoot)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.probed {
+		d.probed = true
+		if d.lastCaps.Features == nil {
+			d.lastCaps.Features = map[string]bool{}
+		}
+		d.lastCaps.Features["xfs_pquota"] = xfsPQuota
+		d.lastCaps.Features["disk_quota_hard"] = xfsPQuota
+		d.cgroupManager = cgroupManager
+	}
+}
+
+func (d *Driver) effectiveCgroupParent() string {
+	d.mu.RLock()
+	cm := d.cgroupManager
+	d.mu.RUnlock()
+
+	parent := strings.TrimSpace(d.cfg.CgroupParent)
+	if parent == "" {
+		parent = CgroupParent
+	}
+	switch strings.ToLower(cm) {
+	case "cgroupfs":
+		if strings.HasSuffix(parent, ".slice") {
+			trimmed := strings.TrimSuffix(parent, ".slice")
+			trimmed = strings.Trim(trimmed, "/")
+			if trimmed == "" {
+				trimmed = "compute"
+			}
+			return "/" + trimmed
+		}
+	case "systemd":
+		if strings.HasPrefix(parent, "/") && strings.HasSuffix(parent, ".slice") {
+			return strings.TrimPrefix(parent, "/")
+		}
+	}
+	return parent
 }
 
 func (d *Driver) xfsPQuotaEnabled() bool {
@@ -482,13 +551,17 @@ func (d *Driver) Start(ctx context.Context, prep *runtime.PreparedSandbox, netCf
 
 	var rc RuntimeConfig
 	if raw := strings.TrimSpace(prep.Metadata[metaRuntimeConfig]); raw != "" {
-		if err := json.Unmarshal([]byte(raw), &rc); err != nil {
-			return runtime.RuntimeHandle{}, fmt.Errorf("%w: invalid runtime_config JSON: %v", runtime.ErrInvalidSpec, err)
+		parsedRC, err := unmarshalRuntimeConfig(raw)
+		if err != nil {
+			return runtime.RuntimeHandle{}, err
 		}
+		rc = parsedRC
 	}
 	if err := d.validateRuntimeConfig(&rc); err != nil {
 		return runtime.RuntimeHandle{}, err
 	}
+
+	d.ensureHostInfo(ctx)
 
 	vcpus := parseIntMeta(prep.Metadata[metaVCPUs])
 	memoryMB := parseIntMeta(prep.Metadata[metaMemoryMB])
@@ -547,7 +620,7 @@ func (d *Driver) Start(ctx context.Context, prep *runtime.PreparedSandbox, netCf
 		"--name", containerName,
 		"--label", fmt.Sprintf("%s=true", LabelManaged),
 		"--label", fmt.Sprintf("%s=%s", LabelSandboxID, prep.ID),
-		"--cgroup-parent=" + d.cfg.CgroupParent,
+		"--cgroup-parent=" + d.effectiveCgroupParent(),
 	}
 
 	// Attach caller labels without allowing override of Compute ownership labels.
@@ -1147,38 +1220,48 @@ func (d *Driver) inspectContainer(ctx context.Context, ref string) (podmanInspec
 	return entries[0], nil
 }
 
-func (d *Driver) parseAndValidateRuntimeConfig(spec runtime.SandboxSpec) (RuntimeConfig, error) {
+func unmarshalRuntimeConfig(raw string) (RuntimeConfig, error) {
 	var rc RuntimeConfig
-	if raw := strings.TrimSpace(spec.Metadata[metaRuntimeConfig]); raw != "" {
-		// Normalize string cmd/entrypoint (e.g. from CLI `--cmd`) into []string cleanly.
-		var rawMap map[string]json.RawMessage
-		if err := json.Unmarshal([]byte(raw), &rawMap); err != nil {
-			return RuntimeConfig{}, fmt.Errorf("%w: invalid runtime_config JSON: %v", runtime.ErrInvalidSpec, err)
-		}
-		for _, field := range []string{"cmd", "entrypoint"} {
-			if val, ok := rawMap[field]; ok {
-				var asStr string
-				if json.Unmarshal(val, &asStr) == nil {
-					asStr = strings.TrimSpace(asStr)
-					if asStr == "" {
-						delete(rawMap, field)
-					} else if field == "cmd" {
-						encoded, _ := json.Marshal([]string{"/bin/sh", "-c", asStr})
-						rawMap[field] = encoded
-					} else {
-						encoded, _ := json.Marshal([]string{asStr})
-						rawMap[field] = encoded
-					}
+	// Normalize string cmd/entrypoint (e.g. from CLI `--cmd`) into []string cleanly.
+	var rawMap map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &rawMap); err != nil {
+		return RuntimeConfig{}, fmt.Errorf("%w: invalid runtime_config JSON: %v", runtime.ErrInvalidSpec, err)
+	}
+	for _, field := range []string{"cmd", "entrypoint"} {
+		if val, ok := rawMap[field]; ok {
+			var asStr string
+			if json.Unmarshal(val, &asStr) == nil {
+				asStr = strings.TrimSpace(asStr)
+				if asStr == "" {
+					delete(rawMap, field)
+				} else if field == "cmd" {
+					encoded, _ := json.Marshal([]string{"/bin/sh", "-c", asStr})
+					rawMap[field] = encoded
+				} else {
+					encoded, _ := json.Marshal([]string{asStr})
+					rawMap[field] = encoded
 				}
 			}
 		}
-		normalized, err := json.Marshal(rawMap)
+	}
+	normalized, err := json.Marshal(rawMap)
+	if err != nil {
+		return RuntimeConfig{}, fmt.Errorf("%w: invalid runtime_config JSON: %v", runtime.ErrInvalidSpec, err)
+	}
+	if err := json.Unmarshal(normalized, &rc); err != nil {
+		return RuntimeConfig{}, fmt.Errorf("%w: invalid runtime_config JSON: %v", runtime.ErrInvalidSpec, err)
+	}
+	return rc, nil
+}
+
+func (d *Driver) parseAndValidateRuntimeConfig(spec runtime.SandboxSpec) (RuntimeConfig, error) {
+	var rc RuntimeConfig
+	if raw := strings.TrimSpace(spec.Metadata[metaRuntimeConfig]); raw != "" {
+		parsedRC, err := unmarshalRuntimeConfig(raw)
 		if err != nil {
-			return RuntimeConfig{}, fmt.Errorf("%w: invalid runtime_config JSON: %v", runtime.ErrInvalidSpec, err)
+			return RuntimeConfig{}, err
 		}
-		if err := json.Unmarshal(normalized, &rc); err != nil {
-			return RuntimeConfig{}, fmt.Errorf("%w: invalid runtime_config JSON: %v", runtime.ErrInvalidSpec, err)
-		}
+		rc = parsedRC
 	}
 
 	if len(rc.Cmd) == 0 && len(spec.Command) > 0 {
@@ -1493,7 +1576,8 @@ func parseInt64Meta(s string) int64 {
 
 type podmanInfoJSON struct {
 	Host struct {
-		Security struct {
+		CgroupManager string `json:"cgroupManager"`
+		Security      struct {
 			Rootless bool `json:"rootless"`
 		} `json:"security"`
 	} `json:"host"`
