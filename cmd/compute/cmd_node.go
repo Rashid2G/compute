@@ -289,10 +289,16 @@ func parseNodeJoinedEvent(raw []byte) (*nodeJoinedEvent, bool) {
 	if err := json.Unmarshal(payload, &ev); err != nil {
 		return nil, false
 	}
-	// Preserve top-level invite_id and runtime/capability fields when node/data is nested.
+	// Preserve top-level invite_id, hardware specs, and runtime/capability fields when node/data is nested.
 	if string(payload) != string(raw) {
 		var top struct {
 			InviteID         string          `json:"invite_id,omitempty"`
+			TotalVCPUs       int             `json:"total_vcpus,omitempty"`
+			TotalMemMB       int             `json:"total_mem_mb,omitempty"`
+			TotalDiskMB      int             `json:"total_disk_mb,omitempty"`
+			CPU              int             `json:"cpu,omitempty"`
+			MemMB            int             `json:"mem_mb,omitempty"`
+			DiskMB           int             `json:"disk_mb,omitempty"`
 			CapabilitiesJSON string          `json:"capabilities_json,omitempty"`
 			Capabilities     json.RawMessage `json:"capabilities,omitempty"`
 			Runtimes         json.RawMessage `json:"runtimes,omitempty"`
@@ -300,6 +306,24 @@ func parseNodeJoinedEvent(raw []byte) (*nodeJoinedEvent, bool) {
 		if json.Unmarshal(raw, &top) == nil {
 			if ev.InviteID == "" {
 				ev.InviteID = top.InviteID
+			}
+			if ev.TotalVCPUs == 0 {
+				ev.TotalVCPUs = top.TotalVCPUs
+			}
+			if ev.TotalMemMB == 0 {
+				ev.TotalMemMB = top.TotalMemMB
+			}
+			if ev.TotalDiskMB == 0 {
+				ev.TotalDiskMB = top.TotalDiskMB
+			}
+			if ev.CPU == 0 {
+				ev.CPU = top.CPU
+			}
+			if ev.MemMB == 0 {
+				ev.MemMB = top.MemMB
+			}
+			if ev.DiskMB == 0 {
+				ev.DiskMB = top.DiskMB
 			}
 			if ev.CapabilitiesJSON == "" {
 				ev.CapabilitiesJSON = top.CapabilitiesJSON
@@ -319,8 +343,8 @@ func nodeJoinedMatchesInvite(ev *nodeJoinedEvent, inviteID, inviteName, invitePo
 	if ev == nil {
 		return false
 	}
-	if inviteID != "" && ev.InviteID != "" && ev.InviteID == inviteID {
-		return true
+	if inviteID != "" && ev.InviteID != "" {
+		return ev.InviteID == inviteID
 	}
 	if inviteName != "" {
 		return strings.EqualFold(ev.Name, inviteName) || ev.effectiveID() == inviteName
@@ -514,6 +538,7 @@ func handleNodeInviteCommand(ctx context.Context, client *DaemonClient, args []s
 		if inv.ReachabilityWarning != "" {
 			fmt.Println()
 			fmt.Printf("WARNING: %s\n", inv.ReachabilityWarning)
+			fmt.Println("  Hint: Re-run with --tailscale-serve, --tailscale, or --control-plane http://<LAN-IP>:18080")
 		}
 		installCmd := inv.InstallCommand
 		if installCmd == "" && inv.Token != "" {
@@ -525,7 +550,7 @@ func handleNodeInviteCommand(ctx context.Context, client *DaemonClient, args []s
 			if effectivePool != "" {
 				poolFlag = fmt.Sprintf(" --pool %s", effectivePool)
 			}
-			installCmd = fmt.Sprintf("sudo compute-worker run --control-plane %s --token %s%s%s", client.BaseURL(), inv.Token, nameFlag, poolFlag)
+			installCmd = fmt.Sprintf(`sudo COMPUTE_JOIN_TOKEN="%s" compute-worker join --control-plane %s%s%s --run`, inv.Token, client.BaseURL(), nameFlag, poolFlag)
 		}
 		if installCmd != "" {
 			fmt.Println()
@@ -534,7 +559,7 @@ func handleNodeInviteCommand(ctx context.Context, client *DaemonClient, args []s
 		}
 		if inv.DockerComposeCommand != "" {
 			fmt.Println()
-			fmt.Println("Or with Docker Compose:")
+			fmt.Println("Alternative (Docker Compose):")
 			fmt.Printf("  %s\n", inv.DockerComposeCommand)
 		}
 	}
@@ -885,6 +910,7 @@ func handleWorkerCommand(ctx context.Context, client *DaemonClient, args []strin
 		if len(args) < 2 || args[1] != "create" {
 			printCommandError("missing or invalid action for 'worker token'.", "Usage: compute worker token create [--pool <pool>]", "worker")
 		}
+		fmt.Fprintln(os.Stderr, "DEPRECATED: 'compute worker token create' is deprecated and will be removed in a future release. Use 'compute node invite --wait' instead.")
 		tokenCmd := flag.NewFlagSet("worker token create", flag.ExitOnError)
 		pool := tokenCmd.String("pool", "default", "Worker pool ID")
 		name := tokenCmd.String("name", "", "Worker name to bind the token to (default: bind to the first worker that enrolls)")

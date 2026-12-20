@@ -294,6 +294,45 @@ func TestJoinClusterSaveLoadAndNoSecretLeak(t *testing.T) {
 	if loaded.ControlPlaneURL != srv.URL || loaded.JoinedAt.IsZero() {
 		t.Fatalf("unexpected control plane URL or JoinedAt: %+v", loaded)
 	}
+	if loaded.CACertPath != caPath {
+		t.Fatalf("loaded.CACertPath = %q, want %q", loaded.CACertPath, caPath)
+	}
+}
+
+func TestApplyCredentialsToConfigCACertPrecedence(t *testing.T) {
+	credsPath := filepath.Join(t.TempDir(), "credentials.json")
+	if err := worker.SaveCredentials(credsPath, &worker.NodeCredentials{
+		NodeID:          "nod_1",
+		Name:            "edge-1",
+		PoolID:          "default",
+		ControlPlaneURL: "https://cp.example.test",
+		Credential:      "cmpn_abc",
+		CACertPath:      "/etc/compute-worker/ca.pem",
+		JoinedAt:        time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("SaveCredentials: %v", err)
+	}
+
+	// Automatically loads persisted ca_cert_path when config has none.
+	cfg := worker.Config{CredentialsFile: credsPath}
+	if err := applyCredentialsToConfig(&cfg, false); err != nil {
+		t.Fatalf("applyCredentialsToConfig: %v", err)
+	}
+	if cfg.CACertPath != "/etc/compute-worker/ca.pem" {
+		t.Fatalf("cfg.CACertPath = %q, want /etc/compute-worker/ca.pem", cfg.CACertPath)
+	}
+
+	// Explicit --cacert / COMPUTE_CA_CERT overrides persisted ca_cert_path.
+	cfgOverride := worker.Config{
+		CredentialsFile: credsPath,
+		CACertPath:      "/custom/override-ca.pem",
+	}
+	if err := applyCredentialsToConfig(&cfgOverride, false); err != nil {
+		t.Fatalf("applyCredentialsToConfig override: %v", err)
+	}
+	if cfgOverride.CACertPath != "/custom/override-ca.pem" {
+		t.Fatalf("cfgOverride.CACertPath = %q, want /custom/override-ca.pem", cfgOverride.CACertPath)
+	}
 }
 
 func TestLoadCredentialsValidation(t *testing.T) {

@@ -7,20 +7,23 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/Rashid2G/compute/pkg/api"
 )
 
 type Config struct {
-	ControlPlaneURL string `json:"control_plane"`
-	WorkerID        string `json:"worker_id,omitempty"`
-	Name            string `json:"name"`
-	PoolID          string `json:"pool_id,omitempty"`
-	Token           string `json:"token,omitempty"`
-	CredentialsFile string `json:"credentials_file,omitempty"`
-	CACertPath      string `json:"ca_cert_path,omitempty"`
-	StateDir        string `json:"state_dir,omitempty"`
-	MaxVCPUs        int    `json:"max_vcpus,omitempty"`
-	MaxMemoryMB     int    `json:"max_memory_mb,omitempty"`
-	MaxDiskMB       int    `json:"max_disk_mb,omitempty"`
+	ControlPlaneURL string   `json:"control_plane"`
+	WorkerID        string   `json:"worker_id,omitempty"`
+	Name            string   `json:"name"`
+	PoolID          string   `json:"pool_id,omitempty"`
+	Token           string   `json:"token,omitempty"`
+	CredentialsFile string   `json:"credentials_file,omitempty"`
+	CACertPath      string   `json:"ca_cert_path,omitempty"`
+	StateDir        string   `json:"state_dir,omitempty"`
+	MaxVCPUs        int      `json:"max_vcpus,omitempty"`
+	MaxMemoryMB     int      `json:"max_memory_mb,omitempty"`
+	MaxDiskMB       int      `json:"max_disk_mb,omitempty"`
+	Runtimes        []string `json:"runtimes,omitempty"`
 
 	// Host runtime. A worker executes jobs inside its own Firecracker VMs, so
 	// it needs the same image, network and cgroup configuration as a daemon.
@@ -231,6 +234,19 @@ func LoadConfig(path string) (Config, error) {
 		c.AutoInitImages = envBool(v)
 	}
 	env("COMPUTE_WORKER_HOST_CONTROL", &c.HostControlMode)
+	if v := strings.TrimSpace(os.Getenv("COMPUTE_RUNTIMES")); v != "" {
+		rts, err := ParseRuntimes(v)
+		if err != nil {
+			return c, fmt.Errorf("invalid COMPUTE_RUNTIMES=%q: %w", v, err)
+		}
+		c.Runtimes = rts
+	} else if len(c.Runtimes) > 0 {
+		rts, err := ParseRuntimes(strings.Join(c.Runtimes, ","))
+		if err != nil {
+			return c, fmt.Errorf("invalid runtimes config: %w", err)
+		}
+		c.Runtimes = rts
+	}
 	if strings.TrimSpace(c.HostControlMode) != "" {
 		norm, err := NormalizeHostControlMode(c.HostControlMode)
 		if err != nil {
@@ -286,6 +302,67 @@ func LoadConfig(path string) (Config, error) {
 	return c, nil
 }
 
+// ParseRuntimes parses and validates a comma-separated runtime list (e.g. "firecracker,podman").
+// Empty, "auto", or "all" returns nil (meaning advertise all auto-detected host runtimes).
+func ParseRuntimes(raw string) ([]string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil, nil
+	}
+	parts := strings.Split(s, ",")
+	seen := make(map[string]bool, len(parts))
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		rt := strings.ToLower(strings.TrimSpace(p))
+		if rt == "" {
+			continue
+		}
+		if rt == "fc" {
+			rt = "firecracker"
+		}
+		switch rt {
+		case "auto", "all":
+			return nil, nil
+		case "firecracker", "qemu", "podman":
+		default:
+			return nil, fmt.Errorf("invalid runtime %q (expected auto, firecracker, qemu, or podman)", rt)
+		}
+		if !seen[rt] {
+			seen[rt] = true
+			out = append(out, rt)
+		}
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+// FilterRuntimes restricts detected runtime capabilities to the requested allowlist.
+// When allowed is empty, all detected runtimes are returned unchanged.
+func FilterRuntimes(detected map[string]api.RuntimeCapability, allowed []string) map[string]api.RuntimeCapability {
+	if len(allowed) == 0 {
+		return detected
+	}
+	filtered := make(map[string]api.RuntimeCapability, len(allowed))
+	for _, rt := range allowed {
+		rt = strings.ToLower(strings.TrimSpace(rt))
+		if rt == "fc" {
+			rt = "firecracker"
+		}
+		if cap, ok := detected[rt]; ok {
+			filtered[rt] = cap
+		} else if rt != "" {
+			filtered[rt] = api.RuntimeCapability{
+				Kind:              rt,
+				Available:         false,
+				ReasonUnavailable: "not detected on host",
+			}
+		}
+	}
+	return filtered
+}
+
 func envBool(v string) bool {
 	switch strings.ToLower(strings.TrimSpace(v)) {
 	case "1", "true", "yes", "on":
@@ -319,6 +396,10 @@ func parseTOML(b []byte, c *Config) {
 			c.StateDir = v
 		case "host_control", "host_control_mode":
 			c.HostControlMode = v
+		case "runtimes":
+			if rts, err := ParseRuntimes(v); err == nil {
+				c.Runtimes = rts
+			}
 		case "max_vcpus":
 			var n int
 			if _, err := fmt.Sscanf(v, "%d", &n); err == nil {

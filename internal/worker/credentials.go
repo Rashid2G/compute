@@ -34,6 +34,7 @@ type NodeCredentials struct {
 	ControlPlaneURL string    `json:"control_plane_url"`
 	WSURL           string    `json:"ws_url,omitempty"`
 	Credential      string    `json:"credential"`
+	CACertPath      string    `json:"ca_cert_path,omitempty"`
 	JoinedAt        time.Time `json:"joined_at"`
 }
 
@@ -154,6 +155,7 @@ func LoadCredentials(path string) (*NodeCredentials, error) {
 	}
 	creds.Credential = strings.TrimSpace(creds.Credential)
 	creds.ControlPlaneURL = strings.TrimSpace(creds.ControlPlaneURL)
+	creds.CACertPath = strings.TrimSpace(creds.CACertPath)
 	if creds.Credential == "" {
 		return nil, fmt.Errorf("credentials file %s is missing credential", path)
 	}
@@ -326,6 +328,7 @@ func JoinCluster(ctx context.Context, opts JoinOptions) (*NodeCredentials, error
 		ControlPlaneURL: resolvedCP,
 		WSURL:           strings.TrimSpace(parsed.WSURL),
 		Credential:      strings.TrimSpace(parsed.Credential),
+		CACertPath:      strings.TrimSpace(opts.CACertPath),
 		JoinedAt:        time.Now().UTC(),
 	}, nil
 }
