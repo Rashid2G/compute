@@ -5558,17 +5558,29 @@ func (s *Server) handleWorkerConnect(w http.ResponseWriter, r *http.Request) {
 		capabilityInt(hello.Capabilities, "disk_mb"),
 	)
 	go s.reconcileWorkerState(context.Background(), workerID)
+	go s.convergeWorker(context.Background(), workerID, "system:auto-converge", "default", false)
 	if s.scheduler != nil {
 		go func() {
 			_, _ = s.scheduler.ScheduleNext(context.Background())
 		}()
 	}
 
-	var handler func(context.Context, *scheduler.Worker, api.WorkerMessage, json.RawMessage) error
-	if s.scheduler != nil {
-		handler = func(c context.Context, wrk *scheduler.Worker, env api.WorkerMessage, raw json.RawMessage) error {
+	handler := func(c context.Context, wrk *scheduler.Worker, env api.WorkerMessage, raw json.RawMessage) error {
+		switch env.Type {
+		case "worker.provision.progress":
+			s.handleWorkerProvisionProgressFrame(wrk.ID, raw)
+			return nil
+		case "worker.capabilities":
+			var capsMsg api.WorkerCapabilities
+			if err := json.Unmarshal(raw, &capsMsg); err == nil {
+				_ = s.applyWorkerCapabilitiesUpdate(c, wrk.ID, capsMsg.Capabilities, capsMsg.Runtimes, capsMsg.Features)
+			}
+			return nil
+		}
+		if s.scheduler != nil {
 			return s.scheduler.HandleWorkerMessage(c, wrk, env, []byte(raw))
 		}
+		return nil
 	}
 
 	_ = s.workers.ServeStream(ctx, workerObj, handler)
@@ -6077,11 +6089,28 @@ func (s *Server) handleWorkerActions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	action := parts[1]
+	switch action {
+	case "shell":
+		s.handleWorkerShell(w, r, id)
+		return
+	case "provisions":
+		s.handleWorkerProvisionsList(w, r, id)
+		return
+	case "profile":
+		s.handleWorkerProfile(w, r, id)
+		return
+	}
 	if r.Method != http.MethodPost {
 		httpError(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	switch action {
+	case "probe":
+		s.handleWorkerProbe(w, r, id)
+	case "provision":
+		s.handleWorkerProvision(w, r, id)
+	case "converge":
+		s.handleWorkerConverge(w, r, id)
 	case "revoke":
 		s.handleNodeRevoke(w, r, id)
 	case "cordon":

@@ -444,6 +444,7 @@ export interface NodeInviteCreateRequest {
   pool_id?: string;
   labels?: Record<string, string>;
   runtimes?: string[];
+  auto_provision?: boolean;
   reusable?: boolean;
   max_uses?: number;
   expires_in_seconds?: number;
@@ -460,6 +461,7 @@ export interface NodeInviteResponse {
   pool_id: string;
   labels?: Record<string, string>;
   runtimes?: string[];
+  auto_provision?: boolean;
   reusable: boolean;
   max_uses: number;
   use_count: number;
@@ -469,6 +471,38 @@ export interface NodeInviteResponse {
   created_at: number;
   install_command?: string;
   docker_compose_command?: string;
+}
+
+// WorkerProvisionAPIRequest requests installation/setup of runtimes or host components on a worker.
+export interface WorkerProvisionAPIRequest {
+  components: string[];
+  install_base_images?: boolean;
+  image_mode?: string;
+}
+
+// WorkerProvisionAPIResponse is returned when a worker provisioning operation is queued.
+export interface WorkerProvisionAPIResponse {
+  operation_id: string;
+  worker_id: string;
+  status: string;
+  components: string[];
+}
+
+// WorkerProfileUpdateRequest configures desired-state runtimes and auto-provisioning on a worker.
+export interface WorkerProfileUpdateRequest {
+  desired_runtimes: string[];
+  auto_provision?: boolean | null;
+  converge_now?: boolean;
+}
+
+// WorkerConvergeResponse reports the result of a desired-state convergence check on a worker.
+export interface WorkerConvergeResponse {
+  worker_id: string;
+  status: string;
+  desired_runtimes?: string[];
+  missing?: string[];
+  operation_id?: string;
+  message?: string;
 }
 
 // NodeJoinRequest exchanges an invite token for a unique per-node bearer credential.
@@ -953,4 +987,89 @@ export interface WorkerWGPeer {
 export interface WorkerNetworkWGSync extends WorkerMessage {
   network_id: string;
   peers?: WorkerWGPeer[];
+}
+
+// WorkerShellOpen asks a worker to start an interactive PTY shell session on the host
+// (type: "worker.shell.open").
+export interface WorkerShellOpen extends WorkerMessage {
+  session_id: string;
+  shell?: string;
+  rows?: number;
+  cols?: number;
+  env?: Record<string, string>;
+}
+
+// WorkerShellData carries base64-encoded PTY stream bytes over the worker WebSocket
+// (type: "worker.shell.data").
+export interface WorkerShellData extends WorkerMessage {
+  session_id: string;
+  data?: string;
+  eof?: boolean;
+}
+
+// WorkerShellResize updates the PTY window dimensions for an active host shell session
+// (type: "worker.shell.resize").
+export interface WorkerShellResize extends WorkerMessage {
+  session_id: string;
+  rows: number;
+  cols: number;
+}
+
+// WorkerShellClose terminates a host shell session or reports process exit
+// (type: "worker.shell.close").
+export interface WorkerShellClose extends WorkerMessage {
+  session_id: string;
+  exit_code?: number;
+  error?: string;
+}
+
+// WorkerHostProbeResult is returned by the "host.probe" worker RPC.
+export interface WorkerHostProbeResult {
+  worker_id?: string;
+  host_control_mode?: string;
+  features?: string[];
+  runtimes?: Record<string, RuntimeCapability>;
+  capabilities?: Record<string, unknown>;
+  os?: string;
+  distro?: string;
+  package_manager?: string;
+  doctor_ok: boolean;
+  doctor_summary?: string;
+}
+
+// WorkerProvisionRequest is the payload for the "host.provision" worker RPC.
+export interface WorkerProvisionRequest {
+  operation_id?: string;
+  components: string[];
+  install_base_images?: boolean;
+  image_mode?: string;
+}
+
+// WorkerProvisionComponentResult summarizes the outcome for a single component.
+export interface WorkerProvisionComponentResult {
+  component: string;
+  status: string;
+  message?: string;
+}
+
+// WorkerProvisionProgress streams incremental step progress and logs from a worker
+// back to the master during a "host.provision" RPC (type: "worker.provision.progress").
+export interface WorkerProvisionProgress extends WorkerMessage {
+  operation_id: string;
+  component?: string;
+  step?: string;
+  status?: string;
+  progress?: number;
+  log_line?: string;
+}
+
+// WorkerProvisionResult is returned by the "host.provision" worker RPC.
+export interface WorkerProvisionResult {
+  operation_id?: string;
+  components: WorkerProvisionComponentResult[];
+  runtimes?: Record<string, RuntimeCapability>;
+  capabilities?: Record<string, unknown>;
+  features?: string[];
+  logs?: string[];
+  reboot_needed?: boolean;
 }

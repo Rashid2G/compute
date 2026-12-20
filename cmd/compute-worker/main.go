@@ -323,6 +323,7 @@ func runWorkerCommand(args []string) {
 	firecrackerBin := f.String("firecracker-bin", "", "path to firecracker binary")
 	bridge := f.String("bridge", "", "host sandbox bridge name")
 	networkMode := f.String("network-mode", "", "sandbox network mode (nat|bridge|nic|wired)")
+	hostControl := f.String("host-control", "", "post-enrollment host control mode (full|provision-only|off)")
 	_ = f.Parse(args)
 	healthListenSet := false
 	nameSet := strings.TrimSpace(os.Getenv("COMPUTE_WORKER_NAME")) != ""
@@ -414,6 +415,13 @@ func runWorkerCommand(args []string) {
 	}
 	if *networkMode != "" {
 		c.NetworkMode = *networkMode
+	}
+	if *hostControl != "" {
+		norm, err := worker.NormalizeHostControlMode(*hostControl)
+		if err != nil {
+			log.Fatalf("[worker] %v", err)
+		}
+		c.HostControlMode = norm
 	}
 
 	if c.Token == "" && c.CredentialsFile == "" && !c.AllowLocalExec {

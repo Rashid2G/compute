@@ -51,6 +51,64 @@ type Config struct {
 	// This is a development-only escape hatch and must never be used on a
 	// shared or production worker.
 	AllowLocalExec bool `json:"allow_local_exec,omitempty"`
+	// HostControlMode governs post-enrollment host management from the control
+	// plane: "full" (default: interactive shell + provisioning + probe),
+	// "provision-only" (provisioning + probe, no interactive shell), or "off"
+	// (read-only probe only).
+	HostControlMode string `json:"host_control,omitempty"`
+}
+
+const (
+	HostControlFull          = "full"
+	HostControlProvisionOnly = "provision-only"
+	HostControlOff           = "off"
+)
+
+// NormalizeHostControlMode validates and normalizes a worker host control mode.
+func NormalizeHostControlMode(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", HostControlFull:
+		return HostControlFull, nil
+	case HostControlProvisionOnly, "provision":
+		return HostControlProvisionOnly, nil
+	case HostControlOff, "none", "disabled":
+		return HostControlOff, nil
+	default:
+		return "", fmt.Errorf("invalid host_control mode %q (expected full, provision-only, or off)", raw)
+	}
+}
+
+// EffectiveHostControlMode returns the normalized host control mode (defaults to "full").
+func (c Config) EffectiveHostControlMode() string {
+	mode, err := NormalizeHostControlMode(c.HostControlMode)
+	if err != nil {
+		return HostControlOff
+	}
+	return mode
+}
+
+// AllowsHostShell reports whether the control plane may open interactive host shells.
+func (c Config) AllowsHostShell() bool {
+	return c.EffectiveHostControlMode() == HostControlFull
+}
+
+// AllowsHostProvision reports whether the control plane may run host provisioning recipes.
+func (c Config) AllowsHostProvision() bool {
+	m := c.EffectiveHostControlMode()
+	return m == HostControlFull || m == HostControlProvisionOnly
+}
+
+// AdvertisedFeatures returns the full list of worker features advertised during handshake.
+func (c Config) AdvertisedFeatures() []string {
+	feats := append([]string(nil), DefaultWorkerFeatures...)
+	feats = append(feats, "host_probe")
+	if c.AllowsHostProvision() {
+		feats = append(feats, "host_provision")
+	}
+	if c.AllowsHostShell() {
+		feats = append(feats, "host_shell")
+	}
+	return feats
 }
 
 func LoadConfig(path string) (Config, error) {
@@ -172,6 +230,16 @@ func LoadConfig(path string) (Config, error) {
 	if v := strings.TrimSpace(os.Getenv("COMPUTE_WORKER_AUTO_INIT_IMAGES")); v != "" {
 		c.AutoInitImages = envBool(v)
 	}
+	env("COMPUTE_WORKER_HOST_CONTROL", &c.HostControlMode)
+	if strings.TrimSpace(c.HostControlMode) != "" {
+		norm, err := NormalizeHostControlMode(c.HostControlMode)
+		if err != nil {
+			return c, err
+		}
+		c.HostControlMode = norm
+	} else {
+		c.HostControlMode = HostControlFull
+	}
 	if c.Name == "" {
 		if hn, err := os.Hostname(); err == nil && strings.TrimSpace(hn) != "" {
 			c.Name = strings.TrimSpace(hn)
@@ -249,6 +317,8 @@ func parseTOML(b []byte, c *Config) {
 			c.CACertPath = v
 		case "state_dir":
 			c.StateDir = v
+		case "host_control", "host_control_mode":
+			c.HostControlMode = v
 		case "max_vcpus":
 			var n int
 			if _, err := fmt.Sscanf(v, "%d", &n); err == nil {

@@ -133,6 +133,9 @@ type Worker struct {
 
 	tunMu   sync.Mutex
 	tunnels map[string]*workerTunnel
+
+	shellMu sync.Mutex
+	shells  map[string]*workerShell
 }
 
 // SnapshotState returns a concurrency-safe snapshot of the worker's mutable state.
@@ -203,6 +206,13 @@ func (w *Worker) closeAll(err error) {
 		delete(w.tunnels, tid)
 	}
 	w.tunMu.Unlock()
+
+	w.shellMu.Lock()
+	for sid, ws := range w.shells {
+		ws.close()
+		delete(w.shells, sid)
+	}
+	w.shellMu.Unlock()
 }
 
 // WorkerRegistry tracks connected workers. Persistence remains the repository's responsibility.
@@ -231,6 +241,12 @@ func (r *WorkerRegistry) Register(w *Worker) error {
 		w.tunnels = make(map[string]*workerTunnel)
 	}
 	w.tunMu.Unlock()
+
+	w.shellMu.Lock()
+	if w.shells == nil {
+		w.shells = make(map[string]*workerShell)
+	}
+	w.shellMu.Unlock()
 
 	r.mu.Lock()
 	prev := r.workers[w.ID]
@@ -701,6 +717,9 @@ func (r *WorkerRegistry) ServeStream(ctx context.Context, w *Worker, handle func
 		case "worker.tunnel.data", "worker.tunnel.close":
 			r.HandleTunnelFrame(w.ID, envelope.Type, b)
 			continue
+		case "worker.shell.data", "worker.shell.close":
+			r.HandleShellFrame(w.ID, envelope.Type, b)
+			continue
 		}
 		if handle != nil {
 			if err = handle(ctx, w, envelope, b); err != nil {
@@ -721,5 +740,6 @@ func NewWorker(id, poolID string, capabilities map[string]interface{}, conn *web
 		conn:         conn,
 		pendingRPC:   make(map[string]chan rpcResult),
 		tunnels:      make(map[string]*workerTunnel),
+		shells:       make(map[string]*workerShell),
 	}
 }

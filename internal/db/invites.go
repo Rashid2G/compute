@@ -23,7 +23,7 @@ var (
 	ErrInvalidCredential = errors.New("invalid worker node credential")
 )
 
-const nodeInviteSelectColumns = `id, token_hash, token_prefix, name, pool_id, labels_json, runtimes_json, reusable, max_uses, use_count, created_by, expires_at, revoked_at, created_at`
+const nodeInviteSelectColumns = `id, token_hash, token_prefix, name, pool_id, labels_json, runtimes_json, auto_provision, reusable, max_uses, use_count, created_by, expires_at, revoked_at, created_at`
 
 // HashNodeSecret returns the lowercase SHA-256 hex digest of strings.TrimSpace(raw).
 func HashNodeSecret(raw string) string {
@@ -33,15 +33,16 @@ func HashNodeSecret(raw string) string {
 
 func scanNodeInvite(scanner interface{ Scan(dest ...any) error }) (*NodeInvite, error) {
 	inv := new(NodeInvite)
-	var reusableInt int
+	var autoProvInt, reusableInt int
 	var rawExpires, rawRevoked, rawCreated any
 	if err := scanner.Scan(
 		&inv.ID, &inv.TokenHash, &inv.TokenPrefix, &inv.Name, &inv.PoolID,
-		&inv.LabelsJSON, &inv.RuntimesJSON, &reusableInt, &inv.MaxUses,
+		&inv.LabelsJSON, &inv.RuntimesJSON, &autoProvInt, &reusableInt, &inv.MaxUses,
 		&inv.UseCount, &inv.CreatedBy, &rawExpires, &rawRevoked, &rawCreated,
 	); err != nil {
 		return nil, err
 	}
+	inv.AutoProvision = autoProvInt != 0
 	inv.Reusable = reusableInt != 0
 	inv.ExpiresAt = parseDBTime(rawExpires)
 	if rawRevoked != nil {
@@ -90,11 +91,11 @@ func (s *Store) CreateNodeInvite(ctx context.Context, inv *NodeInvite) error {
 	_, err := s.writer().ExecContext(ctx, `
 		INSERT INTO node_invites (
 			id, token_hash, token_prefix, name, pool_id, labels_json, runtimes_json,
-			reusable, max_uses, use_count, created_by, expires_at, revoked_at, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			auto_provision, reusable, max_uses, use_count, created_by, expires_at, revoked_at, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		inv.ID, inv.TokenHash, inv.TokenPrefix, inv.Name, inv.PoolID,
-		inv.LabelsJSON, inv.RuntimesJSON, boolInt(inv.Reusable), inv.MaxUses,
+		inv.LabelsJSON, inv.RuntimesJSON, boolInt(inv.AutoProvision), boolInt(inv.Reusable), inv.MaxUses,
 		inv.UseCount, inv.CreatedBy, inv.ExpiresAt, inv.RevokedAt, inv.CreatedAt,
 	)
 	return err
