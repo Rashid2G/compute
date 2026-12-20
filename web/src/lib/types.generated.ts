@@ -255,11 +255,31 @@ export interface JobResponse {
   priority: number;
   spec: unknown;
   result?: unknown;
+  environment?: JobEnvironmentSpec | null;
+  base_image?: string;
+  template_id?: string;
+  env_setup_duration_ms?: number;
+  execution_duration_ms?: number;
+  failure_phase?: string;
+  phases?: JobPhaseResponse[];
   queued_at?: number | null;
   started_at?: number | null;
   finished_at?: number | null;
   created_at: number;
   updated_at: number;
+}
+
+export interface JobPhaseResponse {
+  id: string;
+  job_id: string;
+  phase: string;
+  step_index: number;
+  status: string;
+  exit_code: number;
+  duration_ms: number;
+  error?: string;
+  created_at: number;
+  completed_at?: number | null;
 }
 
 export interface JobListResponse {
@@ -747,11 +767,29 @@ export interface JobSpec {
   packages?: string[];
   // Script contains custom build/configuration script commands.
   script?: string;
+  // Environment specifies the declarative host environment for the job.
+  environment?: JobEnvironmentSpec | null;
   // AuthorizedOwnerIDs and AllowCrossOwner are populated by the control plane
   // after authenticating the job submission. They are never trusted directly
   // from client input and let the worker consume org-owned images.
   authorized_owner_ids?: string[];
   allow_cross_owner?: boolean;
+}
+
+// HardwareSpec defines compute hardware requirements for a job environment.
+export interface HardwareSpec {
+  vcpus?: number;
+  memory_mb?: number;
+  disk_mb?: number;
+}
+
+// JobEnvironmentSpec provides a clean declarative environment specification for hosting jobs.
+export interface JobEnvironmentSpec {
+  template?: string;
+  base_image?: string;
+  packages?: string[];
+  setup_script?: string;
+  hardware?: HardwareSpec;
 }
 
 export interface WorkerAssignmentAck extends WorkerMessage {
