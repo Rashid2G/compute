@@ -216,50 +216,68 @@
       </section>
 
       <!-- 02. Quickstart -->
-      <section id="quickstart" class="doc-section" data-keywords="quickstart install docker compose setup host kvm preflight rootfs kernel build auto prebuilt vmlinux compute-gui embedded ui credentials default password user login admin compute">
+      <section id="quickstart" class="doc-section" data-keywords="quickstart install systemd service boot no docker compose setup host kvm preflight rootfs kernel build auto prebuilt vmlinux compute-gui embedded ui credentials default password user login admin compute">
         <div class="section-head">
           <span class="section-id">02</span>
           <h2>Host Setup, Images &amp; Boot</h2>
         </div>
         <p>
-          Requires Linux (<code>x86_64</code> or <code>arm64</code>), read/write <code>/dev/kvm</code>, unified cgroup v2 hierarchy,
-          and at least 10 GB of free disk space. Firecracker and Jailer are bundled inside the daemon container; the container runs
-          <code>privileged</code> in the host network namespace to manage <code>mft3br0</code> and guest TAP interfaces.
+          Requires Linux (<code>x86_64</code> or <code>arm64</code>), read/write <code>/dev/kvm</code> (or Podman for containers), unified cgroup v2 hierarchy,
+          and at least 10 GB of free disk space. Run <code>computed</code> natively as a <strong>systemd service</strong> that starts automatically on boot with <strong>no Docker required</strong>,
+          or optionally deploy via Docker Compose.
         </p>
 
         <div class="tab-group" data-tabs>
           <div class="tab-bar" role="tablist" aria-label="Installation method">
-            <button class="tab-btn active" type="button" role="tab" aria-selected="true" data-tab-target="compose">Docker Compose (Supported)</button>
-            <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab-target="binaries">Standalone Binaries (GitHub Releases)</button>
-            <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab-target="source">Build from Source (systemd / CLI)</button>
+            <button class="tab-btn active" type="button" role="tab" aria-selected="true" data-tab-target="systemd">Native systemd (Recommended — No Docker)</button>
+            <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab-target="compose">Docker Compose (Optional)</button>
+            <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab-target="binaries">Standalone Binaries</button>
+            <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab-target="source">Build from Source</button>
           </div>
 
-          <div class="tab-panel active" data-tab-panel="compose">
+          <div class="tab-panel active" data-tab-panel="systemd">
             <div class="code-block">
-              <div class="code-header"><span>1. prepare host, build base images &amp; start daemon (loopback :18080 API + embedded UI, admin / admin)</span><button class="copy-btn" type="button">Copy</button></div>
-              <pre><code>./scripts/install.sh
-docker compose up -d
+              <div class="code-header"><span>1. install computed + CLI and enable computed.service on boot (no Docker required)</span><button class="copy-btn" type="button">Copy</button></div>
+              <pre><code>curl -fsSL https://raw.githubusercontent.com/Rashid2G/compute/main/scripts/install.sh | sudo bash -s -- --systemd
+compute setup status --wait
+compute doctor</code></pre>
+            </div>
+            <div class="code-block">
+              <div class="code-header"><span>2. manage the systemd service directly with computed service</span><button class="copy-btn" type="button">Copy</button></div>
+              <pre><code>sudo computed service install              # install, enable on boot, and start computed.service
+sudo computed service install --expose     # bind 0.0.0.0:18080 with generated mode-0600 admin password
+computed service install --user-service    # non-root systemd user unit (e.g. master mode)
+computed service status                    # check boot startup, active state, and /api/v1/health
+computed service logs -f                   # stream journald logs
+sudo computed service uninstall            # stop, disable, and remove unit (preserves data)</code></pre>
+            </div>
+          </div>
+
+          <div class="tab-panel" data-tab-panel="compose">
+            <div class="code-block">
+              <div class="code-header"><span>1. start daemon via Docker Compose (loopback :18080 API + embedded UI, admin / admin)</span><button class="copy-btn" type="button">Copy</button></div>
+              <pre><code>docker compose up -d
+curl -fsS http://127.0.0.1:18080/api/v1/setup/status
 curl -fsS http://127.0.0.1:18080/api/v1/ready | python3 -m json.tool</code></pre>
             </div>
             <div class="code-block">
-              <div class="code-header"><span>2. optional .env customization and individual host/image commands</span><button class="copy-btn" type="button">Copy</button></div>
+              <div class="code-header"><span>2. optional .env customization and pre-start base image bootstrap</span><button class="copy-btn" type="button">Copy</button></div>
               <pre><code>cp .env.example .env &amp;&amp; chmod 600 .env
-./scripts/preflight.sh
-sudo ./scripts/host-prepare.sh
-make build-images          # builds vmlinux + ubuntu-24.04.ext4 into ./data/images</code></pre>
+./scripts/install.sh --docker
+docker compose up -d</code></pre>
             </div>
           </div>
 
           <div class="tab-panel" data-tab-panel="binaries">
             <div class="code-block">
-              <div class="code-header"><span>1. download and install pre-built compute CLI (Linux x86_64 / arm64)</span><button class="copy-btn" type="button">Copy</button></div>
-              <pre><code>curl -fsSL https://github.com/Rashid2G/compute/releases/latest/download/compute_0.1.0_linux_amd64.tar.gz | sudo tar -xz -C /usr/local/bin
-compute --version</code></pre>
+              <div class="code-header"><span>1. download pre-built binaries and enable computed as a systemd service</span><button class="copy-btn" type="button">Copy</button></div>
+              <pre><code>curl -fsSL https://github.com/Rashid2G/compute/releases/latest/download/compute-suite_0.1.0_linux_amd64.tar.gz | sudo tar -xz -C /usr/local/bin
+sudo computed service install
+compute setup status --wait</code></pre>
             </div>
             <div class="code-block">
-              <div class="code-header"><span>2. download complete suite or verify SHA-256 checksums</span><button class="copy-btn" type="button">Copy</button></div>
-              <pre><code># Download full suite (compute, computed, compute-worker, compute-bench)
-curl -fsSLO https://github.com/Rashid2G/compute/releases/latest/download/compute-suite_0.1.0_linux_amd64.tar.gz
+              <div class="code-header"><span>2. verify SHA-256 checksums</span><button class="copy-btn" type="button">Copy</button></div>
+              <pre><code>curl -fsSLO https://github.com/Rashid2G/compute/releases/latest/download/compute-suite_0.1.0_linux_amd64.tar.gz
 curl -fsSLO https://github.com/Rashid2G/compute/releases/latest/download/checksums.txt
 sha256sum --check --ignore-missing checksums.txt</code></pre>
             </div>
@@ -267,21 +285,19 @@ sha256sum --check --ignore-missing checksums.txt</code></pre>
 
           <div class="tab-panel" data-tab-panel="source">
             <div class="code-block">
-              <div class="code-header"><span>build web bundle + Go binaries (Go 1.26+, Node 20+)</span><button class="copy-btn" type="button">Copy</button></div>
+              <div class="code-header"><span>build web bundle + Go binaries and install systemd service (Go 1.26+, Node 20+)</span><button class="copy-btn" type="button">Copy</button></div>
               <pre><code>cd web &amp;&amp; npm ci &amp;&amp; cd ..
 make build-ui              # embeds Web UI assets into computed &amp; compute gui
-make build                 # outputs compute, computed, compute-worker, compute-bench in ./bin/
-make build-images
-COMPUTE_ADMIN_PASSWORD=dev-only-secret ./bin/computed</code></pre>
+make install-systemd       # builds, installs /usr/local/bin/computed, enables on boot, and starts computed.service</code></pre>
             </div>
           </div>
         </div>
 
         <div class="note-box warn">
-          <div class="note-label">Host Setup &amp; Base Images (./scripts/install.sh)</div>
-          Run <code>./scripts/install.sh</code> (or <code>make up</code>) on a fresh host before starting <code>docker compose up -d</code>.
-          It prepares host kernel modules, downloads and SHA-256-verifies <code>vmlinux</code>, generates <code>./data/images/ssh/id_ed25519</code>,
-          and builds <code>./data/images/ubuntu-24.04.ext4</code> with live terminal progress so Docker Compose runs only <code>computed</code> without a blocking init container.
+          <div class="note-label">Automatic Boot Persistence &amp; Background Image Bootstrap</div>
+          <code>computed service install</code> writes <code>/etc/systemd/system/computed.service</code> (<code>KillMode=process</code> keeps running microVMs alive across restarts),
+          persists kernel modules (<code>/etc/modules-load.d/compute.conf</code>) and sysctls (<code>/etc/sysctl.d/99-compute.conf</code>) across reboots,
+          and starts <code>computed</code> immediately while bootstrapping <code>vmlinux</code>, <code>ubuntu-24.04.ext4</code>, and the internal SSH key in the background.
         </div>
 
         <div class="table-wrap">
