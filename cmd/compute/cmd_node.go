@@ -390,6 +390,7 @@ func handleNodeInviteCommand(ctx context.Context, client *DaemonClient, args []s
 	reusable := fs.Bool("reusable", false, "Allow multiple nodes to join with this invite")
 	maxUses := fs.Int("max-uses", 0, "Maximum number of joins allowed")
 	expires := fs.String("expires", "1h", "Invite expiration duration (e.g. 15m, 1h, 24h, 7d)")
+	workerHome := fs.String("home", "", "Unified worker home directory on the target host (default /opt/compute-worker)")
 	controlPlane := fs.String("control-plane", "", "Override the control-plane URL embedded in the join command (e.g. http://192.168.1.10:18080)")
 	useTailscale := fs.Bool("tailscale", false, "Use the host's Tailscale domain (when served) or Tailscale IP as the control-plane URL")
 	enableTailscaleServe := fs.Bool("tailscale-serve", false, "Enable Tailscale Serve on the control plane before creating the invite")
@@ -405,6 +406,7 @@ func handleNodeInviteCommand(ctx context.Context, client *DaemonClient, args []s
 		"label":          true,
 		"max-uses":       true,
 		"expires":        true,
+		"home":           true,
 		"control-plane":  true,
 		"tailscale-port": true,
 		"wait-timeout":   true,
@@ -486,6 +488,7 @@ func handleNodeInviteCommand(ctx context.Context, client *DaemonClient, args []s
 		MaxUses:          *maxUses,
 		ExpiresInSeconds: int64(expDur / time.Second),
 		ControlPlaneURL:  resolvedControlPlane,
+		WorkerHome:       strings.TrimSpace(*workerHome),
 	}
 
 	inv, err := client.CreateNodeInvite(ctx, req)
@@ -554,8 +557,13 @@ func handleNodeInviteCommand(ctx context.Context, client *DaemonClient, args []s
 		}
 		if installCmd != "" {
 			fmt.Println()
-			fmt.Println("Run on the target node:")
+			fmt.Println("Run on the target node (connect-first into /opt/compute-worker):")
 			fmt.Printf("  %s\n", installCmd)
+		}
+		if inv.UninstallCommand != "" {
+			fmt.Println()
+			fmt.Println("Rollback on the target node anytime:")
+			fmt.Printf("  %s\n", inv.UninstallCommand)
 		}
 		if inv.DockerComposeCommand != "" {
 			fmt.Println()
@@ -880,6 +888,9 @@ func handleWorkerCommand(ctx context.Context, client *DaemonClient, args []strin
 
 	case "converge":
 		handleWorkerConvergeCommand(ctx, client, args[1:])
+
+	case "rollback", "decommission":
+		handleWorkerRollbackCommand(ctx, client, args[1:])
 
 	case "revoke":
 		fs := flag.NewFlagSet("node revoke", flag.ContinueOnError)

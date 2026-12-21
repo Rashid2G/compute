@@ -144,9 +144,17 @@ func handleWorkerProbeCommand(ctx context.Context, client *DaemonClient, args []
 		return
 	}
 	fmt.Printf("Worker Probe: %s\n", res.WorkerID)
+	if res.HomeDir != "" {
+		fmt.Printf("  Worker Home:     %s\n", res.HomeDir)
+	}
 	fmt.Printf("  Host Control:    %s\n", res.HostControlMode)
 	fmt.Printf("  OS / Distro:     %s / %s\n", res.OS, res.Distro)
 	fmt.Printf("  Package Manager: %s\n", res.PackageManager)
+	if res.RuntimeReady {
+		fmt.Printf("  Runtime Status:  ready\n")
+	} else if res.RuntimeError != "" {
+		fmt.Printf("  Runtime Status:  deferred (%s)\n", res.RuntimeError)
+	}
 	fmt.Printf("  Summary:         %s\n", res.DoctorSummary)
 	if len(res.Runtimes) > 0 {
 		fmt.Println("  Runtimes:")
@@ -220,19 +228,33 @@ func handleWorkerSetupCommand(ctx context.Context, client *DaemonClient, args []
 		return
 	}
 
-	// Poll operation until terminal state.
+	// Poll operation until terminal state, streaming incremental logs.
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 	lastProgress := -1
+	printedLogs := 0
 	for {
 		op, err := client.GetOperation(ctx, resp.OperationID)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error polling operation %s: %v\n", resp.OperationID, err)
 			os.Exit(1)
 		}
-		if !shouldJSON(*asJSON) && op.Progress != lastProgress {
-			fmt.Printf("[%3d%%] status=%s\n", op.Progress, op.Status)
-			lastProgress = op.Progress
+		if !shouldJSON(*asJSON) {
+			if op.Progress != lastProgress {
+				fmt.Printf("[%3d%%] status=%s\n", op.Progress, op.Status)
+				lastProgress = op.Progress
+			}
+			if strings.TrimSpace(op.ResultJSON) != "" {
+				var parsed struct {
+					Logs []string `json:"logs"`
+				}
+				if json.Unmarshal([]byte(op.ResultJSON), &parsed) == nil && len(parsed.Logs) > printedLogs {
+					for _, line := range parsed.Logs[printedLogs:] {
+						fmt.Printf("  %s\n", line)
+					}
+					printedLogs = len(parsed.Logs)
+				}
+			}
 		}
 		if op.Status == "succeeded" || op.Status == "failed" {
 			if shouldJSON(*asJSON) {
@@ -343,4 +365,50 @@ func handleWorkerConvergeCommand(ctx context.Context, client *DaemonClient, args
 		fmt.Printf(" — %s", res.Message)
 	}
 	fmt.Println()
+}
+
+func handleWorkerRollbackCommand(ctx context.Context, client *DaemonClient, args []string) {
+	fs := flag.NewFlagSet("node rollback", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	uninstallHost := fs.Bool("uninstall-host", true, "Ask the connected worker to stop its service and remove its unified home directory")
+	keepData := fs.Bool("keep-data", false, "When uninstalling the host, preserve <home>/data (SQLite state, VMs, images)")
+	keepRecord := fs.Bool("keep-record", false, "Keep the revoked worker record in the control plane instead of removing it")
+	asJSON := fs.Bool("json", false, "Output result as JSON")
+	if err := fs.Parse(reorderFlagsFirst(args, nil)); err != nil {
+		os.Exit(1)
+	}
+	if fs.NArg() < 1 {
+		printCommandError("missing required worker ID or name.", "Usage: compute node rollback <id|name> [--uninstall-host=true|false] [--keep-data] [--keep-record] [--json]", "node")
+	}
+	target := resolveWorkerID(ctx, client, fs.Arg(0))
+	res, err := client.DecommissionWorker(ctx, target, api.WorkerDecommissionRequest{
+		UninstallHost: *uninstallHost,
+		KeepData:      *keepData,
+		RemoveRecord:  !*keepRecord,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error rolling back worker %s: %v\n", target, err)
+		os.Exit(1)
+	}
+	if shouldJSON(*asJSON) {
+		data, _ := json.MarshalIndent(res, "", "  ")
+		fmt.Println(string(data))
+		return
+	}
+	fmt.Printf("Worker %s rolled back (status=%s)\n", res.WorkerID, res.Status)
+	fmt.Printf("  Host uninstalled: %t\n", res.HostUninstalled)
+	if res.HostError != "" {
+		fmt.Printf("  Host note:        %s\n", res.HostError)
+	}
+	fmt.Printf("  Master record:    ")
+	if res.RecordRemoved {
+		fmt.Println("removed")
+	} else {
+		fmt.Println("revoked (retained)")
+	}
+	if !res.HostUninstalled && res.LocalRollbackCommand != "" {
+		fmt.Println()
+		fmt.Println("Run on the worker host to finish local cleanup:")
+		fmt.Printf("  %s\n", res.LocalRollbackCommand)
+	}
 }

@@ -499,6 +499,7 @@ export interface NodeInviteCreateRequest {
   max_uses?: number;
   expires_in_seconds?: number;
   control_plane_url?: string;
+  worker_home?: string;
 }
 
 // NodeInviteResponse describes a node join invite. Token, InstallCommand, and
@@ -523,6 +524,7 @@ export interface NodeInviteResponse {
   control_plane_url?: string;
   reachability_warning?: string;
   install_command?: string;
+  uninstall_command?: string;
   docker_compose_command?: string;
 }
 
@@ -596,6 +598,24 @@ export interface WorkerConvergeResponse {
   missing?: string[];
   operation_id?: string;
   message?: string;
+}
+
+// WorkerDecommissionRequest rolls back / decommissions an enrolled worker node
+// on both the control plane and (optionally) the remote worker host.
+export interface WorkerDecommissionRequest {
+  uninstall_host?: boolean;
+  keep_data?: boolean;
+  remove_record?: boolean;
+}
+
+// WorkerDecommissionResponse summarizes a worker rollback/decommission action.
+export interface WorkerDecommissionResponse {
+  worker_id: string;
+  status: string;
+  host_uninstalled: boolean;
+  host_error?: string;
+  record_removed: boolean;
+  local_rollback_command?: string;
 }
 
 // NodeJoinRequest exchanges an invite token for a unique per-node bearer credential.
@@ -1137,6 +1157,7 @@ export interface WorkerShellClose extends WorkerMessage {
 // WorkerHostProbeResult is returned by the "host.probe" worker RPC.
 export interface WorkerHostProbeResult {
   worker_id?: string;
+  home_dir?: string;
   host_control_mode?: string;
   features?: string[];
   runtimes?: Record<string, RuntimeCapability>;
@@ -1144,8 +1165,23 @@ export interface WorkerHostProbeResult {
   os?: string;
   distro?: string;
   package_manager?: string;
+  runtime_ready: boolean;
+  runtime_error?: string;
   doctor_ok: boolean;
   doctor_summary?: string;
+}
+
+// WorkerHostUninstallRequest is the payload for the "host.uninstall" worker RPC.
+export interface WorkerHostUninstallRequest {
+  keep_data?: boolean;
+  purge_legacy?: boolean;
+}
+
+// WorkerHostUninstallResult is returned by the "host.uninstall" worker RPC.
+export interface WorkerHostUninstallResult {
+  accepted: boolean;
+  home_dir?: string;
+  message?: string;
 }
 
 // WorkerProvisionRequest is the payload for the "host.provision" worker RPC.

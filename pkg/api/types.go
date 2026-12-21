@@ -473,6 +473,7 @@ type NodeInviteCreateRequest struct {
 	MaxUses          int               `json:"max_uses,omitempty"`
 	ExpiresInSeconds int               `json:"expires_in_seconds,omitempty"`
 	ControlPlaneURL  string            `json:"control_plane_url,omitempty"`
+	WorkerHome       string            `json:"worker_home,omitempty"`
 }
 
 // NodeInviteResponse describes a node join invite. Token, InstallCommand, and
@@ -497,6 +498,7 @@ type NodeInviteResponse struct {
 	ControlPlaneURL      string            `json:"control_plane_url,omitempty"`
 	ReachabilityWarning  string            `json:"reachability_warning,omitempty"`
 	InstallCommand       string            `json:"install_command,omitempty"`
+	UninstallCommand     string            `json:"uninstall_command,omitempty"`
 	DockerComposeCommand string            `json:"docker_compose_command,omitempty"`
 }
 
@@ -570,6 +572,24 @@ type WorkerConvergeResponse struct {
 	Missing         []string `json:"missing,omitempty"`
 	OperationID     string   `json:"operation_id,omitempty"`
 	Message         string   `json:"message,omitempty"`
+}
+
+// WorkerDecommissionRequest rolls back / decommissions an enrolled worker node
+// on both the control plane and (optionally) the remote worker host.
+type WorkerDecommissionRequest struct {
+	UninstallHost bool `json:"uninstall_host,omitempty"`
+	KeepData      bool `json:"keep_data,omitempty"`
+	RemoveRecord  bool `json:"remove_record,omitempty"`
+}
+
+// WorkerDecommissionResponse summarizes a worker rollback/decommission action.
+type WorkerDecommissionResponse struct {
+	WorkerID             string `json:"worker_id"`
+	Status               string `json:"status"` // "decommissioned", "revoked"
+	HostUninstalled      bool   `json:"host_uninstalled"`
+	HostError            string `json:"host_error,omitempty"`
+	RecordRemoved        bool   `json:"record_removed"`
+	LocalRollbackCommand string `json:"local_rollback_command,omitempty"`
 }
 
 // NodeJoinRequest exchanges an invite token for a unique per-node bearer credential.

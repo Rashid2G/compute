@@ -313,43 +313,64 @@ when no worker is connected (config: jobs.local_execution).`,
 
 	"node": `Manage cluster nodes and node invites (aliased with 'worker').
 
-'worker' is an alias of 'node'. Recommended way to add a worker node:
-  compute node invite --wait
-  (then run the printed curl | sudo sh command on the worker host)
+'worker' is an alias of 'node'. Recommended 3-step workflow:
+  1. Enroll & connect first (single unified directory /opt/compute-worker):
+     compute node invite --wait
+  2. Install dependencies cleanly over the control channel:
+     compute node setup <id|name> --runtimes firecracker,podman --base-images --wait
+  3. Post-install host control & clean rollback:
+     compute node ssh <id|name>
+     compute node rollback <id|name>
 
 Usage:
-  compute node invite [--name <name>] [--pool <pool>] [--runtimes auto|firecracker,qemu,podman] [--label k=v] [--reusable] [--max-uses N] [--expires 1h] [--tailscale] [--tailscale-serve] [--tailscale-port 443] [--wait] [--wait-timeout 5m] [--json]
+  compute node invite [--name <name>] [--pool <pool>] [--runtimes auto|firecracker,qemu,podman] [--auto-provision] [--home /opt/compute-worker] [--label k=v] [--reusable] [--max-uses N] [--expires 1h] [--tailscale] [--tailscale-serve] [--tailscale-port 443] [--wait] [--wait-timeout 5m] [--json]
   compute node invites [list|ls|revoke <id>] [--json]
   compute node tailscale [status|serve on|serve off|on|off] [--port 443] [--json]
   compute node list [--json]
-  compute node info <id>
-  compute node cordon <id>
-  compute node uncordon <id>
-  compute node drain <id>
+  compute node info <id|name> [--json]
+  compute node probe <id|name> [--json]
+  compute node setup <id|name> --runtimes <list> [--base-images] [--image-mode auto|download|prebuilt|build] [--wait] [--json]
+  compute node profile <id|name> --runtimes <list> [--auto-provision] [--converge] [--json]
+  compute node converge <id|name> [--json]
+  compute node ssh <id|name> [--shell /bin/bash]
+  compute node cordon <id|name>
+  compute node uncordon <id|name>
+  compute node drain <id|name>
   compute node migrate <id|name> [--target-worker <id|name>] [--target-pool <id|name>] [--cordon=true|false]
+  compute node rollback <id|name> [--uninstall-host=true|false] [--keep-data] [--keep-record] [--json]
   compute node revoke <id|name> [--json]
-  compute node delete <id>
+  compute node delete <id|name>
   compute node token create [--pool <pool>] [--name <worker-name>]
 
 Commands:
-  invite                   Create a node invite with a copy-paste install command.
-                           With --wait, watches /api/v1/ws until the node joins and
-                           prints its detected runtimes and hardware specs.
+  invite                   Create a node invite with a thin connect-first install command
+                           (installs into /opt/compute-worker) and rollback command.
+                           With --wait, watches /api/v1/ws until the node connects.
   invites                  List or revoke node invites (list, ls, revoke <id>).
   list, ls                 List connected nodes with runtimes, CPU, MEM, DISK, and ARCH (--json).
   info                     Display detailed node specifications and capabilities.
+  probe                    Re-probe host OS, worker home, runtimes, and readiness over the control channel.
+  setup, provision         Install host dependencies (podman, firecracker, qemu, base_images, network_deps)
+                           with streaming progress logs (--wait).
+  profile                  Set desired runtimes and auto-provision policy for a node.
+  converge                 Install any missing desired runtimes on a connected node.
+  ssh, shell               Open an interactive PTY host shell over the authenticated worker WebSocket.
   cordon                   Mark a node as unschedulable.
   uncordon                 Restore a cordoned node to ready/schedulable state.
   drain                    Evict running jobs and cordon a node.
   migrate                  Migrate all sandboxes off a node (disk sync across nodes, --cordon=true|false).
+  rollback, decommission   Clean two-sided rollback: uninstall worker home on host, revoke credentials,
+                           and remove from master (prints local rollback command if offline).
   revoke                   Revoke a node's credentials and disconnect it from the cluster.
-  delete, rm               Remove a node from the cluster.
+  delete, rm               Remove a node record from the cluster.
   token create             Legacy alias to generate a worker enrollment token.
 
 Invite flags:
   --name <name>            Pin the invite to a node name.
   --pool <pool>            Target pool ID (default: default).
   --runtimes <list>        auto (default) or comma-separated: firecracker,qemu,podman.
+  --auto-provision         Automatically install missing desired runtimes right after the node connects.
+  --home <dir>             Unified worker home directory on target host (default: /opt/compute-worker).
   --label <k=v>            Attach a node label (repeatable).
   --reusable               Allow multiple nodes to join with this invite.
   --max-uses <n>           Maximum number of joins allowed (0 = default/unlimited if reusable).

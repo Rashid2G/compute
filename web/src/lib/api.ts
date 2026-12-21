@@ -74,6 +74,8 @@ import type {
 } from './types';
 import type {
   WorkerConvergeResponse,
+  WorkerDecommissionRequest,
+  WorkerDecommissionResponse,
   WorkerHostProbeResult,
   WorkerProfileUpdateRequest,
   WorkerProvisionAPIRequest,
@@ -933,6 +935,19 @@ export const api = {
     return request<WorkerConvergeResponse>(`/workers/${encodeURIComponent(id)}/converge`, {
       method: 'POST',
     });
+  },
+
+  decommissionWorker(
+    id: string,
+    payload: WorkerDecommissionRequest,
+  ): Promise<WorkerDecommissionResponse> {
+    return request<WorkerDecommissionResponse>(
+      `/workers/${encodeURIComponent(id)}/decommission`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    );
   },
 
   listPools(): Promise<WorkerPoolRecord[]> {

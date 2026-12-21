@@ -329,6 +329,14 @@ func (c *Client) dispatchRPC(ctx context.Context, req api.WorkerRPCRequest) (int
 			return nil, fmt.Errorf("invalid host.provision payload: %w", err)
 		}
 		return c.handleHostProvisionRPC(ctx, payload)
+	case "host.uninstall":
+		var payload api.WorkerHostUninstallRequest
+		if len(req.Payload) > 0 {
+			if err := json.Unmarshal(req.Payload, &payload); err != nil {
+				return nil, fmt.Errorf("invalid host.uninstall payload: %w", err)
+			}
+		}
+		return c.handleHostUninstallRPC(ctx, payload)
 	}
 
 	mgr := c.getVMManager()
@@ -893,10 +901,17 @@ func (c *Client) handleHostProbeRPC(ctx context.Context) (api.WorkerHostProbeRes
 		summary = fmt.Sprintf("available runtimes: %s", strings.Join(readyRuntimes, ", "))
 	}
 
+	runtimeReady := true
+	runtimeErr := ""
+	if c.RuntimeReady != nil {
+		runtimeReady, runtimeErr = c.RuntimeReady()
+	}
+
 	c.pushCapabilities(ctx, caps, runtimes)
 
 	return api.WorkerHostProbeResult{
 		WorkerID:        c.WorkerID(),
+		HomeDir:         c.Config.HomeDir,
 		HostControlMode: c.Config.EffectiveHostControlMode(),
 		Features:        features,
 		Runtimes:        runtimes,
@@ -904,8 +919,42 @@ func (c *Client) handleHostProbeRPC(ctx context.Context) (api.WorkerHostProbeRes
 		OS:              runtime.GOOS,
 		Distro:          distro,
 		PackageManager:  pkgMgr,
+		RuntimeReady:    runtimeReady,
+		RuntimeError:    runtimeErr,
 		DoctorOK:        doctorOK,
 		DoctorSummary:   summary,
+	}, nil
+}
+
+func (c *Client) handleHostUninstallRPC(ctx context.Context, payload api.WorkerHostUninstallRequest) (api.WorkerHostUninstallResult, error) {
+	if !c.Config.AllowsHostProvision() {
+		return api.WorkerHostUninstallResult{}, fmt.Errorf("host uninstall disabled by worker policy (host_control=%s)", c.Config.EffectiveHostControlMode())
+	}
+	homeDir := strings.TrimSpace(c.Config.HomeDir)
+	if homeDir == "" {
+		homeDir = DefaultWorkerHome
+	}
+	if c.OnUninstall != nil {
+		// Schedule teardown right after the RPC response is flushed to the control plane.
+		fn := c.OnUninstall
+		go func() {
+			time.Sleep(350 * time.Millisecond)
+			_ = fn(context.Background(), payload)
+		}()
+	} else {
+		go func() {
+			time.Sleep(350 * time.Millisecond)
+			_, _ = UninstallHome(context.Background(), UninstallOptions{
+				HomeDir:     homeDir,
+				KeepData:    payload.KeepData,
+				PurgeLegacy: payload.PurgeLegacy,
+			})
+		}()
+	}
+	return api.WorkerHostUninstallResult{
+		Accepted: true,
+		HomeDir:  homeDir,
+		Message:  fmt.Sprintf("scheduled clean uninstall for %s", homeDir),
 	}, nil
 }
 
@@ -935,6 +984,16 @@ func (c *Client) handleHostProvisionRPC(ctx context.Context, payload api.WorkerP
 	}
 
 	res, provErr := prov.Provision(ctx, c.Config, payload, emit)
+	// Attempt to activate/re-initialize the microVM runtime now that new
+	// host dependencies may be installed, so the worker becomes ready without
+	// requiring a manual restart.
+	if c.ReinitRuntime != nil {
+		if err := c.ReinitRuntime(ctx); err != nil {
+			res.Logs = append(res.Logs, fmt.Sprintf("[runtime] deferred activation: %v", err))
+		} else {
+			res.Logs = append(res.Logs, "[runtime] microVM supervisor active")
+		}
+	}
 	// Always re-probe capabilities after provisioning (even on partial failure)
 	// so newly installed runtimes become visible immediately.
 	caps := c.buildCapabilities()
@@ -943,6 +1002,7 @@ func (c *Client) handleHostProvisionRPC(ctx context.Context, payload api.WorkerP
 	res.Runtimes = runtimes
 	res.Features = c.Config.AdvertisedFeatures()
 	c.pushCapabilities(ctx, caps, runtimes)
+	_ = c.sendHeartbeat(ctx)
 
 	return res, provErr
 }

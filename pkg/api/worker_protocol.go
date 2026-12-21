@@ -464,6 +464,7 @@ type WorkerShellClose struct {
 // WorkerHostProbeResult is returned by the "host.probe" worker RPC.
 type WorkerHostProbeResult struct {
 	WorkerID        string                       `json:"worker_id,omitempty"`
+	HomeDir         string                       `json:"home_dir,omitempty"`
 	HostControlMode string                       `json:"host_control_mode,omitempty"`
 	Features        []string                     `json:"features,omitempty"`
 	Runtimes        map[string]RuntimeCapability `json:"runtimes,omitempty"`
@@ -471,8 +472,23 @@ type WorkerHostProbeResult struct {
 	OS              string                       `json:"os,omitempty"`
 	Distro          string                       `json:"distro,omitempty"`
 	PackageManager  string                       `json:"package_manager,omitempty"`
+	RuntimeReady    bool                         `json:"runtime_ready"`
+	RuntimeError    string                       `json:"runtime_error,omitempty"`
 	DoctorOK        bool                         `json:"doctor_ok"`
 	DoctorSummary   string                       `json:"doctor_summary,omitempty"`
+}
+
+// WorkerHostUninstallRequest is the payload for the "host.uninstall" worker RPC.
+type WorkerHostUninstallRequest struct {
+	KeepData    bool `json:"keep_data,omitempty"`
+	PurgeLegacy bool `json:"purge_legacy,omitempty"`
+}
+
+// WorkerHostUninstallResult is returned by the "host.uninstall" worker RPC.
+type WorkerHostUninstallResult struct {
+	Accepted bool   `json:"accepted"`
+	HomeDir  string `json:"home_dir,omitempty"`
+	Message  string `json:"message,omitempty"`
 }
 
 // WorkerProvisionRequest is the payload for the "host.provision" worker RPC.

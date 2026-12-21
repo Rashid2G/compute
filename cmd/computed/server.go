@@ -1006,6 +1006,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/v1/nodes/tailscale/serve", s.wrapAuth(s.handleTailscaleServeToggle))
 	s.mux.HandleFunc("/api/v1/nodes/join", s.handleNodeJoin)
 	s.mux.HandleFunc("/join/install.sh", s.handleJoinInstallScript)
+	s.mux.HandleFunc("/join/uninstall.sh", s.handleJoinUninstallScript)
 	s.mux.HandleFunc("/downloads/", s.handleWorkerDownloads)
 	s.mux.HandleFunc("/api/v1/pools", s.wrapAuth(s.handlePools))
 	s.mux.HandleFunc("/api/v1/pools/", s.wrapAuth(s.handlePoolActions))
@@ -6142,6 +6143,8 @@ func (s *Server) handleWorkerActions(w http.ResponseWriter, r *http.Request) {
 		s.handleWorkerProvision(w, r, id)
 	case "converge":
 		s.handleWorkerConverge(w, r, id)
+	case "decommission":
+		s.handleWorkerDecommission(w, r, id)
 	case "revoke":
 		s.handleNodeRevoke(w, r, id)
 	case "cordon":

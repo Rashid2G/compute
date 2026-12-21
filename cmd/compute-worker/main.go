@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -24,6 +25,7 @@ import (
 	"github.com/Rashid2G/compute/internal/storage"
 	"github.com/Rashid2G/compute/internal/vm"
 	"github.com/Rashid2G/compute/internal/worker"
+	"github.com/Rashid2G/compute/pkg/api"
 	"github.com/Rashid2G/compute/pkg/version"
 )
 
@@ -48,6 +50,12 @@ func main() {
 		runJoinCommand(os.Args[2:])
 	case "run":
 		runWorkerCommand(os.Args[2:])
+	case "status":
+		runStatusCommand(os.Args[2:])
+	case "uninstall":
+		runUninstallCommand(os.Args[2:])
+	case "rollback-binary":
+		runRollbackBinaryCommand(os.Args[2:])
 	default:
 		printUsage(os.Stderr)
 		os.Exit(2)
@@ -58,11 +66,14 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "Compute Worker Agent — Firecracker microVM and job executor")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Usage:")
-	fmt.Fprintln(w, "  compute-worker join [flags]         Join a cluster with a one-time token and save credentials")
-	fmt.Fprintln(w, "  compute-worker run [flags]          Connect to control plane and execute sandboxes/jobs")
-	fmt.Fprintln(w, "  compute-worker check [flags]        Run host KVM/Firecracker/network/image readiness checks")
-	fmt.Fprintln(w, "  compute-worker init-images [flags]  Bootstrap base kernel, rootfs, and SSH key")
-	fmt.Fprintln(w, "  compute-worker version              Show worker binary version")
+	fmt.Fprintln(w, "  compute-worker join [flags]            Join a cluster with a one-time token and save credentials")
+	fmt.Fprintln(w, "  compute-worker run [flags]             Connect to control plane and execute sandboxes/jobs")
+	fmt.Fprintln(w, "  compute-worker status [flags]          Show unified home, enrollment identity, and runtime readiness")
+	fmt.Fprintln(w, "  compute-worker check [flags]           Run host KVM/Firecracker/network/image readiness checks")
+	fmt.Fprintln(w, "  compute-worker init-images [flags]     Bootstrap base kernel, rootfs, and SSH key")
+	fmt.Fprintln(w, "  compute-worker uninstall [flags]       Stop service and cleanly roll back the worker home directory")
+	fmt.Fprintln(w, "  compute-worker rollback-binary [flags] Restore previous worker binary backup inside worker home")
+	fmt.Fprintln(w, "  compute-worker version                 Show worker binary version")
 }
 
 func loadWorkerConfigAllowingMissingCP(path string) (worker.Config, error) {
@@ -238,11 +249,10 @@ func applyCredentialsToConfig(c *worker.Config, explicitName bool) error {
 }
 
 func runJoinCommand(args []string) {
+	defaultHome := strings.TrimSpace(os.Getenv("COMPUTE_WORKER_HOME"))
 	defaultCreds := strings.TrimSpace(os.Getenv("COMPUTE_CREDENTIALS_FILE"))
-	if defaultCreds == "" {
-		defaultCreds = worker.DefaultCredentialsFile
-	}
 	f := flag.NewFlagSet("join", flag.ExitOnError)
+	homeDir := f.String("home", defaultHome, "unified worker home directory (default /opt/compute-worker)")
 	cp := f.String("control-plane", os.Getenv("COMPUTE_CONTROL_PLANE"), "control plane URL")
 	token := f.String("token", os.Getenv("COMPUTE_JOIN_TOKEN"), "one-time join token (defaults to COMPUTE_JOIN_TOKEN)")
 	name := f.String("name", os.Getenv("COMPUTE_WORKER_NAME"), "worker node name")
@@ -256,6 +266,14 @@ func runJoinCommand(args []string) {
 	wgEndpoint := f.String("wg-endpoint", "", "WireGuard endpoint host:port (optional)")
 	runAfter := f.Bool("run", false, "immediately start the worker after joining")
 	_ = f.Parse(args)
+
+	if strings.TrimSpace(*credsFile) == "" {
+		if strings.TrimSpace(*homeDir) != "" {
+			*credsFile = worker.ResolveHomeLayout(*homeDir).CredentialsFile
+		} else {
+			*credsFile = worker.ResolveHomeLayout(worker.DefaultWorkerHome).CredentialsFile
+		}
+	}
 
 	if strings.TrimSpace(*cp) == "" {
 		log.Fatal("[worker] --control-plane (or COMPUTE_CONTROL_PLANE) is required")
@@ -313,6 +331,7 @@ func runJoinCommand(args []string) {
 
 func runWorkerCommand(args []string) {
 	f := flag.NewFlagSet("run", flag.ExitOnError)
+	homeDir := f.String("home", "", "unified worker home directory (stores bin, config, data, and images in one place)")
 	configPath := f.String("config", "", "config file")
 	cp := f.String("control-plane", "", "control plane URL")
 	token := f.String("token", "", "worker token")
@@ -355,7 +374,11 @@ func runWorkerCommand(args []string) {
 	})
 
 	c, e := worker.LoadConfig(*configPath)
-	if e != nil && *cp == "" && *credsFile == "" {
+	if *homeDir != "" {
+		c.HomeDir = *homeDir
+		c.ApplyHomeDefaults()
+	}
+	if e != nil && *cp == "" && *credsFile == "" && c.CredentialsFile == "" {
 		log.Fatal(e)
 	}
 	if *cp != "" {
@@ -483,41 +506,227 @@ func runWorkerCommand(args []string) {
 	}
 
 	client := &worker.Client{Config: c}
-	if c.AllowLocalExec {
-		log.Printf("[worker] WARNING: COMPUTE_WORKER_ALLOW_LOCAL_EXEC=true runs assignments with the host shell. Use only for development; sandbox isolation is disabled.")
-		client.Supervisor = worker.NewLocalSandboxSupervisor(c.StateDir)
-	} else {
+	var (
+		runtimeMu      sync.Mutex
+		runtimeCleanup func()
+		runtimeReady   bool
+		runtimeErrMsg  string
+	)
+	defer func() {
+		runtimeMu.Lock()
+		fn := runtimeCleanup
+		runtimeMu.Unlock()
+		if fn != nil {
+			fn()
+		}
+	}()
+
+	initRuntime := func(initCtx context.Context) error {
+		runtimeMu.Lock()
+		defer runtimeMu.Unlock()
+		if runtimeReady && client.VMManager != nil {
+			return nil
+		}
 		if c.AutoInitImages {
 			bootMode := strings.TrimSpace(os.Getenv("COMPUTE_IMAGES_MODE"))
 			if bootMode == "" {
 				bootMode = image.ModeAuto
 			}
-			if err := bootstrapWorkerImages(ctx, c, bootMode); err != nil {
-				log.Fatalf("[worker] auto-init-images failed: %v", err)
-			}
-		}
-		if !isTruthyEnv("COMPUTE_ALLOW_UNREADY_STARTUP") {
-			report := doctor.PreflightWorker(workerCheckConfig(c))
-			if !report.OK {
-				printWorkerDoctorReport(report)
-				log.Fatalf("[worker] preflight readiness checks failed (set COMPUTE_ALLOW_UNREADY_STARTUP=true to bypass)")
+			if err := bootstrapWorkerImages(initCtx, c, bootMode); err != nil {
+				runtimeReady = false
+				runtimeErrMsg = fmt.Sprintf("auto-init-images failed: %v", err)
+				return err
 			}
 		}
 		supervisor, cleanup, err := newMicroVMSupervisor(ctx, c)
 		if err != nil {
-			log.Fatalf("[worker] failed to initialize the Firecracker runtime: %v", err)
+			runtimeReady = false
+			runtimeErrMsg = err.Error()
+			return err
 		}
-		defer cleanup()
 		client.Supervisor = supervisor
 		client.VMManager = supervisor.VMManager()
+		runtimeCleanup = cleanup
+		runtimeReady = true
+		runtimeErrMsg = ""
+		return nil
+	}
+
+	if c.AllowLocalExec {
+		log.Printf("[worker] WARNING: COMPUTE_WORKER_ALLOW_LOCAL_EXEC=true runs assignments with the host shell. Use only for development; sandbox isolation is disabled.")
+		client.Supervisor = worker.NewLocalSandboxSupervisor(c.StateDir)
+		runtimeReady = true
+	} else {
+		// Connect-first architecture: attempt to initialize the local microVM
+		// runtime, but never block or crash-loop enrollment/connection if host
+		// dependencies (KVM, Firecracker, nftables, images) are not installed
+		// yet. The control plane can probe, shell into, and provision the host
+		// immediately, and ReinitRuntime activates microVMs automatically once
+		// dependencies are ready.
+		if err := initRuntime(ctx); err != nil {
+			log.Printf("[worker] connect-first mode: microVM runtime deferred (%v); connecting to control plane for remote setup/provisioning", err)
+		}
+		client.ReinitRuntime = initRuntime
+		client.RuntimeReady = func() (bool, string) {
+			runtimeMu.Lock()
+			defer runtimeMu.Unlock()
+			return runtimeReady, runtimeErrMsg
+		}
+	}
+
+	client.OnUninstall = func(uCtx context.Context, req api.WorkerHostUninstallRequest) error {
+		home := strings.TrimSpace(c.HomeDir)
+		if home == "" {
+			home = worker.DefaultWorkerHome
+		}
+		log.Printf("[worker] executing remote rollback/uninstall for home=%s keep_data=%t", home, req.KeepData)
+		_, err := worker.UninstallHome(uCtx, worker.UninstallOptions{
+			HomeDir:     home,
+			KeepData:    req.KeepData,
+			PurgeLegacy: req.PurgeLegacy,
+		})
+		cancel()
+		return err
 	}
 
 	stopHealth := startWorkerHealthServer(ctx, c.HealthListen, client)
 	defer stopHealth()
 
 	if e = client.Run(ctx); e != nil && ctx.Err() == nil {
+		if errors.Is(e, worker.ErrWorkerRevoked) {
+			log.Printf("[worker] exiting cleanly after credential revocation")
+			return
+		}
 		log.Fatal(e)
 	}
+}
+
+func runStatusCommand(args []string) {
+	fs := flag.NewFlagSet("status", flag.ExitOnError)
+	homeDir := fs.String("home", os.Getenv("COMPUTE_WORKER_HOME"), "unified worker home directory")
+	jsonOut := fs.Bool("json", false, "output status as JSON")
+	_ = fs.Parse(args)
+
+	layout := worker.ResolveHomeLayout(*homeDir)
+	manifest, _ := worker.LoadManifest(layout.ManifestFile)
+	credsPath := layout.CredentialsFile
+	if _, err := os.Stat(credsPath); err != nil {
+		if _, legErr := os.Stat(worker.DefaultCredentialsFile); legErr == nil {
+			credsPath = worker.DefaultCredentialsFile
+		}
+	}
+	creds, _ := worker.LoadCredentials(credsPath)
+	runtimes := worker.DetectRuntimes(layout.FirecrackerBin, false)
+
+	statusObj := map[string]any{
+		"home_dir":         layout.HomeDir,
+		"binary_path":      layout.BinaryPath,
+		"credentials_file": credsPath,
+		"enrolled":         creds != nil,
+		"runtimes":         runtimes,
+	}
+	if creds != nil {
+		statusObj["node_id"] = creds.NodeID
+		statusObj["name"] = creds.Name
+		statusObj["pool_id"] = creds.PoolID
+		statusObj["control_plane_url"] = creds.ControlPlaneURL
+		statusObj["joined_at"] = creds.JoinedAt
+	}
+	if manifest != nil {
+		statusObj["manifest"] = manifest
+	}
+
+	if *jsonOut {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(statusObj)
+		return
+	}
+	fmt.Printf("Compute Worker Status\n")
+	fmt.Printf("  Home:        %s\n", layout.HomeDir)
+	fmt.Printf("  Binary:      %s\n", layout.BinaryPath)
+	fmt.Printf("  Credentials: %s\n", credsPath)
+	if creds != nil {
+		fmt.Printf("  Enrolled:    yes (id=%s name=%s pool=%s)\n", creds.NodeID, creds.Name, creds.PoolID)
+		fmt.Printf("  ControlPlane:%s\n", creds.ControlPlaneURL)
+	} else {
+		fmt.Printf("  Enrolled:    no\n")
+	}
+	fmt.Printf("  Runtimes:\n")
+	for name, rt := range runtimes {
+		state := "unavailable"
+		if rt.Available {
+			state = "available"
+			if rt.Version != "" {
+				state += " (" + rt.Version + ")"
+			}
+		} else if rt.ReasonUnavailable != "" {
+			state += " (" + rt.ReasonUnavailable + ")"
+		}
+		fmt.Printf("    - %-12s %s\n", name, state)
+	}
+}
+
+func runUninstallCommand(args []string) {
+	fs := flag.NewFlagSet("uninstall", flag.ExitOnError)
+	homeDir := fs.String("home", os.Getenv("COMPUTE_WORKER_HOME"), "unified worker home directory (default /opt/compute-worker)")
+	keepData := fs.Bool("keep-data", false, "preserve <home>/data (SQLite state, VMs, and base images)")
+	purgeLegacy := fs.Bool("purge-legacy", false, "also remove legacy /etc/compute-worker and /var/lib/compute-worker paths")
+	yes := fs.Bool("yes", false, "skip confirmation prompt")
+	jsonOut := fs.Bool("json", false, "output result as JSON")
+	_ = fs.Parse(args)
+
+	layout := worker.ResolveHomeLayout(*homeDir)
+	if !*yes {
+		fmt.Fprintf(os.Stderr, "This will stop compute-worker.service and remove %s (keep_data=%t). Re-run with --yes to confirm.\n", layout.HomeDir, *keepData)
+		os.Exit(2)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	res, err := worker.UninstallHome(ctx, worker.UninstallOptions{
+		HomeDir:     layout.HomeDir,
+		KeepData:    *keepData,
+		PurgeLegacy: *purgeLegacy,
+	})
+	if err != nil {
+		log.Fatalf("[worker] uninstall failed: %v", err)
+	}
+	if *jsonOut {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(res)
+		return
+	}
+	fmt.Printf("Uninstalled Compute Worker from %s\n", res.HomeDir)
+	if res.ServiceStopped {
+		fmt.Println("  - Stopped and disabled compute-worker.service")
+	}
+	if res.UnitRemoved {
+		fmt.Println("  - Removed systemd unit")
+	}
+	if res.SymlinkRemoved {
+		fmt.Println("  - Removed /usr/local/bin/compute-worker symlink")
+	}
+	if res.KeptDataDir != "" {
+		fmt.Printf("  - Preserved data directory: %s\n", res.KeptDataDir)
+	}
+	for _, w := range res.Warnings {
+		fmt.Fprintf(os.Stderr, "  warning: %s\n", w)
+	}
+}
+
+func runRollbackBinaryCommand(args []string) {
+	fs := flag.NewFlagSet("rollback-binary", flag.ExitOnError)
+	homeDir := fs.String("home", os.Getenv("COMPUTE_WORKER_HOME"), "unified worker home directory (default /opt/compute-worker)")
+	_ = fs.Parse(args)
+
+	restored, err := worker.RollbackBinary(*homeDir)
+	if err != nil {
+		log.Fatalf("[worker] rollback-binary failed: %v", err)
+	}
+	fmt.Printf("Restored previous worker binary at %s\n", restored)
 }
 
 func bootstrapWorkerImages(ctx context.Context, c worker.Config, mode string) error {

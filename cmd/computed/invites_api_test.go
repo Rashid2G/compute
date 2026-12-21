@@ -315,16 +315,17 @@ func TestJoinInstallScript_HardeningAndPOSIXSyntax(t *testing.T) {
 		"COMPUTE_JOIN_TOKEN",
 		"--cacert",
 		"--pin-sha256",
+		"--home",
+		"/opt/compute-worker",
+		"manifest.json",
+		"compute-worker.prev",
 		"amd64",
 		"arm64",
 		"sha256sum",
-		"/dev/kvm",
 		"compute-worker.service",
 		"WorkingDirectory=",
 		"EnvironmentFile=-",
 		"KillMode=process",
-		"COMPUTE_ALLOW_UNREADY_STARTUP=true",
-		"--auto-init-images",
 		"--runtimes",
 		"journalctl -u compute-worker",
 		"/releases?per_page=1",
@@ -333,9 +334,32 @@ func TestJoinInstallScript_HardeningAndPOSIXSyntax(t *testing.T) {
 			t.Fatalf("install script missing %q", required)
 		}
 	}
-	for _, forbidden := range []string{"curl -k", "--insecure"} {
+	for _, forbidden := range []string{"curl -k", "--insecure", "apt-get install", "dnf install", "pacman -Sy"} {
 		if strings.Contains(script, forbidden) {
 			t.Fatalf("install script contains forbidden %q", forbidden)
+		}
+	}
+
+	// Verify GET /join/uninstall.sh serves a valid POSIX rollback script.
+	uReq := httptest.NewRequest(http.MethodGet, "/join/uninstall.sh", nil)
+	uRec := httptest.NewRecorder()
+	srv.handleJoinUninstallScript(uRec, uReq)
+	if uRec.Code != http.StatusOK {
+		t.Fatalf("GET /join/uninstall.sh status=%d", uRec.Code)
+	}
+	uScript := uRec.Body.String()
+	for _, required := range []string{"#!/bin/sh", "/opt/compute-worker", "uninstall", "--keep-data", "--yes"} {
+		if !strings.Contains(uScript, required) {
+			t.Fatalf("uninstall script missing %q", required)
+		}
+	}
+	uTmp := filepath.Join(t.TempDir(), "uninstall.sh")
+	if err := os.WriteFile(uTmp, []byte(uScript), 0700); err != nil {
+		t.Fatalf("write temp uninstall script: %v", err)
+	}
+	if shPath, err := exec.LookPath("sh"); err == nil {
+		if out, err := exec.Command(shPath, "-n", uTmp).CombinedOutput(); err != nil {
+			t.Fatalf("uninstall.sh failed POSIX sh -n check: %v: %s", err, string(out))
 		}
 	}
 
