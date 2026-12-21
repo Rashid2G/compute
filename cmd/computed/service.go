@@ -34,7 +34,8 @@ const (
 )
 
 var (
-	validServiceNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.@-]{0,63}$`)
+	defaultKernelModules = []string{"tun", "bridge", "br_netfilter", "vhost_net", "vhost_vsock", "nf_nat"}
+	validServiceNameRe   = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.@-]{0,63}$`)
 
 	// Injectable hooks for deterministic unit testing.
 	serviceGeteuidFunc     = os.Geteuid
@@ -187,6 +188,10 @@ type serviceInstallResult struct {
 	Enabled           bool     `json:"enabled"`
 	Started           bool     `json:"started"`
 	Healthy           bool     `json:"healthy"`
+	Ready             bool     `json:"ready"`
+	ReadinessState    string   `json:"readiness_state,omitempty"`
+	ReadinessDetail   string   `json:"readiness_detail,omitempty"`
+	ReadinessIssues   []string `json:"readiness_issues,omitempty"`
 	LingerEnabled     bool     `json:"linger_enabled,omitempty"`
 	Notes             []string `json:"notes,omitempty"`
 }
@@ -331,7 +336,7 @@ func systemdQuoteArg(arg string) string {
 	return `"` + escaped + `"`
 }
 
-func renderSystemdUnit(scope, mode, serviceUser, dataDir, envFilePath, binaryPath, configPath string) string {
+func renderSystemdUnit(scope, mode, serviceUser, dataDir, envFilePath, binaryPath, configPath string, includeLoopbackDefaultPassword bool) string {
 	var b strings.Builder
 	desc := "Compute Daemon"
 	if mode == config.ModeMaster {
@@ -357,12 +362,16 @@ func renderSystemdUnit(scope, mode, serviceUser, dataDir, envFilePath, binaryPat
 		}
 		fmt.Fprintf(&b, "User=%s\n", serviceUser)
 	}
-	fmt.Fprintf(&b, "WorkingDirectory=%s\n", dataDir)
+	fmt.Fprintf(&b, "WorkingDirectory=%s\n", systemdQuoteArg(dataDir))
 	fmt.Fprintf(&b, "Environment=PATH=%s\n", defaultServicePathEnv)
-	fmt.Fprintf(&b, "Environment=COMPUTE_DATA_DIR=%s\n", dataDir)
-	b.WriteString("# Safe loopback quickstart default; /etc/compute/compute.env overrides this.\n")
-	b.WriteString("Environment=COMPUTE_ADMIN_PASSWORD=admin\n")
-	fmt.Fprintf(&b, "EnvironmentFile=-%s\n", envFilePath)
+	fmt.Fprintf(&b, "Environment=%s\n", systemdQuoteArg("COMPUTE_DATA_DIR="+dataDir))
+	if includeLoopbackDefaultPassword {
+		fmt.Fprintf(&b, "# Safe loopback quickstart default; %s overrides this.\n", envFilePath)
+		b.WriteString("Environment=COMPUTE_ADMIN_PASSWORD=admin\n")
+	} else {
+		fmt.Fprintf(&b, "# Credentials and overrides are loaded from %s (mode 0600).\n", envFilePath)
+	}
+	fmt.Fprintf(&b, "EnvironmentFile=-%s\n", systemdQuoteArg(envFilePath))
 	fmt.Fprintf(&b, "ExecStart=%s --config %s\n", systemdQuoteArg(binaryPath), systemdQuoteArg(configPath))
 	b.WriteString("# Keep Firecracker microVM processes alive across daemon restarts/upgrades.\n")
 	b.WriteString("# Reconciliation re-adopts them by PID when the daemon comes back.\n")
@@ -382,6 +391,55 @@ func renderSystemdUnit(scope, mode, serviceUser, dataDir, envFilePath, binaryPat
 		b.WriteString("WantedBy=default.target\n")
 	}
 	return b.String()
+}
+
+// atomicWriteFile writes data to a temporary file in the destination directory,
+// sets perm before any data is written (avoiding a world-readable window for
+// 0600 secret files), fsyncs, and atomically renames it into place.
+func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return fmt.Errorf("create directory %s: %w", dir, err)
+	}
+	tmpFile, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return fmt.Errorf("create temp file in %s: %w", dir, err)
+	}
+	tmpPath := tmpFile.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	// os.CreateTemp uses mode 0600; apply target perm before writing if narrower
+	// or after writing if wider so sensitive files never have a permissive window.
+	if perm&0077 == 0 {
+		if err := tmpFile.Chmod(perm); err != nil {
+			_ = tmpFile.Close()
+			return fmt.Errorf("chmod temp file %s: %w", tmpPath, err)
+		}
+	}
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("write temp file %s: %w", tmpPath, err)
+	}
+	if perm&0077 != 0 {
+		if err := tmpFile.Chmod(perm); err != nil {
+			_ = tmpFile.Close()
+			return fmt.Errorf("chmod temp file %s: %w", tmpPath, err)
+		}
+	}
+	_ = tmpFile.Sync()
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("close temp file %s: %w", tmpPath, err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return fmt.Errorf("rename %s to %s: %w", tmpPath, path, err)
+	}
+	cleanupTmp = false
+	return nil
 }
 
 func atomicCopyExecutable(src, dst string) (bool, error) {
@@ -691,7 +749,12 @@ func executeServiceInstall(opts serviceInstallOptions) (*serviceInstallResult, e
 		serviceUser = "root"
 	}
 
-	unitContent := renderSystemdUnit(scope, effectiveMode, serviceUser, dataDir, envPath, targetBin, cfgPath)
+	envHasPasswordOrSecret := strings.TrimSpace(envKV["COMPUTE_ADMIN_PASSWORD"]) != "" ||
+		strings.TrimSpace(envKV["COMPUTE_ADMIN_SECRET"]) != "" ||
+		strings.TrimSpace(envUpdates["COMPUTE_ADMIN_PASSWORD"]) != ""
+	includeLoopbackDefaultPassword := isLoopbackListen(effectiveListen) && !opts.Expose && !envHasPasswordOrSecret
+
+	unitContent := renderSystemdUnit(scope, effectiveMode, serviceUser, dataDir, envPath, targetBin, cfgPath, includeLoopbackDefaultPassword)
 
 	res := &serviceInstallResult{
 		Scope:             scope,
@@ -812,49 +875,56 @@ func executeServiceInstall(opts serviceInstallOptions) (*serviceInstallResult, e
 			return nil, fmt.Errorf("marshal daemon.json: %w", marshalErr)
 		}
 		encoded = append(encoded, '\n')
-		if writeErr := os.WriteFile(cfgPath, encoded, 0644); writeErr != nil {
+		if writeErr := atomicWriteFile(cfgPath, encoded, 0644); writeErr != nil {
 			return nil, fmt.Errorf("write %s: %w", cfgPath, writeErr)
 		}
 		res.ConfigWritten = true
 	}
 
-	// 4. Write compute.env if updates are needed.
+	// 4. Write compute.env atomically with mode 0600 if updates are needed.
 	if len(envUpdates) > 0 {
 		if len(envLines) == 0 {
 			envLines = []string{"# Compute daemon environment overrides (managed by computed service install)"}
 		}
 		content := upsertEnvLines(envLines, envUpdates)
-		if writeErr := os.WriteFile(envPath, []byte(content), 0600); writeErr != nil {
+		if writeErr := atomicWriteFile(envPath, []byte(content), 0600); writeErr != nil {
 			return nil, fmt.Errorf("write %s: %w", envPath, writeErr)
 		}
-		_ = os.Chmod(envPath, 0600)
 		res.EnvFileWritten = true
 	}
 
-	// 5. Persist boot-time kernel modules and sysctls for system-wide all-in-one hosts.
+	// 5. Persist and immediately apply kernel modules and sysctls for system-wide all-in-one hosts.
 	if scope == "system" && effectiveMode != config.ModeMaster && !opts.NoBootSysctl {
 		if serviceModulesLoadPath != "" {
-			if err := os.MkdirAll(filepath.Dir(serviceModulesLoadPath), 0755); err == nil {
-				if err := os.WriteFile(serviceModulesLoadPath, []byte(defaultModulesLoadContent), 0644); err != nil {
-					res.Notes = append(res.Notes, fmt.Sprintf("could not write %s: %v", serviceModulesLoadPath, err))
-				} else {
-					res.BootSysctlFiles = append(res.BootSysctlFiles, serviceModulesLoadPath)
+			if err := atomicWriteFile(serviceModulesLoadPath, []byte(defaultModulesLoadContent), 0644); err != nil {
+				res.Notes = append(res.Notes, fmt.Sprintf("could not write %s: %v", serviceModulesLoadPath, err))
+			} else {
+				res.BootSysctlFiles = append(res.BootSysctlFiles, serviceModulesLoadPath)
+			}
+		}
+		if _, err := serviceLookPathFunc("modprobe"); err == nil {
+			for _, mod := range defaultKernelModules {
+				if out, err := serviceRunCmd("modprobe", mod); err != nil {
+					res.Notes = append(res.Notes, fmt.Sprintf("modprobe %s warning: %v (%s)", mod, err, out))
 				}
 			}
 		}
 		if serviceSysctlPath != "" {
-			if err := os.MkdirAll(filepath.Dir(serviceSysctlPath), 0755); err == nil {
-				if err := os.WriteFile(serviceSysctlPath, []byte(defaultSysctlContent), 0644); err != nil {
-					res.Notes = append(res.Notes, fmt.Sprintf("could not write %s: %v", serviceSysctlPath, err))
-				} else {
-					res.BootSysctlFiles = append(res.BootSysctlFiles, serviceSysctlPath)
+			if err := atomicWriteFile(serviceSysctlPath, []byte(defaultSysctlContent), 0644); err != nil {
+				res.Notes = append(res.Notes, fmt.Sprintf("could not write %s: %v", serviceSysctlPath, err))
+			} else {
+				res.BootSysctlFiles = append(res.BootSysctlFiles, serviceSysctlPath)
+				if _, err := serviceLookPathFunc("sysctl"); err == nil {
+					if out, err := serviceRunCmd("sysctl", "-p", serviceSysctlPath); err != nil {
+						res.Notes = append(res.Notes, fmt.Sprintf("sysctl -p %s warning: %v (%s)", serviceSysctlPath, err, out))
+					}
 				}
 			}
 		}
 	}
 
-	// 6. Write the systemd unit file.
-	if err := os.WriteFile(unitPath, []byte(unitContent), 0644); err != nil {
+	// 6. Write the systemd unit file atomically.
+	if err := atomicWriteFile(unitPath, []byte(unitContent), 0644); err != nil {
 		return nil, fmt.Errorf("write systemd unit %s: %w", unitPath, err)
 	}
 
@@ -897,6 +967,7 @@ func executeServiceInstall(opts serviceInstallOptions) (*serviceInstallResult, e
 
 		if waitForServiceHealth(effectiveListen, scheme == "https", serviceHealthTimeout) {
 			res.Healthy = true
+			res.Ready, res.ReadinessState, res.ReadinessDetail, res.ReadinessIssues = probeServiceReadiness(effectiveListen, scheme == "https")
 		} else {
 			activeOut, _ := runSystemctl(scope, "is-active", unitName)
 			if strings.TrimSpace(activeOut) != "active" {
@@ -923,7 +994,7 @@ func journalctlHint(scope, unitName string) string {
 	return fmt.Sprintf("sudo journalctl -u %s -n 50 --no-pager", unitName)
 }
 
-func healthProbeClientAndURL(listenAddr string, useTLS bool) (*http.Client, string) {
+func probeClientAndBaseURL(listenAddr string, useTLS bool) (*http.Client, string) {
 	listenAddr = strings.TrimSpace(listenAddr)
 	if strings.HasPrefix(listenAddr, "unix://") {
 		sockPath := strings.TrimPrefix(listenAddr, "unix://")
@@ -933,7 +1004,7 @@ func healthProbeClientAndURL(listenAddr string, useTLS bool) (*http.Client, stri
 				return d.DialContext(ctx, "unix", sockPath)
 			},
 		}
-		return &http.Client{Transport: tr, Timeout: 1500 * time.Millisecond}, "http://unix/api/v1/health"
+		return &http.Client{Transport: tr, Timeout: 1500 * time.Millisecond}, "http://unix"
 	}
 
 	addr := strings.TrimPrefix(listenAddr, "tcp://")
@@ -952,7 +1023,12 @@ func healthProbeClientAndURL(listenAddr string, useTLS bool) (*http.Client, stri
 		scheme = "https"
 		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} // loopback local health probe only
 	}
-	return &http.Client{Transport: tr, Timeout: 1500 * time.Millisecond}, fmt.Sprintf("%s://%s/api/v1/health", scheme, net.JoinHostPort(host, port))
+	return &http.Client{Transport: tr, Timeout: 1500 * time.Millisecond}, fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(host, port))
+}
+
+func healthProbeClientAndURL(listenAddr string, useTLS bool) (*http.Client, string) {
+	client, base := probeClientAndBaseURL(listenAddr, useTLS)
+	return client, base + "/api/v1/health"
 }
 
 func waitForServiceHealth(listenAddr string, useTLS bool, timeout time.Duration) bool {
@@ -972,6 +1048,77 @@ func waitForServiceHealth(listenAddr string, useTLS bool, timeout time.Duration)
 		time.Sleep(250 * time.Millisecond)
 	}
 	return false
+}
+
+type readyProbeReport struct {
+	OK     bool `json:"ok"`
+	Checks []struct {
+		Name     string `json:"name"`
+		OK       bool   `json:"ok"`
+		Severity string `json:"severity"`
+		Detail   string `json:"detail"`
+	} `json:"checks"`
+}
+
+func probeServiceReadiness(listenAddr string, useTLS bool) (ready bool, state, detail string, issues []string) {
+	client, base := probeClientAndBaseURL(listenAddr, useTLS)
+	resp, err := client.Get(base + "/api/v1/ready")
+	if err != nil {
+		return false, "unknown", fmt.Sprintf("could not query /api/v1/ready: %v", err), nil
+	}
+	defer resp.Body.Close()
+
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	var rep readyProbeReport
+	parsed := json.Unmarshal(body, &rep) == nil
+
+	if !parsed {
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return true, "ready", "ready (/api/v1/ready OK)", nil
+		}
+		return false, "unready", fmt.Sprintf("unready (/api/v1/ready returned HTTP %d)", resp.StatusCode), nil
+	}
+
+	var criticals, warnings []string
+	bootstrapping := false
+	for _, c := range rep.Checks {
+		if c.OK {
+			continue
+		}
+		entry := c.Name
+		if strings.TrimSpace(c.Detail) != "" {
+			entry = fmt.Sprintf("%s: %s", c.Name, strings.TrimSpace(c.Detail))
+		}
+		issues = append(issues, entry)
+		lowerName := strings.ToLower(c.Name)
+		lowerDetail := strings.ToLower(c.Detail)
+		if (strings.Contains(lowerName, "bootstrap") || strings.Contains(lowerName, "setup")) &&
+			(strings.Contains(lowerDetail, "running") || strings.Contains(lowerDetail, "progress") || strings.Contains(lowerDetail, "bootstrap") || strings.Contains(lowerDetail, "download") || strings.Contains(lowerDetail, "build")) {
+			bootstrapping = true
+		}
+		if strings.EqualFold(c.Severity, "critical") {
+			criticals = append(criticals, entry)
+		} else if strings.EqualFold(c.Severity, "warning") {
+			warnings = append(warnings, entry)
+		}
+	}
+
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 && rep.OK {
+		if len(warnings) > 0 {
+			return true, "degraded", fmt.Sprintf("ready with %d warning(s): %s", len(warnings), strings.Join(warnings, "; ")), issues
+		}
+		return true, "ready", "ready (/api/v1/ready OK)", nil
+	}
+	if bootstrapping {
+		return false, "bootstrapping", "still bootstrapping base images (run `compute setup status --wait`)", issues
+	}
+	if len(criticals) > 0 {
+		return false, "unready", fmt.Sprintf("not ready (%d critical): %s", len(criticals), strings.Join(criticals, "; ")), issues
+	}
+	if len(issues) > 0 {
+		return false, "unready", fmt.Sprintf("not ready: %s", strings.Join(issues, "; ")), issues
+	}
+	return false, "unready", fmt.Sprintf("not ready (/api/v1/ready HTTP %d)", resp.StatusCode), nil
 }
 
 func printServiceInstallResult(w io.Writer, res *serviceInstallResult, dryRun bool) {
@@ -1028,6 +1175,9 @@ func printServiceInstallResult(w io.Writer, res *serviceInstallResult, dryRun bo
 				healthText = "active & healthy (/api/v1/health OK)"
 			}
 			fmt.Fprintf(w, "  Service:      %s\n", healthText)
+			if res.Healthy && res.ReadinessDetail != "" {
+				fmt.Fprintf(w, "  Readiness:    %s\n", res.ReadinessDetail)
+			}
 		} else {
 			fmt.Fprintln(w, "  Service:      not started (--no-start)")
 		}
@@ -1178,18 +1328,22 @@ func executeServiceUninstall(opts serviceUninstallOptions) (*serviceUninstallRes
 }
 
 type serviceStatusReport struct {
-	Scope         string `json:"scope"`
-	UnitName      string `json:"unit_name"`
-	UnitPath      string `json:"unit_path"`
-	Installed     bool   `json:"installed"`
-	SystemdActive bool   `json:"systemd_active"`
-	EnabledState  string `json:"enabled_state"`
-	ActiveState   string `json:"active_state"`
-	SubState      string `json:"sub_state,omitempty"`
-	MainPID       string `json:"main_pid,omitempty"`
-	ConfigPath    string `json:"config_path,omitempty"`
-	ListenAddr    string `json:"listen_addr,omitempty"`
-	Healthy       bool   `json:"healthy"`
+	Scope           string   `json:"scope"`
+	UnitName        string   `json:"unit_name"`
+	UnitPath        string   `json:"unit_path"`
+	Installed       bool     `json:"installed"`
+	SystemdActive   bool     `json:"systemd_active"`
+	EnabledState    string   `json:"enabled_state"`
+	ActiveState     string   `json:"active_state"`
+	SubState        string   `json:"sub_state,omitempty"`
+	MainPID         string   `json:"main_pid,omitempty"`
+	ConfigPath      string   `json:"config_path,omitempty"`
+	ListenAddr      string   `json:"listen_addr,omitempty"`
+	Healthy         bool     `json:"healthy"`
+	Ready           bool     `json:"ready"`
+	ReadinessState  string   `json:"readiness_state,omitempty"`
+	ReadinessDetail string   `json:"readiness_detail,omitempty"`
+	ReadinessIssues []string `json:"readiness_issues,omitempty"`
 }
 
 func runServiceStatus(args []string) {
@@ -1316,6 +1470,9 @@ func queryServiceStatus(scopeFlag, nameFlag, unitDirFlag, configPathFlag string)
 	report.ListenAddr = listenAddr
 	if report.ActiveState == "active" {
 		report.Healthy = waitForServiceHealth(listenAddr, useTLS, 1500*time.Millisecond)
+		if report.Healthy {
+			report.Ready, report.ReadinessState, report.ReadinessDetail, report.ReadinessIssues = probeServiceReadiness(listenAddr, useTLS)
+		}
 	}
 	return report, nil
 }
@@ -1343,6 +1500,9 @@ func printServiceStatusReport(w io.Writer, r *serviceStatusReport) {
 	if r.ActiveState == "active" {
 		if r.Healthy {
 			fmt.Fprintln(w, "Health Probe:  OK (/api/v1/health)")
+			if r.ReadinessDetail != "" {
+				fmt.Fprintf(w, "Readiness:     %s\n", r.ReadinessDetail)
+			}
 		} else {
 			fmt.Fprintln(w, "Health Probe:  UNREACHABLE (/api/v1/health)")
 		}

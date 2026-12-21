@@ -12,6 +12,7 @@
 #   clean-hard-all  Clean everything including rootfs builds, kernels, SSH keys, and all data
 #
 # Options:
+#   --native        Also clean native state under /var/lib/compute and ~/.compute
 #   -h, --help      Show this help message
 #   -y, --yes       Non-interactive mode (proceed without confirmation)
 #   -f, --force     Force execution without warnings
@@ -53,11 +54,12 @@ safe_rm() {
 }
 
 show_help() {
-    sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 TARGET=""
 FORCE=0
+CLEAN_NATIVE=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -71,6 +73,10 @@ while [ $# -gt 0 ]; do
             ;;
         clean-hard-all|--hard-all|--all|hard-all|all)
             TARGET="clean-hard-all"
+            shift
+            ;;
+        --native)
+            CLEAN_NATIVE=1
             shift
             ;;
         -y|--yes|-f|--force)
@@ -117,7 +123,7 @@ stop_processes() {
     fi
 
     for proc in computed compute-worker firecracker jailer; do
-        pids=$(pgrep -f "(^|/)${proc}(\s|$)" 2>/dev/null || true)
+        pids=$(pgrep -x "${proc}" 2>/dev/null || true)
         if [ -n "${pids}" ]; then
             echo "  Stopping process ${proc} (PIDs: ${pids})..."
             kill ${pids} 2>/dev/null || true
@@ -152,6 +158,19 @@ clean_network() {
                     ${SUDO} ip link delete "${BRIDGE_NAME}" type bridge 2>/dev/null || true
                 fi
             fi
+        fi
+    fi
+
+    if command -v nft >/dev/null 2>&1; then
+        NFT_CMD=""
+        if [ "$(id -u)" -eq 0 ]; then
+            NFT_CMD="nft"
+        elif [ -n "${SUDO}" ]; then
+            NFT_CMD="${SUDO} nft"
+        fi
+        if [ -n "${NFT_CMD}" ] && ${NFT_CMD} list table inet compute >/dev/null 2>&1; then
+            echo "  Deleting nftables table: inet compute"
+            ${NFT_CMD} delete table inet compute 2>/dev/null || true
         fi
     fi
 
@@ -192,6 +211,17 @@ clean_runtime_state() {
     # Clean partial build artifacts inside images directory if any
     if [ -d "${IMAGES_DIR}" ]; then
         safe_rm "${IMAGES_DIR}"/.*.part.* "${IMAGES_DIR}"/*.part "${IMAGES_DIR}"/*.tmp
+    fi
+
+    # Optional native state cleanup (/var/lib/compute and ~/.compute)
+    if [ "${CLEAN_NATIVE}" -eq 1 ]; then
+        for native_dir in /var/lib/compute "${HOME}/.compute"; do
+            [ -d "${native_dir}" ] || continue
+            echo "  Cleaning native runtime state in ${native_dir}..."
+            safe_rm "${native_dir}/vms" "${native_dir}/snapshots" "${native_dir}/disks" \
+                "${native_dir}/data" "${native_dir}/logs" "${native_dir}/cache" \
+                "${native_dir}"/*.db "${native_dir}"/*.db-shm "${native_dir}"/*.db-wal
+        done
     fi
 
     # Clean temporary directories created in /tmp
@@ -241,6 +271,13 @@ case "${TARGET}" in
         echo "==> Cleaning base images, rootfs builds, kernels, and SSH keys..."
         safe_rm "${IMAGES_DIR}"
         safe_rm "${DATA_DIR}"
+        if [ "${CLEAN_NATIVE}" -eq 1 ]; then
+            for native_dir in /var/lib/compute "${HOME}/.compute"; do
+                [ -d "${native_dir}" ] || continue
+                echo "  Removing native directory: ${native_dir}"
+                safe_rm "${native_dir}"
+            done
+        fi
         echo "  [OK] Everything cleaned including base images, rootfs, and data directory."
         ;;
 esac

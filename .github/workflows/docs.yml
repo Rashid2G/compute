@@ -4,9 +4,9 @@ on:
   push:
     branches:
       - main
-      - dev
     paths:
       - "docs/**"
+      - "web/tests/docs-site.test.mjs"
       - ".github/workflows/docs.yml"
   workflow_dispatch:
 
@@ -28,6 +28,14 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Validate documentation site
+        run: node --test web/tests/docs-site.test.mjs
 
       - name: Setup GitHub Pages
         uses: actions/configure-pages@v5

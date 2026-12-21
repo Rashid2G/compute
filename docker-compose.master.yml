@@ -2,8 +2,14 @@ name: compute-master
 
 # Unprivileged Compute control plane (master-only mode).
 # Does not require /dev/kvm, Firecracker, privileged mode, or host networking.
-# Enroll compute-worker nodes via docker-compose.worker.yml from one or more
-# KVM hosts over outbound WebSocket tunnels.
+# Enroll compute-worker nodes via `compute node invite --wait` (or
+# docker-compose.worker.yml) from one or more KVM/Podman hosts over outbound
+# WebSocket tunnels.
+#
+# IMPORTANT: Because compute-master binds 0.0.0.0:18080 inside the container
+# for Docker port publishing, you MUST set a strong non-default
+# COMPUTE_ADMIN_PASSWORD in .env (or clear COMPUTE_ADMIN_PASSWORD= and set
+# COMPUTE_ADMIN_SECRET) before running `docker compose -f docker-compose.master.yml up -d`.
 
 x-logging: &default-logging
   driver: json-file

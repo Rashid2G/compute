@@ -231,6 +231,9 @@ func applyCredentialsToConfig(c *worker.Config, explicitName bool) error {
 	if strings.TrimSpace(c.Token) == "" {
 		c.Token = creds.Credential
 	}
+	if strings.TrimSpace(c.CACertPath) == "" && strings.TrimSpace(creds.CACertPath) != "" {
+		c.CACertPath = strings.TrimSpace(creds.CACertPath)
+	}
 	return nil
 }
 
@@ -246,6 +249,7 @@ func runJoinCommand(args []string) {
 	pool := f.String("pool", os.Getenv("COMPUTE_POOL_ID"), "pool ID")
 	credsFile := f.String("creds-file", defaultCreds, "path to persist node credentials JSON")
 	caCert := f.String("cacert", os.Getenv("COMPUTE_CA_CERT"), "path to custom CA certificate bundle")
+	runtimesFlag := f.String("runtimes", os.Getenv("COMPUTE_RUNTIMES"), "comma-separated runtimes to advertise (auto, firecracker, qemu, podman)")
 	firecrackerBin := f.String("firecracker-bin", os.Getenv("COMPUTE_FIRECRACKER_BIN"), "path to firecracker binary")
 	jailer := f.Bool("jailer", false, "report jailer enabled capability")
 	wgPubKey := f.String("wg-public-key", "", "WireGuard public key (optional)")
@@ -259,6 +263,11 @@ func runJoinCommand(args []string) {
 	if strings.TrimSpace(*token) == "" {
 		log.Fatal("[worker] --token (or COMPUTE_JOIN_TOKEN) is required")
 	}
+	parsedRuntimes, err := worker.ParseRuntimes(*runtimesFlag)
+	if err != nil {
+		log.Fatalf("[worker] invalid --runtimes: %v", err)
+	}
+	detectedRuntimes := worker.FilterRuntimes(worker.DetectRuntimes(*firecrackerBin, *jailer), parsedRuntimes)
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
@@ -267,6 +276,7 @@ func runJoinCommand(args []string) {
 		ControlPlaneURL: *cp,
 		JoinToken:       *token,
 		Name:            *name,
+		Runtimes:        detectedRuntimes,
 		CACertPath:      *caCert,
 		WGPublicKey:     *wgPubKey,
 		WGEndpoint:      *wgEndpoint,
@@ -281,6 +291,9 @@ func runJoinCommand(args []string) {
 		runArgs := []string{"--creds-file", *credsFile}
 		if strings.TrimSpace(*caCert) != "" {
 			runArgs = append(runArgs, "--cacert", *caCert)
+		}
+		if strings.TrimSpace(*runtimesFlag) != "" {
+			runArgs = append(runArgs, "--runtimes", *runtimesFlag)
 		}
 		if strings.TrimSpace(creds.PoolID) != "" {
 			runArgs = append(runArgs, "--pool", creds.PoolID)
@@ -307,6 +320,7 @@ func runWorkerCommand(args []string) {
 	caCert := f.String("cacert", "", "path to custom CA certificate bundle")
 	name := f.String("name", "", "worker name")
 	pool := f.String("pool", "", "pool ID")
+	runtimesFlag := f.String("runtimes", "", "comma-separated runtimes to advertise (auto, firecracker, qemu, podman)")
 	maxVCPUs := f.Int("max-vcpus", 0, "maximum vCPUs to allocate on this worker")
 	maxMemoryMB := f.Int("max-memory-mb", 0, "maximum memory MB to allocate on this worker")
 	maxDiskMB := f.Int("max-disk-mb", 0, "maximum disk MB to allocate on this worker")
@@ -361,6 +375,13 @@ func runWorkerCommand(args []string) {
 	}
 	if *pool != "" {
 		c.PoolID = *pool
+	}
+	if *runtimesFlag != "" {
+		parsedRuntimes, err := worker.ParseRuntimes(*runtimesFlag)
+		if err != nil {
+			log.Fatalf("[worker] invalid --runtimes: %v", err)
+		}
+		c.Runtimes = parsedRuntimes
 	}
 	if err := applyCredentialsToConfig(&c, nameSet); err != nil {
 		log.Fatalf("[worker] failed to load credentials: %v", err)
@@ -442,6 +463,7 @@ func runWorkerCommand(args []string) {
 				ControlPlaneURL: c.ControlPlaneURL,
 				JoinToken:       joinToken,
 				Name:            c.Name,
+				Runtimes:        worker.FilterRuntimes(worker.DetectRuntimes(c.FirecrackerBin, c.JailerEnabled), c.Runtimes),
 				CACertPath:      c.CACertPath,
 				FirecrackerBin:  c.FirecrackerBin,
 				JailerEnabled:   c.JailerEnabled,

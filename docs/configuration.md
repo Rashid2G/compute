@@ -75,7 +75,7 @@ After installing via native systemd (`./scripts/install.sh --systemd` or `sudo c
 - **MicroVM / Sandbox Guest**:
   - **Default User**: `compute` (UID `1000`) with passwordless `sudo` privileges
   - **Root User**: `root` (UID `0`, shadow password locked, accessible via `sudo su -`)
-  - **Guest SSH Key**: Default Ed25519 key at `./data/images/ssh/id_ed25519` installed in guest authorized_keys
+  - **Guest SSH Key**: Default Ed25519 key at `/var/lib/compute/images/ssh/id_ed25519` (systemd) or `./data/images/ssh/id_ed25519` (Docker) installed in guest `authorized_keys`
   - **Guest SSH Password Auth**: Disabled (`PasswordAuthentication no`) by default; opt-in per sandbox via `--ssh-password <password>` on create
 
 ## Network and sandboxes

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -16,12 +17,14 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/Rashid2G/compute/internal/config"
 	"github.com/Rashid2G/compute/internal/db"
 	"github.com/Rashid2G/compute/pkg/api"
 	"github.com/google/uuid"
@@ -41,11 +44,19 @@ const (
 )
 
 var (
-	validDownloadFileRE  = regexp.MustCompile(`^compute-(worker|agent)-(linux|darwin)-(amd64|arm64)(\.sha256)?$`)
-	validPoolIDRE        = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
-	validRuntimeNameRE   = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,31}$`)
-	joinLimiters         sync.Map // *Server -> *joinRateLimiter
-	hostReachableIPsFunc = detectHostReachableIPs
+	validDownloadFileRE   = regexp.MustCompile(`^compute-(worker|agent)-(linux|darwin)-(amd64|arm64)(\.sha256)?$`)
+	validPoolIDRE         = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+	validRuntimeNameRE    = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,31}$`)
+	joinLimiters          sync.Map // *Server -> *joinRateLimiter
+	hostReachableIPsFunc  = detectHostReachableIPs
+	localWorkerBinaryPath = "/usr/local/bin/compute-worker"
+
+	saveWorkerNodeForJoin = func(ctx context.Context, st *db.Store, node *db.WorkerNode) error {
+		return st.SaveWorkerNode(ctx, node)
+	}
+	setWorkerCredHashForJoin = func(ctx context.Context, st *db.Store, nodeID, credHash string) error {
+		return st.SetWorkerCredentialHash(ctx, nodeID, credHash)
+	}
 )
 
 type joinRateLimiter struct {
@@ -519,11 +530,14 @@ func buildJoinInstallCommand(baseURL, rawToken, poolID, name string, runtimes []
 	)
 }
 
-func buildJoinComposeCommand(baseURL, rawToken, poolID string, runtimes []string) string {
+func buildJoinComposeCommand(baseURL, rawToken, poolID, name string, runtimes []string) string {
 	parts := []string{
 		fmt.Sprintf(`COMPUTE_JOIN_TOKEN="%s"`, rawToken),
 		fmt.Sprintf(`COMPUTE_CONTROL_PLANE=%s`, shellQuote(baseURL)),
 		fmt.Sprintf(`COMPUTE_POOL_ID=%s`, shellQuote(poolID)),
+	}
+	if strings.TrimSpace(name) != "" {
+		parts = append(parts, fmt.Sprintf(`COMPUTE_WORKER_NAME=%s`, shellQuote(strings.TrimSpace(name))))
 	}
 	if len(runtimes) > 0 {
 		parts = append(parts, fmt.Sprintf(`COMPUTE_RUNTIMES=%s`, shellQuote(strings.Join(runtimes, ","))))
@@ -728,7 +742,7 @@ func (s *Server) handleNodeInvites(w http.ResponseWriter, r *http.Request) {
 			)
 		}
 		resp.InstallCommand = buildJoinInstallCommand(baseURL, rawToken, poolID, name, runtimes)
-		resp.DockerComposeCommand = buildJoinComposeCommand(baseURL, rawToken, poolID, runtimes)
+		resp.DockerComposeCommand = buildJoinComposeCommand(baseURL, rawToken, poolID, name, runtimes)
 
 		s.recordEvent("node.invite.created", actor, inv.ID, "delivered", 10, map[string]interface{}{
 			"invite_id":    inv.ID,
@@ -800,6 +814,69 @@ func (s *Server) handleNodeInviteActions(w http.ResponseWriter, r *http.Request)
 	_ = json.NewEncoder(w).Encode(map[string]string{"status": "revoked", "id": id})
 }
 
+func refundNodeInviteConsumption(ctx context.Context, st *db.Store, inv *db.NodeInvite) {
+	if st == nil || inv == nil || strings.TrimSpace(inv.ID) == "" {
+		return
+	}
+	err := st.WithTx(ctx, func(tx *sql.Tx) error {
+		if !inv.Reusable {
+			_, err := tx.ExecContext(ctx, `
+				UPDATE node_invites
+				SET use_count = CASE WHEN use_count > 0 THEN use_count - 1 ELSE 0 END,
+				    revoked_at = NULL
+				WHERE id = ?
+			`, inv.ID)
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `
+			UPDATE node_invites
+			SET use_count = CASE WHEN use_count > 0 THEN use_count - 1 ELSE 0 END
+			WHERE id = ?
+		`, inv.ID)
+		return err
+	})
+	if err != nil {
+		log.Printf("[computed] warning: failed to refund invite %s after join error: %v", inv.ID, err)
+	}
+}
+
+func (s *Server) resolveJoinControlPlaneURL(r *http.Request) string {
+	publicURL := strings.TrimRight(s.cfg.Server.NormalizedPublicURL(), "/")
+	if publicURL != "" && !isLoopbackURL(publicURL) {
+		return publicURL
+	}
+	if r != nil {
+		scheme := "http"
+		if s.cfg.Server.TLSCertFile != "" || r.TLS != nil {
+			scheme = "https"
+		}
+		isProxy := s.rateLimiter != nil && s.rateLimiter.IsTrustedProxy(r.RemoteAddr)
+		if !isProxy {
+			if remoteHost, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr)); err == nil {
+				isProxy = isLoopbackHostString(remoteHost)
+			}
+		}
+		if isProxy {
+			if xfp := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); xfp != "" {
+				if strings.EqualFold(xfp, "https") || strings.EqualFold(xfp, "http") {
+					scheme = strings.ToLower(xfp)
+				}
+			}
+			if xfh := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xfh != "" && !isLoopbackHostString(xfh) {
+				if normalized, err := s.normalizeControlPlaneURLOverride(scheme + "://" + xfh); err == nil && normalized != "" {
+					return normalized
+				}
+			}
+		}
+		if reqHost := strings.TrimSpace(r.Host); reqHost != "" && !isLoopbackHostString(reqHost) {
+			if normalized, err := s.normalizeControlPlaneURLOverride(scheme + "://" + reqHost); err == nil && normalized != "" {
+				return normalized
+			}
+		}
+	}
+	return s.resolveControlPlaneBaseURL(r)
+}
+
 // handleNodeJoin serves the unauthenticated POST /api/v1/nodes/join endpoint
 // protected by a strict per-IP brute-force rate limiter.
 func (s *Server) handleNodeJoin(w http.ResponseWriter, r *http.Request) {
@@ -837,6 +914,14 @@ func (s *Server) handleNodeJoin(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 
+	nodeID := "nod_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
+	rawCred, err := generateNodeSecret(nodeCredentialPrefix)
+	if err != nil {
+		httpError(w, "failed to generate node credential", http.StatusInternalServerError)
+		return
+	}
+	credHash := db.HashNodeSecret(rawCred)
+
 	inv, err := st.ConsumeNodeInviteByToken(ctx, rawToken)
 	if err != nil {
 		switch {
@@ -854,17 +939,10 @@ func (s *Server) handleNodeJoin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	nodeID := "nod_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
-	rawCred, err := generateNodeSecret(nodeCredentialPrefix)
-	if err != nil {
-		httpError(w, "failed to generate node credential", http.StatusInternalServerError)
-		return
-	}
-	credHash := db.HashNodeSecret(rawCred)
-
-	nodeName := strings.TrimSpace(req.Name)
+	// When the invite explicitly pins a node name, prefer inv.Name over client defaults.
+	nodeName := strings.TrimSpace(inv.Name)
 	if nodeName == "" {
-		nodeName = strings.TrimSpace(inv.Name)
+		nodeName = strings.TrimSpace(req.Name)
 	}
 	if nodeName == "" {
 		nodeName = nodeID
@@ -975,16 +1053,19 @@ func (s *Server) handleNodeJoin(w http.ResponseWriter, r *http.Request) {
 		UpdatedAt:           now,
 	}
 
-	if err := st.SaveWorkerNode(ctx, node); err != nil {
+	if err := saveWorkerNodeForJoin(ctx, st, node); err != nil {
+		refundNodeInviteConsumption(ctx, st, inv)
 		httpError(w, "failed to persist worker node", http.StatusInternalServerError)
 		return
 	}
-	if err := st.SetWorkerCredentialHash(ctx, nodeID, credHash); err != nil {
+	if err := setWorkerCredHashForJoin(ctx, st, nodeID, credHash); err != nil {
+		_ = st.DeleteWorkerNode(ctx, nodeID)
+		refundNodeInviteConsumption(ctx, st, inv)
 		httpError(w, "failed to persist worker credential", http.StatusInternalServerError)
 		return
 	}
 
-	baseURL := s.resolveControlPlaneBaseURL(r)
+	baseURL := s.resolveJoinControlPlaneURL(r)
 	s.recordEvent("node.joined", "node:"+nodeID, nodeID, "delivered", 15, map[string]interface{}{
 		"node_id":   nodeID,
 		"name":      nodeName,
@@ -993,7 +1074,7 @@ func (s *Server) handleNodeJoin(w http.ResponseWriter, r *http.Request) {
 		"arch":      node.Arch,
 		"runtimes":  runtimeList,
 	})
-	s.broadcastNodeJoined(node, req.Runtimes)
+	s.broadcastNodeJoined(node, req.Runtimes, inv.ID)
 
 	w.WriteHeader(http.StatusCreated)
 	_ = json.NewEncoder(w).Encode(api.NodeJoinResponse{
@@ -1071,9 +1152,13 @@ func (s *Server) handleNodeRevoke(w http.ResponseWriter, r *http.Request, nodeID
 	_ = json.NewEncoder(w).Encode(map[string]string{"status": "revoked", "node_id": nodeID})
 }
 
-func buildNodeJoinedFrame(node *db.WorkerNode, runtimes map[string]api.RuntimeCapability) ([]byte, error) {
+func buildNodeJoinedFrame(node *db.WorkerNode, runtimes map[string]api.RuntimeCapability, inviteID ...string) ([]byte, error) {
 	if node == nil {
 		return nil, errors.New("node cannot be nil")
+	}
+	invID := ""
+	if len(inviteID) > 0 {
+		invID = strings.TrimSpace(inviteID[0])
 	}
 	safeNode := map[string]interface{}{
 		"id":               node.ID,
@@ -1082,6 +1167,9 @@ func buildNodeJoinedFrame(node *db.WorkerNode, runtimes map[string]api.RuntimeCa
 		"role":             node.Role,
 		"status":           node.Status,
 		"arch":             node.Arch,
+		"total_vcpus":      node.TotalVCPUs,
+		"total_mem_mb":     node.TotalMemMB,
+		"total_disk_mb":    node.TotalDiskMB,
 		"agent_version":    node.AgentVersion,
 		"protocol_version": node.ProtocolVersion,
 		"wg_public_key":    node.WGPublicKey,
@@ -1089,9 +1177,15 @@ func buildNodeJoinedFrame(node *db.WorkerNode, runtimes map[string]api.RuntimeCa
 		"wg_mesh_ip":       node.WGMeshIP,
 	}
 	payload := map[string]interface{}{
-		"type":     "node.joined",
-		"node":     safeNode,
-		"runtimes": runtimes,
+		"type":          "node.joined",
+		"total_vcpus":   node.TotalVCPUs,
+		"total_mem_mb":  node.TotalMemMB,
+		"total_disk_mb": node.TotalDiskMB,
+		"node":          safeNode,
+		"runtimes":      runtimes,
+	}
+	if invID != "" {
+		payload["invite_id"] = invID
 	}
 	return json.Marshal(payload)
 }
@@ -1099,9 +1193,9 @@ func buildNodeJoinedFrame(node *db.WorkerNode, runtimes map[string]api.RuntimeCa
 // broadcastNodeJoined wakes connected WebSocket clients so they immediately
 // emit a fresh cluster snapshot containing the newly joined node.
 // When wsClient supports direct raw event frames, buildNodeJoinedFrame produces
-// the sanitized {"type":"node.joined","node":{...},"runtimes":{...}} payload.
-func (s *Server) broadcastNodeJoined(node *db.WorkerNode, runtimes map[string]api.RuntimeCapability) {
-	frame, err := buildNodeJoinedFrame(node, runtimes)
+// the sanitized {"type":"node.joined","invite_id":...,"total_vcpus":...,"node":{...},"runtimes":{...}} payload.
+func (s *Server) broadcastNodeJoined(node *db.WorkerNode, runtimes map[string]api.RuntimeCapability, inviteID ...string) {
+	frame, err := buildNodeJoinedFrame(node, runtimes, inviteID...)
 	if err != nil {
 		return
 	}
@@ -1153,7 +1247,50 @@ func (s *Server) downloadsDir() string {
 	if strings.TrimSpace(s.cfg.Server.DBPath) != "" {
 		return filepath.Join(filepath.Dir(s.cfg.Server.DBPath), "downloads")
 	}
-	return "/var/lib/compute/downloads"
+	return filepath.Join(config.DefaultDataDir(), "downloads")
+}
+
+func (s *Server) candidateDownloadsDirs() []string {
+	var dirs []string
+	seen := make(map[string]struct{})
+	add := func(d string) {
+		d = strings.TrimSpace(d)
+		if d == "" {
+			return
+		}
+		clean := filepath.Clean(d)
+		if _, ok := seen[clean]; ok {
+			return
+		}
+		seen[clean] = struct{}{}
+		dirs = append(dirs, clean)
+	}
+	add(s.downloadsDir())
+	if dbPath := strings.TrimSpace(s.cfg.Server.DBPath); dbPath != "" {
+		// When DBPath is <data_dir>/data/state.db, also check <data_dir>/downloads.
+		add(filepath.Join(filepath.Dir(filepath.Dir(dbPath)), "downloads"))
+	}
+	add(filepath.Join(config.DefaultDataDir(), "downloads"))
+	add("/opt/compute/downloads")
+	return dirs
+}
+
+func findLocalWorkerBinary() string {
+	candidates := []string{localWorkerBinaryPath}
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		candidates = append(candidates, filepath.Join(filepath.Dir(exe), "compute-worker"))
+	}
+	for _, p := range candidates {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		info, err := os.Stat(p)
+		if err == nil && info.Mode().IsRegular() {
+			return p
+		}
+	}
+	return ""
 }
 
 // handleWorkerDownloads serves GET /downloads/<filename> strictly matching the
@@ -1179,46 +1316,71 @@ func (s *Server) handleWorkerDownloads(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	baseDir := filepath.Clean(s.downloadsDir())
-	fullPath := filepath.Clean(filepath.Join(baseDir, name))
-	if !strings.HasPrefix(fullPath, baseDir+string(os.PathSeparator)) {
-		httpError(w, "invalid download path", http.StatusBadRequest)
-		return
-	}
-
-	if resolvedBase, err := filepath.EvalSymlinks(baseDir); err == nil {
-		if resolvedFile, err := filepath.EvalSymlinks(fullPath); err == nil {
-			if !strings.HasPrefix(resolvedFile, resolvedBase+string(os.PathSeparator)) {
-				httpError(w, "invalid download path", http.StatusBadRequest)
-				return
-			}
-			fullPath = resolvedFile
+	for _, baseDir := range s.candidateDownloadsDirs() {
+		fullPath := filepath.Clean(filepath.Join(baseDir, name))
+		if !strings.HasPrefix(fullPath, baseDir+string(os.PathSeparator)) {
+			continue
 		}
-	}
-
-	f, err := os.Open(fullPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			httpError(w, "file not found", http.StatusNotFound)
+		if resolvedBase, err := filepath.EvalSymlinks(baseDir); err == nil {
+			if resolvedFile, err := filepath.EvalSymlinks(fullPath); err == nil {
+				if !strings.HasPrefix(resolvedFile, resolvedBase+string(os.PathSeparator)) {
+					httpError(w, "invalid download path", http.StatusBadRequest)
+					return
+				}
+				fullPath = resolvedFile
+			}
+		}
+		f, err := os.Open(fullPath)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			httpError(w, "failed to read file", http.StatusInternalServerError)
 			return
 		}
-		httpError(w, "failed to read file", http.StatusInternalServerError)
+		info, err := f.Stat()
+		if err != nil || !info.Mode().IsRegular() {
+			_ = f.Close()
+			continue
+		}
+		defer f.Close()
+		if strings.HasSuffix(name, ".sha256") {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		} else {
+			w.Header().Set("Content-Type", "application/octet-stream")
+		}
+		http.ServeContent(w, r, name, info.ModTime(), f)
 		return
 	}
-	defer f.Close()
 
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		httpError(w, "file not found", http.StatusNotFound)
-		return
+	// Fallback for native systemd control planes: serve the local installed
+	// compute-worker binary (and its on-the-fly SHA-256) when OS/arch matches.
+	nativeBinName := fmt.Sprintf("compute-worker-%s-%s", runtime.GOOS, runtime.GOARCH)
+	if name == nativeBinName || name == nativeBinName+".sha256" {
+		if binPath := findLocalWorkerBinary(); binPath != "" {
+			f, err := os.Open(binPath)
+			if err == nil {
+				defer f.Close()
+				info, statErr := f.Stat()
+				if statErr == nil && info.Mode().IsRegular() {
+					if name == nativeBinName {
+						w.Header().Set("Content-Type", "application/octet-stream")
+						http.ServeContent(w, r, name, info.ModTime(), f)
+						return
+					}
+					h := sha256.New()
+					if _, copyErr := io.Copy(h, f); copyErr == nil {
+						sumLine := fmt.Sprintf("%s  %s\n", hex.EncodeToString(h.Sum(nil)), nativeBinName)
+						w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+						http.ServeContent(w, r, name, info.ModTime(), strings.NewReader(sumLine))
+						return
+					}
+				}
+			}
+		}
 	}
 
-	if strings.HasSuffix(name, ".sha256") {
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	} else {
-		w.Header().Set("Content-Type", "application/octet-stream")
-	}
-	http.ServeContent(w, r, name, info.ModTime(), f)
+	httpError(w, "file not found", http.StatusNotFound)
 }
 
 const joinInstallScript = `#!/bin/sh
@@ -1240,9 +1402,13 @@ CACERT=""
 PIN_SHA256=""
 VERSION="latest"
 GITHUB_REPO="Rashid2G/compute"
+FIRECRACKER_VERSION="v1.10.1"
 INSTALL_BIN="/usr/local/bin/compute-worker"
 CREDS_DIR="/etc/compute-worker"
 CREDS_FILE="/etc/compute-worker/credentials.json"
+ENV_FILE="/etc/compute-worker/compute-worker.env"
+STATE_DIR="/var/lib/compute-worker"
+IMAGES_DIR="/var/lib/compute/images"
 SYSTEMD_UNIT="/etc/systemd/system/compute-worker.service"
 
 while [ "$#" -gt 0 ]; do
@@ -1306,8 +1472,8 @@ esac
 
 RAW_ARCH="$(uname -m)"
 case "$RAW_ARCH" in
-  x86_64|amd64) ARCH="amd64" ;;
-  aarch64|arm64) ARCH="arm64" ;;
+  x86_64|amd64) ARCH="amd64"; FC_ARCH="x86_64" ;;
+  aarch64|arm64) ARCH="arm64"; FC_ARCH="aarch64" ;;
   *)
     echo "error: unsupported architecture: $RAW_ARCH" >&2
     exit 1
@@ -1349,22 +1515,6 @@ compute_sha256() {
   fi
 }
 
-TMPDIR_JOIN="$(mktemp -d)"
-trap 'rm -rf "$TMPDIR_JOIN"' EXIT INT TERM
-
-BIN_NAME="compute-worker-${OS}-${ARCH}"
-BIN_TMP="${TMPDIR_JOIN}/${BIN_NAME}"
-SUM_TMP="${TMPDIR_JOIN}/${BIN_NAME}.sha256"
-
-# Download from master mirror first, falling back to GitHub Releases.
-MIRROR_URL="${CONTROL_PLANE}/downloads/${BIN_NAME}"
-if [ "$VERSION" = "latest" ]; then
-  GH_BASE="https://github.com/${GITHUB_REPO}/releases/latest/download"
-else
-  GH_BASE="https://github.com/${GITHUB_REPO}/releases/download/${VERSION}"
-fi
-GH_URL="${GH_BASE}/${BIN_NAME}"
-
 download_file() {
   _url="$1"
   _out="$2"
@@ -1375,22 +1525,77 @@ download_file() {
   fi
 }
 
+download_github_file() {
+  _url="$1"
+  _out="$2"
+  curl -fsSL -o "$_out" "$_url"
+}
+
+extract_tag_name() {
+  sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1
+}
+
+resolve_github_tag() {
+  if [ -n "$VERSION" ] && [ "$VERSION" != "latest" ] && [ "$VERSION" != "dev" ]; then
+    case "$VERSION" in
+      v*) printf '%s\n' "$VERSION" ;;
+      *) printf 'v%s\n' "$VERSION" ;;
+    esac
+    return 0
+  fi
+
+  _tag=""
+  _api_latest="https://api.github.com/repos/${GITHUB_REPO}/releases/latest"
+  _api_list="https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=1"
+  _tag="$(curl -fsSL -H 'Accept: application/vnd.github+json' "$_api_latest" 2>/dev/null | extract_tag_name || true)"
+  if [ -z "$_tag" ]; then
+    _tag="$(curl -fsSL -H 'Accept: application/vnd.github+json' "$_api_list" 2>/dev/null | extract_tag_name || true)"
+  fi
+  printf '%s\n' "$_tag"
+}
+
+TMPDIR_JOIN="$(mktemp -d)"
+trap 'rm -rf "$TMPDIR_JOIN"' EXIT INT TERM
+
+BIN_NAME="compute-worker-${OS}-${ARCH}"
+BIN_TMP="${TMPDIR_JOIN}/${BIN_NAME}"
+SUM_TMP="${TMPDIR_JOIN}/${BIN_NAME}.sha256"
+MIRROR_URL="${CONTROL_PLANE}/downloads/${BIN_NAME}"
+HAVE_CHECKSUM=0
+
 echo "Downloading ${BIN_NAME}..."
-if download_file "$MIRROR_URL" "$BIN_TMP" && download_file "${MIRROR_URL}.sha256" "$SUM_TMP"; then
-  echo "Downloaded binary and checksum from control-plane mirror."
-elif download_file "$GH_URL" "$BIN_TMP" && download_file "${GH_URL}.sha256" "$SUM_TMP"; then
-  echo "Downloaded binary and checksum from GitHub Releases."
+if download_file "$MIRROR_URL" "$BIN_TMP" 2>/dev/null; then
+  if download_file "${MIRROR_URL}.sha256" "$SUM_TMP" 2>/dev/null; then
+    HAVE_CHECKSUM=1
+  fi
+  echo "Downloaded ${BIN_NAME} from control-plane mirror."
 else
-  echo "error: failed to download ${BIN_NAME} and its SHA-256 checksum" >&2
-  exit 1
+  GH_TAG="$(resolve_github_tag)"
+  if [ -z "$GH_TAG" ]; then
+    echo "error: failed to download ${BIN_NAME} from control-plane mirror and could not resolve a GitHub release tag" >&2
+    exit 1
+  fi
+  GH_URL="https://github.com/${GITHUB_REPO}/releases/download/${GH_TAG}/${BIN_NAME}"
+  echo "Control-plane mirror unavailable; falling back to GitHub release ${GH_TAG}..."
+  if ! download_github_file "$GH_URL" "$BIN_TMP"; then
+    echo "error: failed to download ${BIN_NAME} from ${GH_URL}" >&2
+    exit 1
+  fi
+  if download_github_file "${GH_URL}.sha256" "$SUM_TMP" 2>/dev/null; then
+    HAVE_CHECKSUM=1
+  else
+    echo "warning: SHA-256 checksum file not published for ${GH_TAG}/${BIN_NAME}; skipping release checksum check." >&2
+  fi
+  echo "Downloaded ${BIN_NAME} from GitHub Releases (${GH_TAG})."
 fi
 
-EXPECTED_SHA="$(awk 'NR==1 {print $1}' "$SUM_TMP" | tr '[:upper:]' '[:lower:]')"
 ACTUAL_SHA="$(compute_sha256 "$BIN_TMP" | tr '[:upper:]' '[:lower:]')"
-
-if [ -z "$EXPECTED_SHA" ] || [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
-  echo "error: SHA-256 checksum verification failed (expected ${EXPECTED_SHA}, got ${ACTUAL_SHA})" >&2
-  exit 1
+if [ "$HAVE_CHECKSUM" -eq 1 ]; then
+  EXPECTED_SHA="$(awk 'NR==1 {print $1}' "$SUM_TMP" | tr '[:upper:]' '[:lower:]')"
+  if [ -z "$EXPECTED_SHA" ] || [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+    echo "error: SHA-256 checksum verification failed (expected ${EXPECTED_SHA}, got ${ACTUAL_SHA})" >&2
+    exit 1
+  fi
 fi
 
 if [ -n "$PIN_SHA256" ]; then
@@ -1424,13 +1629,53 @@ pkg_install() {
   esac
 }
 
+install_firecracker() {
+  _fc_ver="$FIRECRACKER_VERSION"
+  _fc_tgz="firecracker-${_fc_ver}-${FC_ARCH}.tgz"
+  _fc_base="https://github.com/firecracker-microvm/firecracker/releases/download/${_fc_ver}"
+  _fc_tmp="${TMPDIR_JOIN}/${_fc_tgz}"
+  _fc_sum="${TMPDIR_JOIN}/${_fc_tgz}.sha256.txt"
+  _fc_dir="${TMPDIR_JOIN}/fc-extract"
+
+  echo "Installing Firecracker ${_fc_ver} (${FC_ARCH})..."
+  if ! download_github_file "${_fc_base}/${_fc_tgz}" "$_fc_tmp" 2>/dev/null; then
+    echo "warning: could not download Firecracker ${_fc_ver}; continuing without Firecracker." >&2
+    return 1
+  fi
+  if download_github_file "${_fc_base}/${_fc_tgz}.sha256.txt" "$_fc_sum" 2>/dev/null; then
+    _fc_expected="$(awk 'NR==1 {print $1}' "$_fc_sum" | tr '[:upper:]' '[:lower:]')"
+    _fc_actual="$(compute_sha256 "$_fc_tmp" | tr '[:upper:]' '[:lower:]')"
+    if [ -n "$_fc_expected" ] && [ "$_fc_actual" != "$_fc_expected" ]; then
+      echo "warning: Firecracker tarball SHA-256 mismatch (expected ${_fc_expected}, got ${_fc_actual}); skipping install." >&2
+      return 1
+    fi
+  fi
+  mkdir -p "$_fc_dir"
+  if ! tar -xzf "$_fc_tmp" -C "$_fc_dir" 2>/dev/null; then
+    echo "warning: failed to extract Firecracker archive; continuing without Firecracker." >&2
+    return 1
+  fi
+  _fc_bin="${_fc_dir}/release-${_fc_ver}-${FC_ARCH}/firecracker-${_fc_ver}-${FC_ARCH}"
+  if [ ! -f "$_fc_bin" ]; then
+    echo "warning: expected Firecracker binary not found in archive; continuing without Firecracker." >&2
+    return 1
+  fi
+  install -m 0755 "$_fc_bin" /usr/local/bin/firecracker
+  _jailer_bin="${_fc_dir}/release-${_fc_ver}-${FC_ARCH}/jailer-${_fc_ver}-${FC_ARCH}"
+  if [ -f "$_jailer_bin" ]; then
+    install -m 0755 "$_jailer_bin" /usr/local/bin/jailer
+  fi
+  echo "Installed /usr/local/bin/firecracker (${_fc_ver})."
+  return 0
+}
+
 HAS_KVM=0
 if [ -e /dev/kvm ]; then
   HAS_KVM=1
 fi
 
 want_runtime() {
-  if [ "$RUNTIMES" = "auto" ] || [ "$RUNTIMES" = "all" ]; then
+  if [ "$RUNTIMES" = "auto" ] || [ "$RUNTIMES" = "all" ] || [ -z "$RUNTIMES" ]; then
     return 0
   fi
   case ",${RUNTIMES}," in
@@ -1480,8 +1725,8 @@ if [ "$OS" = "linux" ]; then
 
   if want_runtime "firecracker"; then
     if [ "$HAS_KVM" -eq 1 ]; then
-      if ! command -v firecracker >/dev/null 2>&1; then
-        echo "note: firecracker binary not found; install firecracker if using firecracker runtime."
+      if ! command -v firecracker >/dev/null 2>&1 && [ ! -x /usr/local/bin/firecracker ]; then
+        install_firecracker || true
       fi
     else
       echo "note: /dev/kvm not present; skipping Firecracker runtime setup."
@@ -1489,19 +1734,64 @@ if [ "$OS" = "linux" ]; then
   fi
 fi
 
+# Detect final host runtime readiness so the worker starts cleanly without crash-looping.
+HAS_FIRECRACKER=0
+if command -v firecracker >/dev/null 2>&1 || [ -x /usr/local/bin/firecracker ]; then
+  HAS_FIRECRACKER=1
+fi
+HAS_PODMAN=0
+if command -v podman >/dev/null 2>&1; then
+  HAS_PODMAN=1
+fi
+HAS_QEMU=0
+if command -v qemu-system-x86_64 >/dev/null 2>&1 || command -v qemu-system-aarch64 >/dev/null 2>&1; then
+  HAS_QEMU=1
+fi
+HAS_IMAGES=0
+if [ -f "${IMAGES_DIR}/vmlinux" ] && [ -f "${IMAGES_DIR}/ubuntu-24.04.ext4" ]; then
+  HAS_IMAGES=1
+fi
+
+echo "Host runtime probe: kvm=${HAS_KVM} firecracker=${HAS_FIRECRACKER} qemu=${HAS_QEMU} podman=${HAS_PODMAN} images=${HAS_IMAGES}"
+
 # Register node with control plane using COMPUTE_JOIN_TOKEN from environment.
-mkdir -p "$CREDS_DIR"
+mkdir -p "$CREDS_DIR" "$STATE_DIR"
 chmod 0700 "$CREDS_DIR"
 
 set -- join --control-plane "$CONTROL_PLANE" --pool "$POOL" --creds-file "$CREDS_FILE"
 if [ -n "$NODE_NAME" ]; then
   set -- "$@" --name "$NODE_NAME"
 fi
+if [ -n "$RUNTIMES" ]; then
+  set -- "$@" --runtimes "$RUNTIMES"
+fi
 if [ -n "$CACERT" ]; then
   set -- "$@" --cacert "$CACERT"
 fi
 
 COMPUTE_JOIN_TOKEN="$COMPUTE_JOIN_TOKEN" "$INSTALL_BIN" "$@"
+
+# Always write /etc/compute-worker/compute-worker.env (mode 0600).
+(
+  umask 077
+  : >"$ENV_FILE"
+  printf '# Managed by compute worker join installer.\n' >>"$ENV_FILE"
+  if [ -n "$CACERT" ]; then
+    printf 'COMPUTE_CA_CERT=%s\n' "$CACERT" >>"$ENV_FILE"
+  fi
+  if [ -n "$RUNTIMES" ] && [ "$RUNTIMES" != "auto" ]; then
+    printf 'COMPUTE_RUNTIMES=%s\n' "$RUNTIMES" >>"$ENV_FILE"
+  fi
+  if [ "$HAS_KVM" -eq 0 ] || [ "$HAS_FIRECRACKER" -eq 0 ] || [ "$HAS_IMAGES" -eq 0 ]; then
+    printf 'COMPUTE_ALLOW_UNREADY_STARTUP=true\n' >>"$ENV_FILE"
+  fi
+)
+chmod 0600 "$ENV_FILE"
+
+EXEC_ARGS="run --creds-file ${CREDS_FILE}"
+if [ "$HAS_KVM" -eq 1 ] && [ "$HAS_FIRECRACKER" -eq 1 ]; then
+  EXEC_ARGS="${EXEC_ARGS} --auto-init-images"
+fi
 
 # Install and enable systemd unit when systemd is available.
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
@@ -1513,9 +1803,12 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=${INSTALL_BIN} run --creds-file ${CREDS_FILE}
+WorkingDirectory=${STATE_DIR}
+EnvironmentFile=-${ENV_FILE}
+ExecStart=${INSTALL_BIN} ${EXEC_ARGS}
 Restart=always
-RestartSec=5s
+RestartSec=5
+KillMode=process
 LimitNOFILE=65536
 
 [Install]
@@ -1523,8 +1816,16 @@ WantedBy=multi-user.target
 EOF
   systemctl daemon-reload
   systemctl enable --now compute-worker.service
-  echo "compute-worker service enabled and started."
+  sleep 1
+  if systemctl is-active --quiet compute-worker.service; then
+    echo "compute-worker service is active and running."
+  else
+    echo "warning: compute-worker service failed to become active." >&2
+    echo "Inspect logs with: journalctl -u compute-worker -n 40 --no-pager" >&2
+    systemctl status compute-worker.service --no-pager >&2 || true
+    exit 1
+  fi
 else
-  echo "note: systemd not detected; start agent manually with: ${INSTALL_BIN} run --creds-file ${CREDS_FILE}"
+  echo "note: systemd not detected; start agent manually with: ${INSTALL_BIN} ${EXEC_ARGS}"
 fi
 `

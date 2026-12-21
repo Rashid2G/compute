@@ -128,8 +128,8 @@
         </div>
         <p>
           The system consists of three Go binaries with no external orchestrator, etcd cluster, or cloud control plane required.
-          Control-plane state lives in a single SQLite database (<code>compute.db</code>) alongside ext4 disk images and snapshots
-          under <code>COMPUTE_DATA_DIR</code> (default <code>/var/lib/compute</code> inside containers, <code>./data</code> on the host).
+          Control-plane state lives in a single SQLite database (<code>state.db</code>) alongside ext4 disk images and snapshots
+          under <code>COMPUTE_DATA_DIR</code> (default <code>/var/lib/compute</code> for systemd installs, <code>./data</code> for Docker Compose).
         </p>
 
         <figure class="figure-frame">
@@ -202,7 +202,7 @@
               <span class="component-name">compute-worker</span>
               <span class="component-role">Worker Agent</span>
             </div>
-            <p>Outward-dialing host agent enrolled via tokens (<code>compute worker token create</code>); runs sandboxes and jobs over multiplexed WS RPC/TCP tunnels.</p>
+            <p>Outward-dialing host agent invited via one-line command (<code>compute node invite --wait</code>); runs sandboxes and jobs over multiplexed WS RPC/TCP tunnels.</p>
           </div>
         </div>
 
@@ -237,10 +237,10 @@
 
           <div class="tab-panel active" data-tab-panel="systemd">
             <div class="code-block">
-              <div class="code-header"><span>1. install computed + CLI and enable computed.service on boot (no Docker required)</span><button class="copy-btn" type="button">Copy</button></div>
-              <pre><code>curl -fsSL https://raw.githubusercontent.com/Rashid2G/compute/main/scripts/install.sh | sudo bash -s -- --systemd
+              <div class="code-header"><span>1. install computed, compute CLI &amp; Firecracker and enable computed.service on boot (no Docker required)</span><button class="copy-btn" type="button">Copy</button></div>
+              <pre><code>curl -fsSL https://raw.githubusercontent.com/Rashid2G/compute/main/scripts/install.sh | sudo bash
 # or from a local checkout:
-sudo ./scripts/install.sh --systemd
+sudo ./scripts/install.sh --systemd --from-source
 compute setup status --wait
 compute doctor</code></pre>
             </div>
@@ -257,8 +257,8 @@ sudo computed service uninstall            # stop, disable, and remove unit (pre
 
           <div class="tab-panel" data-tab-panel="compose">
             <div class="code-block">
-              <div class="code-header"><span>1. start daemon via Docker Compose (loopback :18080 API + embedded UI, admin / admin)</span><button class="copy-btn" type="button">Copy</button></div>
-              <pre><code>docker compose up -d
+              <div class="code-header"><span>1. build &amp; start daemon via Docker Compose (local build; GHCR images optional/not auto-published yet)</span><button class="copy-btn" type="button">Copy</button></div>
+              <pre><code>docker compose up -d --build
 curl -fsS http://127.0.0.1:18080/api/v1/setup/status
 curl -fsS http://127.0.0.1:18080/api/v1/ready | python3 -m json.tool</code></pre>
             </div>
@@ -266,21 +266,21 @@ curl -fsS http://127.0.0.1:18080/api/v1/ready | python3 -m json.tool</code></pre
               <div class="code-header"><span>2. optional .env customization and pre-start base image bootstrap</span><button class="copy-btn" type="button">Copy</button></div>
               <pre><code>cp .env.example .env &amp;&amp; chmod 600 .env
 ./scripts/install.sh --docker
-docker compose up -d</code></pre>
+docker compose up -d --build</code></pre>
             </div>
           </div>
 
           <div class="tab-panel" data-tab-panel="binaries">
             <div class="code-block">
               <div class="code-header"><span>1. download pre-built binaries and enable computed as a systemd service</span><button class="copy-btn" type="button">Copy</button></div>
-              <pre><code>curl -fsSL https://github.com/Rashid2G/compute/releases/latest/download/compute-suite_0.1.0_linux_amd64.tar.gz | sudo tar -xz -C /usr/local/bin
+              <pre><code>curl -fsSL https://github.com/Rashid2G/compute/releases/download/v0.1.0/compute-suite_0.1.0_linux_amd64.tar.gz | sudo tar -xz -C /usr/local/bin
 sudo computed service install
 compute setup status --wait</code></pre>
             </div>
             <div class="code-block">
               <div class="code-header"><span>2. verify SHA-256 checksums</span><button class="copy-btn" type="button">Copy</button></div>
-              <pre><code>curl -fsSLO https://github.com/Rashid2G/compute/releases/latest/download/compute-suite_0.1.0_linux_amd64.tar.gz
-curl -fsSLO https://github.com/Rashid2G/compute/releases/latest/download/checksums.txt
+              <pre><code>curl -fsSLO https://github.com/Rashid2G/compute/releases/download/v0.1.0/compute-suite_0.1.0_linux_amd64.tar.gz
+curl -fsSLO https://github.com/Rashid2G/compute/releases/download/v0.1.0/checksums.txt
 sha256sum --check --ignore-missing checksums.txt</code></pre>
             </div>
           </div>
@@ -351,8 +351,8 @@ sudo ./bin/computed service install  # installs /usr/local/bin/computed, enables
               </tr>
               <tr>
                 <td><strong>Sandbox SSH Key</strong></td>
-                <td><code>./data/images/ssh/id_ed25519</code></td>
-                <td>Ed25519 key generated during install; used by <code>compute sandbox ssh &lt;name&gt;</code>.</td>
+                <td><code>/var/lib/compute/images/ssh/id_ed25519</code></td>
+                <td>Ed25519 key (<code>./data/images/ssh/id_ed25519</code> in Docker); used by <code>compute sandbox ssh &lt;name&gt;</code>.</td>
               </tr>
               <tr>
                 <td><strong>Sandbox Password Auth</strong></td>
@@ -454,7 +454,7 @@ COMPUTE_ADMIN_PASSWORD=replace-with-openssl-rand-base64-32
               <tr>
                 <td><code>COMPUTE_DATA_DIR</code></td>
                 <td><code>/var/lib/compute</code></td>
-                <td>Root directory for SQLite DB (<code>data/compute.db</code>), base images (<code>images/</code>), and VM disks (<code>vms/</code>).</td>
+                <td>Root directory for SQLite DB (<code>data/state.db</code>), base images (<code>images/</code>), and VM disks (<code>vms/</code>). Use <code>./data</code> in Docker Compose.</td>
               </tr>
               <tr>
                 <td><code>COMPUTE_TLS_CERT_FILE</code></td>
@@ -472,7 +472,7 @@ COMPUTE_ADMIN_PASSWORD=replace-with-openssl-rand-base64-32
             <li><code>/var/lib/compute/vms/&lt;sandbox_id&gt;/firecracker.log</code> &mdash; Hypervisor serial console and kernel boot messages (check first if SSH dial fails).</li>
             <li><code>/var/lib/compute/vms/&lt;sandbox_id&gt;/rootfs.ext4</code> &mdash; Dedicated sparse root disk image (inspectable offline via loop mount).</li>
             <li><code>/var/lib/compute/vms/&lt;sandbox_id&gt;/snapshot.state</code> &mdash; MicroVM CPU/device snapshot state (for paused, snapshotted, or auto-hibernated sandboxes).</li>
-            <li><code>/var/lib/compute/data/compute.db</code> &mdash; Primary SQLite database storing sandbox metadata and IPAM allocations.</li>
+            <li><code>/var/lib/compute/data/state.db</code> &mdash; Primary SQLite database storing sandbox metadata and IPAM allocations (auto-migrates legacy <code>compute.db</code>).</li>
             <li><code>/var/lib/compute/images/ssh/id_ed25519</code> &mdash; Internal daemon SSH private key (mode <code>0600</code>).</li>
           </ul>
         </div>
@@ -497,7 +497,7 @@ COMPUTE_ADMIN_PASSWORD=replace-with-openssl-rand-base64-32
           Access &amp; Keys, Networking, Preview &amp; Terminal Settings, Resource Ceilings, and Danger Zone.
           Bulk lifecycle operations run concurrently in a single request via <code>POST /api/v1/vms/bulk-create</code>,
           <code>POST /api/v1/vms/bulk-clone</code>, <code>POST /api/v1/vms/bulk-delete</code>, and
-          <code>POST /api/v1/vms/bulk-action</code> / <code>POST /api/v1/vms/bulk-actions</code> (<code>start</code>, <code>stop</code>, <code>restart</code>, <code>save-state</code>,
+          <code>POST /api/v1/vms/bulk-action</code> (<code>start</code>, <code>stop</code>, <code>restart</code>, <code>save-state</code>,
           <code>resume</code>, <code>protect</code>, <code>unprotect</code>, <code>delete</code>).
           Send <code>"async": true</code> to queue the work on the daemon: it returns <code>202</code> with a
           <code>task_id</code> and keeps running even if the browser refreshes or disconnects. Poll
@@ -633,21 +633,22 @@ compute template launch rust-toolchain --name build-runner-01 --tier 4vcpu</code
         </p>
 
         <div class="code-block">
-          <div class="code-header"><span>enroll a remote worker into a pool and dispatch a distributed job</span><button class="copy-btn" type="button">Copy</button></div>
-          <pre><code># 1. Mint an enrollment token on the control plane
-compute worker token create --name gpu-node-01 --pool gpu-pool
+          <div class="code-header"><span>invite a remote worker (zero git checkout) and dispatch a distributed job</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code># 1. On control plane (CLI or GUI "Add Worker"), generate a one-line invite
+compute node invite --wait
+# Optional: auto-enable private Tailscale Serve for the control plane
+compute node invite --tailscale --wait
 
-# 2. Start compute-worker on the remote KVM host (zero inbound firewall ports needed)
-compute-worker run \
-  --control-plane http://&lt;control-plane-host&gt;:18080 \
-  --token &lt;printed-token&gt; \
-  --name gpu-node-01 \
-  --pool gpu-pool \
-  --max-vcpus 16 --max-memory-mb 32768 --max-disk-mb 204800
+# 2. On the target Linux KVM host, paste the printed one-liner (zero inbound firewall ports needed)
+curl -fsSL "https://&lt;control-plane&gt;/join/install.sh?token=..." | sudo sh
 
 # 3. Dispatch an ephemeral job with workspace sync and live log streaming
 compute job run --image ubuntu-24 --pool gpu-pool --files ./ --cwd /workspace -- go test ./...</code></pre>
         </div>
+        <p>
+          Optional Docker Compose worker deployment (<code>docker-compose.worker.yml</code>) requires a local git checkout;
+          the older <code>compute worker token create</code> command is kept for legacy compatibility only.
+        </p>
       </section>
 
       <!-- 09. Load Balancing, Limits & Live Migration -->
@@ -832,7 +833,7 @@ compute unexpose web 8080</code></pre>
       </section>
 
       <!-- 11. Networking, DNS & SSH -->
-      <section id="networking-dns-ssh" class="doc-section" data-keywords="network bridge mft3br0 mftap nat dns ssh port forward ingress iptables tailscale">
+      <section id="networking-dns-ssh" class="doc-section" data-keywords="network bridge mft3br0 mftap nat dns ssh port forward ingress nftables tailscale">
         <div class="section-head">
           <span class="section-id">11</span>
           <h2>Networking, DNS &amp; SSH Routing</h2>
@@ -858,7 +859,7 @@ compute unexpose web 8080</code></pre>
               </tr>
               <tr>
                 <td><code>network_isolation=isolated</code></td>
-                <td>Installs per-TAP <code>iptables</code> isolation dropping east-west traffic to sibling sandboxes while retaining gateway egress.</td>
+                <td>Installs atomic per-TAP <code>nftables</code> isolation dropping east-west traffic to sibling sandboxes while retaining gateway egress.</td>
               </tr>
               <tr>
                 <td>DNS Responder (<code>:53</code>)</td>
@@ -866,7 +867,7 @@ compute unexpose web 8080</code></pre>
               </tr>
               <tr>
                 <td>HTTP Edge (<code>:80</code>) &amp; Port Exposures</td>
-                <td>Routes wildcard hostnames to sandboxes. Published ports use their own origin (subdomain or dedicated port) instead of a shared path prefix; see <a href="#serving">Serving Apps</a>, <a href="dns-ssh.md">docs/dns-ssh.md</a> and <a href="domain-options.md">docs/domain-options.md</a>.</td>
+                <td>Routes wildcard hostnames to sandboxes. Published ports use their own origin (subdomain or dedicated port) instead of a shared path prefix; see <a href="#serving">Serving Apps</a>, <a href="https://github.com/Rashid2G/compute/blob/main/docs/dns-ssh.md" target="_blank" rel="noopener noreferrer">docs/dns-ssh.md</a> and <a href="https://github.com/Rashid2G/compute/blob/main/docs/domain-options.md" target="_blank" rel="noopener noreferrer">docs/domain-options.md</a>.</td>
               </tr>
             </tbody>
           </table>
@@ -926,7 +927,7 @@ compute unexpose web 8080</code></pre>
               </tr>
               <tr>
                 <td><code>compute job</code> / <code>worker</code> / <code>pool</code></td>
-                <td><code>job run [--image --pool --vcpus --mem --files --cwd] -- &lt;cmd&gt;</code>, <code>worker token create [--name --pool]</code>, <code>worker cordon|drain|delete</code>, <code>pool create|list|delete</code>.</td>
+                <td><code>job run [--image --pool --vcpus --mem --files --cwd] -- &lt;cmd&gt;</code>, <code>node invite [--wait --tailscale]</code>, <code>worker cordon|drain|delete</code>, <code>pool create|list|delete</code>.</td>
               </tr>
             </tbody>
           </table>
@@ -1002,7 +1003,7 @@ compute unexpose web 8080</code></pre>
               <tr>
                 <td><span class="method-badge method-post">POST</span></td>
                 <td><code>/api/v1/vms/bulk-create</code> &middot; <code>/bulk-clone</code> &middot; <code>/bulk-delete</code> &middot; <code>/bulk-action</code></td>
-                <td>Single-request bulk create, clone, delete, or lifecycle action (<code>start</code>, <code>stop</code>, <code>restart</code>, <code>save-state</code>, <code>resume</code>, <code>protect</code>, <code>unprotect</code>, <code>delete</code>; accepts <code>/bulk-actions</code>). Send <code>"async": true</code> to queue durably and resolve via <code>GET /api/v1/tasks/{id}</code>.</td>
+                <td>Single-request bulk create, clone, delete, or lifecycle action (<code>start</code>, <code>stop</code>, <code>restart</code>, <code>save-state</code>, <code>resume</code>, <code>protect</code>, <code>unprotect</code>, <code>delete</code>). Send <code>"async": true</code> to queue durably and resolve via <code>GET /api/v1/tasks/{id}</code>.</td>
               </tr>
               <tr>
                 <td><span class="method-badge method-get">GET</span> / <span class="method-badge method-post">POST</span> / <span class="method-badge method-delete">DELETE</span></td>
@@ -1116,10 +1117,10 @@ with Sandbox.create(
       <footer class="doc-footer">
         <span>Compute v0.1.0 &middot; MIT License</span>
         <div class="doc-footer-links">
-          <a href="install.md">install.md</a>
-          <a href="configuration.md">configuration.md</a>
-          <a href="dns-ssh.md">dns-ssh.md</a>
-          <a href="domain-options.md">domain-options.md</a>
+          <a href="https://github.com/Rashid2G/compute/blob/main/docs/install.md" target="_blank" rel="noopener noreferrer">install.md</a>
+          <a href="https://github.com/Rashid2G/compute/blob/main/docs/configuration.md" target="_blank" rel="noopener noreferrer">configuration.md</a>
+          <a href="https://github.com/Rashid2G/compute/blob/main/docs/dns-ssh.md" target="_blank" rel="noopener noreferrer">dns-ssh.md</a>
+          <a href="https://github.com/Rashid2G/compute/blob/main/docs/domain-options.md" target="_blank" rel="noopener noreferrer">domain-options.md</a>
         </div>
       </footer>
     </main>

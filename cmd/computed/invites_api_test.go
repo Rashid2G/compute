@@ -3,12 +3,17 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -315,6 +320,14 @@ func TestJoinInstallScript_HardeningAndPOSIXSyntax(t *testing.T) {
 		"sha256sum",
 		"/dev/kvm",
 		"compute-worker.service",
+		"WorkingDirectory=",
+		"EnvironmentFile=-",
+		"KillMode=process",
+		"COMPUTE_ALLOW_UNREADY_STARTUP=true",
+		"--auto-init-images",
+		"--runtimes",
+		"journalctl -u compute-worker",
+		"/releases?per_page=1",
 	} {
 		if !strings.Contains(script, required) {
 			t.Fatalf("install script missing %q", required)
@@ -326,14 +339,19 @@ func TestJoinInstallScript_HardeningAndPOSIXSyntax(t *testing.T) {
 		}
 	}
 
-	// Verify valid POSIX shell syntax with sh -n when /bin/sh exists.
+	// Verify valid POSIX shell syntax with sh -n and bash -n when available.
+	tmp := filepath.Join(t.TempDir(), "install.sh")
+	if err := os.WriteFile(tmp, []byte(script), 0700); err != nil {
+		t.Fatalf("write temp script: %v", err)
+	}
 	if shPath, err := exec.LookPath("sh"); err == nil {
-		tmp := filepath.Join(t.TempDir(), "install.sh")
-		if err := os.WriteFile(tmp, []byte(script), 0700); err != nil {
-			t.Fatalf("write temp script: %v", err)
-		}
 		if out, err := exec.Command(shPath, "-n", tmp).CombinedOutput(); err != nil {
-			t.Fatalf("install.sh failed POSIX syntax check: %v: %s", err, string(out))
+			t.Fatalf("install.sh failed POSIX sh -n check: %v: %s", err, string(out))
+		}
+	}
+	if bashPath, err := exec.LookPath("bash"); err == nil {
+		if out, err := exec.Command(bashPath, "-n", tmp).CombinedOutput(); err != nil {
+			t.Fatalf("install.sh failed bash -n check: %v: %s", err, string(out))
 		}
 	}
 }
@@ -382,20 +400,34 @@ func TestBuildNodeJoinedFrame_ExcludesCredentialHash(t *testing.T) {
 		Name:            "edge-node",
 		PoolID:          "default",
 		Status:          "joining",
+		TotalVCPUs:      8,
+		TotalMemMB:      16384,
+		TotalDiskMB:     102400,
 		CredentialHash:  "secret-hash-must-not-leak",
 		ProtocolVersion: 2,
 	}
 	raw, err := buildNodeJoinedFrame(node, map[string]api.RuntimeCapability{
 		"podman": {Kind: "podman", Available: true},
-	})
+	}, "inv_frame_123")
 	if err != nil {
 		t.Fatalf("buildNodeJoinedFrame: %v", err)
 	}
 	if strings.Contains(string(raw), "secret-hash-must-not-leak") {
 		t.Fatalf("node.joined frame leaked credential hash: %s", string(raw))
 	}
-	if !strings.Contains(string(raw), `"type":"node.joined"`) {
-		t.Fatalf("missing type node.joined: %s", string(raw))
+	var parsed map[string]any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		t.Fatalf("unmarshal frame: %v", err)
+	}
+	if parsed["type"] != "node.joined" || parsed["invite_id"] != "inv_frame_123" {
+		t.Fatalf("unexpected frame envelope: %+v", parsed)
+	}
+	if parsed["total_vcpus"] != float64(8) || parsed["total_mem_mb"] != float64(16384) || parsed["total_disk_mb"] != float64(102400) {
+		t.Fatalf("missing top-level hardware specs: %+v", parsed)
+	}
+	nodeObj, _ := parsed["node"].(map[string]any)
+	if nodeObj["total_vcpus"] != float64(8) || nodeObj["total_mem_mb"] != float64(16384) || nodeObj["total_disk_mb"] != float64(102400) {
+		t.Fatalf("missing nested node hardware specs: %+v", nodeObj)
 	}
 }
 
@@ -612,5 +644,219 @@ func TestNodeReachability_LoopbackWarningAndAutoDetectedIP(t *testing.T) {
 	srv.handleNodeInvites(badRec, badReq)
 	if badRec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for control_plane_url with credentials, got %d", badRec.Code)
+	}
+}
+
+func TestNodeJoin_PinnedNamePrecedenceAndComposeCommand(t *testing.T) {
+	srv, _ := newInvitesTestServer(t)
+
+	invBody, _ := json.Marshal(api.NodeInviteCreateRequest{
+		Name:   "gpu-pinned-01",
+		PoolID: "gpu",
+	})
+	invReq := httptest.NewRequest(http.MethodPost, "/api/v1/nodes/invites", bytes.NewReader(invBody))
+	invRec := httptest.NewRecorder()
+	srv.handleNodeInvites(invRec, invReq)
+	if invRec.Code != http.StatusCreated {
+		t.Fatalf("create invite status=%d body=%s", invRec.Code, invRec.Body.String())
+	}
+	var inv api.NodeInviteResponse
+	if err := json.Unmarshal(invRec.Body.Bytes(), &inv); err != nil {
+		t.Fatalf("decode invite: %v", err)
+	}
+	if !strings.Contains(inv.DockerComposeCommand, "COMPUTE_WORKER_NAME='gpu-pinned-01'") {
+		t.Fatalf("compose command should include pinned COMPUTE_WORKER_NAME: %s", inv.DockerComposeCommand)
+	}
+	if strings.Contains(inv.DockerComposeCommand, "docker-worker") {
+		t.Fatalf("compose command must not contain hardcoded docker-worker: %s", inv.DockerComposeCommand)
+	}
+
+	// Client sends generic name "docker-worker", but pinned inv.Name must win.
+	joinBody, _ := json.Marshal(api.NodeJoinRequest{
+		Token: inv.Token,
+		Name:  "docker-worker",
+	})
+	joinReq := httptest.NewRequest(http.MethodPost, "/api/v1/nodes/join", bytes.NewReader(joinBody))
+	joinReq.RemoteAddr = "203.0.113.55:1234"
+	joinRec := httptest.NewRecorder()
+	srv.handleNodeJoin(joinRec, joinReq)
+	if joinRec.Code != http.StatusCreated {
+		t.Fatalf("join status=%d body=%s", joinRec.Code, joinRec.Body.String())
+	}
+	var joined api.NodeJoinResponse
+	if err := json.Unmarshal(joinRec.Body.Bytes(), &joined); err != nil {
+		t.Fatalf("decode join: %v", err)
+	}
+	if joined.Name != "gpu-pinned-01" {
+		t.Fatalf("joined.Name = %q, want gpu-pinned-01", joined.Name)
+	}
+}
+
+func TestNodeJoin_PreservesJoinedControlPlaneURL(t *testing.T) {
+	srv, _ := newInvitesTestServer(t)
+	srv.cfg.Server.PublicURL = ""
+	srv.cfg.Server.ListenAddr = "127.0.0.1:18080"
+
+	createTok := func() string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18080/api/v1/nodes/invites", strings.NewReader(`{"pool_id":"default"}`))
+		rec := httptest.NewRecorder()
+		srv.handleNodeInvites(rec, req)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create invite: %d %s", rec.Code, rec.Body.String())
+		}
+		var inv api.NodeInviteResponse
+		_ = json.Unmarshal(rec.Body.Bytes(), &inv)
+		return inv.Token
+	}
+
+	// 1. Direct join via LAN IP Host header preserves http://192.168.1.42:18080.
+	tok1 := createTok()
+	b1, _ := json.Marshal(api.NodeJoinRequest{Token: tok1, Name: "lan-node"})
+	req1 := httptest.NewRequest(http.MethodPost, "http://192.168.1.42:18080/api/v1/nodes/join", bytes.NewReader(b1))
+	req1.Host = "192.168.1.42:18080"
+	req1.RemoteAddr = "192.168.1.99:5555"
+	rec1 := httptest.NewRecorder()
+	srv.handleNodeJoin(rec1, req1)
+	if rec1.Code != http.StatusCreated {
+		t.Fatalf("join1 status=%d body=%s", rec1.Code, rec1.Body.String())
+	}
+	var j1 api.NodeJoinResponse
+	_ = json.Unmarshal(rec1.Body.Bytes(), &j1)
+	if j1.ControlPlaneURL != "http://192.168.1.42:18080" || j1.WSURL != "ws://192.168.1.42:18080/api/v1/worker/connect" {
+		t.Fatalf("unexpected join1 URLs: cp=%q ws=%q", j1.ControlPlaneURL, j1.WSURL)
+	}
+
+	// 2. Proxied join via Tailscale Serve / reverse proxy headers preserves https://compute.tailnet.ts.net.
+	tok2 := createTok()
+	b2, _ := json.Marshal(api.NodeJoinRequest{Token: tok2, Name: "ts-node"})
+	req2 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18080/api/v1/nodes/join", bytes.NewReader(b2))
+	req2.Host = "127.0.0.1:18080"
+	req2.RemoteAddr = "127.0.0.1:54321"
+	req2.Header.Set("X-Forwarded-Proto", "https")
+	req2.Header.Set("X-Forwarded-Host", "compute.tailnet.ts.net")
+	rec2 := httptest.NewRecorder()
+	srv.handleNodeJoin(rec2, req2)
+	if rec2.Code != http.StatusCreated {
+		t.Fatalf("join2 status=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+	var j2 api.NodeJoinResponse
+	_ = json.Unmarshal(rec2.Body.Bytes(), &j2)
+	if j2.ControlPlaneURL != "https://compute.tailnet.ts.net" || j2.WSURL != "wss://compute.tailnet.ts.net/api/v1/worker/connect" {
+		t.Fatalf("unexpected join2 URLs: cp=%q ws=%q", j2.ControlPlaneURL, j2.WSURL)
+	}
+}
+
+func TestNodeJoin_TokenRollbackOnPersistenceFailure(t *testing.T) {
+	srv, _ := newInvitesTestServer(t)
+
+	createSingleInvite := func() string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/nodes/invites", strings.NewReader(`{"pool_id":"default"}`))
+		rec := httptest.NewRecorder()
+		srv.handleNodeInvites(rec, req)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create invite: %d %s", rec.Code, rec.Body.String())
+		}
+		var inv api.NodeInviteResponse
+		_ = json.Unmarshal(rec.Body.Bytes(), &inv)
+		return inv.Token
+	}
+
+	// 1. Failure in SaveWorkerNode must refund the one-time token so retry succeeds.
+	tok1 := createSingleInvite()
+	origSave := saveWorkerNodeForJoin
+	saveWorkerNodeForJoin = func(ctx context.Context, st *db.Store, node *db.WorkerNode) error {
+		return errors.New("simulated transient db error")
+	}
+	b1, _ := json.Marshal(api.NodeJoinRequest{Token: tok1, Name: "retry-1"})
+	req1 := httptest.NewRequest(http.MethodPost, "/api/v1/nodes/join", bytes.NewReader(b1))
+	req1.RemoteAddr = "203.0.113.80:1000"
+	rec1 := httptest.NewRecorder()
+	srv.handleNodeJoin(rec1, req1)
+	saveWorkerNodeForJoin = origSave
+	if rec1.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on SaveWorkerNode error, got %d", rec1.Code)
+	}
+
+	// Retry with same one-time token must succeed!
+	req1Retry := httptest.NewRequest(http.MethodPost, "/api/v1/nodes/join", bytes.NewReader(b1))
+	req1Retry.RemoteAddr = "203.0.113.81:1000"
+	rec1Retry := httptest.NewRecorder()
+	srv.handleNodeJoin(rec1Retry, req1Retry)
+	if rec1Retry.Code != http.StatusCreated {
+		t.Fatalf("expected retry after SaveWorkerNode rollback to return 201, got %d body=%s", rec1Retry.Code, rec1Retry.Body.String())
+	}
+
+	// 2. Failure in SetWorkerCredentialHash must refund token and allow retry.
+	tok2 := createSingleInvite()
+	origCred := setWorkerCredHashForJoin
+	setWorkerCredHashForJoin = func(ctx context.Context, st *db.Store, nodeID, credHash string) error {
+		return errors.New("simulated cred hash error")
+	}
+	b2, _ := json.Marshal(api.NodeJoinRequest{Token: tok2, Name: "retry-2"})
+	req2 := httptest.NewRequest(http.MethodPost, "/api/v1/nodes/join", bytes.NewReader(b2))
+	req2.RemoteAddr = "203.0.113.82:1000"
+	rec2 := httptest.NewRecorder()
+	srv.handleNodeJoin(rec2, req2)
+	setWorkerCredHashForJoin = origCred
+	if rec2.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on SetWorkerCredentialHash error, got %d", rec2.Code)
+	}
+
+	req2Retry := httptest.NewRequest(http.MethodPost, "/api/v1/nodes/join", bytes.NewReader(b2))
+	req2Retry.RemoteAddr = "203.0.113.83:1000"
+	rec2Retry := httptest.NewRecorder()
+	srv.handleNodeJoin(rec2Retry, req2Retry)
+	if rec2Retry.Code != http.StatusCreated {
+		t.Fatalf("expected retry after SetWorkerCredentialHash rollback to return 201, got %d body=%s", rec2Retry.Code, rec2Retry.Body.String())
+	}
+}
+
+func TestWorkerDownloads_DataDirAndLocalBinaryFallback(t *testing.T) {
+	srv, _ := newInvitesTestServer(t)
+
+	// 1. Test <data_dir>/downloads when DBPath is <data_dir>/data/state.db.
+	dataRoot := t.TempDir()
+	srv.cfg.Server.DBPath = filepath.Join(dataRoot, "data", "state.db")
+	dataDownloads := filepath.Join(dataRoot, "downloads")
+	if err := os.MkdirAll(dataDownloads, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dataDownloads, "compute-agent-linux-arm64"), []byte("agent-arm64"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	req1 := httptest.NewRequest(http.MethodGet, "/downloads/compute-agent-linux-arm64", nil)
+	rec1 := httptest.NewRecorder()
+	srv.handleWorkerDownloads(rec1, req1)
+	if rec1.Code != http.StatusOK || rec1.Body.String() != "agent-arm64" {
+		t.Fatalf("data_dir/downloads lookup failed: status=%d body=%q", rec1.Code, rec1.Body.String())
+	}
+
+	// 2. Test fallback to localWorkerBinaryPath for native GOOS/GOARCH and on-the-fly .sha256.
+	fakeBin := filepath.Join(t.TempDir(), "compute-worker")
+	payload := []byte("native-worker-binary-bytes")
+	if err := os.WriteFile(fakeBin, payload, 0755); err != nil {
+		t.Fatal(err)
+	}
+	origLocal := localWorkerBinaryPath
+	localWorkerBinaryPath = fakeBin
+	t.Cleanup(func() { localWorkerBinaryPath = origLocal })
+
+	nativeName := fmt.Sprintf("compute-worker-%s-%s", runtime.GOOS, runtime.GOARCH)
+	reqBin := httptest.NewRequest(http.MethodGet, "/downloads/"+nativeName, nil)
+	recBin := httptest.NewRecorder()
+	srv.handleWorkerDownloads(recBin, reqBin)
+	if recBin.Code != http.StatusOK || recBin.Body.String() != string(payload) {
+		t.Fatalf("local binary fallback failed: status=%d body=%q", recBin.Code, recBin.Body.String())
+	}
+
+	reqSum := httptest.NewRequest(http.MethodGet, "/downloads/"+nativeName+".sha256", nil)
+	recSum := httptest.NewRecorder()
+	srv.handleWorkerDownloads(recSum, reqSum)
+	sum := sha256.Sum256(payload)
+	wantSum := fmt.Sprintf("%s  %s\n", hex.EncodeToString(sum[:]), nativeName)
+	if recSum.Code != http.StatusOK || recSum.Body.String() != wantSum {
+		t.Fatalf("local binary .sha256 fallback failed: status=%d got=%q want=%q", recSum.Code, recSum.Body.String(), wantSum)
 	}
 }

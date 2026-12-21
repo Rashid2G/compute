@@ -18,6 +18,8 @@
 #   --no-systemd          Install binaries and config without setting up a systemd service
 #   --mode <mode>         Daemon mode: all-in-one (default) or master (control-plane only)
 #   --version <ver>       Release version to download (default: 0.1.0)
+#   --ref <git-ref>       Git ref for raw helper script fetches (default: main; or COMPUTE_GIT_REF)
+#   --insecure-skip-verify Skip SHA-256 checksum verification (airgapped/local dev only)
 #   --from-source         Build binaries from the current git checkout using Go
 #   --binary-dir <dir>    Install pre-built binaries from a local directory
 #   --bin-dir <dir>       Override binary installation directory
@@ -54,8 +56,10 @@ if [ -n "${SCRIPT_DIR}" ] && [ -f "${SCRIPT_DIR}/../go.mod" ]; then
 fi
 
 VERSION="${COMPUTE_VERSION:-0.1.0}"
+GIT_REF="${COMPUTE_GIT_REF:-main}"
 RELEASE_BASE_URL="${COMPUTE_RELEASE_BASE_URL:-https://github.com/Rashid2G/compute/releases/download/v${VERSION}}"
-RAW_REPO_URL="${COMPUTE_RAW_REPO_URL:-https://raw.githubusercontent.com/Rashid2G/compute/main}"
+RAW_REPO_URL="${COMPUTE_RAW_REPO_URL:-https://raw.githubusercontent.com/Rashid2G/compute/${GIT_REF}}"
+INSECURE_SKIP_VERIFY="${COMPUTE_INSECURE_SKIP_VERIFY:-0}"
 
 FIRECRACKER_VERSION="v1.17.0"
 FIRECRACKER_SHA256_X86_64="06094a1108ae9e82aa4c23a775aa92758f53f1175d422270d9d6162cb9ade558"
@@ -115,6 +119,15 @@ while [ $# -gt 0 ]; do
             VERSION="${2:?--version requires a value}"
             RELEASE_BASE_URL="${COMPUTE_RELEASE_BASE_URL:-https://github.com/Rashid2G/compute/releases/download/v${VERSION}}"
             shift 2
+            ;;
+        --ref)
+            GIT_REF="${2:?--ref requires a git ref (e.g. main or v0.1.0)}"
+            RAW_REPO_URL="${COMPUTE_RAW_REPO_URL:-https://raw.githubusercontent.com/Rashid2G/compute/${GIT_REF}}"
+            shift 2
+            ;;
+        --insecure-skip-verify)
+            INSECURE_SKIP_VERIFY=1
+            shift
             ;;
         --from-source)
             FROM_SOURCE=1
@@ -216,7 +229,20 @@ done
 
 run_docker_bootstrap_mode() {
     if [ -z "${REPO_ROOT}" ]; then
-        echo "Error: --docker/--images-only/--worker mode must be run from a Compute repository checkout." >&2
+        if [ "${WORKER_MODE}" -eq 1 ]; then
+            cat >&2 <<'EOF'
+Error: --worker in scripts/install.sh is only for legacy Docker Compose worker
+image pre-building inside a Compute git checkout.
+
+Recommended zero-checkout way to add a worker node:
+  1. On your control plane, generate an invite:
+       compute node invite --wait
+  2. Copy and run the printed join command on this worker host:
+       curl -fsSL <control-plane-url>/join/install.sh | sudo sh -s -- --token <token>
+EOF
+            exit 1
+        fi
+        echo "Error: --docker/--images-only mode must be run from a Compute repository checkout." >&2
         exit 1
     fi
     cd "${REPO_ROOT}"
@@ -249,7 +275,7 @@ run_docker_bootstrap_mode() {
     if [ "${IMAGES_ONLY}" -eq 0 ] && [ "${SKIP_PREFLIGHT}" -eq 0 ]; then
         echo ""
         echo "==> [2/5] Running host preflight checks..."
-        ./scripts/preflight.sh
+        ./scripts/preflight.sh --mode docker
     fi
 
     echo ""
@@ -295,6 +321,112 @@ fi
 # ---------------------------------------------------------------------------
 # Native Single-Script Installer (Daemon + CLI; images bootstrap after start)
 # ---------------------------------------------------------------------------
+
+# Validate --mode early before touching any files or writing daemon.json.
+DAEMON_MODE="$(printf '%s' "${DAEMON_MODE}" | tr '[:upper:]' '[:lower:]')"
+case "${DAEMON_MODE}" in
+    all-in-one|master) ;;
+    *)
+        echo "Error: invalid --mode '${DAEMON_MODE}' (expected 'all-in-one' or 'master')." >&2
+        exit 2
+        ;;
+esac
+
+sha256_file() {
+    local file="$1"
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "${file}" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "${file}" | awk '{print $1}'
+    else
+        return 1
+    fi
+}
+
+json_escape() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\t'/\\t}"
+    s="${s//$'\r'/\\r}"
+    s="${s//$'\n'/\\n}"
+    printf '%s' "${s}"
+}
+
+write_env_var_atomic() {
+    local file="$1"
+    local key="$2"
+    local val="$3"
+    local dir tmp
+    dir="$(dirname "${file}")"
+    mkdir -p "${dir}"
+    (
+        umask 077
+        tmp="$(mktemp "${dir}/.$(basename "${file}").tmp.XXXXXX")"
+        if [ -f "${file}" ]; then
+            while IFS= read -r line || [ -n "${line}" ]; do
+                case "${line}" in
+                    "${key}="*) ;;
+                    *) printf '%s\n' "${line}" >> "${tmp}" ;;
+                esac
+            done < "${file}"
+        fi
+        printf '%s=%s\n' "${key}" "${val}" >> "${tmp}"
+        chmod 0600 "${tmp}"
+        mv -f "${tmp}" "${file}"
+    )
+}
+
+check_host_dependencies() {
+    local missing_cmds=()
+    local apt_pkgs=()
+    local dnf_pkgs=()
+    local pacman_pkgs=()
+
+    local check_list=("curl" "tar")
+    if [ "${DAEMON_MODE}" != "master" ]; then
+        check_list=("ip" "nft" "mkfs.ext4" "ssh-keygen" "curl" "tar")
+    fi
+
+    for cmd in "${check_list[@]}"; do
+        if ! command -v "${cmd}" >/dev/null 2>&1; then
+            missing_cmds+=("${cmd}")
+            case "${cmd}" in
+                ip)         apt_pkgs+=("iproute2"); dnf_pkgs+=("iproute"); pacman_pkgs+=("iproute2") ;;
+                nft)        apt_pkgs+=("nftables"); dnf_pkgs+=("nftables"); pacman_pkgs+=("nftables") ;;
+                mkfs.ext4)  apt_pkgs+=("e2fsprogs"); dnf_pkgs+=("e2fsprogs"); pacman_pkgs+=("e2fsprogs") ;;
+                ssh-keygen) apt_pkgs+=("openssh-client"); dnf_pkgs+=("openssh-clients"); pacman_pkgs+=("openssh") ;;
+                curl)       apt_pkgs+=("curl"); dnf_pkgs+=("curl"); pacman_pkgs+=("curl") ;;
+                tar)        apt_pkgs+=("tar"); dnf_pkgs+=("tar"); pacman_pkgs+=("tar") ;;
+            esac
+        fi
+    done
+
+    if [ "${#missing_cmds[@]}" -gt 0 ]; then
+        echo "  [WARN] Missing recommended host tools: ${missing_cmds[*]}" >&2
+        if command -v apt-get >/dev/null 2>&1; then
+            echo "         Install with: sudo apt-get update && sudo apt-get install -y ${apt_pkgs[*]}" >&2
+        elif command -v dnf >/dev/null 2>&1; then
+            echo "         Install with: sudo dnf install -y ${dnf_pkgs[*]}" >&2
+        elif command -v pacman >/dev/null 2>&1; then
+            echo "         Install with: sudo pacman -S --needed ${pacman_pkgs[*]}" >&2
+        else
+            echo "         Install the packages providing: ${missing_cmds[*]}" >&2
+        fi
+    fi
+
+    if [ "${DAEMON_MODE}" != "master" ]; then
+        if [ ! -c /dev/kvm ]; then
+            echo "  [WARN] /dev/kvm not found: Firecracker/QEMU microVMs require hardware virtualization (VT-x/AMD-V or nested virtualization)." >&2
+            echo "         Podman container sandboxes can still run without /dev/kvm." >&2
+        elif [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+            if [ "${INSTALL_SCOPE}" = "user" ]; then
+                echo "  [WARN] /dev/kvm is not read/write for $(id -un); add your user to the kvm group:" >&2
+                echo "         sudo usermod -aG kvm $(id -un) && newgrp kvm" >&2
+            fi
+        fi
+    fi
+}
 
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 if [ "${OS}" != "linux" ]; then
@@ -359,6 +491,8 @@ echo "  Config dir: ${CONFIG_DIR}"
 echo "  Helpers:    ${SHARE_DIR}"
 echo "==================================================================="
 
+check_host_dependencies
+
 echo ""
 echo "==> [1/5] Creating standard Compute directories..."
 mkdir -p \
@@ -390,14 +524,32 @@ install_binaries_from_dir() {
     done
     # Populate the control-plane /downloads/ mirror so remote nodes can download
     # compute-worker directly from this instance without relying on GitHub Releases.
+    # Stage into both <data_dir>/data/downloads (matched by filepath.Dir(db_path)/downloads)
+    # and <data_dir>/downloads for compatibility with default/fallback paths.
+    stage_worker_download() {
+        local bin_src="$1"
+        local dl_name="$2"
+        local sha=""
+        sha="$(sha256_file "${bin_src}" 2>/dev/null || true)"
+        for dl_dir in "${DATA_DIR}/data/downloads" "${DATA_DIR}/downloads"; do
+            mkdir -p "${dl_dir}"
+            install -m 0755 "${bin_src}" "${dl_dir}/${dl_name}"
+            if [ -n "${sha}" ]; then
+                printf '%s  %s\n' "${sha}" "${dl_name}" > "${dl_dir}/${dl_name}.sha256"
+            fi
+        done
+    }
+
     if [ -f "${BIN_DIR}/compute-worker" ]; then
-        mkdir -p "${DATA_DIR}/data/downloads"
-        dl_name="compute-worker-linux-${ARCH}"
-        install -m 0755 "${BIN_DIR}/compute-worker" "${DATA_DIR}/data/downloads/${dl_name}"
-        if command -v sha256sum >/dev/null 2>&1; then
-            (cd "${DATA_DIR}/data/downloads" && sha256sum "${dl_name}" > "${dl_name}.sha256")
-        fi
+        stage_worker_download "${BIN_DIR}/compute-worker" "compute-worker-linux-${ARCH}"
     fi
+    for cross_bin in "${src_dir}"/compute-worker-linux-* "${src_dir}"/downloads/compute-worker-linux-*; do
+        [ -f "${cross_bin}" ] || continue
+        case "${cross_bin}" in
+            *.sha256) continue ;;
+        esac
+        stage_worker_download "${cross_bin}" "$(basename "${cross_bin}")"
+    done
 }
 
 if [ -n "${BINARY_DIR}" ]; then
@@ -422,16 +574,27 @@ else
     TARBALL="compute-suite_${VERSION}_linux_${ARCH}.tar.gz"
     echo "  downloading ${RELEASE_BASE_URL}/${TARBALL}..."
     curl -fsSL -o "${TMP_WORK}/${TARBALL}" "${RELEASE_BASE_URL}/${TARBALL}"
-    if curl -fsSL -o "${TMP_WORK}/checksums.txt" "${RELEASE_BASE_URL}/checksums.txt" 2>/dev/null; then
-        expected_sha="$(awk -v f="${TARBALL}" '$2 == f || $2 == ("*" f) {print $1; exit}' "${TMP_WORK}/checksums.txt")"
-        if [ -n "${expected_sha}" ] && command -v sha256sum >/dev/null 2>&1; then
-            got_sha="$(sha256sum "${TMP_WORK}/${TARBALL}" | awk '{print $1}')"
-            if [ "${got_sha}" != "${expected_sha}" ]; then
-                echo "Error: SHA-256 mismatch for ${TARBALL} (expected ${expected_sha}, got ${got_sha})" >&2
-                exit 1
-            fi
-            echo "  verified SHA-256 checksum."
+    if [ "${INSECURE_SKIP_VERIFY}" = "1" ]; then
+        echo "  [WARN] skipping SHA-256 verification (--insecure-skip-verify)" >&2
+    else
+        if ! curl -fsSL -o "${TMP_WORK}/checksums.txt" "${RELEASE_BASE_URL}/checksums.txt"; then
+            echo "Error: failed to download ${RELEASE_BASE_URL}/checksums.txt for SHA-256 verification (pass --insecure-skip-verify to bypass in airgapped/dev environments)." >&2
+            exit 1
         fi
+        expected_sha="$(awk -v f="${TARBALL}" '$2 == f || $2 == ("*" f) {print $1; exit}' "${TMP_WORK}/checksums.txt")"
+        if [ -z "${expected_sha}" ]; then
+            echo "Error: ${TARBALL} not found in checksums.txt (pass --insecure-skip-verify to bypass)." >&2
+            exit 1
+        fi
+        if ! got_sha="$(sha256_file "${TMP_WORK}/${TARBALL}")"; then
+            echo "Error: neither sha256sum nor shasum is installed to verify ${TARBALL} (install coreutils/perl or pass --insecure-skip-verify)." >&2
+            exit 1
+        fi
+        if [ "${got_sha}" != "${expected_sha}" ]; then
+            echo "Error: SHA-256 mismatch for ${TARBALL} (expected ${expected_sha}, got ${got_sha})" >&2
+            exit 1
+        fi
+        echo "  verified SHA-256 checksum."
     fi
     mkdir -p "${TMP_WORK}/extract"
     tar -xzf "${TMP_WORK}/${TARBALL}" -C "${TMP_WORK}/extract"
@@ -442,8 +605,10 @@ fi
 if [ -n "${REPO_ROOT}" ] && [ -f "${REPO_ROOT}/scripts/build-rootfs-chroot.sh" ]; then
     install -m 0755 "${REPO_ROOT}/scripts/build-rootfs-chroot.sh" "${SHARE_DIR}/build-rootfs-chroot.sh"
 elif command -v curl >/dev/null 2>&1; then
-    if curl -fsSL -o "${TMP_WORK}/build-rootfs-chroot.sh" "${RAW_REPO_URL}/scripts/build-rootfs-chroot.sh" 2>/dev/null; then
+    if curl -fsSL -o "${TMP_WORK}/build-rootfs-chroot.sh" "${RAW_REPO_URL}/scripts/build-rootfs-chroot.sh"; then
         install -m 0755 "${TMP_WORK}/build-rootfs-chroot.sh" "${SHARE_DIR}/build-rootfs-chroot.sh"
+    else
+        echo "  [WARN] failed to download ${RAW_REPO_URL}/scripts/build-rootfs-chroot.sh; automatic rootfs chroot build may be unavailable (set --ref or COMPUTE_GIT_REF if using a custom branch)." >&2
     fi
 fi
 
@@ -459,8 +624,13 @@ else
         FC_URL="https://github.com/firecracker-microvm/firecracker/releases/download/${FIRECRACKER_VERSION}/${FC_TGZ}"
         echo "  downloading Firecracker ${FIRECRACKER_VERSION} (${FC_ARCH})..."
         if curl -fsSL -o "${TMP_WORK}/${FC_TGZ}" "${FC_URL}"; then
-            if command -v sha256sum >/dev/null 2>&1; then
-                got_fc="$(sha256sum "${TMP_WORK}/${FC_TGZ}" | awk '{print $1}')"
+            if [ "${INSECURE_SKIP_VERIFY}" = "1" ]; then
+                echo "  [WARN] skipping Firecracker SHA-256 verification (--insecure-skip-verify)" >&2
+            else
+                if ! got_fc="$(sha256_file "${TMP_WORK}/${FC_TGZ}")"; then
+                    echo "Error: neither sha256sum nor shasum is installed to verify Firecracker (pass --insecure-skip-verify to bypass)." >&2
+                    exit 1
+                fi
                 if [ "${got_fc}" != "${FC_SHA256}" ]; then
                     echo "Error: Firecracker SHA-256 mismatch (expected ${FC_SHA256}, got ${got_fc})" >&2
                     exit 1
@@ -554,13 +724,7 @@ if [ "${EXPOSE_NETWORK}" -eq 1 ]; then
 fi
 
 if [ -n "${ADMIN_PASSWORD}" ] && [ "${ADMIN_PASSWORD}" != "admin" ]; then
-    touch "${ENV_FILE}"
-    chmod 0600 "${ENV_FILE}"
-    if grep -qE '^COMPUTE_ADMIN_PASSWORD=' "${ENV_FILE}"; then
-        sed -i "s|^COMPUTE_ADMIN_PASSWORD=.*|COMPUTE_ADMIN_PASSWORD=${ADMIN_PASSWORD}|" "${ENV_FILE}"
-    else
-        printf 'COMPUTE_ADMIN_PASSWORD=%s\n' "${ADMIN_PASSWORD}" >> "${ENV_FILE}"
-    fi
+    write_env_var_atomic "${ENV_FILE}" "COMPUTE_ADMIN_PASSWORD" "${ADMIN_PASSWORD}"
     echo "  saved admin password override to ${ENV_FILE} (mode 0600)"
 fi
 
@@ -568,22 +732,29 @@ DAEMON_CONFIG="${CONFIG_DIR}/daemon.json"
 if [ -f "${DAEMON_CONFIG}" ]; then
     echo "  preserving existing ${DAEMON_CONFIG}"
 else
-    FIRECRACKER_PATH="${BIN_DIR}/firecracker"
-    if [ ! -x "${FIRECRACKER_PATH}" ] && command -v firecracker >/dev/null 2>&1; then
+    FIRECRACKER_PATH=""
+    if [ -x "${BIN_DIR}/firecracker" ]; then
+        FIRECRACKER_PATH="${BIN_DIR}/firecracker"
+    elif command -v firecracker >/dev/null 2>&1; then
         FIRECRACKER_PATH="$(command -v firecracker)"
     fi
     PUBLIC_URL_JSON_LINE=""
     if [ -n "${PUBLIC_URL}" ]; then
-        PUBLIC_URL_JSON_LINE="    \"public_url\": \"${PUBLIC_URL}\","
+        PUBLIC_URL_JSON_LINE="    \"public_url\": \"$(json_escape "${PUBLIC_URL}")\","
     fi
-    cat > "${DAEMON_CONFIG}" <<EOF
+    FIRECRACKER_JSON_LINE=""
+    if [ -n "${FIRECRACKER_PATH}" ]; then
+        FIRECRACKER_JSON_LINE="    \"firecracker_bin\": \"$(json_escape "${FIRECRACKER_PATH}")\","
+    fi
+    CFG_TMP="$(mktemp "${CONFIG_DIR}/.daemon.json.tmp.XXXXXX")"
+    cat > "${CFG_TMP}" <<EOF
 {
   "server": {
-    "mode": "${DAEMON_MODE}",
-    "listen": "${LISTEN_ADDR}",
+    "mode": "$(json_escape "${DAEMON_MODE}")",
+    "listen": "$(json_escape "${LISTEN_ADDR}")",
 ${PUBLIC_URL_JSON_LINE}
-    "db_path": "${DATA_DIR}/data/state.db",
-    "firecracker_bin": "${FIRECRACKER_PATH}",
+    "db_path": "$(json_escape "${DATA_DIR}/data/state.db")",
+${FIRECRACKER_JSON_LINE}
     "auth_enabled": true,
     "auto_bootstrap": true
   },
@@ -601,11 +772,11 @@ ${PUBLIC_URL_JSON_LINE}
     "image": "ubuntu-24"
   },
   "images": {
-    "images_dir": "${DATA_DIR}/images",
-    "vms_dir": "${DATA_DIR}/vms",
+    "images_dir": "$(json_escape "${DATA_DIR}/images")",
+    "vms_dir": "$(json_escape "${DATA_DIR}/vms")",
     "default_kernel": "vmlinux",
     "default_rootfs": "ubuntu-24.04.ext4",
-    "ssh_key_path": "${DATA_DIR}/images/ssh/id_ed25519"
+    "ssh_key_path": "$(json_escape "${DATA_DIR}/images/ssh/id_ed25519")"
   },
   "resources": {
     "max_running_vms": 0,
@@ -621,7 +792,8 @@ ${PUBLIC_URL_JSON_LINE}
   }
 }
 EOF
-    chmod 0644 "${DAEMON_CONFIG}"
+    chmod 0644 "${CFG_TMP}"
+    mv -f "${CFG_TMP}" "${DAEMON_CONFIG}"
     echo "  wrote ${DAEMON_CONFIG}"
 fi
 
@@ -784,9 +956,10 @@ echo ""
 echo "  Check progress:  compute setup status --wait"
 echo "  Check readiness: compute doctor"
 if [ "${EXPOSE_NETWORK}" -eq 1 ]; then
-    echo "  Invite a node:   compute node invite --wait"
+    echo "  Next: add a worker with \`compute node invite --wait\`"
 else
-    echo "  Invite nodes:    sudo computed expose --restart   # expose on LAN/Tailscale first"
+    echo "  Next: add a worker with \`compute node invite --wait\`"
+    echo "        (run \`sudo computed expose --restart\` first if workers join over LAN/Tailscale)"
 fi
 if [ "${INSTALL_SCOPE}" = "user" ]; then
     case ":${PATH}:" in

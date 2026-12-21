@@ -313,6 +313,10 @@ when no worker is connected (config: jobs.local_execution).`,
 
 	"node": `Manage cluster nodes and node invites (aliased with 'worker').
 
+'worker' is an alias of 'node'. Recommended way to add a worker node:
+  compute node invite --wait
+  (then run the printed curl | sudo sh command on the worker host)
+
 Usage:
   compute node invite [--name <name>] [--pool <pool>] [--runtimes auto|firecracker,qemu,podman] [--label k=v] [--reusable] [--max-uses N] [--expires 1h] [--tailscale] [--tailscale-serve] [--tailscale-port 443] [--wait] [--wait-timeout 5m] [--json]
   compute node invites [list|ls|revoke <id>] [--json]
@@ -504,6 +508,35 @@ Options:
   -t                          Force pseudo-terminal allocation
   -T                          Disable pseudo-terminal allocation`,
 
+	"setup": `Inspect or retry daemon base-image bootstrap, or manage the native systemd service.
+
+Usage:
+  compute setup status [--wait] [--interval 2s] [--json]
+  compute setup retry  [--wait] [--interval 2s] [--json]
+  compute setup systemd [install|status|logs|restart|uninstall|...]
+
+Commands:
+  status                   Show post-startup base-image bootstrap status (kernel, rootfs, SSH key).
+  retry                    Trigger or retry background base-image bootstrap.
+  systemd, service         Delegate to 'computed service' to install/manage computed.service.
+
+Examples:
+  compute setup status --wait
+  sudo compute setup systemd install --expose
+  compute setup systemd status`,
+
+	"doctor": `Query the daemon readiness report and print actionable remediation for any issues.
+
+Usage:
+  compute doctor
+
+Checks host virtualization (/dev/kvm), cgroups, kernel/rootfs images, database
+access, networking, and (in master mode) connected worker nodes via GET /api/v1/ready.
+Exits non-zero if any critical check fails.
+
+Aliases:
+  compute check`,
+
 	"keys": `Manage saved SSH public keys for your account.
 
 Usage:
@@ -552,6 +585,7 @@ func init() {
 	commandHelp["ssh-keys"] = commandHelp["keys"]
 	commandHelp["net"] = commandHelp["network"]
 	commandHelp["networks"] = commandHelp["network"]
+	commandHelp["check"] = commandHelp["doctor"]
 }
 
 func printCommandError(reason string, usage string, group string) {

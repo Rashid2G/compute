@@ -70,23 +70,25 @@ jobs:
 
           LDFLAGS="-s -w -X '${PKG_VERSION}.Version=${VERSION}' -X '${PKG_VERSION}.ReleaseName=Compute' -X '${PKG_VERSION}.GitCommit=${GIT_COMMIT}' -X '${PKG_VERSION}.BuildDate=${BUILD_DATE}'"
 
-          # 1. Linux binaries (compute, computed, compute-worker, compute-bench, compute-suite)
+          # 1. Linux binaries (compute, computed, compute-worker, compute-agent, compute-bench, compute-suite)
           for arch in amd64 arm64; do
             echo "Building linux/${arch}..."
             mkdir -p "dist/linux-${arch}"
             GOOS=linux GOARCH=${arch} CGO_ENABLED=0 go build -ldflags "${LDFLAGS}" -o "dist/linux-${arch}/compute" ./cmd/compute
             GOOS=linux GOARCH=${arch} CGO_ENABLED=0 go build -ldflags "${LDFLAGS}" -o "dist/linux-${arch}/computed" ./cmd/computed
             GOOS=linux GOARCH=${arch} CGO_ENABLED=0 go build -ldflags "${LDFLAGS}" -o "dist/linux-${arch}/compute-worker" ./cmd/compute-worker
+            GOOS=linux GOARCH=${arch} CGO_ENABLED=0 go build -ldflags "${LDFLAGS}" -o "dist/linux-${arch}/compute-agent" ./cmd/compute-agent
             GOOS=linux GOARCH=${arch} CGO_ENABLED=0 go build -ldflags "${LDFLAGS}" -o "dist/linux-${arch}/compute-bench" ./cmd/compute-bench
 
             # Archive individual binaries
             tar -czf "dist/compute_${VERSION}_linux_${arch}.tar.gz" -C "dist/linux-${arch}" compute
             tar -czf "dist/computed_${VERSION}_linux_${arch}.tar.gz" -C "dist/linux-${arch}" computed
             tar -czf "dist/compute-worker_${VERSION}_linux_${arch}.tar.gz" -C "dist/linux-${arch}" compute-worker
+            tar -czf "dist/compute-agent_${VERSION}_linux_${arch}.tar.gz" -C "dist/linux-${arch}" compute-agent
             tar -czf "dist/compute-bench_${VERSION}_linux_${arch}.tar.gz" -C "dist/linux-${arch}" compute-bench
 
             # Archive full suite
-            tar -czf "dist/compute-suite_${VERSION}_linux_${arch}.tar.gz" -C "dist/linux-${arch}" compute computed compute-worker compute-bench
+            tar -czf "dist/compute-suite_${VERSION}_linux_${arch}.tar.gz" -C "dist/linux-${arch}" compute computed compute-worker compute-agent compute-bench
 
             # Publish raw compute-worker binary and sidecar checksum for join install.sh
             cp "dist/linux-${arch}/compute-worker" "dist/compute-worker-linux-${arch}"
@@ -112,7 +114,7 @@ jobs:
       - name: Generate Checksums
         run: |
           cd dist
-          sha256sum *.tar.gz *.zip > checksums.txt
+          sha256sum *.tar.gz *.zip compute-worker-linux-amd64 compute-worker-linux-arm64 > checksums.txt
           cat checksums.txt
 
       - name: Publish GitHub Release
@@ -121,7 +123,7 @@ jobs:
           tag_name: ${{ steps.vars.outputs.tag }}
           name: Compute ${{ steps.vars.outputs.tag }}
           draft: false
-          prerelease: ${{ startsWith(steps.vars.outputs.tag, 'v0.') }}
+          prerelease: ${{ contains(steps.vars.outputs.tag, '-') }}
           files: |
             dist/*.tar.gz
             dist/*.zip

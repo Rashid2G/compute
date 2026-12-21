@@ -1257,7 +1257,7 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 				OK:          false,
 				Severity:    doctor.Warning,
 				Detail:      "no ready worker nodes connected",
-				Remediation: "Create an enrollment token (`compute worker token create`) and start `compute-worker` on at least one KVM host.",
+				Remediation: "Invite a worker node (`compute node invite --wait`, or click Add Worker in the Web Dashboard) and run the printed command on a Linux host.",
 			})
 		}
 	}

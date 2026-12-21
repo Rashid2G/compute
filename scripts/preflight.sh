@@ -2,7 +2,40 @@
 # Preflight checks for a Compute host. Read-only: reports problems and
 # remediation without changing the host. Run as your normal user (use sudo
 # only when a check needs it); scripts/host-prepare.sh applies host settings.
+#
+# Usage:
+#   ./scripts/preflight.sh [--mode auto|native|docker]
 set -uo pipefail
+
+MODE="auto"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --mode)
+            MODE="${2:?--mode requires a value: auto, native, or docker}"
+            shift 2
+            ;;
+        --mode=*)
+            MODE="${1#*=}"
+            shift
+            ;;
+        -h|--help)
+            awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "${BASH_SOURCE[0]}"
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1 (usage: preflight.sh [--mode auto|native|docker])" >&2
+            exit 2
+            ;;
+    esac
+done
+
+case "${MODE}" in
+    auto|native|docker) ;;
+    *)
+        echo "Error: invalid --mode '${MODE}' (expected auto, native, or docker)" >&2
+        exit 2
+        ;;
+esac
 
 FAILED=0
 WARNED=0
@@ -14,15 +47,35 @@ say_info() { printf '  [INFO] %s\n' "$*"; }
 
 section() { printf '\n==> %s\n' "$*"; }
 
-# Load .env when present so the checks use the installer's configuration.
-if [ -f .env ]; then
+# Resolve effective mode when --mode auto is used.
+EFFECTIVE_MODE="${MODE}"
+if [ "${EFFECTIVE_MODE}" = "auto" ]; then
+    if command -v computed >/dev/null 2>&1 || [ -f /etc/systemd/system/computed.service ] || ! command -v docker >/dev/null 2>&1; then
+        EFFECTIVE_MODE="native"
+    elif [ -f docker-compose.yml ] && [ -f .env ]; then
+        EFFECTIVE_MODE="docker"
+    else
+        EFFECTIVE_MODE="native"
+    fi
+fi
+
+# Load .env when present (mainly for Docker Compose deployments).
+if [ "${EFFECTIVE_MODE}" = "docker" ] && [ -f .env ]; then
     set -a
     # shellcheck disable=SC1091
     . ./.env
     set +a
 fi
 
-DATA_DIR="${COMPUTE_HOST_DATA_DIR:-./data}"
+if [ "${EFFECTIVE_MODE}" = "native" ]; then
+    if [ "$(id -u)" -eq 0 ]; then
+        DATA_DIR="${COMPUTE_DATA_DIR:-/var/lib/compute}"
+    else
+        DATA_DIR="${COMPUTE_DATA_DIR:-${HOME}/.compute}"
+    fi
+else
+    DATA_DIR="${COMPUTE_HOST_DATA_DIR:-./data}"
+fi
 BIND_ADDRESS="${COMPUTE_BIND_ADDRESS:-127.0.0.1}"
 API_PORT="${COMPUTE_API_PORT:-18080}"
 DNS_ENABLED="${COMPUTE_DNS_ENABLED:-false}"
@@ -61,6 +114,7 @@ port_in_use() {
 }
 
 section "Operating system and architecture"
+say_info "preflight mode: ${EFFECTIVE_MODE} (requested: ${MODE})"
 if [ "$(uname -s)" = "Linux" ]; then
     say_ok "Linux $(uname -r)"
 else
@@ -73,51 +127,81 @@ case "$(uname -m)" in
     *) say_fail "unsupported architecture $(uname -m): use x86_64 or arm64" ;;
 esac
 
-section "Docker and Compose"
 DOCKER_OK=0
-if command -v docker >/dev/null 2>&1; then
-    DOCKER_VERSION="$(docker version --format '{{.Server.Version}}' 2>/dev/null || true)"
-    if [ -n "${DOCKER_VERSION}" ]; then
-        DOCKER_OK=1
-        if version_ge "${DOCKER_VERSION}" "24.0.0"; then
-            say_ok "Docker Engine ${DOCKER_VERSION}"
+if [ "${EFFECTIVE_MODE}" = "native" ]; then
+    section "Native runtime and systemd"
+    if command -v computed >/dev/null 2>&1; then
+        say_ok "computed binary found: $(command -v computed)"
+    elif [ -x /usr/local/bin/computed ]; then
+        say_ok "computed binary found: /usr/local/bin/computed"
+    else
+        say_info "computed binary not yet installed (run ./scripts/install.sh --systemd)"
+    fi
+    if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+        say_ok "systemd is active"
+    else
+        say_warn "systemd is not active; computed can still run in the foreground or via another supervisor"
+    fi
+    if command -v firecracker >/dev/null 2>&1 || [ -x /usr/local/bin/firecracker ]; then
+        say_ok "firecracker binary found"
+    else
+        say_info "firecracker not yet installed (scripts/install.sh installs it automatically)"
+    fi
+    for net_cmd in ip nft; do
+        if have_cmd "${net_cmd}"; then
+            say_ok "${net_cmd} available"
         else
-            say_fail "Docker Engine ${DOCKER_VERSION} is too old (need 24.0+)"
+            say_warn "${net_cmd} not found (install iproute2 / nftables for native sandbox networking)"
         fi
-        if docker info --format '{{json .SecurityOptions}}' 2>/dev/null | grep -q rootless; then
-            say_fail "rootless Docker is not supported; use rootful Docker Engine"
+    done
+else
+    section "Docker and Compose"
+    if command -v docker >/dev/null 2>&1; then
+        DOCKER_VERSION="$(docker version --format '{{.Server.Version}}' 2>/dev/null || true)"
+        if [ -n "${DOCKER_VERSION}" ]; then
+            DOCKER_OK=1
+            if version_ge "${DOCKER_VERSION}" "24.0.0"; then
+                say_ok "Docker Engine ${DOCKER_VERSION}"
+            else
+                say_fail "Docker Engine ${DOCKER_VERSION} is too old (need 24.0+)"
+            fi
+            if docker info --format '{{json .SecurityOptions}}' 2>/dev/null | grep -q rootless; then
+                say_fail "rootless Docker is not supported; use rootful Docker Engine"
+            else
+                say_ok "rootful Docker Engine"
+            fi
         else
-            say_ok "rootful Docker Engine"
+            say_fail "cannot talk to the Docker daemon (is it running? is your user in the docker group?)"
         fi
     else
-        say_fail "cannot talk to the Docker daemon (is it running? is your user in the docker group?)"
+        say_fail "docker not found: install Docker Engine 24+ (https://docs.docker.com/engine/install/)"
     fi
-else
-    say_fail "docker not found: install Docker Engine 24+ (https://docs.docker.com/engine/install/)"
-fi
 
-if docker compose version >/dev/null 2>&1; then
-    COMPOSE_VERSION="$(docker compose version --short 2>/dev/null | sed 's/^v//')"
-    if version_ge "${COMPOSE_VERSION}" "2.20.0"; then
-        say_ok "Docker Compose ${COMPOSE_VERSION}"
+    if docker compose version >/dev/null 2>&1; then
+        COMPOSE_VERSION="$(docker compose version --short 2>/dev/null | sed 's/^v//')"
+        if version_ge "${COMPOSE_VERSION}" "2.20.0"; then
+            say_ok "Docker Compose ${COMPOSE_VERSION}"
+        else
+            say_fail "Docker Compose ${COMPOSE_VERSION} is too old (need 2.20+ for cgroup: host)"
+        fi
     else
-        say_fail "Docker Compose ${COMPOSE_VERSION} is too old (need 2.20+ for cgroup: host)"
+        say_fail "docker compose v2 not found: install the Compose plugin"
     fi
-else
-    say_fail "docker compose v2 not found: install the Compose plugin"
 fi
 
 section "Virtualization (KVM)"
 if [ -c /dev/kvm ]; then
     if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
         say_ok "/dev/kvm is a character device and is read/write"
+    elif [ "${EFFECTIVE_MODE}" = "native" ]; then
+        say_warn "/dev/kvm is not read/write for this user; system systemd service runs as root (for user-scope installs, add your user to the kvm group: sudo usermod -aG kvm $(id -un))"
     elif [ "${DOCKER_OK}" = "1" ]; then
-        # The supported install runs computed in a privileged container that
+        # The Docker install runs computed in a privileged container that
         # receives /dev/kvm directly, so host-user group membership is not
         # needed. Keep the hint for people who also run computed natively.
         say_warn "/dev/kvm is not read/write for this user; the privileged computed container receives /dev/kvm itself (add your user to the kvm group for a native/systemd install)"
     else
-        say_fail "/dev/kvm is not read/write for this user: chmod 666 /dev/kvm or add your user to the kvm group"
+        say_fail "/dev/kvm is not read/write for this user: add your user to the kvm group (sudo usermod -aG kvm $(id -un))"
     fi
 else
     say_fail "/dev/kvm missing: enable VT-x/AMD-V (and nested virtualization on a VM host)"

@@ -1,11 +1,34 @@
 #!/usr/bin/env bash
 # Idempotent host preparation for Compute.
 #
-# Loads the kernel modules and sysctls required by Firecracker sandboxes. It
+# Loads the kernel modules and sysctls required by Firecracker sandboxes, and
+# persists them under /etc/modules-load.d/compute.conf and
+# /etc/sysctl.d/99-compute.conf (unless --no-persist is passed). It
 # deliberately does NOT enslave the default network interface: NAT mode keeps
 # the host's normal connectivity and the daemon adds masquerade rules for the
 # sandbox subnet.
+#
+# Usage:
+#   sudo ./scripts/host-prepare.sh [--no-persist]
 set -euo pipefail
+
+PERSIST=1
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --no-persist)
+            PERSIST=0
+            shift
+            ;;
+        -h|--help)
+            awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "${BASH_SOURCE[0]}"
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1 (usage: host-prepare.sh [--no-persist])" >&2
+            exit 2
+            ;;
+    esac
+done
 
 BRIDGE_NAME="${COMPUTE_BRIDGE_NAME:-mft3br0}"
 BRIDGE_IP="${COMPUTE_BRIDGE_IP:-172.16.0.1/16}"
@@ -39,6 +62,35 @@ $SUDO sysctl -w net.ipv4.ip_forward=1 >/dev/null
 if [ -d /sys/module/br_netfilter ]; then
     $SUDO sysctl -w net.bridge.bridge-nf-call-iptables=0 >/dev/null 2>&1 || true
     $SUDO sysctl -w net.bridge.bridge-nf-call-arptables=0 >/dev/null 2>&1 || true
+fi
+
+if [ "${PERSIST}" -eq 1 ]; then
+    echo "==> Persisting kernel modules and sysctls for boot"
+    $SUDO mkdir -p /etc/modules-load.d /etc/sysctl.d
+    MODS_TMP="$(mktemp)"
+    SYSCTL_TMP="$(mktemp)"
+    trap 'rm -f "${MODS_TMP}" "${SYSCTL_TMP}"' EXIT
+    cat > "${MODS_TMP}" <<'EOF'
+# Managed by Compute host-prepare.sh
+tun
+bridge
+br_netfilter
+vhost_net
+vhost_vsock
+nf_nat
+EOF
+    cat > "${SYSCTL_TMP}" <<'EOF'
+# Managed by Compute host-prepare.sh
+net.ipv4.ip_forward = 1
+net.bridge.bridge-nf-call-iptables = 0
+net.bridge.bridge-nf-call-arptables = 0
+EOF
+    $SUDO install -m 0644 "${MODS_TMP}" /etc/modules-load.d/compute.conf
+    $SUDO install -m 0644 "${SYSCTL_TMP}" /etc/sysctl.d/99-compute.conf
+    $SUDO sysctl -p /etc/sysctl.d/99-compute.conf >/dev/null 2>&1 || true
+    echo "  wrote /etc/modules-load.d/compute.conf and /etc/sysctl.d/99-compute.conf"
+else
+    echo "==> Skipping boot persistence (--no-persist)"
 fi
 
 if [ "${CREATE_BRIDGE}" = "1" ]; then

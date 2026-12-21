@@ -1,7 +1,7 @@
 {
   "server": {
     "listen": "127.0.0.1:18080",
-    "db_path": "/var/lib/compute/data/compute.db",
+    "db_path": "/var/lib/compute/data/state.db",
     "firecracker_bin": "/usr/local/bin/firecracker",
     "auth_enabled": true
   },
