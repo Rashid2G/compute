@@ -895,6 +895,76 @@ func (s *Store) ListVMsByOwner(ctx context.Context, ownerID string) ([]*VM, erro
 	return vms, rows.Err()
 }
 
+// ListVMsByWorker returns all stored VMs assigned to workerID using the worker_id index.
+func (s *Store) ListVMsByWorker(ctx context.Context, workerID string) ([]*VM, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	query := `
+	SELECT ` + vmSelectColumns + `
+	FROM vms
+	WHERE worker_id = ?
+	ORDER BY created_at DESC;
+	`
+
+	rows, err := s.reader().QueryContext(ctx, query, workerID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var vms []*VM
+	for rows.Next() {
+		vm, err := scanVM(rows)
+		if err != nil {
+			return nil, err
+		}
+		vms = append(vms, vm)
+	}
+	return vms, rows.Err()
+}
+
+// ListActiveVMsWithWorker returns VMs assigned to a remote worker that are in an
+// active/non-terminal execution state (booting, running*, paused). This avoids
+// scanning stopped/created/failed VMs during periodic dangling-VM sweeps.
+func (s *Store) ListActiveVMsWithWorker(ctx context.Context) ([]*VM, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	query := `
+	SELECT ` + vmSelectColumns + `
+	FROM vms
+	WHERE worker_id != ''
+	  AND worker_id != 'nod_host_local'
+	  AND status IN (?, ?, ?, ?, ?)
+	ORDER BY worker_id, updated_at ASC;
+	`
+
+	rows, err := s.reader().QueryContext(
+		ctx,
+		query,
+		string(StatusBooting),
+		string(StatusRunningStartupScript),
+		string(StatusRunningBuildScript),
+		string(StatusRunning),
+		string(StatusPaused),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var vms []*VM
+	for rows.Next() {
+		vm, err := scanVM(rows)
+		if err != nil {
+			return nil, err
+		}
+		vms = append(vms, vm)
+	}
+	return vms, rows.Err()
+}
+
 // DeleteVM removes a VM record by internal ID, external ID, or Name
 func (s *Store) DeleteVM(ctx context.Context, idOrName string) error {
 	return s.DeleteVMByOwner(ctx, "", idOrName)
