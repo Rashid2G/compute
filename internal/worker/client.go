@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Rashid2G/compute/internal/db"
+	"github.com/Rashid2G/compute/internal/sandbox"
 	"github.com/Rashid2G/compute/internal/vm"
 	"github.com/Rashid2G/compute/pkg/api"
 	"github.com/Rashid2G/compute/pkg/version"
@@ -30,6 +31,7 @@ type Client struct {
 	Config           Config
 	Supervisor       WorkloadSupervisor
 	VMManager        *vm.Manager
+	SandboxService   *sandbox.Service
 	Provisioner      *HostProvisioner
 	ReinitRuntime    func(context.Context) error
 	RuntimeReady     func() (bool, string)
@@ -81,6 +83,16 @@ func (c *Client) getVMManager() *vm.Manager {
 	}
 	if sup, ok := c.Supervisor.(*MicroVMSupervisor); ok {
 		return sup.VMManager()
+	}
+	return nil
+}
+
+func (c *Client) getSandboxService() *sandbox.Service {
+	if c.SandboxService != nil {
+		return c.SandboxService
+	}
+	if sup, ok := c.Supervisor.(*MicroVMSupervisor); ok {
+		return sup.SandboxService()
 	}
 	return nil
 }

@@ -233,6 +233,15 @@ func (s *Server) syncRemoteVMRecord(ctx context.Context, local *db.VM, remote *d
 		local.TAPDevice = remote.TAPDevice
 		local.PID = remote.PID
 		local.DiskPath = remote.DiskPath
+		if remote.RootfsPath != "" {
+			local.RootfsPath = remote.RootfsPath
+		}
+		if remote.SocketPath != "" {
+			local.SocketPath = remote.SocketPath
+		}
+		if remote.RuntimeConfigJSON != "" {
+			local.RuntimeConfigJSON = remote.RuntimeConfigJSON
+		}
 		local.SnapshotPath = remote.SnapshotPath
 		local.MemFilePath = remote.MemFilePath
 		local.Description = remote.Description
