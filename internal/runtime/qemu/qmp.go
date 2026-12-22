@@ -24,6 +24,8 @@ type QMPStatus struct {
 type QMPConn interface {
 	SystemPowerdown(ctx context.Context) error
 	Quit(ctx context.Context) error
+	Stop(ctx context.Context) error
+	Cont(ctx context.Context) error
 	QueryStatus(ctx context.Context) (*QMPStatus, error)
 	Close() error
 }
@@ -161,6 +163,18 @@ func (c *QMPClient) SystemPowerdown(ctx context.Context) error {
 // Quit asks QEMU to exit immediately.
 func (c *QMPClient) Quit(ctx context.Context) error {
 	_, err := c.Execute(ctx, "quit", nil)
+	return err
+}
+
+// Stop pauses guest vCPU execution via QMP `stop`.
+func (c *QMPClient) Stop(ctx context.Context) error {
+	_, err := c.Execute(ctx, "stop", nil)
+	return err
+}
+
+// Cont resumes paused guest vCPU execution via QMP `cont`.
+func (c *QMPClient) Cont(ctx context.Context) error {
+	_, err := c.Execute(ctx, "cont", nil)
 	return err
 }
 

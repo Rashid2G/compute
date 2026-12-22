@@ -424,11 +424,16 @@ func (c *Client) createDriverSandbox(ctx context.Context, mgr *vm.Manager, svc *
 	}
 
 	var qemuBasePath string
+	var qemuCloneDisk string
 	if kind == cruntime.KindQEMU {
-		var rErr error
-		qemuBasePath, rErr = c.resolveWorkerQEMUImagePath(ctx, mgr, req, normalizedImage)
-		if rErr != nil {
-			return nil, rErr
+		if cloneDisk, ok := req.RuntimeConfig["clone_from_disk"].(string); ok && strings.TrimSpace(cloneDisk) != "" {
+			qemuCloneDisk = filepath.Clean(strings.TrimSpace(cloneDisk))
+		} else {
+			var rErr error
+			qemuBasePath, rErr = c.resolveWorkerQEMUImagePath(ctx, mgr, req, normalizedImage)
+			if rErr != nil {
+				return nil, rErr
+			}
 		}
 	}
 
@@ -485,6 +490,9 @@ func (c *Client) createDriverSandbox(ctx context.Context, mgr *vm.Manager, svc *
 
 	userCfg := map[string]any{}
 	for k, v := range req.RuntimeConfig {
+		if k == "clone_from_disk" || k == driverStateMetaKey {
+			continue
+		}
 		userCfg[k] = v
 	}
 
@@ -515,6 +523,10 @@ func (c *Client) createDriverSandbox(ctx context.Context, mgr *vm.Manager, svc *
 		IPAddress:  ip,
 		MACAddress: mac,
 	}
+	meta := buildDriverMetadata(kind, userCfg, driverRuntimeState{Image: normalizedImage}, req.StartupScript)
+	if qemuCloneDisk != "" {
+		meta["clone_from_disk"] = qemuCloneDisk
+	}
 	spec := cruntime.SandboxSpec{
 		ID:           internalID,
 		Name:         name,
@@ -527,7 +539,7 @@ func (c *Client) createDriverSandbox(ctx context.Context, mgr *vm.Manager, svc *
 		RootDir:      sandboxDir,
 		SSHPublicKey: sshPubKey,
 		Net:          c.buildDriverNetAttachment(tmpVM, kind, mgr),
-		Metadata:     buildDriverMetadata(kind, userCfg, driverRuntimeState{Image: normalizedImage}, req.StartupScript),
+		Metadata:     meta,
 	}
 
 	prep, err := svc.Prepare(ctx, spec)
@@ -840,6 +852,210 @@ func (c *Client) execDriverSandbox(ctx context.Context, mgr *vm.Manager, svc *sa
 		ExitCode:   res.ExitCode,
 		DurationMs: res.Duration.Milliseconds(),
 	}, nil
+}
+
+func (c *Client) cloneDriverSandbox(ctx context.Context, mgr *vm.Manager, svc *sandbox.Service, src *db.VM, req vm.CreateRequest) (*db.VM, error) {
+	if svc == nil {
+		return nil, fmt.Errorf("worker sandbox service not initialized")
+	}
+	if src == nil {
+		return nil, fmt.Errorf("clone source not found")
+	}
+	kind, err := cruntime.NormalizeKind(src.Runtime)
+	if err != nil {
+		return nil, err
+	}
+	if kind != cruntime.KindQEMU {
+		return nil, fmt.Errorf("%w: cloning/replication is not supported for %s sandboxes", cruntime.ErrUnsupported, kind)
+	}
+
+	srcUserCfg, srcState := splitRuntimeConfigJSON(src.RuntimeConfigJSON)
+	srcDisk := strings.TrimSpace(src.DiskPath)
+	if srcDisk == "" {
+		srcDisk = strings.TrimSpace(src.RootfsPath)
+	}
+	if srcDisk == "" && srcState.Dir != "" {
+		srcDisk = filepath.Join(srcState.Dir, "disk.qcow2")
+	}
+	if srcDisk == "" {
+		return nil, fmt.Errorf("clone source QEMU sandbox %q has no disk image", src.Name)
+	}
+	if _, statErr := os.Stat(srcDisk); statErr != nil {
+		return nil, fmt.Errorf("clone source QEMU disk %q not accessible: %w", srcDisk, statErr)
+	}
+
+	if src.Status == db.StatusRunning {
+		syncCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		_, _ = c.execDriverSandbox(syncCtx, mgr, svc, src, vm.ExecRequest{Command: "sync", Timeout: 8}, nil)
+		cancel()
+	}
+
+	req.Runtime = string(kind)
+	if strings.TrimSpace(req.Image) == "" && strings.TrimSpace(srcState.Image) != "" {
+		req.Image = srcState.Image
+	}
+	if req.Tier == "" && req.VCPUs <= 0 && src.VCPUs > 0 {
+		req.VCPUs = src.VCPUs
+	}
+	if req.MemoryMB <= 0 && src.MemoryMB > 0 {
+		req.MemoryMB = src.MemoryMB
+	}
+	if req.DiskMB <= 0 && req.DiskGB <= 0 && src.DiskMB > 0 {
+		req.DiskMB = src.DiskMB
+	}
+	if req.PublicIP == nil && req.PublicIPEnabled == nil && req.DedicatedIP == nil {
+		pub := src.PublicIPEnabled
+		req.PublicIP = &pub
+		req.PublicIPEnabled = &pub
+	}
+	if strings.TrimSpace(req.NetworkIsolation) == "" && req.Isolated == nil && req.NetworkIsolated == nil {
+		if norm, ok := db.NormalizeNetworkIsolation(src.NetworkIsolation); ok {
+			req.NetworkIsolation = norm
+		}
+	}
+	if req.Protected == nil {
+		prot := src.Protected
+		req.Protected = &prot
+	}
+	if req.StartupScript == "" && src.StartupScript != "" {
+		req.StartupScript = src.StartupScript
+	}
+	if strings.TrimSpace(req.SSHPublicKey) == "" && strings.TrimSpace(req.SSHKeyID) == "" && strings.TrimSpace(src.SSHPublicKey) != "" {
+		req.SSHPublicKey = src.SSHPublicKey
+	}
+	if strings.TrimSpace(req.PoolID) == "" {
+		req.PoolID = src.PoolID
+	}
+
+	mergedCfg := make(map[string]any, len(srcUserCfg)+len(req.RuntimeConfig)+1)
+	for k, v := range srcUserCfg {
+		mergedCfg[k] = v
+	}
+	for k, v := range req.RuntimeConfig {
+		mergedCfg[k] = v
+	}
+	mergedCfg["clone_from_disk"] = srcDisk
+	req.RuntimeConfig = mergedCfg
+
+	return c.createDriverSandbox(ctx, mgr, svc, req, kind)
+}
+
+func (c *Client) suspendDriverSandbox(ctx context.Context, mgr *vm.Manager, svc *sandbox.Service, v *db.VM) (*db.VM, error) {
+	if svc == nil {
+		return nil, fmt.Errorf("worker sandbox service not initialized")
+	}
+	kind, err := cruntime.NormalizeKind(v.Runtime)
+	if err != nil {
+		return nil, err
+	}
+	if caps := svc.ProbeCapabilities(ctx); !caps[kind].SupportsSuspend {
+		return nil, fmt.Errorf("%w: save-state/suspend is not supported for %s sandboxes", cruntime.ErrUnsupported, kind)
+	}
+	if v.Status != db.StatusRunning {
+		return nil, fmt.Errorf("sandbox %q cannot be paused from status %q (must be running)", v.Name, v.Status)
+	}
+
+	inst := c.buildDriverSandboxInstance(v, kind, mgr)
+	res, err := svc.Suspend(ctx, inst, cruntime.SuspendDest{Dir: inst.Dir})
+	if err != nil {
+		return nil, err
+	}
+
+	v.Status = db.StatusPaused
+	v.DesiredRunning = false
+	if res.SnapshotPath != "" {
+		v.SnapshotPath = res.SnapshotPath
+	}
+	if res.MemFilePath != "" {
+		v.MemFilePath = res.MemFilePath
+	}
+	v.UpdatedAt = time.Now().UTC()
+	if store := mgr.GetStore(); store != nil {
+		if err := store.SaveVM(ctx, v); err != nil {
+			return nil, err
+		}
+	}
+	return v, nil
+}
+
+func (c *Client) resumeDriverSandbox(ctx context.Context, mgr *vm.Manager, svc *sandbox.Service, v *db.VM) (*db.VM, error) {
+	if svc == nil {
+		return nil, fmt.Errorf("worker sandbox service not initialized")
+	}
+	kind, err := cruntime.NormalizeKind(v.Runtime)
+	if err != nil {
+		return nil, err
+	}
+	if caps := svc.ProbeCapabilities(ctx); !caps[kind].SupportsSuspend {
+		return nil, fmt.Errorf("%w: resume is not supported for %s sandboxes", cruntime.ErrUnsupported, kind)
+	}
+	if v.Status != db.StatusPaused {
+		return nil, fmt.Errorf("sandbox %q cannot be resumed from status %q (must be paused)", v.Name, v.Status)
+	}
+
+	id := workerVMIdentifier(v)
+	userCfg, st := splitRuntimeConfigJSON(v.RuntimeConfigJSON)
+	dir := st.Dir
+	if dir == "" && v.DiskPath != "" {
+		dir = filepath.Dir(v.DiskPath)
+	}
+	if dir == "" {
+		if vmsDir := c.workerVMsDir(mgr); vmsDir != "" {
+			dir = filepath.Join(vmsDir, id)
+		}
+	}
+	meta := buildDriverMetadata(kind, userCfg, st, v.StartupScript)
+	if v.SocketPath != "" {
+		meta["qmp_sock"] = v.SocketPath
+	}
+
+	spec := cruntime.SandboxSpec{
+		ID:         id,
+		Name:       v.Name,
+		Kind:       kind,
+		VCPUs:      v.VCPUs,
+		MemoryMB:   v.MemoryMB,
+		DiskSizeMB: int64(v.DiskMB),
+		RootfsPath: v.RootfsPath,
+		RootDir:    dir,
+		Metadata:   meta,
+	}
+	src := cruntime.SuspendDest{
+		SnapshotPath: v.SnapshotPath,
+		MemFilePath:  v.MemFilePath,
+		Dir:          dir,
+	}
+
+	handle, err := svc.Resume(ctx, spec, src, c.buildDriverNetAttachment(v, kind, mgr))
+	if err != nil {
+		return nil, err
+	}
+
+	v.Status = db.StatusRunning
+	v.DesiredRunning = true
+	if handle.PID > 0 {
+		v.PID = handle.PID
+	}
+	if handle.SocketPath != "" {
+		v.SocketPath = handle.SocketPath
+	}
+	if handle.ConsolePath != "" {
+		st.ConsolePath = handle.ConsolePath
+		if kind == cruntime.KindQEMU {
+			st.SerialSock = handle.ConsolePath
+		}
+	}
+	if handle.VsockCID > 0 {
+		st.VsockCID = handle.VsockCID
+	}
+	v.RuntimeConfigJSON = mergeRuntimeConfigJSON(userCfg, st)
+	v.UpdatedAt = time.Now().UTC()
+	if store := mgr.GetStore(); store != nil {
+		if err := store.SaveVM(ctx, v); err != nil {
+			return nil, err
+		}
+	}
+	return v, nil
 }
 
 func (c *Client) execVMOrDriver(ctx context.Context, mgr *vm.Manager, v *db.VM, req vm.ExecRequest, stdin io.Reader) (*vm.ExecResponse, error) {

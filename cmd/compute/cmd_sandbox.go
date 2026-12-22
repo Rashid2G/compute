@@ -597,7 +597,7 @@ func handleSandboxCommandWithDefaults(ctx context.Context, client *DaemonClient,
 			os.Exit(1)
 		}
 
-	case "save-state", "snapshot":
+	case "pause", "save-state", "snapshot":
 		snapFS := flag.NewFlagSet(helpKey+" save-state", flag.ContinueOnError)
 		snapFS.SetOutput(os.Stderr)
 		asJSON := snapFS.Bool("json", false, "Output result as JSON")

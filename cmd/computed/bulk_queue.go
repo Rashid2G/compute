@@ -570,6 +570,16 @@ func (s *Server) executeCreateVM(ctx context.Context, isAdmin bool, req vm.Creat
 		}
 	}
 
+	var cloneSrc *db.VM
+	if strings.TrimSpace(req.CloneFrom) != "" {
+		if src, sErr := s.getVMRecord(ctx, req.CloneFrom); sErr == nil && src != nil {
+			cloneSrc = src
+			if strings.TrimSpace(req.Runtime) == "" && strings.TrimSpace(src.Runtime) != "" {
+				req.Runtime = src.Runtime
+			}
+		}
+	}
+
 	selectedNode, releasePlacement, err := s.reserveNodePlacement(ctx, req, vcpus, memoryMB, diskMB)
 	if err != nil {
 		var rle *api.ResourceLimitError
@@ -594,7 +604,9 @@ func (s *Server) executeCreateVM(ctx context.Context, isAdmin bool, req vm.Creat
 		if rtErr != nil {
 			return nil, &httpStatusError{code: http.StatusBadRequest, err: rtErr}
 		}
-		if isDriverManagedRuntimeKind(rtKind) {
+		if cloneSrc != nil && isDriverManagedVM(cloneSrc) {
+			created, err = s.cloneLocalDriverSandbox(ctx, cloneSrc, req)
+		} else if isDriverManagedRuntimeKind(rtKind) {
 			created, err = s.createLocalDriverSandbox(ctx, req, rtKind)
 		} else {
 			created, err = s.vmMgr.CreateVM(ctx, req)
@@ -727,6 +739,14 @@ func (s *Server) executeCloneVM(ctx context.Context, isAdmin bool, sourceVMID st
 		}
 		if placeReq.PoolID == "" {
 			placeReq.PoolID = src.PoolID
+		}
+		if strings.TrimSpace(src.Runtime) != "" {
+			if strings.TrimSpace(req.Runtime) == "" {
+				req.Runtime = src.Runtime
+			}
+			if strings.TrimSpace(placeReq.Runtime) == "" {
+				placeReq.Runtime = src.Runtime
+			}
 		}
 		if req.VCPUs <= 0 && src.VCPUs > 0 {
 			vcpus = src.VCPUs

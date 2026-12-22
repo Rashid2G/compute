@@ -1790,6 +1790,9 @@ func (m *Manager) CreateVM(ctx context.Context, req CreateRequest) (*db.VM, erro
 		if err != nil || srcVM == nil || !resourceOwnerAllowed(&req, ownerID, srcVM.OwnerID) {
 			return nil, fmt.Errorf("disk space issue: clone source VM '%s' not found", req.CloneFrom)
 		}
+		if !isFirecrackerRuntime(srcVM) {
+			return nil, fmt.Errorf("unsupported: cannot clone %s sandbox '%s' using Firecracker manager", srcVM.Runtime, req.CloneFrom)
+		}
 		srcDirID := m.getVMDirID(srcVM)
 		diskPath, err = m.storMgr.CloneVMDisk(srcDirID, internalID, diskMB)
 		if err != nil && srcDirID != srcVM.ID {
@@ -2156,6 +2159,9 @@ func (m *Manager) CloneVM(ctx context.Context, srcVMID string, req CreateRequest
 	defer srcLock.RUnlock()
 
 	if srcVM != nil {
+		if !isFirecrackerRuntime(srcVM) {
+			return nil, fmt.Errorf("unsupported: cannot clone %s sandbox '%s' using Firecracker manager", srcVM.Runtime, srcVMID)
+		}
 		if req.Tier == "" && req.VCPUs <= 0 && srcVM.VCPUs > 0 {
 			req.VCPUs = srcVM.VCPUs
 		}

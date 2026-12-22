@@ -148,6 +148,49 @@ func (m *QCow2Manager) ConvertStandalone(ctx context.Context, overlayPath, destP
 	return nil
 }
 
+// CloneDisk clones srcPath into a standalone qcow2 image at destPath. It passes -U
+// (force-share) so cloning succeeds even when a running QEMU process holds a file
+// lock on srcPath. If sizeMB is larger than the cloned disk's virtual size, the
+// destination image is expanded to sizeMB.
+func (m *QCow2Manager) CloneDisk(ctx context.Context, srcPath, destPath string, sizeMB int64) error {
+	cleanSrc, err := validateImgPath("source image", srcPath)
+	if err != nil {
+		return err
+	}
+	cleanDest, err := validateImgPath("destination image", destPath)
+	if err != nil {
+		return err
+	}
+	if sizeMB < 0 {
+		return fmt.Errorf("clone sizeMB must be non-negative, got %d", sizeMB)
+	}
+
+	args := []string{
+		"convert",
+		"-U",
+		"-O", "qcow2",
+		cleanSrc,
+		cleanDest,
+	}
+	out, err := m.runner.Run(ctx, m.qemuImgBin, args...)
+	if err != nil {
+		return fmt.Errorf("qemu-img clone convert failed: %w (output: %s)", err, strings.TrimSpace(string(out)))
+	}
+
+	if sizeMB > 0 {
+		targetBytes := sizeMB * 1024 * 1024
+		curBytes, infoErr := m.VirtualSize(ctx, cleanDest)
+		if infoErr == nil && curBytes > 0 && targetBytes > curBytes {
+			resizeOut, rErr := m.runner.Run(ctx, m.qemuImgBin, "resize", cleanDest, fmt.Sprintf("%dM", sizeMB))
+			if rErr != nil {
+				_ = os.Remove(cleanDest)
+				return fmt.Errorf("qemu-img resize failed: %w (output: %s)", rErr, strings.TrimSpace(string(resizeOut)))
+			}
+		}
+	}
+	return nil
+}
+
 // RegisterOverlay records that overlayPath depends on basePath.
 func (m *QCow2Manager) RegisterOverlay(basePath, overlayPath string) {
 	if basePath == "" || overlayPath == "" {
@@ -249,6 +292,27 @@ func (m *QCow2Manager) CanDeleteBase(basePath string) error {
 type qemuImgInfo struct {
 	BackingFilename     string `json:"backing-filename"`
 	FullBackingFilename string `json:"full-backing-filename"`
+	VirtualSize         int64  `json:"virtual-size"`
+}
+
+// VirtualSize inspects imgPath with `qemu-img info --output=json` and returns
+// its virtual disk size in bytes.
+func (m *QCow2Manager) VirtualSize(ctx context.Context, imgPath string) (int64, error) {
+	cleanImg, err := validateImgPath("image", imgPath)
+	if err != nil {
+		return 0, err
+	}
+
+	out, err := m.runner.Run(ctx, m.qemuImgBin, "info", "-U", "--output=json", cleanImg)
+	if err != nil {
+		return 0, fmt.Errorf("qemu-img info failed for %q: %w (output: %s)", cleanImg, err, strings.TrimSpace(string(out)))
+	}
+
+	var info qemuImgInfo
+	if err := json.Unmarshal(out, &info); err != nil {
+		return 0, fmt.Errorf("parse qemu-img info JSON for %q: %w", cleanImg, err)
+	}
+	return info.VirtualSize, nil
 }
 
 // BackingFile inspects overlayPath with `qemu-img info --output=json` and returns

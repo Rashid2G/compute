@@ -41,7 +41,7 @@ func (s *Server) buildClusterCapabilities(ctx context.Context) api.ClusterCapabi
 			Kind:               "qemu",
 			Available:          false,
 			RequiresKVM:        true,
-			SupportsSuspend:    false,
+			SupportsSuspend:    true,
 			SupportsDiskExport: true,
 			SupportsConsole:    true,
 			SupportsBridgeNet:  true,

@@ -2455,7 +2455,7 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 		}
 		s.encodeVM(w, restartedVM)
 
-	case "save-state", "snapshot":
+	case "pause", "save-state", "snapshot":
 		if s.rejectIfVMMigrating(w, r, &v) {
 			return
 		}

@@ -15,7 +15,6 @@ import (
 	"github.com/Rashid2G/compute/internal/config"
 	"github.com/Rashid2G/compute/internal/db"
 	"github.com/Rashid2G/compute/internal/network"
-	cruntime "github.com/Rashid2G/compute/internal/runtime"
 	"github.com/Rashid2G/compute/internal/vm"
 	"github.com/Rashid2G/compute/pkg/api"
 )
@@ -409,10 +408,7 @@ func (e *localNodeExecutor) StopVM(ctx context.Context, isAdmin bool, v *db.VM) 
 
 func (e *localNodeExecutor) SaveState(ctx context.Context, v *db.VM) (*db.VM, error) {
 	if isDriverManagedVM(v) {
-		return nil, &httpStatusError{
-			code: http.StatusNotImplemented,
-			err:  fmt.Errorf("%w: save-state/suspend is not supported for %s sandboxes", cruntime.ErrUnsupported, v.Runtime),
-		}
+		return e.s.suspendLocalDriverSandbox(ctx, v)
 	}
 	id := vmIdentifier(v)
 	if err := e.s.vmMgr.SaveState(ctx, id); err != nil {
@@ -423,10 +419,7 @@ func (e *localNodeExecutor) SaveState(ctx context.Context, v *db.VM) (*db.VM, er
 
 func (e *localNodeExecutor) ResumeVM(ctx context.Context, v *db.VM) (*db.VM, error) {
 	if isDriverManagedVM(v) {
-		return nil, &httpStatusError{
-			code: http.StatusNotImplemented,
-			err:  fmt.Errorf("%w: resume is not supported for %s sandboxes", cruntime.ErrUnsupported, v.Runtime),
-		}
+		return e.s.resumeLocalDriverSandbox(ctx, v)
 	}
 	id := vmIdentifier(v)
 	if err := e.s.vmMgr.ResumeVM(ctx, id); err != nil {
@@ -454,6 +447,9 @@ func (e *localNodeExecutor) UpdateConfig(ctx context.Context, v *db.VM, req vm.U
 }
 
 func (e *localNodeExecutor) CloneVM(ctx context.Context, src *db.VM, req vm.CreateRequest) (*db.VM, error) {
+	if isDriverManagedVM(src) {
+		return e.s.cloneLocalDriverSandbox(ctx, src, req)
+	}
 	return e.s.vmMgr.CloneVM(ctx, vmIdentifier(src), req)
 }
 
@@ -587,6 +583,8 @@ func (e *remoteNodeExecutor) CloneVM(ctx context.Context, src *db.VM, req vm.Cre
 			ExecUser:          req.ExecUser,
 			PoolID:            poolID,
 			WorkerID:          src.WorkerID,
+			Runtime:           src.Runtime,
+			RuntimeConfig:     req.RuntimeConfig,
 		},
 	}
 

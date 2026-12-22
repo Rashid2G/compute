@@ -236,7 +236,7 @@ func TestProbeHelpersWithStubs(t *testing.T) {
 	}
 
 	qemu := ProbeQEMU("")
-	if !qemu.Available || !qemu.RequiresKVM || qemu.SupportsSuspend || !qemu.Features["qemu_img"] {
+	if !qemu.Available || !qemu.RequiresKVM || !qemu.SupportsSuspend || !qemu.Features["qemu_img"] {
 		t.Fatalf("unexpected qemu caps: %+v", qemu)
 	}
 

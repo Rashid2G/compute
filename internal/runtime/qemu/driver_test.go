@@ -639,13 +639,13 @@ func TestDriverLifecycleAndCIDCollisionRetry(t *testing.T) {
 
 	ctx := context.Background()
 
-	// Probe reports OVMF + vhost-vsock and disables SupportsSuspend.
+	// Probe reports OVMF + vhost-vsock and enables SupportsSuspend.
 	caps := drv.Probe(ctx)
 	if !caps.Features["ovmf"] || !caps.Features["vhost_vsock"] {
 		t.Fatalf("expected ovmf and vhost_vsock features true, got %+v", caps.Features)
 	}
-	if caps.SupportsSuspend {
-		t.Fatalf("expected SupportsSuspend=false for Phase 2 QEMU driver")
+	if !caps.SupportsSuspend {
+		t.Fatalf("expected SupportsSuspend=true for QEMU driver")
 	}
 
 	// Prepare creates overlay + cidata.iso + OVMF_VARS copy + CID.
@@ -732,20 +732,35 @@ func TestDriverLifecycleAndCIDCollisionRetry(t *testing.T) {
 		t.Fatalf("expected ExportTemplate to refuse running VM")
 	}
 
+	// Suspend pauses vCPUs via QMP stop, and Resume continues via QMP cont.
+	if _, err := drv.Suspend(ctx, inst, runtime.SuspendDest{}); err != nil {
+		t.Fatalf("Suspend: %v", err)
+	}
+	if !slices.Contains(qmpCommands, "stop") {
+		t.Fatalf("expected QMP stop during Suspend, saw %v", qmpCommands)
+	}
+	resumedHandle, err := drv.Resume(ctx, runtime.SandboxSpec{
+		ID:       prep.ID,
+		Kind:     runtime.KindQEMU,
+		RootDir:  prep.Dir,
+		Metadata: map[string]string{metaQMPSock: qmpSock, metaSerialSock: handle.ConsolePath},
+	}, runtime.SuspendDest{Dir: prep.Dir}, nil)
+	if err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	if !slices.Contains(qmpCommands, "cont") {
+		t.Fatalf("expected QMP cont during Resume, saw %v", qmpCommands)
+	}
+	if resumedHandle.SocketPath != qmpSock || resumedHandle.VsockCID != handle.VsockCID {
+		t.Fatalf("unexpected resumed handle: %+v", resumedHandle)
+	}
+
 	// Stop sends QMP system_powerdown.
 	if err := drv.Stop(ctx, inst, 2*time.Second); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
 	if !slices.Contains(qmpCommands, "system_powerdown") {
 		t.Fatalf("expected graceful QMP system_powerdown, saw %v", qmpCommands)
-	}
-
-	// Suspend and Resume return ErrUnsupported.
-	if _, err := drv.Suspend(ctx, inst, runtime.SuspendDest{}); !errors.Is(err, runtime.ErrUnsupported) {
-		t.Fatalf("Suspend err = %v, want ErrUnsupported", err)
-	}
-	if _, err := drv.Resume(ctx, runtime.SandboxSpec{}, runtime.SuspendDest{}, nil); !errors.Is(err, runtime.ErrUnsupported) {
-		t.Fatalf("Resume err = %v, want ErrUnsupported", err)
 	}
 
 	// Delete cleans up artifacts, refcount, and CID.
@@ -837,5 +852,62 @@ func TestDriverOpenConsoleAndExportTemplate(t *testing.T) {
 	wantDigest := "sha256:" + hex.EncodeToString(sum[:])
 	if res.Digest != wantDigest || res.SizeBytes != int64(len(exportBytes)) || res.Format != "qcow2" {
 		t.Fatalf("unexpected ExportResult: %+v (want digest %s, size %d)", res, wantDigest, len(exportBytes))
+	}
+}
+
+func TestDriverPrepareCloneDisk(t *testing.T) {
+	workDir := t.TempDir()
+	srcDisk := filepath.Join(workDir, "src-disk.qcow2")
+	if err := os.WriteFile(srcDisk, []byte("QFI\xfbcloned-data"), 0o644); err != nil {
+		t.Fatalf("write src disk: %v", err)
+	}
+
+	var calls [][]string
+	runner := &fakeRunner{
+		fn: func(_ string, args []string) ([]byte, error) {
+			calls = append(calls, append([]string(nil), args...))
+			if len(args) >= 5 && args[0] == "convert" {
+				return nil, os.WriteFile(args[len(args)-1], []byte("QFI\xfbconverted"), 0o644)
+			}
+			if len(args) >= 4 && args[0] == "info" {
+				return []byte(`{"virtual-size": 1073741824}`), nil // 1024 MiB
+			}
+			return nil, nil
+		},
+	}
+
+	drv := NewDriver(Config{
+		WorkDir:   workDir,
+		CmdRunner: runner,
+	})
+
+	prep, err := drv.Prepare(context.Background(), runtime.SandboxSpec{
+		ID:         "sb-clone-1",
+		Name:       "qemu-clone",
+		Kind:       runtime.KindQEMU,
+		VCPUs:      2,
+		MemoryMB:   2048,
+		DiskSizeMB: 2048, // larger than 1024 MiB -> triggers resize
+		Metadata: map[string]string{
+			metaCloneFromDisk: srcDisk,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Prepare clone: %v", err)
+	}
+	if prep.RootfsPath != filepath.Join(workDir, "sb-clone-1", "disk.qcow2") {
+		t.Fatalf("unexpected cloned RootfsPath: %q", prep.RootfsPath)
+	}
+	if _, leaked := prep.Metadata[metaCloneFromDisk]; leaked {
+		t.Fatalf("expected %s to be stripped from prepared metadata", metaCloneFromDisk)
+	}
+	if len(calls) != 3 {
+		t.Fatalf("expected 3 qemu-img calls (convert -U, info -U, resize), got %d: %v", len(calls), calls)
+	}
+	if !slices.Equal(calls[0], []string{"convert", "-U", "-O", "qcow2", srcDisk, prep.RootfsPath}) {
+		t.Fatalf("unexpected convert args: %v", calls[0])
+	}
+	if calls[2][0] != "resize" || calls[2][2] != "2048M" {
+		t.Fatalf("unexpected resize args: %v", calls[2])
 	}
 }

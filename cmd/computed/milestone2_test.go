@@ -481,15 +481,26 @@ func TestMilestone2_IngressProxyAndTunnelOverWorker(t *testing.T) {
 	go func() { _ = guestSrv.Serve(guestLn) }()
 	defer guestSrv.Close()
 
-	// Persist a running remote VM on worker-tun pointing to 127.0.0.1
+	// Persist a running remote VM on worker-tun pointing to 127.0.0.1.
+	// Save on the worker store as well so background enrollment reconciliation
+	// sees the VM as running instead of marking it stopped.
+	now := time.Now().UTC()
 	remoteVM := &db.VM{
-		ID:        "vm-remote-web",
-		Name:      "remote-web",
-		OwnerID:   "default",
-		Status:    db.StatusRunning,
-		IPAddress: "127.0.0.1",
-		WorkerID:  w.id,
-		PoolID:    "default",
+		ID:         "vm-remote-web",
+		InternalID: "vm-remote-web",
+		Name:       "remote-web",
+		OwnerID:    "default",
+		Status:     db.StatusRunning,
+		IPAddress:  "127.0.0.1",
+		WorkerID:   w.id,
+		PoolID:     "default",
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}
+	workerCopy := *remoteVM
+	workerCopy.WorkerID = "nod_host_local"
+	if err := w.store.SaveVM(context.Background(), &workerCopy); err != nil {
+		t.Fatal(err)
 	}
 	if err := h.store.SaveVM(context.Background(), remoteVM); err != nil {
 		t.Fatal(err)
