@@ -44,7 +44,7 @@
 #   -h, --help            Show this help message
 set -euo pipefail
 
-export PATH="${PATH}:/sbin:/usr/sbin:/usr/local/sbin:/usr/local/bin"
+export PATH="${PATH}:/sbin:/usr/sbin:/usr/local/sbin:/usr/local/bin:/usr/local/go/bin"
 
 SCRIPT_DIR=""
 if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
@@ -554,19 +554,20 @@ install_binaries_from_dir() {
 
 if [ -n "${BINARY_DIR}" ]; then
     install_binaries_from_dir "${BINARY_DIR}"
-elif [ "${FROM_SOURCE}" -eq 1 ] || { [ -n "${REPO_ROOT}" ] && [ -f "${REPO_ROOT}/bin/computed" ] && [ -f "${REPO_ROOT}/bin/compute" ]; }; then
-    if [ "${FROM_SOURCE}" -eq 1 ] || [ ! -f "${REPO_ROOT}/bin/computed" ] || [ ! -f "${REPO_ROOT}/bin/compute" ]; then
-        if [ -z "${REPO_ROOT}" ]; then
-            echo "Error: --from-source requires running inside a Compute git checkout." >&2
-            exit 1
-        fi
-        echo "  building binaries from source in ${REPO_ROOT}..."
-        (cd "${REPO_ROOT}" && make build)
+elif [ "${FROM_SOURCE}" -eq 1 ]; then
+    if [ -z "${REPO_ROOT}" ]; then
+        echo "Error: --from-source requires running inside a Compute git checkout." >&2
+        exit 1
     fi
+    echo "  building binaries from source in ${REPO_ROOT}..."
+    (cd "${REPO_ROOT}" && make build)
     install_binaries_from_dir "${REPO_ROOT}/bin"
 elif [ -n "${REPO_ROOT}" ] && command -v go >/dev/null 2>&1; then
     echo "  building binaries from local checkout in ${REPO_ROOT}..."
     (cd "${REPO_ROOT}" && make build)
+    install_binaries_from_dir "${REPO_ROOT}/bin"
+elif [ -n "${REPO_ROOT}" ] && [ -f "${REPO_ROOT}/bin/computed" ] && [ -f "${REPO_ROOT}/bin/compute" ]; then
+    echo "  [WARN] 'go' not found in PATH; installing pre-built binaries from ${REPO_ROOT}/bin" >&2
     install_binaries_from_dir "${REPO_ROOT}/bin"
 else
     command -v curl >/dev/null 2>&1 || { echo "Error: curl is required to download release binaries." >&2; exit 1; }
