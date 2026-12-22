@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -14,6 +15,8 @@ import (
 	"github.com/Rashid2G/compute/internal/db"
 	cruntime "github.com/Rashid2G/compute/internal/runtime"
 	"github.com/Rashid2G/compute/internal/sandbox"
+	"github.com/Rashid2G/compute/internal/scheduler"
+	"github.com/Rashid2G/compute/pkg/api"
 	"github.com/coder/websocket"
 )
 
@@ -214,20 +217,34 @@ func TestHandleVMConsoleUnsupportedReturns501(t *testing.T) {
 		}
 	})
 
-	t.Run("remote sandbox returns 501", func(t *testing.T) {
-		drv := &fakeConsoleDriver{
-			kind: cruntime.KindFirecracker,
-			caps: cruntime.Capabilities{
-				Kind:            cruntime.KindFirecracker,
-				Available:       true,
-				SupportsConsole: true,
-			},
-		}
-		s := &Server{sandboxSvc: sandbox.NewService(cruntime.NewRegistry(drv))}
+	t.Run("remote sandbox with offline worker returns 409", func(t *testing.T) {
+		s := &Server{workers: scheduler.NewWorkerRegistry()}
 		v := &db.VM{
 			ID:       "vm-remote",
 			Name:     "vm-remote",
-			Runtime:  "firecracker",
+			Runtime:  "podman",
+			Status:   db.StatusRunning,
+			WorkerID: "nod_offline_1",
+		}
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/vms/vm-remote/console", nil)
+		rec := httptest.NewRecorder()
+
+		s.handleVMConsole(rec, req, v)
+
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("expected 409 Conflict for offline worker, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), "worker is offline") {
+			t.Fatalf("unexpected body: %s", rec.Body.String())
+		}
+	})
+
+	t.Run("remote sandbox with nil worker registry returns 503", func(t *testing.T) {
+		s := &Server{}
+		v := &db.VM{
+			ID:       "vm-remote",
+			Name:     "vm-remote",
+			Runtime:  "podman",
 			Status:   db.StatusRunning,
 			WorkerID: "nod_worker_1",
 		}
@@ -236,10 +253,162 @@ func TestHandleVMConsoleUnsupportedReturns501(t *testing.T) {
 
 		s.handleVMConsole(rec, req, v)
 
-		if rec.Code != http.StatusNotImplemented {
-			t.Fatalf("expected 501 Not Implemented, got %d: %s", rec.Code, rec.Body.String())
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503 Service Unavailable, got %d: %s", rec.Code, rec.Body.String())
 		}
 	})
+}
+
+func TestHandleVMConsoleRemoteWorkerEndToEnd(t *testing.T) {
+	reg := scheduler.NewWorkerRegistry()
+	workerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		defer conn.Close(websocket.StatusNormalClosure, "")
+		wk := scheduler.NewWorker("nod_remote_1", "default", nil, conn)
+		_ = reg.ServeStream(r.Context(), wk, nil)
+	}))
+	defer workerSrv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	workerWSURL := "ws" + strings.TrimPrefix(workerSrv.URL, "http")
+	workerConn, _, err := websocket.Dial(ctx, workerWSURL, nil)
+	if err != nil {
+		t.Fatalf("dial fake worker ws: %v", err)
+	}
+	defer workerConn.Close(websocket.StatusNormalClosure, "")
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := reg.Get("nod_remote_1"); ok {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, ok := reg.Get("nod_remote_1"); !ok {
+		t.Fatal("fake worker did not register")
+	}
+
+	var mu sync.Mutex
+	var gotOpen api.WorkerConsoleOpen
+	var gotResize api.WorkerConsoleResize
+	resizeCh := make(chan struct{}, 1)
+
+	go func() {
+		for {
+			_, raw, rErr := workerConn.Read(ctx)
+			if rErr != nil {
+				return
+			}
+			var head api.WorkerMessage
+			if json.Unmarshal(raw, &head) != nil {
+				continue
+			}
+			switch head.Type {
+			case "worker.console.open":
+				var open api.WorkerConsoleOpen
+				if json.Unmarshal(raw, &open) != nil {
+					continue
+				}
+				mu.Lock()
+				gotOpen = open
+				mu.Unlock()
+				ready, _ := json.Marshal(api.WorkerConsoleData{
+					WorkerMessage: api.WorkerMessage{Version: 2, Type: "worker.console.data", WorkerID: "nod_remote_1"},
+					SessionID:     open.SessionID,
+				})
+				_ = workerConn.Write(ctx, websocket.MessageText, ready)
+			case "worker.console.data":
+				var frame api.WorkerConsoleData
+				if json.Unmarshal(raw, &frame) != nil || frame.EOF {
+					continue
+				}
+				payload, err := base64.StdEncoding.DecodeString(frame.Data)
+				if err != nil {
+					continue
+				}
+				reply, _ := json.Marshal(api.WorkerConsoleData{
+					WorkerMessage: api.WorkerMessage{Version: 2, Type: "worker.console.data", WorkerID: "nod_remote_1"},
+					SessionID:     frame.SessionID,
+					Data:          base64.StdEncoding.EncodeToString(append([]byte("remote:"), payload...)),
+				})
+				_ = workerConn.Write(ctx, websocket.MessageText, reply)
+			case "worker.console.resize":
+				var rz api.WorkerConsoleResize
+				if json.Unmarshal(raw, &rz) != nil {
+					continue
+				}
+				mu.Lock()
+				gotResize = rz
+				mu.Unlock()
+				select {
+				case resizeCh <- struct{}{}:
+				default:
+				}
+			}
+		}
+	}()
+
+	s := &Server{workers: reg}
+	v := &db.VM{
+		ID:         "sbx-remote-1",
+		InternalID: "ins-remote-1",
+		Name:       "sbx-remote-1",
+		Runtime:    "podman",
+		Status:     db.StatusRunning,
+		WorkerID:   "nod_remote_1",
+	}
+
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.handleVMConsole(w, r, v)
+	}))
+	defer apiSrv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(apiSrv.URL, "http") + "/api/v1/vms/sbx-remote-1/console?rows=36&cols=110&term=xterm-256color"
+	clientConn, resp, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("client websocket dial failed (resp=%v): %v", resp, err)
+	}
+	defer clientConn.Close(websocket.StatusNormalClosure, "done")
+
+	mu.Lock()
+	openCopy := gotOpen
+	mu.Unlock()
+	if openCopy.VMID != "ins-remote-1" || openCopy.Rows != 36 || openCopy.Cols != 110 || openCopy.Term != "xterm-256color" || !openCopy.AttachStdin {
+		t.Fatalf("unexpected WorkerConsoleOpen: %+v", openCopy)
+	}
+
+	// Send resize JSON frame (must be intercepted and forwarded as worker.console.resize).
+	if err := clientConn.Write(ctx, websocket.MessageText, []byte(`{"type":"resize","cols":140,"rows":48}`)); err != nil {
+		t.Fatalf("write resize: %v", err)
+	}
+	if err := clientConn.Write(ctx, websocket.MessageBinary, []byte("pwd\n")); err != nil {
+		t.Fatalf("write stdin: %v", err)
+	}
+
+	msgType, data, err := clientConn.Read(ctx)
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	if msgType != websocket.MessageBinary || string(data) != "remote:pwd\n" {
+		t.Fatalf("unexpected response: type=%v data=%q", msgType, string(data))
+	}
+
+	select {
+	case <-resizeCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for worker.console.resize")
+	}
+	mu.Lock()
+	rz := gotResize
+	mu.Unlock()
+	if rz.Rows != 48 || rz.Cols != 140 {
+		t.Fatalf("expected resize 48x140, got %+v", rz)
+	}
 }
 
 func TestHandleVMConsoleBidirectionalWebSocket(t *testing.T) {

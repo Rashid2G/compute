@@ -51,6 +51,9 @@ type Client struct {
 	shellMu sync.Mutex
 	shells  map[string]*clientShell
 
+	consoleMu sync.Mutex
+	consoles  map[string]*clientConsole
+
 	cancelMu sync.Mutex
 	cancels  map[string]context.CancelFunc
 
@@ -357,6 +360,7 @@ func (c *Client) runOnce(ctx context.Context) error {
 		c.mu.Unlock()
 		c.closeAllTunnels()
 		c.closeAllShells()
+		c.closeAllConsoles()
 		_ = conn.Close(websocket.StatusNormalClosure, "")
 	}()
 	workerMsgID := workerID
@@ -501,6 +505,26 @@ func (c *Client) runOnce(ctx context.Context) error {
 			var frame api.WorkerShellClose
 			if err := json.Unmarshal(b, &frame); err == nil {
 				c.handleShellClose(frame)
+			}
+		case "worker.console.open":
+			var open api.WorkerConsoleOpen
+			if err := json.Unmarshal(b, &open); err == nil {
+				go c.handleConsoleOpen(connCtx, open)
+			}
+		case "worker.console.data":
+			var frame api.WorkerConsoleData
+			if err := json.Unmarshal(b, &frame); err == nil {
+				c.handleConsoleData(frame)
+			}
+		case "worker.console.resize":
+			var frame api.WorkerConsoleResize
+			if err := json.Unmarshal(b, &frame); err == nil {
+				c.handleConsoleResize(frame)
+			}
+		case "worker.console.close":
+			var frame api.WorkerConsoleClose
+			if err := json.Unmarshal(b, &frame); err == nil {
+				c.handleConsoleClose(frame)
 			}
 		case "network.dns.sync":
 			var msg api.WorkerNetworkDNSSync

@@ -8,10 +8,13 @@ import (
 	"net/http"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/Rashid2G/compute/internal/db"
 	cruntime "github.com/Rashid2G/compute/internal/runtime"
+	"github.com/Rashid2G/compute/internal/scheduler"
 	"github.com/Rashid2G/compute/internal/vm"
 	"github.com/coder/websocket"
 )
@@ -76,36 +79,65 @@ func (s *Server) handleVMConsole(w http.ResponseWriter, r *http.Request, v *db.V
 		httpError(w, "sandbox is not running", http.StatusConflict)
 		return
 	}
+	var (
+		stream io.ReadWriteCloser
+		err    error
+	)
 	if vm.IsRemoteVM(v) {
-		httpError(w, "interactive console streaming is not yet implemented for remote worker sandboxes", http.StatusNotImplemented)
-		return
-	}
-	if s.sandboxSvc == nil {
-		httpError(w, "interactive console is unavailable: sandbox runtime service is not configured", http.StatusNotImplemented)
-		return
-	}
-
-	kind, err := cruntime.NormalizeKind(v.Runtime)
-	if err != nil {
-		httpError(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-
-	opts := cruntime.ConsoleOpts{
-		Rows:        parseConsoleDimension(r.URL.Query().Get("rows"), defaultConsoleRows),
-		Cols:        parseConsoleDimension(r.URL.Query().Get("cols"), defaultConsoleCols),
-		AttachStdin: true,
-	}
-	inst := s.buildDriverSandboxInstance(v, kind)
-
-	stream, err := s.sandboxSvc.OpenConsole(r.Context(), inst, opts)
-	if err != nil {
-		if errors.Is(err, cruntime.ErrUnsupported) || errors.Is(err, cruntime.ErrNotFound) || errors.Is(err, cruntime.ErrRuntimeUnavailable) {
-			httpError(w, err.Error(), http.StatusNotImplemented)
+		if s.workers == nil {
+			httpError(w, "worker registry unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		httpError(w, "failed to open console: "+err.Error(), http.StatusBadGateway)
-		return
+		if _, ok := s.workers.Get(v.WorkerID); !ok {
+			httpError(w, "worker is offline", http.StatusConflict)
+			return
+		}
+		openCtx, openCancel := context.WithTimeout(r.Context(), 15*time.Second)
+		stream, err = s.workers.OpenConsole(openCtx, v.WorkerID, scheduler.WorkerConsoleOptions{
+			VMID:        s.remoteVMTargetID(v),
+			Rows:        parseConsoleDimension(r.URL.Query().Get("rows"), defaultConsoleRows),
+			Cols:        parseConsoleDimension(r.URL.Query().Get("cols"), defaultConsoleCols),
+			Term:        r.URL.Query().Get("term"),
+			AttachStdin: true,
+		})
+		openCancel()
+		if err != nil {
+			errLower := strings.ToLower(err.Error())
+			if errors.Is(err, cruntime.ErrUnsupported) || strings.Contains(errLower, "unsupported") || strings.Contains(errLower, "not implemented") {
+				httpError(w, err.Error(), http.StatusNotImplemented)
+				return
+			}
+			httpError(w, "failed to open remote console: "+err.Error(), http.StatusBadGateway)
+			return
+		}
+	} else {
+		if s.sandboxSvc == nil {
+			httpError(w, "interactive console is unavailable: sandbox runtime service is not configured", http.StatusNotImplemented)
+			return
+		}
+
+		kind, normErr := cruntime.NormalizeKind(v.Runtime)
+		if normErr != nil {
+			httpError(w, normErr.Error(), http.StatusBadRequest)
+			return
+		}
+
+		opts := cruntime.ConsoleOpts{
+			Rows:        parseConsoleDimension(r.URL.Query().Get("rows"), defaultConsoleRows),
+			Cols:        parseConsoleDimension(r.URL.Query().Get("cols"), defaultConsoleCols),
+			AttachStdin: true,
+		}
+		inst := s.buildDriverSandboxInstance(v, kind)
+
+		stream, err = s.sandboxSvc.OpenConsole(r.Context(), inst, opts)
+		if err != nil {
+			if errors.Is(err, cruntime.ErrUnsupported) || errors.Is(err, cruntime.ErrNotFound) || errors.Is(err, cruntime.ErrRuntimeUnavailable) {
+				httpError(w, err.Error(), http.StatusNotImplemented)
+				return
+			}
+			httpError(w, "failed to open console: "+err.Error(), http.StatusBadGateway)
+			return
+		}
 	}
 
 	wsOpts, ok := s.checkWebSocketOrigin(w, r)
@@ -175,6 +207,19 @@ func (s *Server) bridgeConsoleStream(
 				}
 			}
 			if rErr != nil {
+				if ctx.Err() == nil {
+					exitCode := 0
+					if ec, ok := stream.(interface{ ExitCode() int }); ok {
+						exitCode = ec.ExitCode()
+					}
+					if payload, err := json.Marshal(map[string]any{
+						"type": "exit",
+						"code": exitCode,
+					}); err == nil {
+						_ = safeWrite(websocket.MessageText, payload)
+					}
+					_ = wsConn.Close(websocket.StatusNormalClosure, "console closed")
+				}
 				return
 			}
 		}

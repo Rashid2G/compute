@@ -661,9 +661,11 @@ func (s *Server) updateVMConfig(ctx context.Context, v *db.VM, req vm.UpdateVMCo
 	return exec.UpdateConfig(ctx, v, req)
 }
 
-// reconcileWorkerState queries a newly connected worker for its live microVMs and
-// reconciles the master database so restarted workers or transient disconnects do not
-// leave stale sandbox states on the control plane.
+// reconcileWorkerState queries a newly connected worker for its persisted/live VMs
+// (Firecracker, QEMU, and Podman) and reconciles the master database so worker
+// restarts, transient disconnects, or worker node re-joins adopt untracked VMs and
+// re-bind VMs from offline/deleted worker IDs without stealing VMs from actively
+// connected workers.
 func (s *Server) reconcileWorkerState(ctx context.Context, workerID string) {
 	st := s.getStore()
 	if st == nil || s.workers == nil || workerID == "" {
@@ -672,52 +674,353 @@ func (s *Server) reconcileWorkerState(ctx context.Context, workerID string) {
 	rpcCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
+	nodePoolID := ""
+	if node, err := st.GetWorkerNode(rpcCtx, workerID); err == nil && node != nil {
+		nodePoolID = strings.TrimSpace(node.PoolID)
+	}
+
 	var remoteVMs []*db.VM
 	if err := s.workers.CallRPC(rpcCtx, workerID, "vm.list", struct{}{}, &remoteVMs); err != nil {
 		log.Printf("[computed] worker=%s reconnect vm.list reconciliation skipped: %v", workerID, err)
 		return
 	}
 
-	byID := make(map[string]*db.VM, len(remoteVMs)*2)
-	for _, rv := range remoteVMs {
-		if rv == nil {
-			continue
-		}
-		if rv.ID != "" {
-			byID[rv.ID] = rv
-		}
-		if rv.InternalID != "" {
-			byID[rv.InternalID] = rv
-		}
-	}
-
 	localVMs, err := st.ListVMs(rpcCtx)
 	if err != nil {
 		return
 	}
-	updated := 0
+
+	vmOwner := func(v *db.VM) string {
+		if v != nil && strings.TrimSpace(v.OwnerID) != "" {
+			return strings.TrimSpace(v.OwnerID)
+		}
+		return "default"
+	}
+	ownerKey := func(owner, val string) string {
+		return owner + "\x00" + val
+	}
+	compatibleInternalID := func(a, b *db.VM) bool {
+		ai := strings.TrimSpace(a.InternalID)
+		bi := strings.TrimSpace(b.InternalID)
+		return ai == "" || bi == "" || ai == bi
+	}
+	isWorkerCurrentlyConnected := func(otherWorkerID string) bool {
+		otherWorkerID = strings.TrimSpace(otherWorkerID)
+		if otherWorkerID == "" || otherWorkerID == "nod_host_local" || otherWorkerID == workerID {
+			return false
+		}
+		w, ok := s.workers.Get(otherWorkerID)
+		return ok && w != nil
+	}
+	applyRemoteFields := func(dst, src *db.VM) {
+		if strings.TrimSpace(src.Runtime) != "" {
+			dst.Runtime = strings.TrimSpace(src.Runtime)
+		}
+		if src.VCPUs > 0 {
+			dst.VCPUs = src.VCPUs
+		}
+		if src.MemoryMB > 0 {
+			dst.MemoryMB = src.MemoryMB
+		}
+		if src.DiskMB > 0 {
+			dst.DiskMB = src.DiskMB
+		}
+		if dst.KernelPath == "" && src.KernelPath != "" {
+			dst.KernelPath = src.KernelPath
+		}
+		if dst.SSHKeyName == "" && src.SSHKeyName != "" {
+			dst.SSHKeyName = src.SSHKeyName
+		}
+		if dst.SSHPublicKey == "" && src.SSHPublicKey != "" {
+			dst.SSHPublicKey = src.SSHPublicKey
+		}
+		if dst.NetworkID == "" && src.NetworkID != "" {
+			dst.NetworkID = src.NetworkID
+		}
+		if dst.ProjectKey == "" && src.ProjectKey != "" {
+			dst.ProjectKey = src.ProjectKey
+		}
+		if dst.EnvHash == "" && src.EnvHash != "" {
+			dst.EnvHash = src.EnvHash
+		}
+	}
+
+	localByInternalID := make(map[string]*db.VM, len(localVMs))
+	localByOwnerName := make(map[string]*db.VM, len(localVMs))
+	localByOwnerID := make(map[string]*db.VM, len(localVMs))
+	localByWorker := make(map[string][]*db.VM)
+
+	indexLocalVM := func(lv *db.VM) {
+		if lv == nil {
+			return
+		}
+		owner := vmOwner(lv)
+		if iid := strings.TrimSpace(lv.InternalID); iid != "" {
+			localByInternalID[iid] = lv
+		}
+		if name := strings.TrimSpace(lv.Name); name != "" {
+			k := ownerKey(owner, name)
+			if _, exists := localByOwnerName[k]; !exists {
+				localByOwnerName[k] = lv
+			}
+		}
+		if id := strings.TrimSpace(lv.ID); id != "" {
+			k := ownerKey(owner, id)
+			if _, exists := localByOwnerID[k]; !exists {
+				localByOwnerID[k] = lv
+			}
+		}
+	}
+
 	for _, lv := range localVMs {
-		if lv == nil || lv.WorkerID != workerID {
+		if lv == nil {
 			continue
 		}
-		rv := byID[s.remoteVMTargetID(lv)]
-		if rv == nil {
-			rv = byID[lv.ID]
+		indexLocalVM(lv)
+		if lv.WorkerID == workerID {
+			localByWorker[workerID] = append(localByWorker[workerID], lv)
 		}
-		if rv != nil {
+	}
+
+	matchedLocal := make(map[*db.VM]bool, len(remoteVMs))
+	adopted, rebound, updated, stopped, skippedConflicts := 0, 0, 0, 0, 0
+
+	// Pass 1: process every VM returned by the worker's vm.list.
+	for _, rv := range remoteVMs {
+		if rv == nil {
+			continue
+		}
+		rvOwner := vmOwner(rv)
+		rvInternalID := strings.TrimSpace(rv.InternalID)
+		rvID := strings.TrimSpace(rv.ID)
+		rvName := strings.TrimSpace(rv.Name)
+		if rvInternalID == "" && rvID == "" && rvName == "" {
+			continue
+		}
+
+		var lv *db.VM
+		// 1. Prefer exact InternalID match.
+		if rvInternalID != "" {
+			lv = localByInternalID[rvInternalID]
+		}
+		// 2. Fallback to same-worker owner+id / owner+internal_id / owner+name match.
+		if lv == nil {
+			for _, candidate := range []*db.VM{
+				func() *db.VM {
+					if rvID == "" {
+						return nil
+					}
+					return localByOwnerID[ownerKey(rvOwner, rvID)]
+				}(),
+				func() *db.VM {
+					if rvInternalID == "" {
+						return nil
+					}
+					return localByOwnerID[ownerKey(rvOwner, rvInternalID)]
+				}(),
+				func() *db.VM {
+					if rvName == "" {
+						return nil
+					}
+					return localByOwnerName[ownerKey(rvOwner, rvName)]
+				}(),
+			} {
+				if candidate != nil && candidate.WorkerID == workerID && compatibleInternalID(candidate, rv) {
+					lv = candidate
+					break
+				}
+			}
+		}
+		// 3. Fallback to owner+id / owner+name match on an offline/deleted/local worker.
+		// Never match two records with distinct non-empty InternalIDs.
+		if lv == nil {
+			step3Conflict := false
+			for _, candidate := range []*db.VM{
+				func() *db.VM {
+					if rvID == "" {
+						return nil
+					}
+					return localByOwnerID[ownerKey(rvOwner, rvID)]
+				}(),
+				func() *db.VM {
+					if rvName == "" {
+						return nil
+					}
+					return localByOwnerName[ownerKey(rvOwner, rvName)]
+				}(),
+			} {
+				if candidate == nil {
+					continue
+				}
+				if !compatibleInternalID(candidate, rv) {
+					log.Printf("[computed] refusing to reconcile VM %s (internal_id=%s, owner=%s) from worker=%s: conflicts with existing VM %s (internal_id=%s, worker=%s)",
+						rvName, rvInternalID, rvOwner, workerID, candidate.Name, candidate.InternalID, candidate.WorkerID)
+					skippedConflicts++
+					step3Conflict = true
+					break
+				}
+				if isWorkerCurrentlyConnected(candidate.WorkerID) {
+					log.Printf("[computed] refusing to rebind VM %s (internal_id=%s) from connected worker=%s to worker=%s",
+						candidate.Name, candidate.InternalID, candidate.WorkerID, workerID)
+					skippedConflicts++
+					step3Conflict = true
+					break
+				}
+				lv = candidate
+				break
+			}
+			if step3Conflict {
+				continue
+			}
+		}
+
+		// Case A: matched VM already assigned to this worker.
+		if lv != nil && lv.WorkerID == workerID {
+			matchedLocal[lv] = true
 			changed := lv.Status != rv.Status ||
 				lv.IPAddress != rv.IPAddress ||
 				lv.PublicIP != rv.PublicIP ||
 				lv.PID != rv.PID ||
-				lv.DesiredRunning != rv.DesiredRunning
+				lv.DesiredRunning != rv.DesiredRunning ||
+				(strings.TrimSpace(rv.Runtime) != "" && lv.Runtime != strings.TrimSpace(rv.Runtime)) ||
+				(strings.TrimSpace(rv.RuntimeConfigJSON) != "" && lv.RuntimeConfigJSON != rv.RuntimeConfigJSON) ||
+				lv.MACAddress != rv.MACAddress ||
+				lv.TAPDevice != rv.TAPDevice ||
+				lv.DiskPath != rv.DiskPath ||
+				(rv.RootfsPath != "" && lv.RootfsPath != rv.RootfsPath) ||
+				(rv.SocketPath != "" && lv.SocketPath != rv.SocketPath) ||
+				(rv.VCPUs > 0 && lv.VCPUs != rv.VCPUs) ||
+				(rv.MemoryMB > 0 && lv.MemoryMB != rv.MemoryMB) ||
+				(rv.DiskMB > 0 && lv.DiskMB != rv.DiskMB)
 			if changed {
+				applyRemoteFields(lv, rv)
 				if synced, err := s.syncRemoteVMRecord(rpcCtx, lv, rv); err == nil {
 					updated++
 					if synced != nil {
 						lv = synced
 					}
+				} else {
+					log.Printf("[computed] failed to sync VM %s (internal_id=%s) from worker=%s: %v", lv.Name, lv.InternalID, workerID, err)
 				}
 			}
+			continue
+		}
+
+		// Case B: matched VM assigned to a different worker (rejoin/rebind case).
+		if lv != nil && lv.WorkerID != workerID {
+			matchedLocal[lv] = true
+			if isWorkerCurrentlyConnected(lv.WorkerID) {
+				log.Printf("[computed] refusing to rebind VM %s (internal_id=%s) from connected worker=%s to worker=%s",
+					lv.Name, lv.InternalID, lv.WorkerID, workerID)
+				skippedConflicts++
+				continue
+			}
+			prevWorkerID := lv.WorkerID
+			prevPoolID := lv.PoolID
+			rebindCopy := *lv
+			rebindCopy.WorkerID = workerID
+			if nodePoolID != "" {
+				rebindCopy.PoolID = nodePoolID
+			} else if strings.TrimSpace(rebindCopy.PoolID) == "" {
+				if strings.TrimSpace(rv.PoolID) != "" {
+					rebindCopy.PoolID = strings.TrimSpace(rv.PoolID)
+				} else {
+					rebindCopy.PoolID = "default"
+				}
+			}
+			applyRemoteFields(&rebindCopy, rv)
+			if synced, err := s.syncRemoteVMRecord(rpcCtx, &rebindCopy, rv); err != nil {
+				lv.WorkerID = prevWorkerID
+				lv.PoolID = prevPoolID
+				log.Printf("[computed] failed to rebind VM %s (internal_id=%s) from worker=%s to worker=%s: %v",
+					lv.Name, lv.InternalID, prevWorkerID, workerID, err)
+			} else {
+				if synced != nil {
+					*lv = *synced
+				} else {
+					*lv = rebindCopy
+				}
+				rebound++
+				log.Printf("[computed] rebound VM %s (internal_id=%s, owner=%s) from worker=%s to worker=%s status=%s",
+					lv.Name, lv.InternalID, vmOwner(lv), prevWorkerID, workerID, lv.Status)
+			}
+			continue
+		}
+
+		// Case C: no match in master DB — adopt untracked VM from worker.
+		now := time.Now().UTC()
+		adoptedVM := *rv
+		adoptedVM.WorkerID = workerID
+		adoptedPool := nodePoolID
+		if adoptedPool == "" {
+			adoptedPool = strings.TrimSpace(rv.PoolID)
+		}
+		if adoptedPool == "" {
+			adoptedPool = "default"
+		}
+		adoptedVM.PoolID = adoptedPool
+		adoptedVM.OwnerID = rvOwner
+		if strings.TrimSpace(adoptedVM.Runtime) == "" {
+			adoptedVM.Runtime = "firecracker"
+		}
+		if strings.TrimSpace(adoptedVM.ID) == "" {
+			if strings.TrimSpace(adoptedVM.Name) != "" {
+				adoptedVM.ID = strings.TrimSpace(adoptedVM.Name)
+			} else {
+				adoptedVM.ID = strings.TrimSpace(adoptedVM.InternalID)
+			}
+		}
+		if strings.TrimSpace(adoptedVM.Name) == "" {
+			adoptedVM.Name = adoptedVM.ID
+		}
+		if strings.TrimSpace(adoptedVM.RuntimeConfigJSON) == "" {
+			adoptedVM.RuntimeConfigJSON = "{}"
+		}
+		if adoptedVM.CreatedAt.IsZero() {
+			adoptedVM.CreatedAt = now
+		}
+		adoptedVM.UpdatedAt = now
+
+		// Defense in depth: SaveVM updates WHERE internal_id = ? OR (owner_id = ? AND (id = ? OR name = ?)).
+		// Refuse to adopt if any of those keys collide with an existing VM record.
+		collision := false
+		for _, k := range []string{
+			ownerKey(adoptedVM.OwnerID, adoptedVM.ID),
+			ownerKey(adoptedVM.OwnerID, adoptedVM.Name),
+		} {
+			if existing := localByOwnerID[k]; existing != nil {
+				collision = true
+				log.Printf("[computed] refusing to adopt VM %s (internal_id=%s, owner=%s) from worker=%s: id/name collision with %s (internal_id=%s, worker=%s)",
+					adoptedVM.Name, adoptedVM.InternalID, adoptedVM.OwnerID, workerID, existing.Name, existing.InternalID, existing.WorkerID)
+				break
+			}
+			if existing := localByOwnerName[k]; existing != nil {
+				collision = true
+				log.Printf("[computed] refusing to adopt VM %s (internal_id=%s, owner=%s) from worker=%s: name collision with %s (internal_id=%s, worker=%s)",
+					adoptedVM.Name, adoptedVM.InternalID, adoptedVM.OwnerID, workerID, existing.Name, existing.InternalID, existing.WorkerID)
+				break
+			}
+		}
+		if collision {
+			skippedConflicts++
+			continue
+		}
+
+		if err := s.saveVMRecord(rpcCtx, &adoptedVM); err != nil {
+			log.Printf("[computed] failed to adopt VM %s (internal_id=%s, owner=%s) from worker=%s: %v",
+				adoptedVM.Name, adoptedVM.InternalID, adoptedVM.OwnerID, workerID, err)
+			continue
+		}
+		indexLocalVM(&adoptedVM)
+		matchedLocal[&adoptedVM] = true
+		adopted++
+		log.Printf("[computed] adopted untracked VM %s (internal_id=%s, owner=%s, runtime=%s, status=%s) from worker=%s",
+			adoptedVM.Name, adoptedVM.InternalID, adoptedVM.OwnerID, adoptedVM.Runtime, adoptedVM.Status, workerID)
+	}
+
+	// Pass 2: mark VMs previously assigned to workerID that are absent from remoteVMs as stopped.
+	for _, lv := range localByWorker[workerID] {
+		if matchedLocal[lv] {
 			continue
 		}
 		if lv.Status == db.StatusRunning || lv.Status == db.StatusPaused || lv.Status == db.StatusRunningStartupScript || lv.Status == db.StatusRunningBuildScript {
@@ -725,12 +1028,24 @@ func (s *Server) reconcileWorkerState(ctx context.Context, workerID string) {
 			lv.PID = 0
 			lv.UpdatedAt = time.Now().UTC()
 			if err := s.saveVMRecord(rpcCtx, lv); err == nil {
-				updated++
+				stopped++
 			}
 		}
 	}
-	if updated > 0 {
-		log.Printf("[computed] reconciled %d VM state record(s) from worker=%s", updated, workerID)
+
+	if adopted > 0 || rebound > 0 || updated > 0 || stopped > 0 {
+		log.Printf("[computed] reconciled worker=%s: adopted=%d rebound=%d updated=%d stopped=%d conflicts=%d",
+			workerID, adopted, rebound, updated, stopped, skippedConflicts)
+		s.recordEvent("worker.reconciled", "system:reconcile", workerID, "delivered", 0, map[string]any{
+			"adopted":   adopted,
+			"rebound":   rebound,
+			"updated":   updated,
+			"stopped":   stopped,
+			"conflicts": skippedConflicts,
+		})
 		s.broadcastClusterUpdate()
+	} else if skippedConflicts > 0 {
+		log.Printf("[computed] reconciled worker=%s: adopted=0 rebound=0 updated=0 stopped=0 conflicts=%d",
+			workerID, skippedConflicts)
 	}
 }

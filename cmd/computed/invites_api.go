@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -50,6 +51,7 @@ var (
 	joinLimiters          sync.Map // *Server -> *joinRateLimiter
 	hostReachableIPsFunc  = detectHostReachableIPs
 	localWorkerBinaryPath = "/usr/local/bin/compute-worker"
+	currentExecutablePath = os.Executable
 
 	saveWorkerNodeForJoin = func(ctx context.Context, st *db.Store, node *db.WorkerNode) error {
 		return st.SaveWorkerNode(ctx, node)
@@ -1313,22 +1315,149 @@ func (s *Server) candidateDownloadsDirs() []string {
 	return dirs
 }
 
-func findLocalWorkerBinary() string {
-	candidates := []string{localWorkerBinaryPath}
-	if exe, err := os.Executable(); err == nil && exe != "" {
-		candidates = append(candidates, filepath.Join(filepath.Dir(exe), "compute-worker"))
+const (
+	workerBinaryScanChunkSize   = 1 << 20 // 1 MiB
+	workerBinaryScanOverlapSize = 256
+)
+
+var (
+	legacyWorkerUsageMarker = []byte("usage: compute-worker run --control-plane URL")
+	modernWorkerJoinMarker  = []byte("compute-worker join")
+	modernWorkerAgentMarker = []byte("Compute Worker Agent")
+)
+
+func isExecutableBinaryHeader(hdr []byte) bool {
+	if len(hdr) < 4 {
+		return false
 	}
-	for _, p := range candidates {
+	// ELF magic.
+	if hdr[0] == 0x7f && hdr[1] == 'E' && hdr[2] == 'L' && hdr[3] == 'F' {
+		return true
+	}
+	// Mach-O 32/64 (big- and little-endian) and universal/fat magic.
+	switch [4]byte{hdr[0], hdr[1], hdr[2], hdr[3]} {
+	case [4]byte{0xfe, 0xed, 0xfa, 0xce},
+		[4]byte{0xce, 0xfa, 0xed, 0xfe},
+		[4]byte{0xfe, 0xed, 0xfa, 0xcf},
+		[4]byte{0xcf, 0xfa, 0xed, 0xfe},
+		[4]byte{0xca, 0xfe, 0xba, 0xbe}:
+		return true
+	}
+	return false
+}
+
+// isWorkerBinaryCompatibleWithJoin inspects a candidate compute-worker file
+// without executing it and returns false for known-legacy ELF/Mach-O binaries
+// that predate the `join` subcommand. Non-executable payloads (e.g. unit test
+// fixtures) return true so callers keep existing fallback behavior.
+func isWorkerBinaryCompatibleWithJoin(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+
+	var hdr [4]byte
+	if _, err := io.ReadFull(f, hdr[:]); err != nil {
+		// Files shorter than 4 bytes cannot be ELF/Mach-O binaries.
+		return err == io.EOF || err == io.ErrUnexpectedEOF
+	}
+	if !isExecutableBinaryHeader(hdr[:]) {
+		return true
+	}
+
+	buf := make([]byte, workerBinaryScanChunkSize)
+	copy(buf[:4], hdr[:])
+	overlap := 4
+	sawLegacyUsage := false
+
+	for {
+		n, readErr := f.Read(buf[overlap:])
+		total := overlap + n
+		chunk := buf[:total]
+
+		if bytes.Contains(chunk, modernWorkerJoinMarker) || bytes.Contains(chunk, modernWorkerAgentMarker) {
+			return true
+		}
+		if bytes.Contains(chunk, legacyWorkerUsageMarker) {
+			sawLegacyUsage = true
+		}
+
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return false
+		}
+
+		if total > workerBinaryScanOverlapSize {
+			copy(buf[:workerBinaryScanOverlapSize], buf[total-workerBinaryScanOverlapSize:total])
+			overlap = workerBinaryScanOverlapSize
+		} else {
+			overlap = total
+		}
+	}
+
+	return !sawLegacyUsage
+}
+
+func findLocalWorkerBinaryFrom(exePath, legacyPath string) string {
+	var candidates []string
+	seen := make(map[string]struct{}, 2)
+	add := func(p string) {
 		p = strings.TrimSpace(p)
 		if p == "" {
+			return
+		}
+		clean := filepath.Clean(p)
+		if _, ok := seen[clean]; ok {
+			return
+		}
+		seen[clean] = struct{}{}
+		candidates = append(candidates, clean)
+	}
+	// Prefer sibling compute-worker next to the running computed binary.
+	if strings.TrimSpace(exePath) != "" {
+		add(filepath.Join(filepath.Dir(exePath), "compute-worker"))
+	}
+	add(legacyPath)
+
+	for _, p := range candidates {
+		info, err := os.Stat(p)
+		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
-		info, err := os.Stat(p)
-		if err == nil && info.Mode().IsRegular() {
-			return p
+		if !isWorkerBinaryCompatibleWithJoin(p) {
+			log.Printf("[computed] skipping incompatible local compute-worker binary %s (missing 'join' subcommand; rebuild or update compute-worker)", p)
+			continue
 		}
+		return p
 	}
 	return ""
+}
+
+func findLocalWorkerBinary() string {
+	exe, err := currentExecutablePath()
+	if err != nil {
+		exe = ""
+	}
+	return findLocalWorkerBinaryFrom(exe, localWorkerBinaryPath)
+}
+
+func resolveDownloadFileInDir(baseDir, name string) (string, bool, bool) {
+	fullPath := filepath.Clean(filepath.Join(baseDir, name))
+	if !strings.HasPrefix(fullPath, baseDir+string(os.PathSeparator)) {
+		return "", false, false
+	}
+	if resolvedBase, err := filepath.EvalSymlinks(baseDir); err == nil {
+		if resolvedFile, err := filepath.EvalSymlinks(fullPath); err == nil {
+			if !strings.HasPrefix(resolvedFile, resolvedBase+string(os.PathSeparator)) {
+				return "", true, false
+			}
+			fullPath = resolvedFile
+		}
+	}
+	return fullPath, false, true
 }
 
 // handleWorkerDownloads serves GET /downloads/<filename> strictly matching the
@@ -1354,19 +1483,17 @@ func (s *Server) handleWorkerDownloads(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	isWorkerSum := strings.HasPrefix(name, "compute-worker-") && strings.HasSuffix(name, ".sha256")
+	isWorkerBin := strings.HasPrefix(name, "compute-worker-") && !isWorkerSum
+
 	for _, baseDir := range s.candidateDownloadsDirs() {
-		fullPath := filepath.Clean(filepath.Join(baseDir, name))
-		if !strings.HasPrefix(fullPath, baseDir+string(os.PathSeparator)) {
-			continue
+		fullPath, badPath, ok := resolveDownloadFileInDir(baseDir, name)
+		if badPath {
+			httpError(w, "invalid download path", http.StatusBadRequest)
+			return
 		}
-		if resolvedBase, err := filepath.EvalSymlinks(baseDir); err == nil {
-			if resolvedFile, err := filepath.EvalSymlinks(fullPath); err == nil {
-				if !strings.HasPrefix(resolvedFile, resolvedBase+string(os.PathSeparator)) {
-					httpError(w, "invalid download path", http.StatusBadRequest)
-					return
-				}
-				fullPath = resolvedFile
-			}
+		if !ok {
+			continue
 		}
 		f, err := os.Open(fullPath)
 		if err != nil {
@@ -1381,7 +1508,27 @@ func (s *Server) handleWorkerDownloads(w http.ResponseWriter, r *http.Request) {
 			_ = f.Close()
 			continue
 		}
+		if isWorkerBin && !isWorkerBinaryCompatibleWithJoin(fullPath) {
+			log.Printf("[computed] skipping incompatible local compute-worker binary %s (missing 'join' subcommand; rebuild or update compute-worker)", fullPath)
+			_ = f.Close()
+			continue
+		}
+		if isWorkerSum {
+			binName := strings.TrimSuffix(name, ".sha256")
+			if binPath, _, binOK := resolveDownloadFileInDir(baseDir, binName); binOK {
+				if binInfo, statErr := os.Stat(binPath); statErr == nil && binInfo.Mode().IsRegular() {
+					if !isWorkerBinaryCompatibleWithJoin(binPath) {
+						log.Printf("[computed] skipping orphaned checksum %s for incompatible compute-worker binary %s (missing 'join' subcommand; rebuild or update compute-worker)", fullPath, binPath)
+						_ = f.Close()
+						continue
+					}
+				}
+			}
+		}
 		defer f.Close()
+		if isWorkerBin || isWorkerSum {
+			w.Header().Set("X-Compute-Worker-Compat", "join")
+		}
 		if strings.HasSuffix(name, ".sha256") {
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		} else {
@@ -1401,6 +1548,7 @@ func (s *Server) handleWorkerDownloads(w http.ResponseWriter, r *http.Request) {
 				defer f.Close()
 				info, statErr := f.Stat()
 				if statErr == nil && info.Mode().IsRegular() {
+					w.Header().Set("X-Compute-Worker-Compat", "join")
 					if name == nativeBinName {
 						w.Header().Set("Content-Type", "application/octet-stream")
 						http.ServeContent(w, r, name, info.ModTime(), f)
@@ -1670,13 +1818,48 @@ mkdir -p "$BIN_DIR" "$CONFIG_DIR" "$DATA_DIR"
 chmod 0700 "$CONFIG_DIR"
 
 # Preserve previous binary for instant binary rollback if upgrading.
+HAD_PREV_BIN=0
 if [ -f "$INSTALL_BIN" ]; then
   cp -f "$INSTALL_BIN" "$PREV_BIN" || true
+  if [ -f "$PREV_BIN" ]; then
+    HAD_PREV_BIN=1
+  fi
 fi
 install -m 0755 "$BIN_TMP" "$INSTALL_BIN"
 mkdir -p "$(dirname "$SYMLINK_BIN")"
 ln -sfn "$INSTALL_BIN" "$SYMLINK_BIN"
 echo "Installed ${INSTALL_BIN} (sha256 ${ACTUAL_SHA}) into unified home ${WORKER_HOME}."
+
+rollback_install() {
+  if [ "$FRESH_HOME" -eq 1 ]; then
+    if [ -n "$WORKER_HOME" ] && [ "$WORKER_HOME" != "/" ]; then
+      rm -rf "$WORKER_HOME"
+    fi
+    rm -f "$SYMLINK_BIN"
+  elif [ "$HAD_PREV_BIN" -eq 1 ] && [ -f "$PREV_BIN" ]; then
+    mv -f "$PREV_BIN" "$INSTALL_BIN"
+    ln -sfn "$INSTALL_BIN" "$SYMLINK_BIN"
+  fi
+}
+
+# Verify the downloaded binary supports the 'join' subcommand before enrolling.
+HELP_OUT="$("$INSTALL_BIN" help 2>&1 || true)"
+case "$HELP_OUT" in
+  *"usage: compute-worker run"*)
+    echo "error: downloaded compute-worker binary (from control-plane mirror or GitHub release) is outdated and lacks the 'join' subcommand." >&2
+    echo "error: update compute-worker on the control plane or pass --version <tag>." >&2
+    rollback_install
+    exit 1
+    ;;
+  *join*)
+    ;;
+  *)
+    echo "error: downloaded compute-worker binary (from control-plane mirror or GitHub release) does not support the 'join' subcommand." >&2
+    echo "error: update compute-worker on the control plane or pass --version <tag>." >&2
+    rollback_install
+    exit 1
+    ;;
+esac
 
 # Register node with control plane using COMPUTE_JOIN_TOKEN from environment.
 set -- join --home "$WORKER_HOME" --control-plane "$CONTROL_PLANE" --pool "$POOL" --creds-file "$CREDS_FILE"
@@ -1691,12 +1874,7 @@ if [ -n "$CACERT" ]; then
 fi
 
 if ! COMPUTE_JOIN_TOKEN="$COMPUTE_JOIN_TOKEN" "$INSTALL_BIN" "$@"; then
-  if [ "$FRESH_HOME" -eq 1 ]; then
-    if [ -n "$WORKER_HOME" ] && [ "$WORKER_HOME" != "/" ]; then
-      rm -rf "$WORKER_HOME"
-    fi
-    rm -f "$SYMLINK_BIN"
-  fi
+  rollback_install
   exit 1
 fi
 

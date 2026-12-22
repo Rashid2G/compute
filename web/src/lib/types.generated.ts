@@ -1156,6 +1156,42 @@ export interface WorkerShellClose extends WorkerMessage {
   error?: string;
 }
 
+// WorkerConsoleOpen asks a worker to attach an interactive console stream to a
+// sandbox (type: "worker.console.open"). Distinct from worker.shell.open so
+// older workers never confuse a sandbox console request with a host shell.
+export interface WorkerConsoleOpen extends WorkerMessage {
+  session_id: string;
+  vm_id: string;
+  rows?: number;
+  cols?: number;
+  term?: string;
+  attach_stdin?: boolean;
+}
+
+// WorkerConsoleData carries base64-encoded sandbox console stream bytes over the
+// worker WebSocket (type: "worker.console.data").
+export interface WorkerConsoleData extends WorkerMessage {
+  session_id: string;
+  data?: string;
+  eof?: boolean;
+}
+
+// WorkerConsoleResize updates the PTY window dimensions for an active sandbox
+// console session (type: "worker.console.resize").
+export interface WorkerConsoleResize extends WorkerMessage {
+  session_id: string;
+  rows: number;
+  cols: number;
+}
+
+// WorkerConsoleClose terminates a sandbox console session or reports exit/error
+// (type: "worker.console.close").
+export interface WorkerConsoleClose extends WorkerMessage {
+  session_id: string;
+  exit_code?: number;
+  error?: string;
+}
+
 // WorkerHostProbeResult is returned by the "host.probe" worker RPC.
 export interface WorkerHostProbeResult {
   worker_id?: string;

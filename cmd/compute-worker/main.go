@@ -1052,6 +1052,16 @@ func newMicroVMSupervisor(ctx context.Context, c worker.Config) (*worker.MicroVM
 	})
 	sandboxSvc := sandbox.NewService(cruntime.NewRegistry(fcDrv, qemuDrv, podmanDrv))
 
+	// Reconcile driver-managed sandboxes (Podman, QEMU) persisted in worker.db
+	// against their runtime drivers before reporting state to the control plane.
+	drvRecCtx, drvRecCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	if updated, err := (&worker.Client{Config: c}).ReconcileDriverSandboxes(drvRecCtx, vmMgr, sandboxSvc); err != nil {
+		log.Printf("[worker] driver sandbox reconciliation warning: %v", err)
+	} else if updated > 0 {
+		log.Printf("[worker] reconciled %d driver-managed sandbox record(s)", updated)
+	}
+	drvRecCancel()
+
 	sup := worker.NewMicroVMSupervisor(vmMgr, bootTimeout)
 	sup.SetSandboxService(sandboxSvc)
 	return sup, cleanup, nil
