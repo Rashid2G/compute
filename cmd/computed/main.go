@@ -332,6 +332,11 @@ func main() {
 	}
 	pfCancel()
 
+	// Start background worker heartbeat reaper and dangling-VM reconciler.
+	reconcilerCtx, reconcilerCancel := context.WithCancel(context.Background())
+	defer reconcilerCancel()
+	server.StartReconciler(reconcilerCtx)
+
 	// Built-in DNS responder: gives every sandbox a routable
 	// <sandbox>.<username>.<base-domain> name. SSH carries no hostname, so the
 	// wildcard dispatch for SSH happens here, at the DNS layer.
@@ -421,6 +426,7 @@ func main() {
 
 	log.Printf("[computed] Shutting down...")
 	bootstrapCancel()
+	reconcilerCancel()
 	// Firecracker children die with this container's PID namespace. Give
 	// running guests a moment to flush dirty pages so sandbox disks stay
 	// consistent and recent writes are not lost on restart.

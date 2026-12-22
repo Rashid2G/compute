@@ -114,6 +114,8 @@ type Server struct {
 	taskOrder         []string
 	feedbackTrackers  sync.Map // vmID -> *vmFeedbackTracker
 	migratingVMs      sync.Map // vmKey -> *vmMigrationState
+	reconcilerOnce    sync.Once
+	reconciler        *workerReconciler
 
 	rateLimiter          *RateLimiter
 	webhookStatsMu       sync.Mutex
@@ -5716,11 +5718,13 @@ func (s *Server) handleWorkerConnect(w http.ResponseWriter, r *http.Request) {
 	if err := s.workers.Register(workerObj); err != nil {
 		return
 	}
+	s.getReconciler().markConnected(workerID)
 	defer func() {
 		workerObj.WithStatusLock(func() {
 			if st != nil {
 				if cur, connected := s.workers.Get(workerID); !connected || cur == workerObj {
-					if existing, err := st.GetWorkerNode(context.Background(), workerID); err == nil && existing != nil && existing.Status != "cordoned" {
+					s.getReconciler().markOffline(workerID, time.Now().UTC())
+					if existing, err := st.GetWorkerNode(context.Background(), workerID); err == nil && existing != nil && existing.Status != "cordoned" && existing.Status != "revoked" {
 						_ = st.UpdateWorkerNodeStatus(context.Background(), workerID, "offline")
 					}
 				}
@@ -6287,20 +6291,35 @@ func (s *Server) handleWorkerActions(w http.ResponseWriter, r *http.Request) {
 						n.Status = liveStatus
 					}
 					_ = st.SaveWorkerNode(ctx, n)
-					s.reconcileWorkerState(ctx, n.ID)
 					continue
 				}
 			}
-			if n.Status != "cordoned" {
+			if n.Status != "cordoned" && n.Status != "revoked" {
 				n.Status = "offline"
 				_ = st.SaveWorkerNode(ctx, n)
 			}
 		}
+		summary := s.reconcileClusterOnce(ctx, true)
 		s.broadcastClusterUpdate()
-		s.recordEvent("worker.reconciled_all", getActor(r), "all", "delivered", 20, map[string]interface{}{"count": len(nodes)})
+		s.recordEvent("worker.reconciled_all", getActor(r), "all", "delivered", 20, map[string]interface{}{
+			"count":                len(nodes),
+			"reconciled_workers":   summary.ReconciledWorkers,
+			"failed_workers":       summary.FailedWorkers,
+			"updated_vms":          summary.UpdatedVMs,
+			"dangling_vms_stopped": summary.DanglingVMsStopped,
+			"orphan_vms_detected":  summary.OrphanVMsDetected,
+		})
 		json.NewEncoder(w).Encode(map[string]interface{}{
-			"status": "reconciled",
-			"count":  len(nodes),
+			"status":                     "reconciled",
+			"count":                      len(nodes),
+			"reaped_workers":             summary.ReapedWorkers,
+			"reconciled_workers":         summary.ReconciledWorkers,
+			"failed_workers":             summary.FailedWorkers,
+			"updated_vms":                summary.UpdatedVMs,
+			"dangling_vms_stopped":       summary.DanglingVMsStopped,
+			"deleted_worker_vms_stopped": summary.DeletedWorkerVMs,
+			"offline_worker_vms_stopped": summary.OfflineWorkerVMs,
+			"orphan_vms_detected":        summary.OrphanVMsDetected,
 		})
 		return
 	}
@@ -6339,6 +6358,8 @@ func (s *Server) handleWorkerActions(w http.ResponseWriter, r *http.Request) {
 				httpError(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
+			s.getReconciler().forgetWorker(nodeID)
+			s.reconcileDeletedWorkerVMs(ctx, nodeID)
 			s.recordEvent("worker.deleted", getActor(r), nodeID, "delivered", 15, nil)
 			w.WriteHeader(http.StatusNoContent)
 		default:

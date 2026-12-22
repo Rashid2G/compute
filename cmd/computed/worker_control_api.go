@@ -1073,6 +1073,8 @@ func (s *Server) handleWorkerDecommission(w http.ResponseWriter, r *http.Request
 			httpError(w, "worker revoked but failed to remove record: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
+		s.getReconciler().forgetWorker(node.ID)
+		s.reconcileDeletedWorkerVMs(ctx, node.ID)
 		resp.RecordRemoved = true
 		resp.Status = "decommissioned"
 	}

@@ -661,21 +661,34 @@ func (s *Server) updateVMConfig(ctx context.Context, v *db.VM, req vm.UpdateVMCo
 	return exec.UpdateConfig(ctx, v, req)
 }
 
-// reconcileWorkerState queries a newly connected worker for its live microVMs and
+// reconcileWorkerState queries a connected worker for its live microVMs and
 // reconciles the master database so restarted workers or transient disconnects do not
 // leave stale sandbox states on the control plane.
 func (s *Server) reconcileWorkerState(ctx context.Context, workerID string) {
+	s.reconcileWorkerStateDetailed(ctx, workerID, true)
+}
+
+func (s *Server) reconcileWorkerStateDetailed(ctx context.Context, workerID string, force bool) ReconcileSummary {
+	var summary ReconcileSummary
 	st := s.getStore()
 	if st == nil || s.workers == nil || workerID == "" {
-		return
+		return summary
 	}
-	rpcCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	rec := s.getReconciler()
+	if !rec.tryBegin(workerID) {
+		summary.SkippedInFlight = 1
+		return summary
+	}
+
+	rpcCtx, cancel := context.WithTimeout(ctx, rec.cfg.RPCTimeout)
 	defer cancel()
 
 	var remoteVMs []*db.VM
 	if err := s.workers.CallRPC(rpcCtx, workerID, "vm.list", struct{}{}, &remoteVMs); err != nil {
-		log.Printf("[computed] worker=%s reconnect vm.list reconciliation skipped: %v", workerID, err)
-		return
+		rec.finish(workerID, err, 0)
+		summary.FailedWorkers = 1
+		log.Printf("[computed] worker=%s vm.list reconciliation skipped: %v", workerID, err)
+		return summary
 	}
 
 	byID := make(map[string]*db.VM, len(remoteVMs)*2)
@@ -691,13 +704,18 @@ func (s *Server) reconcileWorkerState(ctx context.Context, workerID string) {
 		}
 	}
 
-	localVMs, err := st.ListVMs(rpcCtx)
+	localVMs, err := st.ListVMsByWorker(rpcCtx, workerID)
 	if err != nil {
-		return
+		rec.finish(workerID, err, 0)
+		summary.FailedWorkers = 1
+		return summary
 	}
+
+	matchedRemote := make(map[*db.VM]struct{}, len(localVMs))
+	now := time.Now().UTC()
 	updated := 0
 	for _, lv := range localVMs {
-		if lv == nil || lv.WorkerID != workerID {
+		if lv == nil {
 			continue
 		}
 		rv := byID[s.remoteVMTargetID(lv)]
@@ -705,6 +723,7 @@ func (s *Server) reconcileWorkerState(ctx context.Context, workerID string) {
 			rv = byID[lv.ID]
 		}
 		if rv != nil {
+			matchedRemote[rv] = struct{}{}
 			changed := lv.Status != rv.Status ||
 				lv.IPAddress != rv.IPAddress ||
 				lv.PublicIP != rv.PublicIP ||
@@ -720,17 +739,48 @@ func (s *Server) reconcileWorkerState(ctx context.Context, workerID string) {
 			}
 			continue
 		}
-		if lv.Status == db.StatusRunning || lv.Status == db.StatusPaused || lv.Status == db.StatusRunningStartupScript || lv.Status == db.StatusRunningBuildScript {
+		if isActiveVMStatus(lv.Status) {
+			// Skip flipping newly created/updated VMs whose vm.create/start RPC may still be in flight.
+			if !force && rec.cfg.CreateGracePeriod > 0 {
+				refTime := lv.UpdatedAt
+				if refTime.IsZero() {
+					refTime = lv.CreatedAt
+				}
+				if !refTime.IsZero() && now.Sub(refTime) < rec.cfg.CreateGracePeriod {
+					continue
+				}
+			}
 			lv.Status = db.StatusStopped
 			lv.PID = 0
-			lv.UpdatedAt = time.Now().UTC()
+			lv.UpdatedAt = now
 			if err := s.saveVMRecord(rpcCtx, lv); err == nil {
 				updated++
 			}
 		}
 	}
+
+	// Non-destructively detect VMs running on the worker that are unknown to the master DB.
+	orphans := 0
+	for _, rv := range remoteVMs {
+		if rv == nil {
+			continue
+		}
+		if _, ok := matchedRemote[rv]; !ok {
+			orphans++
+		}
+	}
+
+	shouldLogOrphans := rec.finish(workerID, nil, orphans)
+	summary.ReconciledWorkers = 1
+	summary.UpdatedVMs = updated
+	summary.OrphanVMsDetected = orphans
+
+	if shouldLogOrphans {
+		log.Printf("[reconciler] detected %d worker-side orphan VM(s) on worker=%s (not auto-deleted)", orphans, workerID)
+	}
 	if updated > 0 {
 		log.Printf("[computed] reconciled %d VM state record(s) from worker=%s", updated, workerID)
 		s.broadcastClusterUpdate()
 	}
+	return summary
 }
