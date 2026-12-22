@@ -240,6 +240,67 @@ func (m *Manager) ConfigureAuthorizedKeys(diskPath string, pubKeys ...string) er
 	return fmt.Errorf("configure authorized_keys on %s: %s", diskPath, strings.Join(failures, "; "))
 }
 
+// ConfigureResolvConf writes /etc/resolv.conf inside an offline ext4 VM rootfs
+// so guests on named shared subnets use the per-network gateway DNS responder.
+func (m *Manager) ConfigureResolvConf(diskPath string, nameservers []string, searchDomain string) error {
+	if strings.TrimSpace(diskPath) == "" || len(nameservers) == 0 {
+		return nil
+	}
+	if _, err := os.Stat(diskPath); err != nil {
+		return fmt.Errorf("stat disk image: %w", err)
+	}
+	if !isExt4Image(diskPath) {
+		return nil
+	}
+
+	var b strings.Builder
+	if sd := strings.TrimSpace(searchDomain); sd != "" {
+		b.WriteString("search ")
+		b.WriteString(sd)
+		b.WriteByte('\n')
+	}
+	for _, ns := range nameservers {
+		ns = strings.TrimSpace(ns)
+		if ns != "" {
+			b.WriteString("nameserver ")
+			b.WriteString(ns)
+			b.WriteByte('\n')
+		}
+	}
+	data := []byte(b.String())
+
+	var attempts []func() error
+	if os.Geteuid() == 0 {
+		attempts = append(attempts, func() error {
+			fs, err := newMountImageFS(diskPath)
+			if err != nil {
+				return err
+			}
+			defer fs.Close()
+			return fs.WriteFile("/etc/resolv.conf", data, 0644, 0, 0)
+		})
+	}
+	attempts = append(attempts, func() error {
+		fs := newDebugfsImageFS(diskPath)
+		fs.beginBatch()
+		if err := fs.WriteFile("/etc/resolv.conf", data, 0644, 0, 0); err != nil {
+			fs.discardBatch()
+			return err
+		}
+		return fs.commitBatch()
+	})
+
+	var failures []string
+	for _, attempt := range attempts {
+		if err := attempt(); err == nil {
+			return nil
+		} else {
+			failures = append(failures, err.Error())
+		}
+	}
+	return fmt.Errorf("configure resolv.conf on %s: %s", diskPath, strings.Join(failures, "; "))
+}
+
 // ReconcileSSHAccess unlocks any locked accounts ('!' or '*') in /etc/shadow
 // without requiring recreation of the sandbox, ensuring OpenSSH 9.6 with
 // UsePAM=no permits public-key authentication.

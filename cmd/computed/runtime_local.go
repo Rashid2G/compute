@@ -18,6 +18,7 @@ import (
 	"github.com/Rashid2G/compute/internal/db"
 	"github.com/Rashid2G/compute/internal/dns"
 	"github.com/Rashid2G/compute/internal/network"
+	nodenet "github.com/Rashid2G/compute/internal/node/network"
 	cruntime "github.com/Rashid2G/compute/internal/runtime"
 	podmanruntime "github.com/Rashid2G/compute/internal/runtime/podman"
 	"github.com/Rashid2G/compute/internal/vm"
@@ -190,14 +191,32 @@ func (s *Server) buildDriverSandboxInstance(v *db.VM, kind cruntime.Kind) *crunt
 
 func (s *Server) buildDriverNetAttachment(v *db.VM, kind cruntime.Kind) *cruntime.NetAttachment {
 	netCfg := s.networkConfig()
+	bridgeName := netCfg.BridgeName
 	gateway := netCfg.GatewayIP
 	if gateway == "" && s.vmMgr != nil && s.vmMgr.GetNetworkManager() != nil {
 		gateway = s.vmMgr.GetNetworkManager().GetGatewayIP()
 	}
+	subnetCIDR := netCfg.SubnetCIDR
+	var dnsServers []string
+
+	if v != nil && strings.TrimSpace(v.NetworkID) != "" && s.ipamCtrl != nil {
+		if netRec, err := s.ipamCtrl.GetNetwork(context.Background(), "", strings.TrimSpace(v.NetworkID)); err == nil && netRec != nil {
+			bridgeName = nodenet.BridgeName(uint32(netRec.VNI))
+			gateway = netRec.GatewayIP
+			subnetCIDR = netRec.CIDR
+			if netRec.DNSEnabled && gateway != "" && net.ParseIP(gateway) != nil {
+				dnsServers = append(dnsServers, gateway)
+			}
+			if netRec.EgressMode != "none" {
+				dnsServers = append(dnsServers, "1.1.1.1", "8.8.8.8")
+			}
+		}
+	}
+
 	cidr := ""
 	if v.IPAddress != "" && v.IPAddress != "dhcp" {
 		prefixLen := 24
-		if _, subnet, err := net.ParseCIDR(netCfg.SubnetCIDR); err == nil && subnet != nil {
+		if _, subnet, err := net.ParseCIDR(subnetCIDR); err == nil && subnet != nil {
 			ones, _ := subnet.Mask.Size()
 			if ones > 0 {
 				prefixLen = ones
@@ -205,14 +224,15 @@ func (s *Server) buildDriverNetAttachment(v *db.VM, kind cruntime.Kind) *cruntim
 		}
 		cidr = fmt.Sprintf("%s/%d", v.IPAddress, prefixLen)
 	}
-	dnsServers := []string{}
-	if s.cfg.DNS.Enabled && gateway != "" && net.ParseIP(gateway) != nil {
-		dnsServers = append(dnsServers, gateway)
+	if len(dnsServers) == 0 {
+		if s.cfg.DNS.Enabled && gateway != "" && net.ParseIP(gateway) != nil {
+			dnsServers = append(dnsServers, gateway)
+		}
+		dnsServers = append(dnsServers, "1.1.1.1", "8.8.8.8")
 	}
-	dnsServers = append(dnsServers, "1.1.1.1", "8.8.8.8")
 
 	att := &cruntime.NetAttachment{
-		BridgeName: netCfg.BridgeName,
+		BridgeName: bridgeName,
 		IP:         v.IPAddress,
 		CIDR:       cidr,
 		Gateway:    gateway,
@@ -687,7 +707,33 @@ func (s *Server) startLocalDriverSandbox(ctx context.Context, v *db.VM) (*db.VM,
 		netMgr = s.vmMgr.GetNetworkManager()
 	}
 	if netMgr != nil {
-		if err := netMgr.EnsureNetwork(ctx); err == nil {
+		var managedBridge string
+		if strings.TrimSpace(v.NetworkID) != "" && s.ipamCtrl != nil {
+			if netRec, nErr := s.ipamCtrl.GetNetwork(ctx, "", strings.TrimSpace(v.NetworkID)); nErr == nil && netRec != nil {
+				br, mErr := netMgr.EnsureManagedNetwork(ctx, network.ManagedNetwork{
+					ID:         netRec.ID,
+					Name:       netRec.Name,
+					VNI:        uint32(netRec.VNI),
+					BridgeName: nodenet.BridgeName(uint32(netRec.VNI)),
+					CIDR:       netRec.CIDR,
+					GatewayIP:  netRec.GatewayIP,
+					EgressMode: netRec.EgressMode,
+					DNSEnabled: netRec.DNSEnabled,
+				})
+				if mErr != nil {
+					return nil, fmt.Errorf("ensure managed network %s: %w", netRec.Name, mErr)
+				}
+				managedBridge = br
+			}
+		}
+		if managedBridge != "" {
+			netAttach = s.buildDriverNetAttachment(v, kind)
+			if kind == cruntime.KindQEMU && v.TAPDevice != "" {
+				if err := netMgr.SetupTAPOnBridge(ctx, v.TAPDevice, managedBridge); err != nil {
+					return nil, fmt.Errorf("setup TAP %s on %s for QEMU sandbox: %w", v.TAPDevice, managedBridge, err)
+				}
+			}
+		} else if err := netMgr.EnsureNetwork(ctx); err == nil {
 			netAttach = s.buildDriverNetAttachment(v, kind)
 			if kind == cruntime.KindQEMU && v.TAPDevice != "" {
 				if err := netMgr.SetupTAP(ctx, v.TAPDevice); err != nil {

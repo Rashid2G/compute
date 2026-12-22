@@ -650,7 +650,11 @@ func (s *Server) startVM(ctx context.Context, v *db.VM) (*db.VM, error) {
 	if err != nil {
 		return nil, err
 	}
-	return exec.StartVM(ctx, v)
+	started, err := exec.StartVM(ctx, v)
+	if err == nil && started != nil && started.NetworkID != "" {
+		s.syncNetworkDNSToWorkers(ctx, started.NetworkID)
+	}
+	return started, err
 }
 
 func (s *Server) updateVMConfig(ctx context.Context, v *db.VM, req vm.UpdateVMConfigRequest) (*db.VM, error) {

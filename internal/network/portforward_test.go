@@ -43,7 +43,7 @@ func TestAddPortForwardInstallsDNATAndForwardRules(t *testing.T) {
 
 	want := []string{
 		"-t nat -A PREROUTING -p tcp --dport 19022 -j DNAT --to-destination 172.16.0.2:22",
-		"-t nat -A OUTPUT -p tcp --dport 19022 -j DNAT --to-destination 172.16.0.2:22",
+		"-t nat -A OUTPUT -m addrtype --dst-type LOCAL -p tcp --dport 19022 -j DNAT --to-destination 172.16.0.2:22",
 		"-A FORWARD -p tcp -d 172.16.0.2 --dport 22 -j ACCEPT",
 	}
 	for _, w := range want {
@@ -69,7 +69,7 @@ func TestAddPortForwardInstallsDNATAndForwardRules(t *testing.T) {
 	}
 	for _, wantDelete := range []string{
 		"-t nat -D PREROUTING -p tcp --dport 19022",
-		"-t nat -D OUTPUT -p tcp --dport 19022",
+		"-t nat -D OUTPUT -m addrtype --dst-type LOCAL -p tcp --dport 19022",
 		"-D FORWARD -p tcp -d 172.16.0.2 --dport 22",
 	} {
 		if !strings.Contains(joined, wantDelete) {

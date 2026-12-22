@@ -638,6 +638,9 @@ func (s *Server) executeCreateVM(ctx context.Context, isAdmin bool, req vm.Creat
 		if alloc, allocErr := s.ipamCtrl.AllocateIP(ctx, created.NetworkID, vmIdentifier(created), nodeID); allocErr == nil && alloc != nil {
 			created.IPAddress = alloc.IP
 			created.MACAddress = alloc.MAC
+			if created.PublicIPEnabled {
+				created.PublicIP = alloc.IP
+			}
 			_ = s.saveVMRecord(ctx, created)
 			s.syncNetworkDNSToWorkers(ctx, created.NetworkID)
 		} else if allocErr != nil {
@@ -655,6 +658,9 @@ func (s *Server) executeCreateVM(ctx context.Context, isAdmin bool, req vm.Creat
 			startErr = runErr
 		} else if started != nil {
 			created = started
+			if created.NetworkID != "" {
+				s.syncNetworkDNSToWorkers(ctx, created.NetworkID)
+			}
 			if created.Status == db.StatusRunning {
 				s.schedulePostBootSetup(ctx, created)
 				startupScript := strings.TrimSpace(created.StartupScript)

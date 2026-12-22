@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Rashid2G/compute/internal/db"
+	nodenet "github.com/Rashid2G/compute/internal/node/network"
 )
 
 // AllocationStore defines an interface for retrieving network allocation metadata.
@@ -242,6 +243,19 @@ type NetworkInfo struct {
 	LinkedBridges  []string `json:"linked_bridges,omitempty"`
 }
 
+// ManagedNetwork describes a named shared subnet provisioned on its own Linux bridge (cmpbr-<vni>).
+type ManagedNetwork struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	VNI        uint32 `json:"vni"`
+	BridgeName string `json:"bridge_name"`
+	CIDR       string `json:"cidr"`
+	GatewayIP  string `json:"gateway_ip"`
+	Netmask    string `json:"netmask"`
+	EgressMode string `json:"egress_mode"` // "nat" or "none"
+	DNSEnabled bool   `json:"dns_enabled"`
+}
+
 // Manager handles bridge, tap, nftables/iptables isolation, and multi-bridge linking
 type Manager struct {
 	cfg              Config
@@ -250,6 +264,8 @@ type Manager struct {
 	store            AllocationStore
 	isolationConfigs map[string]IsolationConfig
 	publicIPBlocked  map[string]bool
+	managedNetworks  map[string]ManagedNetwork
+	netDNS           *nodenet.PerNetworkDNS
 	nftFw            NFTablesFirewall
 	useNFTables      bool
 	legacyCleaned    bool
@@ -325,9 +341,11 @@ func NewManager(cfg Config, runner Runner) (*Manager, error) {
 		runner:           runner,
 		isolationConfigs: make(map[string]IsolationConfig),
 		publicIPBlocked:  make(map[string]bool),
+		managedNetworks:  make(map[string]ManagedNetwork),
 		inFlightIPs:      make(map[string]bool),
 	}
 	if realRunner {
+		mgr.netDNS = nodenet.NewPerNetworkDNS([]string{"1.1.1.1:53", "8.8.8.8:53"})
 		if fw, ok := tryInitNFTables(); ok {
 			mgr.nftFw = fw
 			mgr.useNFTables = true
@@ -775,10 +793,12 @@ func (m *Manager) AddPortForward(ctx context.Context, protocol string, hostPort 
 		}
 	}
 
-	// Host-local traffic (curl localhost) traverses OUTPUT rather than PREROUTING.
-	outRule := []string{"-t", "nat", "-C", "OUTPUT", "-p", proto, "--dport", hostPortStr, "-j", "DNAT", "--to-destination", destination}
+	// Host-local traffic (curl localhost or host IP) traverses OUTPUT rather than PREROUTING.
+	// Scope strictly to local destinations (--dst-type LOCAL) so outbound host traffic
+	// to external servers on the same port is never hijacked.
+	outRule := []string{"-t", "nat", "-C", "OUTPUT", "-m", "addrtype", "--dst-type", "LOCAL", "-p", proto, "--dport", hostPortStr, "-j", "DNAT", "--to-destination", destination}
 	if !exists(outRule...) {
-		if err := ensure("-t", "nat", "-A", "OUTPUT", "-p", proto, "--dport", hostPortStr, "-j", "DNAT", "--to-destination", destination); err != nil {
+		if err := ensure("-t", "nat", "-A", "OUTPUT", "-m", "addrtype", "--dst-type", "LOCAL", "-p", proto, "--dport", hostPortStr, "-j", "DNAT", "--to-destination", destination); err != nil {
 			return err
 		}
 	}
@@ -810,22 +830,32 @@ func (m *Manager) RemovePortForward(ctx context.Context, protocol string, hostPo
 	destination := net.JoinHostPort(guestIP, guestPortStr)
 
 	m.runner.Run(ctx, "iptables", "-t", "nat", "-D", "PREROUTING", "-p", proto, "--dport", hostPortStr, "-j", "DNAT", "--to-destination", destination)
-	m.runner.Run(ctx, "iptables", "-t", "nat", "-D", "OUTPUT", "-p", proto, "--dport", hostPortStr, "-j", "DNAT", "--to-destination", destination)
+	m.runner.Run(ctx, "iptables", "-t", "nat", "-D", "OUTPUT", "-m", "addrtype", "--dst-type", "LOCAL", "-p", proto, "--dport", hostPortStr, "-j", "DNAT", "--to-destination", destination)
 	m.runner.Run(ctx, "iptables", "-D", "FORWARD", "-p", proto, "-d", guestIP, "--dport", guestPortStr, "-j", "ACCEPT")
 	return nil
 }
 
-// SetupTAP creates a tap interface, attaches it to the bridge, and brings it up
+// SetupTAP creates a tap interface, attaches it to the default bridge, and brings it up.
 func (m *Manager) SetupTAP(ctx context.Context, tapName string) error {
+	return m.SetupTAPOnBridge(ctx, tapName, "")
+}
+
+// SetupTAPOnBridge creates a tap interface, attaches it to bridgeName (defaulting to m.cfg.BridgeName),
+// and brings it up.
+func (m *Manager) SetupTAPOnBridge(ctx context.Context, tapName, bridgeName string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	if bridgeName == "" {
+		bridgeName = m.cfg.BridgeName
+	}
 
 	// Check if already exists
 	_, err := m.runner.Run(ctx, "ip", "link", "show", tapName)
 	if err == nil {
 		// Exists, ensure attached to bridge and brought up
-		if out, err := m.runner.Run(ctx, "ip", "link", "set", "dev", tapName, "master", m.cfg.BridgeName); err != nil {
-			return fmt.Errorf("failed to attach existing tap %s to bridge %s (%s): %w", tapName, m.cfg.BridgeName, string(out), err)
+		if out, err := m.runner.Run(ctx, "ip", "link", "set", "dev", tapName, "master", bridgeName); err != nil {
+			return fmt.Errorf("failed to attach existing tap %s to bridge %s (%s): %w", tapName, bridgeName, string(out), err)
 		}
 		if out, err := m.runner.Run(ctx, "ip", "link", "set", "dev", tapName, "up"); err != nil {
 			return fmt.Errorf("failed to bring up existing tap %s (%s): %w", tapName, string(out), err)
@@ -839,9 +869,9 @@ func (m *Manager) SetupTAP(ctx context.Context, tapName string) error {
 	}
 
 	// Attach to bridge
-	if out, err := m.runner.Run(ctx, "ip", "link", "set", "dev", tapName, "master", m.cfg.BridgeName); err != nil {
+	if out, err := m.runner.Run(ctx, "ip", "link", "set", "dev", tapName, "master", bridgeName); err != nil {
 		m.runner.Run(ctx, "ip", "link", "del", "dev", tapName)
-		return fmt.Errorf("failed to attach tap %s to bridge %s (%s): %w", tapName, m.cfg.BridgeName, string(out), err)
+		return fmt.Errorf("failed to attach tap %s to bridge %s (%s): %w", tapName, bridgeName, string(out), err)
 	}
 
 	// Bring TAP up
@@ -853,9 +883,130 @@ func (m *Manager) SetupTAP(ctx context.Context, tapName string) error {
 	return nil
 }
 
+// EnsureManagedNetwork provisions a dedicated Linux bridge (cmpbr-<vni>) with its
+// gateway IP/CIDR, disables IPv6, starts per-network DNS if enabled, and reconciles
+// nftables/iptables firewall rules for the shared subnet.
+func (m *Manager) EnsureManagedNetwork(ctx context.Context, netRec ManagedNetwork) (string, error) {
+	if err := m.EnsureNetwork(ctx); err != nil {
+		return "", err
+	}
+
+	_, ipNet, err := net.ParseCIDR(strings.TrimSpace(netRec.CIDR))
+	if err != nil {
+		return "", fmt.Errorf("invalid network CIDR %q: %w", netRec.CIDR, err)
+	}
+	gwIP := net.ParseIP(strings.TrimSpace(netRec.GatewayIP)).To4()
+	if gwIP == nil {
+		return "", fmt.Errorf("invalid network gateway IP %q", netRec.GatewayIP)
+	}
+	prefixLen, _ := ipNet.Mask.Size()
+	if netRec.BridgeName == "" {
+		netRec.BridgeName = nodenet.BridgeName(netRec.VNI)
+	}
+	if netRec.Netmask == "" {
+		netRec.Netmask = fmt.Sprintf("%d.%d.%d.%d", ipNet.Mask[0], ipNet.Mask[1], ipNet.Mask[2], ipNet.Mask[3])
+	}
+	gwCIDR := fmt.Sprintf("%s/%d", gwIP.String(), prefixLen)
+	brName := netRec.BridgeName
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	// Create bridge if missing.
+	if _, err := m.runner.Run(ctx, "ip", "link", "show", brName); err != nil {
+		if out, addErr := m.runner.Run(ctx, "ip", "link", "add", "name", brName, "type", "bridge"); addErr != nil {
+			return "", fmt.Errorf("failed to create network bridge %s (%s): %w", brName, strings.TrimSpace(string(out)), addErr)
+		}
+	}
+	// Disable IPv6 on the bridge (best-effort when ipv6 is compiled out).
+	_, _ = m.runner.Run(ctx, "sysctl", "-w", fmt.Sprintf("net.ipv6.conf.%s.disable_ipv6=1", brName))
+
+	// Assign gateway CIDR idempotently and bring bridge UP.
+	if out, err := m.runner.Run(ctx, "ip", "addr", "replace", gwCIDR, "dev", brName); err != nil {
+		return "", fmt.Errorf("failed to assign %s to bridge %s (%s): %w", gwCIDR, brName, strings.TrimSpace(string(out)), err)
+	}
+	if out, err := m.runner.Run(ctx, "ip", "link", "set", "dev", brName, "up"); err != nil {
+		return "", fmt.Errorf("failed to bring bridge %s up (%s): %w", brName, strings.TrimSpace(string(out)), err)
+	}
+
+	if m.managedNetworks == nil {
+		m.managedNetworks = make(map[string]ManagedNetwork)
+	}
+	m.managedNetworks[brName] = netRec
+
+	if m.useNFTables && m.nftFw != nil {
+		if err := m.reconcileNFTablesLocked(ctx); err != nil {
+			return "", fmt.Errorf("failed to reconcile nftables for network %s (%s): %w", netRec.Name, brName, err)
+		}
+	} else {
+		// Legacy iptables fallback for managed network bridge.
+		airgapped := netRec.EgressMode == "none" || m.cfg.Mode == ModeNoInternet || m.cfg.Mode == ModeAirgapped
+		if airgapped {
+			_, _ = m.runner.Run(ctx, "iptables", "-I", "FORWARD", "1", "-i", brName, "!", "-o", brName, "-j", "DROP")
+			_, _ = m.runner.Run(ctx, "iptables", "-I", "FORWARD", "1", "-o", brName, "!", "-i", brName, "-j", "DROP")
+		} else if m.cfg.Mode == ModeNAT {
+			if _, err := m.runner.Run(ctx, "iptables", "-t", "nat", "-C", "POSTROUTING", "-s", netRec.CIDR, "!", "-o", brName, "-j", "MASQUERADE"); err != nil {
+				_, _ = m.runner.Run(ctx, "iptables", "-t", "nat", "-A", "POSTROUTING", "-s", netRec.CIDR, "!", "-o", brName, "-j", "MASQUERADE")
+			}
+			if _, err := m.runner.Run(ctx, "iptables", "-C", "FORWARD", "-i", brName, "-j", "ACCEPT"); err != nil {
+				_, _ = m.runner.Run(ctx, "iptables", "-A", "FORWARD", "-i", brName, "-j", "ACCEPT")
+			}
+			if _, err := m.runner.Run(ctx, "iptables", "-C", "FORWARD", "-o", brName, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"); err != nil {
+				_, _ = m.runner.Run(ctx, "iptables", "-A", "FORWARD", "-o", brName, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT")
+			}
+		}
+	}
+
+	if netRec.DNSEnabled && m.netDNS != nil && netRec.ID != "" {
+		airgapped := netRec.EgressMode == "none" || m.cfg.Mode == ModeNoInternet || m.cfg.Mode == ModeAirgapped
+		if _, dnsErr := m.netDNS.StartNetwork(netRec.ID, netRec.Name, gwIP.String(), airgapped); dnsErr != nil {
+			log.Printf("[WARN] per-network DNS on %s (%s): %v", gwIP.String(), netRec.Name, dnsErr)
+		}
+	}
+
+	return brName, nil
+}
+
+// SyncManagedNetworkDNS updates the local per-network DNS zone records for a managed network.
+func (m *Manager) SyncManagedNetworkDNS(networkID, networkName, gatewayIP string, airgapped bool, records map[string]string) {
+	m.mu.RLock()
+	dnsSrv := m.netDNS
+	m.mu.RUnlock()
+	if dnsSrv == nil || strings.TrimSpace(networkID) == "" {
+		return
+	}
+	if strings.TrimSpace(gatewayIP) != "" {
+		_, _ = dnsSrv.StartNetwork(networkID, networkName, gatewayIP, airgapped)
+	}
+	dnsSrv.SyncRecords(networkID, networkName, records)
+}
+
+// RemoveManagedNetwork tears down a named shared subnet's bridge, DNS listener, and firewall rules.
+func (m *Manager) RemoveManagedNetwork(ctx context.Context, vni uint32, networkID string) error {
+	brName := nodenet.BridgeName(vni)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.netDNS != nil && networkID != "" {
+		_ = m.netDNS.StopNetwork(networkID)
+	}
+	delete(m.managedNetworks, brName)
+
+	if m.useNFTables && m.nftFw != nil {
+		_ = m.reconcileNFTablesLocked(ctx)
+	}
+
+	if _, err := m.runner.Run(ctx, "ip", "link", "show", brName); err == nil {
+		_, _ = m.runner.Run(ctx, "ip", "link", "set", "dev", brName, "down")
+		_, _ = m.runner.Run(ctx, "ip", "link", "del", "dev", brName)
+	}
+	return nil
+}
+
 // IsolationConfig specifies network parameters for TAP anti-spoofing and bridge isolation.
 type IsolationConfig struct {
 	TAPDevice        string   `json:"tap_device"`
+	BridgeName       string   `json:"bridge_name,omitempty"`
 	IPAddress        string   `json:"ip_address"`
 	MACAddress       string   `json:"mac_address"`
 	OwnerID          string   `json:"owner_id,omitempty"`
@@ -938,9 +1089,6 @@ func (m *Manager) ApplyAntiSpoofAndIsolation(ctx context.Context, cfg IsolationC
 		return nil
 	}
 
-	// Clean any previous rules for this TAP first to prevent duplication
-	_ = m.removeAntiSpoofAndIsolationLocked(ctx, cfg)
-
 	portIsolated := isPortIsolated(cfg)
 	var peerTAPs []string
 	if portIsolated {
@@ -956,12 +1104,12 @@ func (m *Manager) ApplyAntiSpoofAndIsolation(ctx context.Context, cfg IsolationC
 		cfg.AllowedPeerTAPs = peerTAPs
 	}
 
-	if m.isolationConfigs == nil {
-		m.isolationConfigs = make(map[string]IsolationConfig)
-	}
-	m.isolationConfigs[cfg.TAPDevice] = cfg
-
 	if m.useNFTables && m.nftFw != nil {
+		if m.isolationConfigs == nil {
+			m.isolationConfigs = make(map[string]IsolationConfig)
+		}
+		m.isolationConfigs[cfg.TAPDevice] = cfg
+
 		var errs []error
 		isoState := "off"
 		if portIsolated {
@@ -976,6 +1124,14 @@ func (m *Manager) ApplyAntiSpoofAndIsolation(ctx context.Context, cfg IsolationC
 		}
 		return errors.Join(errs...)
 	}
+
+	// Legacy xtables path: clean any previous rules for this TAP first to prevent duplication.
+	_ = m.removeAntiSpoofAndIsolationLocked(ctx, cfg)
+
+	if m.isolationConfigs == nil {
+		m.isolationConfigs = make(map[string]IsolationConfig)
+	}
+	m.isolationConfigs[cfg.TAPDevice] = cfg
 
 	var errs []error
 	runSetup := func(name string, args ...string) {

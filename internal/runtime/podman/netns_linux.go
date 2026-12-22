@@ -130,6 +130,12 @@ func (m *linuxNetNSManager) CreateAndAttach(ctx context.Context, sandboxID strin
 	if err := netlink.LinkSetMaster(hostLink, bridgeLink); err != nil {
 		return "", "", fmt.Errorf("enslave %q to bridge %q: %w", hostVeth, parsed.bridgeName, err)
 	}
+	if parsed.bridgeName == "cmpbr-iso" {
+		if err := netlink.LinkSetIsolated(hostLink, true); err != nil {
+			return "", "", fmt.Errorf("enable bridge port isolation on %q: %w", hostVeth, err)
+		}
+	}
+	_ = os.WriteFile("/proc/sys/net/ipv6/conf/"+hostVeth+"/disable_ipv6", []byte("1\n"), 0o644)
 	if err := netlink.LinkSetUp(hostLink); err != nil {
 		return "", "", fmt.Errorf("bring host veth %q up: %w", hostVeth, err)
 	}
