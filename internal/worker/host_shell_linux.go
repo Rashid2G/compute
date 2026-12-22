@@ -22,9 +22,13 @@ import (
 )
 
 type clientShell struct {
-	id     string
-	master *os.File
-	cmd    *exec.Cmd
+	id               string
+	master           *os.File
+	stdin            *os.File
+	reader           *os.File
+	closeWriterOnEOF bool
+	cmd              *exec.Cmd
+	cancel           context.CancelFunc
 
 	writeMu   sync.Mutex
 	writeCh   chan []byte
@@ -128,15 +132,30 @@ func (cs *clientShell) markRemoteEOF() {
 	cs.writeMu.Unlock()
 }
 
+func (cs *clientShell) writeTarget() *os.File {
+	if cs.stdin != nil {
+		return cs.stdin
+	}
+	return cs.master
+}
+
 func (cs *clientShell) writeLoop() {
+	target := cs.writeTarget()
 	for data := range cs.writeCh {
 		if len(data) == 0 {
 			continue
 		}
-		if _, err := cs.master.Write(data); err != nil {
+		if target == nil {
 			cs.close()
 			return
 		}
+		if _, err := target.Write(data); err != nil {
+			cs.close()
+			return
+		}
+	}
+	if cs.closeWriterOnEOF && cs.stdin != nil {
+		_ = cs.stdin.Close()
 	}
 }
 
@@ -154,12 +173,25 @@ func (cs *clientShell) close() {
 	cs.closeOnce.Do(func() {
 		close(cs.closedCh)
 		cs.markRemoteEOF()
+		if cs.cancel != nil {
+			cs.cancel()
+		}
 		if cs.cmd != nil && cs.cmd.Process != nil {
-			_ = syscall.Kill(-cs.cmd.Process.Pid, syscall.SIGHUP)
+			sig := syscall.SIGHUP
+			if cs.master == nil {
+				sig = syscall.SIGTERM
+			}
+			_ = syscall.Kill(-cs.cmd.Process.Pid, sig)
 			go func(p *os.Process) {
 				time.Sleep(250 * time.Millisecond)
 				_ = syscall.Kill(-p.Pid, syscall.SIGKILL)
 			}(cs.cmd.Process)
+		}
+		if cs.stdin != nil {
+			_ = cs.stdin.Close()
+		}
+		if cs.reader != nil {
+			_ = cs.reader.Close()
 		}
 		if cs.master != nil {
 			_ = cs.master.Close()
@@ -199,6 +231,11 @@ func (c *Client) handleShellOpen(ctx context.Context, open api.WorkerShellOpen) 
 		return
 	}
 
+	if open.Command != "" {
+		c.handleShellCommand(ctx, open, sendClose)
+		return
+	}
+
 	master, slave, err := openHostPTY(open.Rows, open.Cols)
 	if err != nil {
 		sendClose(1, err.Error())
@@ -215,29 +252,7 @@ func (c *Client) handleShellOpen(ctx context.Context, open api.WorkerShellOpen) 
 		Setctty: true,
 		Ctty:    0,
 	}
-	env := os.Environ()
-	hasTerm := false
-	for _, e := range env {
-		if strings.HasPrefix(e, "TERM=") {
-			hasTerm = true
-			break
-		}
-	}
-	if !hasTerm {
-		env = append(env, "TERM=xterm-256color")
-	}
-	for k, v := range open.Env {
-		k = strings.TrimSpace(k)
-		if k == "" || strings.Contains(k, "=") {
-			continue
-		}
-		// Only allow safe terminal metadata env overrides.
-		switch k {
-		case "TERM", "LANG", "LC_ALL", "COLORTERM":
-			env = append(env, k+"="+v)
-		}
-	}
-	cmd.Env = env
+	cmd.Env = buildHostShellEnv(open.Env)
 
 	if err := cmd.Start(); err != nil {
 		_ = slave.Close()
@@ -280,6 +295,150 @@ func (c *Client) handleShellOpen(ctx context.Context, open api.WorkerShellOpen) 
 		buf := make([]byte, 32*1024)
 		for {
 			n, rErr := master.Read(buf)
+			if n > 0 {
+				frame := api.WorkerShellData{
+					WorkerMessage: api.WorkerMessage{
+						Version:  ProtocolVersion,
+						Type:     "worker.shell.data",
+						ID:       uuid.NewString(),
+						WorkerID: c.WorkerID(),
+					},
+					SessionID: open.SessionID,
+					Data:      base64.StdEncoding.EncodeToString(buf[:n]),
+				}
+				if sendErr := c.send(ctx, frame); sendErr != nil {
+					break
+				}
+			}
+			if rErr != nil {
+				break
+			}
+		}
+
+		exitCode := 0
+		if waitErr := cmd.Wait(); waitErr != nil {
+			var ee *exec.ExitError
+			if errors.As(waitErr, &ee) {
+				exitCode = ee.ExitCode()
+			} else if !errors.Is(waitErr, io.EOF) {
+				exitCode = 1
+			}
+		}
+		sendClose(exitCode, "")
+	}()
+}
+
+func buildHostShellEnv(overrides map[string]string) []string {
+	env := os.Environ()
+	hasTerm := false
+	for _, e := range env {
+		if strings.HasPrefix(e, "TERM=") {
+			hasTerm = true
+			break
+		}
+	}
+	if !hasTerm {
+		env = append(env, "TERM=xterm-256color")
+	}
+	for k, v := range overrides {
+		k = strings.TrimSpace(k)
+		if k == "" || strings.Contains(k, "=") {
+			continue
+		}
+		// Only allow safe terminal metadata env overrides.
+		switch k {
+		case "TERM", "LANG", "LC_ALL", "COLORTERM":
+			env = append(env, k+"="+v)
+		}
+	}
+	return env
+}
+
+// handleShellCommand executes a non-interactive command directly with
+// `shell -c <command>` without allocating a PTY or injecting shell markers.
+func (c *Client) handleShellCommand(ctx context.Context, open api.WorkerShellOpen, sendClose func(int, string)) {
+	shellPath := resolveHostShell(open.Shell)
+	cmdCtx, cancel := context.WithCancel(ctx)
+	cmd := exec.CommandContext(cmdCtx, shellPath, "-c", open.Command)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Setsid: true,
+	}
+	cmd.Env = buildHostShellEnv(open.Env)
+
+	stdinR, stdinW, err := os.Pipe()
+	if err != nil {
+		cancel()
+		sendClose(1, fmt.Sprintf("create stdin pipe: %v", err))
+		return
+	}
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		_ = stdinR.Close()
+		_ = stdinW.Close()
+		cancel()
+		sendClose(1, fmt.Sprintf("create output pipe: %v", err))
+		return
+	}
+	cmd.Stdin = stdinR
+	cmd.Stdout = outW
+	cmd.Stderr = outW
+
+	if err := cmd.Start(); err != nil {
+		_ = stdinR.Close()
+		_ = stdinW.Close()
+		_ = outR.Close()
+		_ = outW.Close()
+		cancel()
+		sendClose(1, fmt.Sprintf("start command %s: %v", shellPath, err))
+		return
+	}
+	_ = stdinR.Close()
+	_ = outW.Close()
+
+	cs := &clientShell{
+		id:               open.SessionID,
+		stdin:            stdinW,
+		reader:           outR,
+		closeWriterOnEOF: true,
+		cmd:              cmd,
+		cancel:           cancel,
+		writeCh:          make(chan []byte, 128),
+		closedCh:         make(chan struct{}),
+	}
+	go cs.writeLoop()
+
+	c.shellMu.Lock()
+	if c.shells == nil {
+		c.shells = make(map[string]*clientShell)
+	}
+	c.shells[open.SessionID] = cs
+	c.shellMu.Unlock()
+
+	// Signal readiness with an empty data frame (matches tunnel protocol).
+	if err := c.send(ctx, api.WorkerShellData{
+		WorkerMessage: api.WorkerMessage{
+			Version:  ProtocolVersion,
+			Type:     "worker.shell.data",
+			ID:       uuid.NewString(),
+			WorkerID: c.WorkerID(),
+		},
+		SessionID: open.SessionID,
+	}); err != nil {
+		c.removeShell(open.SessionID)
+		cs.close()
+		_ = cmd.Wait()
+		return
+	}
+
+	// Stream combined stdout+stderr until EOF, then reap and send worker.shell.close.
+	go func() {
+		defer func() {
+			c.removeShell(open.SessionID)
+			cs.close()
+		}()
+		buf := make([]byte, 32*1024)
+		for {
+			n, rErr := outR.Read(buf)
 			if n > 0 {
 				frame := api.WorkerShellData{
 					WorkerMessage: api.WorkerMessage{

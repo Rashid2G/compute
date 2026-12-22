@@ -159,11 +159,84 @@ func TestWorkerHostShell_CommandAndExitCode(t *testing.T) {
 	if !strings.Contains(out.String(), "HOST_OK") {
 		t.Fatalf("expected HOST_OK in output, got %q", out.String())
 	}
-	if strings.Contains(out.String(), "__COMPUTE_CMD_START_") {
-		t.Fatalf("expected start marker to be stripped from output, got %q", out.String())
-	}
 	if !gotExit || exitCode != 42 {
 		t.Fatalf("expected exit event with code 42, got gotExit=%t exitCode=%d", gotExit, exitCode)
+	}
+}
+
+func TestWorkerHostShell_DirectCommandEchoAndExit(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("host command shell test requires Linux")
+	}
+
+	s, _ := newInvitesTestServer(t)
+	ts := httptest.NewServer(s.mux)
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	client := &worker.Client{
+		Config: worker.Config{
+			ControlPlaneURL: ts.URL,
+			WorkerID:        "wrk-shell-direct",
+			Name:            "shell-direct-node",
+			PoolID:          "default",
+			HostControlMode: worker.HostControlFull,
+		},
+	}
+	go func() { _ = client.Run(ctx) }()
+	waitForWorkerConnected(t, s, "wrk-shell-direct", 5*time.Second)
+
+	runCmd := func(rawQuery string) (string, bool, int) {
+		t.Helper()
+		wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/v1/workers/wrk-shell-direct/shell?shell=/bin/sh&" + rawQuery
+		conn, _, err := websocket.Dial(ctx, wsURL, nil)
+		if err != nil {
+			t.Fatalf("dial worker shell ws (%s): %v", rawQuery, err)
+		}
+		defer conn.Close(websocket.StatusNormalClosure, "")
+
+		var out bytes.Buffer
+		gotExit := false
+		exitCode := -1
+		readCtx, cancelRead := context.WithTimeout(ctx, 5*time.Second)
+		defer cancelRead()
+		for {
+			msgType, data, rErr := conn.Read(readCtx)
+			if rErr != nil {
+				break
+			}
+			if msgType == websocket.MessageText && len(data) > 0 && data[0] == '{' {
+				var evt struct {
+					Type     string `json:"type"`
+					ExitCode int    `json:"exit_code"`
+				}
+				if json.Unmarshal(data, &evt) == nil && evt.Type == "exit" {
+					gotExit = true
+					exitCode = evt.ExitCode
+					continue
+				}
+			}
+			out.Write(data)
+		}
+		return out.String(), gotExit, exitCode
+	}
+
+	out, gotExit, code := runCmd("cmd=echo+HI")
+	if strings.TrimSpace(out) != "HI" {
+		t.Fatalf("expected output HI, got %q", out)
+	}
+	if !gotExit || code != 0 {
+		t.Fatalf("expected exit 0, got gotExit=%t code=%d", gotExit, code)
+	}
+
+	out, gotExit, code = runCmd("cmd=exit+42")
+	if out != "" {
+		t.Fatalf("expected empty output for exit 42, got %q", out)
+	}
+	if !gotExit || code != 42 {
+		t.Fatalf("expected exit 42, got gotExit=%t code=%d", gotExit, code)
 	}
 }
 
@@ -201,10 +274,7 @@ func TestWorkerHostShell_PipedExitEvent(t *testing.T) {
 	}
 	defer conn.Close(websocket.StatusNormalClosure, "")
 
-	// Brief delay before exit avoids a pre-existing drain race in
-	// internal/scheduler/shell.go where worker.shell.close closes relayConn
-	// before writeLoop drains queued worker.shell.data frames.
-	if err := conn.Write(ctx, websocket.MessageBinary, []byte("echo PIPE_OK; sleep 0.05; exit 7\n")); err != nil {
+	if err := conn.Write(ctx, websocket.MessageBinary, []byte("echo PIPE_OK; exit 7\n")); err != nil {
 		t.Fatalf("write piped script: %v", err)
 	}
 

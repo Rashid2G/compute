@@ -1662,6 +1662,10 @@ if [ -n "$PIN_SHA256" ]; then
 fi
 
 # Prepare unified worker home directory.
+FRESH_HOME=0
+if [ ! -d "$WORKER_HOME" ]; then
+  FRESH_HOME=1
+fi
 mkdir -p "$BIN_DIR" "$CONFIG_DIR" "$DATA_DIR"
 chmod 0700 "$CONFIG_DIR"
 
@@ -1686,7 +1690,15 @@ if [ -n "$CACERT" ]; then
   set -- "$@" --cacert "$CACERT"
 fi
 
-COMPUTE_JOIN_TOKEN="$COMPUTE_JOIN_TOKEN" "$INSTALL_BIN" "$@"
+if ! COMPUTE_JOIN_TOKEN="$COMPUTE_JOIN_TOKEN" "$INSTALL_BIN" "$@"; then
+  if [ "$FRESH_HOME" -eq 1 ]; then
+    if [ -n "$WORKER_HOME" ] && [ "$WORKER_HOME" != "/" ]; then
+      rm -rf "$WORKER_HOME"
+    fi
+    rm -f "$SYMLINK_BIN"
+  fi
+  exit 1
+fi
 
 # Write unified worker environment file (mode 0600).
 (

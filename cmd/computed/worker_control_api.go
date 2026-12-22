@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -18,7 +17,6 @@ import (
 	"github.com/Rashid2G/compute/internal/worker"
 	"github.com/Rashid2G/compute/pkg/api"
 	"github.com/coder/websocket"
-	"github.com/google/uuid"
 )
 
 const (
@@ -357,9 +355,10 @@ func (s *Server) handleWorkerShell(w http.ResponseWriter, r *http.Request, id st
 	exitEvent := hasCmd || r.URL.Query().Get("exit_event") == "1" || strings.EqualFold(r.URL.Query().Get("exit_event"), "true")
 
 	opts := scheduler.WorkerShellOptions{
-		Shell: strings.TrimSpace(r.URL.Query().Get("shell")),
-		Rows:  parseConsoleDimension(r.URL.Query().Get("rows"), defaultConsoleRows),
-		Cols:  parseConsoleDimension(r.URL.Query().Get("cols"), defaultConsoleCols),
+		Shell:   strings.TrimSpace(r.URL.Query().Get("shell")),
+		Command: cmdStr,
+		Rows:    parseConsoleDimension(r.URL.Query().Get("rows"), defaultConsoleRows),
+		Cols:    parseConsoleDimension(r.URL.Query().Get("cols"), defaultConsoleCols),
 	}
 	if termVal := strings.TrimSpace(r.URL.Query().Get("term")); termVal != "" {
 		opts.Env = map[string]string{"TERM": termVal}
@@ -398,24 +397,6 @@ func (s *Server) handleWorkerShell(w http.ResponseWriter, r *http.Request, id st
 		"has_command": hasCmd,
 		"remote_addr": r.RemoteAddr,
 	})
-
-	var startMarker []byte
-	if hasCmd {
-		token := uuid.NewString()
-		startMarker = []byte("__COMPUTE_CMD_START_" + token + "__")
-		execShell := opts.Shell
-		if execShell == "" {
-			execShell = "/bin/sh"
-		}
-		// Split the marker literal across printf arguments so PTY echo never matches it.
-		initCmd := fmt.Sprintf("stty -echo -onlcr 2>/dev/null; printf '%%s%%s\\n' '__COMPUTE_CMD_START_' '%s__'; exec %s -c %s\n",
-			token, shellQuote(execShell), shellQuote(cmdStr))
-		if _, wErr := session.Write([]byte(initCmd)); wErr != nil {
-			_ = session.Close()
-			_ = wsConn.Close(websocket.StatusInternalError, "failed to launch command")
-			return
-		}
-	}
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
@@ -459,48 +440,18 @@ func (s *Server) handleWorkerShell(w http.ResponseWriter, r *http.Request, id st
 		}
 	}()
 
-	// Worker PTY -> WebSocket
+	// Worker PTY/command output -> WebSocket
 	go func() {
 		buf := make([]byte, 32*1024)
-		markerSeen := !hasCmd
-		var preBuf []byte
 		for {
 			n, rErr := session.Read(buf)
 			if n > 0 {
-				chunk := buf[:n]
-				if !markerSeen {
-					preBuf = append(preBuf, chunk...)
-					if idx := bytes.Index(preBuf, startMarker); idx >= 0 {
-						after := preBuf[idx+len(startMarker):]
-						// Consume the trailing line ending (\r\n or \n) after the marker.
-						if bytes.HasPrefix(after, []byte("\r\n")) {
-							after = after[2:]
-							markerSeen = true
-						} else if bytes.HasPrefix(after, []byte("\n")) {
-							after = after[1:]
-							markerSeen = true
-						}
-						if markerSeen {
-							chunk = after
-							preBuf = nil
-						} else {
-							chunk = nil
-						}
-					} else {
-						chunk = nil
-					}
-				}
-				if len(chunk) > 0 {
-					if wErr := wsConn.Write(ctx, websocket.MessageBinary, chunk); wErr != nil {
-						ptyErrCh <- wErr
-						return
-					}
+				if wErr := wsConn.Write(ctx, websocket.MessageBinary, buf[:n]); wErr != nil {
+					ptyErrCh <- wErr
+					return
 				}
 			}
 			if rErr != nil {
-				if !markerSeen && len(preBuf) > 0 {
-					_ = wsConn.Write(ctx, websocket.MessageBinary, preBuf)
-				}
 				ptyErrCh <- rErr
 				return
 			}
