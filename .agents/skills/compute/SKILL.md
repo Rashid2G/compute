@@ -97,7 +97,7 @@ The host must be Linux with KVM and the Firecracker binary. Bootstrap the kernel
 internal SSH key before the first boot:
 
 ```bash
-./scripts/install.sh       # or: make setup
+./scripts/install.sh       # or: make install-systemd
 # Air-gapped/standalone alternative:
 ./bin/computed init --images --images-mode auto
 ```
