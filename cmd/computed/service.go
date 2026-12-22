@@ -529,7 +529,7 @@ func buildDefaultDaemonConfigMap(mode, listenAddr, publicURL, dataDir, firecrack
 		"defaults": map[string]any{
 			"vcpus":        1,
 			"memory_mb":    2048,
-			"disk_size_mb": config.DiskSize50GB,
+			"disk_size_mb": config.DefaultDiskSizeMB,
 			"image":        config.DefaultImageName,
 		},
 		"images": map[string]any{
