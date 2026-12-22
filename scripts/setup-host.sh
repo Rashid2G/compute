@@ -185,7 +185,7 @@ done
 # image bootstrap both use /var/lib/compute/images/ssh, not /var/lib/compute/ssh).
 $SUDO chmod 700 /var/lib/compute/images/ssh 2>/dev/null || true
 
-if [ ! -f /var/lib/compute/images/ssh/id_ed25519 ]; then
+if $SUDO test ! -f /var/lib/compute/images/ssh/id_ed25519; then
     if command -v ssh-keygen >/dev/null 2>&1; then
         $SUDO ssh-keygen -q -t ed25519 -N "" -f /var/lib/compute/images/ssh/id_ed25519 -C "compute@internal"
         $SUDO chmod 600 /var/lib/compute/images/ssh/id_ed25519

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -180,6 +181,23 @@ func ensureDataDirectories(cfg config.GlobalConfig) error {
 			continue
 		}
 		if err := os.MkdirAll(d.path, d.perm); err != nil {
+			if errors.Is(err, os.ErrPermission) {
+				var why string
+				if cfg.ConfigPath != "" {
+					why = fmt.Sprintf("resolved config %q configures paths under a directory that is not writable by the current user", cfg.ConfigPath)
+				} else {
+					why = fmt.Sprintf("%s is not writable by the current user", d.path)
+				}
+				return fmt.Errorf(
+					"create directory %s: %w\n"+
+						"  Why: %s.\n"+
+						"  Fix (choose one):\n"+
+						"    1. Run with root privileges:    sudo make dev (or sudo ./bin/computed ...)\n"+
+						"    2. Install as a systemd unit:   sudo computed service install\n"+
+						"    3. Use user-writable paths:     pass -config with local paths, or override COMPUTE_DB_PATH / COMPUTE_IMAGES_DIR / COMPUTE_VMS_DIR / COMPUTE_SSH_KEY_PATH",
+					d.path, err, why,
+				)
+			}
 			return fmt.Errorf("create directory %s: %w", d.path, err)
 		}
 	}
