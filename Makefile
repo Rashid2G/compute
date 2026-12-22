@@ -1,7 +1,7 @@
 .PHONY: help \
 	build build-ui build-all dev dev-ui fmt typegen web-deps \
 	check vet test test-race test-web test-features validate-compose bench smoke preflight \
-	install uninstall install-systemd uninstall-systemd host-prepare host-unprepare build-images clean-images \
+	install uninstall install-systemd uninstall-systemd admin-password host-prepare host-unprepare build-images clean-images \
 	up down up-master down-master up-worker down-worker \
 	clean clean-vms clean-all purge
 
@@ -200,6 +200,9 @@ uninstall-systemd: ## Revert install-systemd: stop/remove service, sysctls, conf
 		echo "Removed $(SYSCONFDIR)/compute.env"; \
 	fi
 	@$(MAKE) uninstall
+
+admin-password: ## Prompt for a new admin password, write it to the daemon env file, and (after confirmation) restart computed
+	./scripts/set-admin-password.sh
 
 host-prepare: ## Load kernel modules and persist Compute sysctls for boot (requires root)
 	$(SUDO) ./scripts/host-prepare.sh

@@ -526,7 +526,7 @@ The host bridge (`mft3br0`) and currently loaded kernel modules are not torn dow
 | `bridge` readiness failure | The daemon creates `mft3br0`; check `docker compose logs computed` for NET_ADMIN or permission errors, and run `scripts/host-prepare.sh`. |
 | Healthcheck fails with specific `COMPUTE_BIND_ADDRESS` | Set `COMPUTE_HEALTHCHECK_HOST` in `.env` to match `COMPUTE_BIND_ADDRESS`. |
 | Port 18080/80/53 already in use | Change `COMPUTE_API_PORT` in `.env`, or stop the conflicting service (systemd-resolved for 53). |
-| Login fails right after install | Default loopback credentials are `admin` / `admin`; override `COMPUTE_ADMIN_PASSWORD` in `.env` and restart `computed` when needed. |
+| Login fails right after install | Default loopback credentials are `admin` / `admin`; override `COMPUTE_ADMIN_PASSWORD` in `.env` and restart `computed` when needed. `make admin-password` prompts for a new password, updates the env file (systemd or Compose), and asks before restarting the daemon. |
 | SSH connection refused / terminal dial failed | Inspect `./data/vms/<sandbox_id>/firecracker.log` to check whether the guest kernel booted and `sshd` started. Verify `./data/images/ssh/id_ed25519` exists with `0600` permissions. |
 
 ### Key Filesystem Paths for Investigation & Debugging
