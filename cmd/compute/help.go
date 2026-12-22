@@ -337,7 +337,7 @@ Usage:
   compute node uncordon <id|name>
   compute node drain <id|name>
   compute node migrate <id|name> [--target-worker <id|name>] [--target-pool <id|name>] [--cordon=true|false]
-  compute node rollback <id|name> [--uninstall-host=true|false] [--keep-data] [--keep-record] [--json]
+  compute node rollback <id|name> [--uninstall-host=true|false] [--keep-data] [--keep-record] [--yes|-y] [--json]
   compute node revoke <id|name> [--json]
   compute node delete <id|name>
   compute node token create [--pool <pool>] [--name <worker-name>]

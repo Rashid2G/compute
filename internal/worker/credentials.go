@@ -242,6 +242,9 @@ func JoinCluster(ctx context.Context, opts JoinOptions) (*NodeCredentials, error
 	}
 
 	caps := DetectCapabilities()
+	if ip := DetectUnderlayIP(opts.ControlPlaneURL); ip != "" {
+		caps["underlay_ip"] = ip
+	}
 	caps["protocol_version"] = ProtocolVersion
 	caps["features"] = append([]string(nil), DefaultWorkerFeatures...)
 	caps["jailer_enabled"] = opts.JailerEnabled

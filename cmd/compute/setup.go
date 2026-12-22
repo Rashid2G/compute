@@ -99,14 +99,15 @@ func runSetupStatus(ctx context.Context, c *client.DaemonClient, args []string, 
 	wait := fs.Bool("wait", false, "Wait until background setup finishes")
 	jsonOut := fs.Bool("json", false, "Output raw JSON")
 	interval := fs.Duration("interval", 2*time.Second, "Polling interval when --wait is set")
-	_ = fs.Parse(args)
+	_ = fs.Parse(reorderFlagsFirst(args, map[string]bool{"interval": true}))
 
-	st, err := pollSetupStatus(ctx, c, *wait, *interval, *jsonOut, stdout)
+	wantJSON := shouldJSON(*jsonOut)
+	st, err := pollSetupStatus(ctx, c, *wait, *interval, wantJSON, stdout)
 	if err != nil {
 		fmt.Fprintf(stderr, "Error: %v\n", err)
 		os.Exit(1)
 	}
-	if *jsonOut {
+	if wantJSON {
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(st)
@@ -123,21 +124,22 @@ func runSetupRetry(ctx context.Context, c *client.DaemonClient, args []string, s
 	wait := fs.Bool("wait", false, "Wait until background setup finishes")
 	jsonOut := fs.Bool("json", false, "Output raw JSON")
 	interval := fs.Duration("interval", 2*time.Second, "Polling interval when --wait is set")
-	_ = fs.Parse(args)
+	_ = fs.Parse(reorderFlagsFirst(args, map[string]bool{"interval": true}))
 
+	wantJSON := shouldJSON(*jsonOut)
 	st, err := c.TriggerSetupBootstrap(ctx)
 	if err != nil {
 		fmt.Fprintf(stderr, "Error triggering setup bootstrap: %v\n", err)
 		os.Exit(1)
 	}
 	if *wait {
-		st, err = pollSetupStatus(ctx, c, true, *interval, *jsonOut, stdout)
+		st, err = pollSetupStatus(ctx, c, true, *interval, wantJSON, stdout)
 		if err != nil {
 			fmt.Fprintf(stderr, "Error: %v\n", err)
 			os.Exit(1)
 		}
 	}
-	if *jsonOut {
+	if wantJSON {
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(st)

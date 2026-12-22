@@ -226,10 +226,22 @@ func handleAuthCommand(ctx context.Context, client *DaemonClient, args []string)
 		fmt.Printf("Signup successful for %s! You can now log in with: compute auth login\n", *email)
 
 	case "whoami", "me":
+		fs := flag.NewFlagSet("auth whoami", flag.ContinueOnError)
+		fs.SetOutput(os.Stderr)
+		asJSON := fs.Bool("json", false, "Output user as JSON")
+		if err := fs.Parse(reorderFlagsFirst(subArgs, nil)); err != nil {
+			os.Exit(1)
+		}
 		me, err := client.GetMe(ctx)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v (Are you logged in?)\n", err)
 			os.Exit(1)
+		}
+		if shouldJSON(*asJSON) {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(me)
+			return
 		}
 
 		userObj, _ := me["user"].(map[string]interface{})
@@ -250,10 +262,29 @@ func handleAuthCommand(ctx context.Context, client *DaemonClient, args []string)
 
 	case "keys":
 		if len(subArgs) == 0 || subArgs[0] == "list" || subArgs[0] == "ls" {
+			var listArgs []string
+			if len(subArgs) > 1 {
+				listArgs = subArgs[1:]
+			}
+			fs := flag.NewFlagSet("auth keys list", flag.ContinueOnError)
+			fs.SetOutput(os.Stderr)
+			asJSON := fs.Bool("json", false, "Output API keys as JSON")
+			if err := fs.Parse(reorderFlagsFirst(listArgs, nil)); err != nil {
+				os.Exit(1)
+			}
 			keys, err := client.ListAPIKeys(ctx)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "Error listing API keys: %v\n", err)
 				os.Exit(1)
+			}
+			if shouldJSON(*asJSON) {
+				if keys == nil {
+					keys = []map[string]interface{}{}
+				}
+				enc := json.NewEncoder(os.Stdout)
+				enc.SetIndent("", "  ")
+				_ = enc.Encode(keys)
+				return
 			}
 			if len(keys) == 0 {
 				fmt.Println("No API keys found. Create one with: compute auth keys create --name <name>")
