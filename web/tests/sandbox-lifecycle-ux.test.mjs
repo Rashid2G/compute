@@ -872,6 +872,9 @@ function createMockServer() {
     setUserRole: (role) => {
       currentUserRole = role;
     },
+    addVMs: (items) => {
+      vms = [...vms, ...items];
+    },
   };
 }
 
@@ -964,6 +967,7 @@ test('Compute branding, self-hosted lifecycle UX, Milestone 3 Sandboxes, Raw Ter
     bulkCreateCalls,
     bulkActionCalls,
     setUserRole,
+    addVMs,
   } = createMockServer();
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
@@ -1612,6 +1616,118 @@ test('Compute branding, self-hosted lifecycle UX, Milestone 3 Sandboxes, Raw Ter
         2000,
         "inline validation shown",
       );
+    });
+
+    await t.test('Docked sandbox detail drawer stays visible in viewport with many VMs and supports tabs, minimize, and maximize', async () => {
+      const extraVMs = [];
+      for (let i = 1; i <= 18; i++) {
+        extraVMs.push({
+          id: `vm-many-${i}`,
+          internal_id: `ins_many_${String(i).padStart(2, '0')}`,
+          name: `sbx-many-${String(i).padStart(2, '0')}`,
+          status: 'running',
+          runtime: 'podman',
+          vcpus: 1,
+          memory_mb: 512,
+          disk_mb: 10240,
+          ip_address: `10.0.0.${50 + i}`,
+          worker_id: 'wkr_local',
+          pool_id: 'default',
+          created_at: new Date().toISOString(),
+        });
+      }
+      addVMs(extraVMs);
+
+      await cdp.evalJS(`window.location.hash = '#/instances'; window.location.reload();`);
+      await waitFor(
+        cdp,
+        `window.location.hash === '#/instances' && document.body.innerText.includes('sbx-many-18')`,
+        5000,
+        'many sandboxes rendered',
+      );
+
+      // Ensure page is taller than viewport and scrolled to the very top
+      await cdp.evalJS(`window.scrollTo(0, 0)`);
+      const layoutBefore = await cdp.evalJS(`({
+        scrollHeight: document.documentElement.scrollHeight,
+        innerHeight: window.innerHeight,
+        scrollY: window.scrollY
+      })`);
+      assert(
+        layoutBefore.scrollHeight > layoutBefore.innerHeight,
+        `Expected page (${layoutBefore.scrollHeight}px) to overflow viewport (${layoutBefore.innerHeight}px)`,
+      );
+
+      // Click the first VM row at the top of the table
+      await cdp.evalJS(`Array.from(document.querySelectorAll('tbody tr')).find(r => r.innerText.includes('sbx-many-01')).click()`);
+      await waitFor(cdp, `document.querySelector('[data-testid="sandbox-detail-panel"]') !== null`, 3000, 'docked drawer opened');
+      await sleep(180);
+
+      // Verify drawer is immediately visible in the viewport without scrolling
+      const panelRect = await cdp.evalJS(`(() => {
+        const el = document.querySelector('[data-testid="sandbox-detail-panel"]');
+        const r = el.getBoundingClientRect();
+        return {
+          top: r.top,
+          bottom: r.bottom,
+          height: r.height,
+          innerHeight: window.innerHeight,
+          mode: el.getAttribute('data-panel-mode'),
+        };
+      })()`);
+      assert.equal(panelRect.mode, 'docked', 'Drawer should open in docked mode');
+      assert(
+        panelRect.top >= 0 && panelRect.bottom <= panelRect.innerHeight + 2 && panelRect.height >= 200,
+        `Expected docked drawer to be visible inside viewport without scrolling, got ${JSON.stringify(panelRect)}`,
+      );
+
+      // Clicking a second VM opens a session tab bar for quick switching
+      await cdp.evalJS(`Array.from(document.querySelectorAll('tbody tr')).find(r => r.innerText.includes('sbx-many-02')).click()`);
+      await waitFor(
+        cdp,
+        `document.querySelectorAll('[data-testid="sandbox-detail-panel"] [role="tab"]').length >= 2`,
+        3000,
+        'multiple session tabs rendered',
+      );
+
+      // Minimize collapses the drawer body while keeping the bar visible
+      await cdp.evalJS(`document.querySelector('[data-testid="sandbox-detail-panel"] button[aria-label="Minimize panel"]').click()`);
+      await waitFor(
+        cdp,
+        `document.querySelector('[data-testid="sandbox-detail-panel"]').getAttribute('data-panel-mode') === 'minimized'`,
+        2000,
+        'drawer minimized',
+      );
+      const minimizedHeight = await cdp.evalJS(`document.querySelector('[data-testid="sandbox-detail-panel"]').getBoundingClientRect().height`);
+      assert(minimizedHeight < 140, `Expected minimized drawer height < 140px, got ${minimizedHeight}`);
+
+      // Maximize expands the drawer into full-viewport mode
+      await cdp.evalJS(`document.querySelector('[data-testid="sandbox-detail-panel"] button[aria-label="Maximize panel"]').click()`);
+      await waitFor(
+        cdp,
+        `document.querySelector('[data-testid="sandbox-detail-panel"]').getAttribute('data-panel-mode') === 'expanded'`,
+        2000,
+        'drawer expanded',
+      );
+      const expandedRect = await cdp.evalJS(`(() => {
+        const r = document.querySelector('[data-testid="sandbox-detail-panel"]').getBoundingClientRect();
+        return { height: r.height, innerHeight: window.innerHeight };
+      })()`);
+      assert(
+        expandedRect.height > expandedRect.innerHeight * 0.8,
+        `Expected expanded drawer to fill viewport height, got ${JSON.stringify(expandedRect)}`,
+      );
+
+      // Restore docked mode and close tab
+      await cdp.evalJS(`document.querySelector('[data-testid="sandbox-detail-panel"] button[aria-label="Restore docked panel"]').click()`);
+      await waitFor(
+        cdp,
+        `document.querySelector('[data-testid="sandbox-detail-panel"]').getAttribute('data-panel-mode') === 'docked'`,
+        2000,
+        'drawer restored to docked',
+      );
+      await cdp.evalJS(`document.querySelector('[data-testid="sandbox-detail-panel"] button[aria-label="Close detail panel"]').click()`);
+      await waitFor(cdp, `document.querySelector('[data-testid="sandbox-detail-panel"]') === null`, 2000, 'drawer closed');
     });
   } finally {
     try { cdp.close(); } catch {}

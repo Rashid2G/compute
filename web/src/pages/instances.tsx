@@ -4,6 +4,7 @@ import {
   Camera,
   Check,
   ChevronDown,
+  ChevronUp,
   Copy,
   Cpu,
   ExternalLink,
@@ -11,6 +12,8 @@ import {
   HardDrive,
   HelpCircle,
   Loader2,
+  Maximize2,
+  Minimize2,
   MoreHorizontal,
   Network,
   Pause,
@@ -198,12 +201,80 @@ export function InstancesPage({
     return map;
   }, [networks]);
 
-  // Track persisted terminal session VM IDs across card clicks
+  // Track selected sandbox & persisted terminal session VM IDs across row clicks
+  const [selectedVMId, setSelectedVMId] = useState<string | null>(null);
   const [persistedTerminalVMIds, setPersistedTerminalVMIds] = useState<string[]>([]);
+  const [panelMode, setPanelMode] = useState<'docked' | 'expanded' | 'minimized'>('docked');
+  const [drawerHeight, setDrawerHeight] = useState<number>(360);
+  const [isResizingDrawer, setIsResizingDrawer] = useState(false);
+
   const selectSandbox = useCallback((id: string) => {
     setSelectedVMId(id);
     setPersistedTerminalVMIds((prev) => (prev.includes(id) ? prev : [...prev, id]));
+    setPanelMode((prev) => (prev === 'minimized' ? 'docked' : prev));
   }, []);
+
+  const closeTerminalTab = useCallback(
+    (id: string) => {
+      setPersistedTerminalVMIds((prev) => {
+        const next = prev.filter((item) => item !== id);
+        if (selectedVMId === id) {
+          const idx = prev.indexOf(id);
+          const fallback = next[Math.min(idx, next.length - 1)] ?? null;
+          setSelectedVMId(fallback);
+          if (!fallback) {
+            setPanelMode('docked');
+          }
+        }
+        return next;
+      });
+    },
+    [selectedVMId],
+  );
+
+  const closeDetailPanel = useCallback(() => {
+    setSelectedVMId(null);
+    setPanelMode('docked');
+  }, []);
+
+  const handleDrawerResizeStart = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (panelMode !== 'docked') return;
+      e.preventDefault();
+      const startY = e.clientY;
+      const startHeight = drawerHeight;
+      setIsResizingDrawer(true);
+
+      const onPointerMove = (moveEvent: PointerEvent) => {
+        const delta = startY - moveEvent.clientY;
+        const maxHeight = Math.max(320, window.innerHeight - 160);
+        const nextHeight = Math.min(maxHeight, Math.max(200, startHeight + delta));
+        setDrawerHeight(nextHeight);
+      };
+
+      const onPointerUp = () => {
+        setIsResizingDrawer(false);
+        window.removeEventListener('pointermove', onPointerMove);
+        window.removeEventListener('pointerup', onPointerUp);
+      };
+
+      window.addEventListener('pointermove', onPointerMove);
+      window.addEventListener('pointerup', onPointerUp);
+    },
+    [drawerHeight, panelMode],
+  );
+
+  useEffect(() => {
+    if (panelMode !== 'expanded') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('.xterm')) return;
+      setPanelMode('docked');
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [panelMode]);
 
   const workerNameById = useMemo(() => {
     const map: Record<string, string> = {};
@@ -228,7 +299,6 @@ export function InstancesPage({
   const [stopConfirmTargets, setStopConfirmTargets] = useState<VM[] | null>(null);
 
   // Selected sandbox detail view state
-  const [selectedVMId, setSelectedVMId] = useState<string | null>(null);
   const [terminalUser, setTerminalUser] = useState<'compute' | 'root'>('compute');
   const terminalRef = useRef<SSHTerminalHandle | null>(null);
   const [restartingId, setRestartingId] = useState<string | null>(null);
@@ -278,6 +348,14 @@ export function InstancesPage({
   const selectedVM = useMemo(
     () => vms.find((v) => v.id === selectedVMId) ?? null,
     [vms, selectedVMId],
+  );
+
+  const openTerminalTabs = useMemo(
+    () =>
+      persistedTerminalVMIds
+        .map((id) => vms.find((v) => v.id === id))
+        .filter((vm): vm is VM => Boolean(vm)),
+    [persistedTerminalVMIds, vms],
   );
 
   const liveOptionsTarget = useMemo(
@@ -1167,7 +1245,9 @@ export function InstancesPage({
                       onClick={() => selectSandbox(vm.id)}
                       className={cn(
                         'cursor-pointer transition-colors',
-                        isSelected ? 'bg-selected/75' : 'hover:bg-muted/40',
+                        isSelected
+                          ? 'bg-selected/75 shadow-[inset_3px_0_0_0_var(--primary)]'
+                          : 'hover:bg-muted/40',
                       )}
                     >
                       <td
@@ -1548,15 +1628,96 @@ export function InstancesPage({
         </div>
       </div>
 
-      {/* Streamlined Sandbox Detail View - Pure Terminal View */}
+      {/* Docked Sandbox Terminal Drawer — stays visible in the viewport regardless of table length */}
       {selectedVM && (
-        <div
-          data-testid="sandbox-detail-panel"
-          className="border border-border bg-background shadow-xs"
-        >
-          {/* Streamlined Terminal Top Bar */}
-          <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-border bg-muted/20 px-4 py-2.5">
-            <div className="flex flex-wrap items-center gap-2 min-w-0">
+        <>
+          {panelMode === 'expanded' && (
+            <div
+              className="fixed inset-0 z-40 bg-black/55 backdrop-blur-[1px]"
+              onClick={() => setPanelMode('docked')}
+              aria-hidden="true"
+            />
+          )}
+          <div
+            data-testid="sandbox-detail-panel"
+            data-panel-mode={panelMode}
+            className={cn(
+              'flex flex-col border border-border border-t-2 border-t-primary bg-background',
+              panelMode === 'expanded'
+                ? 'fixed inset-4 sm:inset-6 z-50 shadow-2xl'
+                : 'sticky bottom-0 z-30 shadow-[0_-12px_36px_-8px_rgba(0,0,0,0.45)] dark:shadow-[0_-16px_44px_-8px_rgba(0,0,0,0.75)]',
+              isResizingDrawer && 'select-none',
+            )}
+          >
+            {/* Drag-to-resize handle (docked mode only) */}
+            {panelMode === 'docked' && (
+              <div
+                role="separator"
+                aria-orientation="horizontal"
+                aria-label="Resize sandbox panel"
+                title="Drag to resize panel (double-click to reset)"
+                onPointerDown={handleDrawerResizeStart}
+                onDoubleClick={() => setDrawerHeight(360)}
+                className="group flex h-2 w-full cursor-ns-resize items-center justify-center bg-muted/20 hover:bg-primary/15 transition-colors"
+              >
+                <span className="h-0.5 w-10 rounded-full bg-border group-hover:bg-primary transition-colors" />
+              </div>
+            )}
+
+            {/* Open Sandbox Session Tabs (shown when multiple sandboxes have been opened) */}
+            {openTerminalTabs.length > 1 && (
+              <div
+                role="tablist"
+                aria-label="Open sandbox sessions"
+                className="flex items-center gap-1 overflow-x-auto border-b border-border bg-muted/30 px-2 pt-1"
+              >
+                {openTerminalTabs.map((tabVM) => {
+                  const isActiveTab = tabVM.id === selectedVM.id;
+                  return (
+                    <div
+                      key={tabVM.id}
+                      role="tab"
+                      aria-selected={isActiveTab}
+                      onClick={() => selectSandbox(tabVM.id)}
+                      className={cn(
+                        'group flex max-w-[200px] shrink-0 cursor-pointer items-center gap-1.5 border px-2.5 py-1 font-mono text-[11px] transition-colors',
+                        isActiveTab
+                          ? '-mb-px border-border border-b-background bg-background text-foreground font-medium'
+                          : 'border-transparent text-muted-foreground hover:bg-muted/50 hover:text-foreground',
+                      )}
+                    >
+                      <span
+                        className={cn(
+                          'h-1.5 w-1.5 shrink-0',
+                          tabVM.status === 'running' && 'bg-success',
+                          tabVM.status === 'paused' && 'bg-warning',
+                          (tabVM.status === 'stopped' || tabVM.status === 'created') &&
+                            'bg-muted-foreground',
+                          tabVM.status === 'failed' && 'bg-destructive',
+                        )}
+                      />
+                      <span className="truncate">{tabVM.name}</span>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          closeTerminalTab(tabVM.id);
+                        }}
+                        aria-label={`Close ${tabVM.name} tab`}
+                        title={`Close ${tabVM.name} session`}
+                        className="ml-0.5 flex h-4 w-4 shrink-0 items-center justify-center text-muted-foreground opacity-60 hover:bg-muted hover:text-foreground hover:opacity-100 transition-opacity"
+                      >
+                        <X className="h-2.5 w-2.5" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Streamlined Terminal Top Bar */}
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/20 px-3 py-1.5">
+            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
               <span className="flex h-6 w-6 shrink-0 items-center justify-center border border-border bg-background text-primary">
                 <Terminal className="h-3.5 w-3.5" />
               </span>
@@ -1658,13 +1819,13 @@ export function InstancesPage({
             </div>
 
             {/* Actions Toolbar */}
-            <div className="flex flex-wrap items-center gap-1.5">
+            <div className="ml-auto flex flex-wrap items-center gap-1">
               {selectedVM.status === 'running' && (
                 <>
                   <button
                     type="button"
                     onClick={() => terminalRef.current?.reconnect()}
-                    className="inline-flex h-7 items-center gap-1 border border-border bg-background px-2.5 font-mono text-[11px] text-foreground hover:border-primary transition-colors"
+                    className="inline-flex h-7 items-center gap-1 border border-border bg-background px-2 font-mono text-[11px] text-foreground hover:border-primary transition-colors"
                     title="Reconnect SSH terminal session"
                   >
                     <RotateCcw className="h-3 w-3" />
@@ -1673,7 +1834,7 @@ export function InstancesPage({
                   <button
                     type="button"
                     onClick={() => openConsoleWindow(selectedVM.id)}
-                    className="inline-flex h-7 items-center gap-1 border border-border bg-background px-2.5 font-mono text-[11px] text-foreground hover:border-primary transition-colors"
+                    className="inline-flex h-7 items-center gap-1 border border-border bg-background px-2 font-mono text-[11px] text-foreground hover:border-primary transition-colors"
                     title="Open raw runtime console (QEMU/Podman/Firecracker)"
                   >
                     <Terminal className="h-3 w-3" />
@@ -1688,7 +1849,7 @@ export function InstancesPage({
                         terminalUser,
                       )
                     }
-                    className="inline-flex h-7 items-center gap-1 border border-border bg-background px-2.5 font-mono text-[11px] text-foreground hover:border-primary transition-colors"
+                    className="inline-flex h-7 items-center gap-1 border border-border bg-background px-2 font-mono text-[11px] text-foreground hover:border-primary transition-colors"
                     title="Open terminal in a separate window"
                   >
                     <ExternalLink className="h-3 w-3" />
@@ -1702,7 +1863,7 @@ export function InstancesPage({
                 <button
                   type="button"
                   onClick={() => setStopConfirmTargets([selectedVM])}
-                  className="inline-flex h-7 items-center gap-1 border border-warning/40 bg-warning/10 px-2.5 font-mono text-[11px] font-medium text-warning hover:bg-warning hover:text-[#1c1400] transition-colors"
+                  className="inline-flex h-7 items-center gap-1 border border-warning/40 bg-warning/10 px-2 font-mono text-[11px] font-medium text-warning hover:bg-warning hover:text-[#1c1400] transition-colors"
                   title="Stop sandbox"
                 >
                   <Square className="h-3 w-3" />
@@ -1714,7 +1875,7 @@ export function InstancesPage({
               <button
                 type="button"
                 onClick={() => setOptionsTarget(selectedVM)}
-                className="inline-flex h-7 items-center gap-1.5 border border-primary/50 bg-primary/10 px-2.5 font-mono text-[11px] font-medium text-primary hover:bg-primary hover:text-primary-foreground transition-colors"
+                className="inline-flex h-7 items-center gap-1 border border-primary/50 bg-primary/10 px-2 font-mono text-[11px] font-medium text-primary hover:bg-primary hover:text-primary-foreground transition-colors"
                 title="View all sandbox options, compute specs, volumes, network & settings in one place"
               >
                 <SlidersHorizontal className="h-3 w-3" />
@@ -1818,10 +1979,48 @@ export function InstancesPage({
                 </DropdownMenuContent>
               </DropdownMenu>
 
+              {/* Minimize / Restore Docked Drawer */}
+              <button
+                type="button"
+                onClick={() =>
+                  setPanelMode((prev) =>
+                    prev === 'minimized' ? 'docked' : 'minimized',
+                  )
+                }
+                className="flex h-7 w-7 items-center justify-center border border-border text-muted-foreground hover:text-foreground hover:border-border/80 transition-colors"
+                title={panelMode === 'minimized' ? 'Restore panel' : 'Minimize panel'}
+                aria-label={panelMode === 'minimized' ? 'Restore panel' : 'Minimize panel'}
+              >
+                {panelMode === 'minimized' ? (
+                  <ChevronUp className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                )}
+              </button>
+
+              {/* Expand / Restore Full-Screen Panel */}
+              <button
+                type="button"
+                onClick={() =>
+                  setPanelMode((prev) =>
+                    prev === 'expanded' ? 'docked' : 'expanded',
+                  )
+                }
+                className="flex h-7 w-7 items-center justify-center border border-border text-muted-foreground hover:text-foreground hover:border-border/80 transition-colors"
+                title={panelMode === 'expanded' ? 'Restore docked panel' : 'Maximize panel'}
+                aria-label={panelMode === 'expanded' ? 'Restore docked panel' : 'Maximize panel'}
+              >
+                {panelMode === 'expanded' ? (
+                  <Minimize2 className="h-3.5 w-3.5" />
+                ) : (
+                  <Maximize2 className="h-3.5 w-3.5" />
+                )}
+              </button>
+
               {/* Close Detail Panel */}
               <button
                 type="button"
-                onClick={() => setSelectedVMId(null)}
+                onClick={closeDetailPanel}
                 className="flex h-7 w-7 items-center justify-center border border-border text-muted-foreground hover:text-foreground hover:border-border/80 transition-colors"
                 title="Close terminal panel"
                 aria-label="Close detail panel"
@@ -1832,12 +2031,27 @@ export function InstancesPage({
           </div>
 
           {/* Pure Interactive SSH Terminal - No Bloat Below */}
-          <div>
+          <div
+            className={cn(
+              panelMode === 'minimized' && 'hidden',
+              panelMode === 'expanded' && 'flex-1 min-h-0 flex flex-col',
+            )}
+          >
             {selectedVM.status === 'running' ||
             selectedVM.status === 'running_startup_script' ||
             selectedVM.status === 'running_build_script' ||
             selectedVM.status === 'running_build_command' ? (
-              <div className="flex flex-col h-[420px] w-full bg-[#0a0a0a]">
+              <div
+                style={
+                  panelMode === 'docked'
+                    ? { height: `${drawerHeight}px` }
+                    : undefined
+                }
+                className={cn(
+                  'flex flex-col w-full bg-[#0a0a0a]',
+                  panelMode === 'expanded' && 'flex-1 min-h-0',
+                )}
+              >
                 {(selectedVM.status === 'running_startup_script' ||
                   selectedVM.status === 'running_build_script' ||
                   selectedVM.status === 'running_build_command') && (
@@ -1932,6 +2146,7 @@ export function InstancesPage({
             )}
           </div>
         </div>
+        </>
       )}
 
       {/* Stop confirmation dialog */}
