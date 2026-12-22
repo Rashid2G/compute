@@ -17,6 +17,13 @@ import (
 )
 
 func handleSetupCommand(ctx context.Context, c *client.DaemonClient, args []string) {
+	if len(args) > 0 {
+		switch strings.ToLower(strings.TrimSpace(args[0])) {
+		case "-h", "--help", "help":
+			printSetupUsage(os.Stdout)
+			return
+		}
+	}
 	sub := "status"
 	subArgs := args
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {

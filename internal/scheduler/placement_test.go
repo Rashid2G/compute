@@ -145,6 +145,14 @@ func TestSelectNodeForSandbox_ConstraintsAndExclusion(t *testing.T) {
 			AllocatedMemMB: 32768,
 		},
 		{
+			ID:             "wrk-default",
+			Name:           "default-node",
+			PoolID:         "default",
+			Status:         "ready",
+			AllocatedVCPUs: 8,
+			AllocatedMemMB: 16384,
+		},
+		{
 			ID:             "wrk-gpu",
 			Name:           "gpu-node",
 			PoolID:         "gpu",
@@ -157,13 +165,13 @@ func TestSelectNodeForSandbox_ConstraintsAndExclusion(t *testing.T) {
 
 	req := SandboxPlacementRequest{VCPUs: 1, MemoryMB: 512, DiskMB: 1024}
 
-	// Automatic placement skips cordoned, draining, and offline nodes
+	// Automatic placement skips cordoned, draining, offline, and dedicated custom-pool nodes
 	chosen, err := SelectNodeForSandbox(ctx, workers, local, req, p)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if chosen.ID != "wrk-gpu" {
-		t.Fatalf("expected wrk-gpu, got %s", chosen.ID)
+	if chosen.ID != "wrk-default" {
+		t.Fatalf("expected wrk-default, got %s", chosen.ID)
 	}
 
 	// Explicit pool constraint succeeds for gpu, fails for missing pool
@@ -199,6 +207,7 @@ func TestSelectNodeForSandbox_ConstraintsAndExclusion(t *testing.T) {
 
 	// Label filtering
 	lblReq := req
+	lblReq.PoolID = "gpu"
 	lblReq.Labels = map[string]string{"tier": "gpu"}
 	chosen, err = SelectNodeForSandbox(ctx, workers, local, lblReq, p)
 	if err != nil || chosen.ID != "wrk-gpu" {

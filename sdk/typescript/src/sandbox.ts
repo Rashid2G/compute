@@ -95,20 +95,22 @@ export class Sandbox {
 
   private readonly host: string;
   private readonly apiKey?: string;
+  private readonly timeout?: number;
 
-  constructor(id: string, host: string, apiKey?: string) {
+  constructor(id: string, host: string, apiKey?: string, timeout?: number) {
     this.id = id;
-    this.host = host.replace(/\/$/, '');
+    this.host = host.replace(/\/+$/, '');
     this.apiKey = apiKey;
+    this.timeout = timeout;
     this.commands = new Commands(this);
     this.files = new Filesystem(this);
     this.process = new ProcessManager(this);
   }
 
   static async create(options: SandboxCreateOptions = {}): Promise<Sandbox> {
-    const host = options.host || (typeof process !== 'undefined' ? process.env.COMPUTE_HOST || process.env.COMPUTE_DAEMON : '') || 'http://127.0.0.1:18080';
-    const normalizedHost = host.startsWith('http') ? host : `http://${host}`;
-    const apiKey = options.apiKey || (typeof process !== 'undefined' ? process.env.COMPUTE_API_KEY : undefined);
+    const rawHost = (options.host || (typeof process !== 'undefined' ? process.env.COMPUTE_HOST || process.env.COMPUTE_DAEMON : '') || 'http://127.0.0.1:18080').trim();
+    const normalizedHost = (rawHost.startsWith('http://') || rawHost.startsWith('https://') ? rawHost : `http://${rawHost}`).replace(/\/+$/, '');
+    const apiKey = (options.apiKey || (typeof process !== 'undefined' ? process.env.COMPUTE_API_KEY : undefined) || '').trim() || undefined;
 
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (apiKey) {
@@ -116,12 +118,19 @@ export class Sandbox {
       headers['X-API-Key'] = apiKey;
     }
 
+    const signal = options.timeout && options.timeout > 0 && typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+      ? AbortSignal.timeout(options.timeout * 1000)
+      : undefined;
+
     // 1. Create sandbox
     const createRes = await fetch(`${normalizedHost}/api/v1/sandboxes`, {
       method: 'POST',
       headers,
+      signal,
       body: JSON.stringify({
         template: options.template,
+        image: options.image,
+        runtime: options.runtime,
         tier: options.tier,
         vcpus: options.vcpus,
         memory_mb: options.memoryMb,
@@ -142,25 +151,40 @@ export class Sandbox {
     const data = await createRes.json();
     const sandboxId = data.id;
 
-    // 2. Run sandbox
-    const runRes = await fetch(`${normalizedHost}/api/v1/sandboxes/${sandboxId}/run`, {
-      method: 'POST',
-      headers,
-    });
+    // 2. Run sandbox; clean up the created sandbox if boot fails to avoid leaks.
+    try {
+      const runRes = await fetch(`${normalizedHost}/api/v1/sandboxes/${sandboxId}/run`, {
+        method: 'POST',
+        headers,
+        signal,
+      });
 
-    if (!runRes.ok) {
-      const errText = await runRes.text();
-      throw new Error(`Failed to start sandbox (${runRes.status}): ${errText}`);
+      if (!runRes.ok) {
+        const errText = await runRes.text();
+        throw new Error(`Failed to start sandbox (${runRes.status}): ${errText}`);
+      }
+    } catch (err) {
+      if (sandboxId) {
+        try {
+          await fetch(`${normalizedHost}/api/v1/sandboxes/${sandboxId}`, {
+            method: 'DELETE',
+            headers,
+          });
+        } catch {
+          // Best-effort cleanup
+        }
+      }
+      throw err;
     }
 
-    return new Sandbox(sandboxId, normalizedHost, apiKey);
+    return new Sandbox(sandboxId, normalizedHost, apiKey, options.timeout);
   }
 
-  static connect(id: string, options: { host?: string; apiKey?: string } = {}): Sandbox {
-    const host = options.host || (typeof process !== 'undefined' ? process.env.COMPUTE_HOST || process.env.COMPUTE_DAEMON : '') || 'http://127.0.0.1:18080';
-    const normalizedHost = host.startsWith('http') ? host : `http://${host}`;
-    const apiKey = options.apiKey || (typeof process !== 'undefined' ? process.env.COMPUTE_API_KEY : undefined);
-    return new Sandbox(id, normalizedHost, apiKey);
+  static connect(id: string, options: { host?: string; apiKey?: string; timeout?: number } = {}): Sandbox {
+    const rawHost = (options.host || (typeof process !== 'undefined' ? process.env.COMPUTE_HOST || process.env.COMPUTE_DAEMON : '') || 'http://127.0.0.1:18080').trim();
+    const normalizedHost = (rawHost.startsWith('http://') || rawHost.startsWith('https://') ? rawHost : `http://${rawHost}`).replace(/\/+$/, '');
+    const apiKey = (options.apiKey || (typeof process !== 'undefined' ? process.env.COMPUTE_API_KEY : undefined) || '').trim() || undefined;
+    return new Sandbox(id, normalizedHost, apiKey, options.timeout);
   }
 
   /**
@@ -205,9 +229,14 @@ export class Sandbox {
       headers['Content-Type'] = 'application/json';
     }
 
+    const signal = this.timeout && this.timeout > 0 && typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+      ? AbortSignal.timeout(this.timeout * 1000)
+      : undefined;
+
     const res = await fetch(`${this.host}${path}`, {
       method,
       headers,
+      signal,
       body: body ? JSON.stringify(body) : undefined,
     });
 

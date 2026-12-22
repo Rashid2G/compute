@@ -39,3 +39,8 @@ web/tsconfig.tsbuildinfo
 
 # Test binaries
 *.test
+
+# Python SDK build artifacts
+sdk/python/build/
+sdk/python/*.egg-info/
+**/__pycache__/

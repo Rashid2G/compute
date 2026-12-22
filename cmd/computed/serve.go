@@ -231,6 +231,24 @@ func (s *Server) ResolveServeExposure(ctx context.Context, id string) (*network.
 	return s.resolveServeTarget(ctx, pf)
 }
 
+// ExposureIDForPort returns the persisted port-forward ID for a sandbox port so
+// serve tokens minted via /serve-token also validate on path-based /preview/ routes.
+func (s *Server) ExposureIDForPort(ctx context.Context, ownerID, vmID, vmName string, port int) string {
+	if s.getStore() == nil || port <= 0 {
+		return ""
+	}
+	pfs, err := s.getStore().ListPortForwardsForVM(ctx, ownerID, vmID, vmName)
+	if err != nil {
+		return ""
+	}
+	for _, pf := range pfs {
+		if pf != nil && pf.GuestPort == port {
+			return pf.ID
+		}
+	}
+	return ""
+}
+
 func (s *Server) resolveServeTarget(ctx context.Context, pf *db.PortForward) (*network.TargetInfo, *network.Exposure, error) {
 	st := s.getStore()
 	v, err := st.GetVMByOwner(ctx, pf.OwnerID, pf.VMID)

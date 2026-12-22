@@ -1,4 +1,4 @@
-.PHONY: help all build build-ui dev-ui dev run test test-web test-coverage test-features vet docker-build docker-build-master docker-build-worker setup up down up-master down-master up-worker down-worker clean clean-hard clean-hard-all preflight host-prepare setup-host build-images validate-compose benchmark bench install systemd install-systemd uninstall-systemd release-tarballs
+.PHONY: help all build compute-agent build-ui dev-ui dev run test test-web test-coverage test-features vet docker-build docker-build-master docker-build-worker setup up down up-master down-master up-worker down-worker clean clean-hard clean-hard-all preflight host-prepare setup-host build-images validate-compose benchmark bench install systemd install-systemd uninstall-systemd release-tarballs
 
 VERSION ?= 0.1.0
 RELEASE_NAME ?= Compute
@@ -56,7 +56,7 @@ test-features: build ## Run end-to-end Firecracker feature test suite (requires 
 	./scripts/test-all-features.sh ./bin/compute 127.0.0.1:18080
 
 vet: ## Run go vet across all packages
-	go vet ./cmd/... ./internal/... ./pkg/...
+	go vet ./...
 
 docker-build: ## Build Docker Compose images for daemon and worker
 	docker compose build
@@ -84,8 +84,10 @@ up-master: ## Start unprivileged control-plane master via docker-compose.master.
 	@set -e; \
 	if [ -f .env ]; then set -a; . ./.env; set +a; fi; \
 	master_dir="$${COMPUTE_MASTER_DATA_DIR:-./data/master}"; \
-	mkdir -p "$$master_dir/data/ssh"; \
-	docker compose -f docker-compose.master.yml up -d
+	uid="$${COMPUTE_UID:-$$(id -u)}"; \
+	gid="$${COMPUTE_GID:-$$(id -g)}"; \
+	mkdir -p "$$master_dir/data/ssh" 2>/dev/null || { sudo mkdir -p "$$master_dir/data/ssh" && sudo chown -R "$$uid:$$gid" "$$master_dir"; }; \
+	COMPUTE_UID="$$uid" COMPUTE_GID="$$gid" docker compose -f docker-compose.master.yml up -d
 
 down-master: ## Stop unprivileged master control-plane stack
 	docker compose -f docker-compose.master.yml down

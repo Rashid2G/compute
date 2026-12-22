@@ -196,6 +196,8 @@ chroot "${WORKDIR}" /usr/bin/env -i \
         chmod 0440 /etc/sudoers.d/compute
         usermod -p "!" root
         usermod -p "!" compute
+        mkdir -p /workspace
+        chown compute:compute /workspace
 
         # Configure SSH daemon and keys
         mkdir -p /var/run/sshd /run/sshd /root/.ssh /home/compute/.ssh

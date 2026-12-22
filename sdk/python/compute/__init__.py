@@ -4,7 +4,7 @@ Official client library for managing isolated microVM sandboxes and running AI c
 """
 
 from .sandbox import Sandbox, ExecutionResult
-from .exceptions import ComputeError, SandboxNotFoundError, AuthenticationError
+from .exceptions import ComputeError, SandboxNotFoundError, AuthenticationError, CommandExecutionError
 
 __version__ = "0.1.0"
-__all__ = ["Sandbox", "ExecutionResult", "ComputeError", "SandboxNotFoundError", "AuthenticationError"]
+__all__ = ["Sandbox", "ExecutionResult", "ComputeError", "SandboxNotFoundError", "AuthenticationError", "CommandExecutionError"]

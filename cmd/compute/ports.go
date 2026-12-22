@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -99,12 +100,12 @@ func visibilityLabel(pf *db.PortForward) string {
 
 func handleExposeCommand(ctx context.Context, client *DaemonClient, args []string) {
 	fs := flag.NewFlagSet("expose", flag.ContinueOnError)
-	fs.SetOutput(os.Stderr)
+	fs.SetOutput(io.Discard)
 	private := fs.Bool("private", false, "Require tenant authentication (default: public)")
 	public := fs.Bool("public", true, "Publish without authentication (default)")
 	asJSON := fs.Bool("json", false, "Print the port-forward record as JSON")
 	subdomain := fs.String("subdomain", "", "Serve under <name>.compute.dev when DNS is configured")
-	fs.Usage = printExposeUsage
+	fs.Usage = func() {}
 
 	for _, arg := range args {
 		if arg == "-h" || arg == "--help" {

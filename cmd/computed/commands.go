@@ -291,6 +291,35 @@ func printAdminUsage() {
 	fmt.Println("  audit verify    Verify cryptographic hash chain integrity of the audit log")
 }
 
+func resolveAdminDataPaths(dataDir string) (dbPath, masterKeyPath, auditPath string) {
+	candidates := []string{
+		filepath.Join(dataDir, "data", "state.db"),
+		filepath.Join(dataDir, "data", "compute.db"),
+		filepath.Join(dataDir, "state.db"),
+	}
+	dbPath = candidates[0]
+	for _, c := range candidates {
+		if _, err := os.Stat(c); err == nil {
+			dbPath = c
+			break
+		}
+	}
+	dbDir := filepath.Dir(dbPath)
+	masterKeyPath = filepath.Join(dbDir, "master.key")
+	if _, err := os.Stat(masterKeyPath); err != nil {
+		if alt := filepath.Join(dataDir, "master.key"); func() bool { _, e := os.Stat(alt); return e == nil }() {
+			masterKeyPath = alt
+		}
+	}
+	auditPath = filepath.Join(dbDir, "audit.db")
+	if _, err := os.Stat(auditPath); err != nil {
+		if alt := filepath.Join(dataDir, "audit.db"); func() bool { _, e := os.Stat(alt); return e == nil }() {
+			auditPath = alt
+		}
+	}
+	return dbPath, masterKeyPath, auditPath
+}
+
 func runAdminUser(args []string) {
 	if len(args) < 1 || args[0] != "create" {
 		fmt.Println("Usage: computed admin user create --username <name> --email <email> --password <pass> [--role admin|user] [--data-dir <path>]")
@@ -302,7 +331,7 @@ func runAdminUser(args []string) {
 	email := fs.String("email", "", "User email address")
 	password := fs.String("password", "", "Password")
 	role := fs.String("role", "admin", "User role ('admin' or 'user')")
-	dataDir := fs.String("data-dir", "/var/lib/compute/master", "Master data directory")
+	dataDir := fs.String("data-dir", "/var/lib/compute", "Compute data directory")
 	_ = fs.Parse(args[1:])
 
 	if *username == "" || *email == "" || *password == "" {
@@ -316,7 +345,7 @@ func runAdminUser(args []string) {
 		os.Exit(1)
 	}
 
-	dbPath := filepath.Join(*dataDir, "state.db")
+	dbPath, keyPath, auditPath := resolveAdminDataPaths(*dataDir)
 	st, err := store.Open(dbPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: failed to open database: %v\n", err)
@@ -353,9 +382,7 @@ func runAdminUser(args []string) {
 	}
 
 	// Audit record
-	keyPath := filepath.Join(*dataDir, "master.key")
 	if mk, err := pki.LoadOrCreateMasterKey(keyPath); err == nil {
-		auditPath := filepath.Join(*dataDir, "audit.db")
 		if logger, err := audit.OpenLogger(auditPath, mk); err == nil {
 			_ = logger.Log(ctx, &audit.Entry{
 				TraceID:    "cli-admin-bootstrap",
@@ -384,7 +411,7 @@ func runAdminAPIKey(args []string) {
 	fs := flag.NewFlagSet("apikey create", flag.ExitOnError)
 	username := fs.String("username", "", "Username")
 	name := fs.String("name", "cli-key", "API Key display name")
-	dataDir := fs.String("data-dir", "/var/lib/compute/master", "Master data directory")
+	dataDir := fs.String("data-dir", "/var/lib/compute", "Compute data directory")
 	_ = fs.Parse(args[1:])
 
 	if *username == "" {
@@ -392,7 +419,7 @@ func runAdminAPIKey(args []string) {
 		os.Exit(1)
 	}
 
-	dbPath := filepath.Join(*dataDir, "state.db")
+	dbPath, keyPath, _ := resolveAdminDataPaths(*dataDir)
 	st, err := store.Open(dbPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: failed to open database: %v\n", err)
@@ -400,7 +427,6 @@ func runAdminAPIKey(args []string) {
 	}
 	defer st.Close()
 
-	keyPath := filepath.Join(*dataDir, "master.key")
 	mk, err := pki.LoadOrCreateMasterKey(keyPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: failed to load master key: %v\n", err)
@@ -436,17 +462,16 @@ func runAdminAudit(args []string) {
 	}
 
 	fs := flag.NewFlagSet("audit verify", flag.ExitOnError)
-	dataDir := fs.String("data-dir", "/var/lib/compute/master", "Master data directory")
+	dataDir := fs.String("data-dir", "/var/lib/compute", "Compute data directory")
 	_ = fs.Parse(args[1:])
 
-	keyPath := filepath.Join(*dataDir, "master.key")
+	_, keyPath, auditPath := resolveAdminDataPaths(*dataDir)
 	mk, err := pki.LoadOrCreateMasterKey(keyPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: failed to load master key: %v\n", err)
 		os.Exit(1)
 	}
 
-	auditPath := filepath.Join(*dataDir, "audit.db")
 	logger, err := audit.OpenLogger(auditPath, mk)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: failed to open audit log: %v\n", err)

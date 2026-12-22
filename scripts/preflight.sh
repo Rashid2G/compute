@@ -331,7 +331,7 @@ section "Data directory and disk space"
 if [ -d "${DATA_DIR}" ]; then
     say_ok "data directory exists: ${DATA_DIR}"
 else
-    say_info "data directory ${DATA_DIR} does not exist yet; docker compose creates it"
+    say_info "data directory ${DATA_DIR} does not exist yet; it will be created on startup"
 fi
 DISK_PARENT="${DATA_DIR}"
 while [ ! -d "${DISK_PARENT}" ] && [ "${DISK_PARENT}" != "/" ]; do

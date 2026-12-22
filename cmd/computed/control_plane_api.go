@@ -169,8 +169,8 @@ func (s *Server) handleVolumes(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Name       string `json:"name"`
 			Pool       string `json:"pool"`
-			SizeGB     int    `json:"size_gb"`
-			SizeMB     int    `json:"size_mb"`
+			SizeGB     *int   `json:"size_gb"`
+			SizeMB     *int   `json:"size_mb"`
 			Filesystem string `json:"filesystem"`
 			AttachedVM string `json:"attached_vm"`
 			MountPoint string `json:"mount_point"`
@@ -193,11 +193,19 @@ func (s *Server) handleVolumes(w http.ResponseWriter, r *http.Request) {
 			httpError(w, "name prefix 'job-' is reserved for ephemeral CI jobs", http.StatusBadRequest)
 			return
 		}
-		if req.SizeGB <= 0 && req.SizeMB > 0 {
-			req.SizeGB = (req.SizeMB + 1023) / 1024
-		}
-		if req.SizeGB <= 0 {
-			req.SizeGB = 10
+		sizeGB := 10
+		if req.SizeGB != nil {
+			if *req.SizeGB <= 0 {
+				httpError(w, "size_gb must be greater than 0", http.StatusBadRequest)
+				return
+			}
+			sizeGB = *req.SizeGB
+		} else if req.SizeMB != nil {
+			if *req.SizeMB <= 0 {
+				httpError(w, "size_mb must be greater than 0", http.StatusBadRequest)
+				return
+			}
+			sizeGB = (*req.SizeMB + 1023) / 1024
 		}
 		if req.Pool == "" {
 			req.Pool = "default"
@@ -234,7 +242,7 @@ func (s *Server) handleVolumes(w http.ResponseWriter, r *http.Request) {
 			devicePath = "/dev/vdb"
 		}
 
-		if err := s.enforceDiskQuota(ctx, r, volOwner, req.SizeGB*1024); err != nil {
+		if err := s.enforceDiskQuota(ctx, r, volOwner, sizeGB*1024); err != nil {
 			httpError(w, err.Error(), http.StatusTooManyRequests)
 			return
 		}
@@ -244,7 +252,7 @@ func (s *Server) handleVolumes(w http.ResponseWriter, r *http.Request) {
 			Kind:       "volume.create",
 			TargetName: req.Name,
 			Actor:      actor,
-			Request:    map[string]interface{}{"name": req.Name, "size_gb": req.SizeGB, "filesystem": req.Filesystem, "attached_vm": req.AttachedVM},
+			Request:    map[string]interface{}{"name": req.Name, "size_gb": sizeGB, "filesystem": req.Filesystem, "attached_vm": req.AttachedVM},
 		})
 		if opErr != nil {
 			httpError(w, "could not record operation: "+opErr.Error(), http.StatusInternalServerError)
@@ -255,14 +263,14 @@ func (s *Server) handleVolumes(w http.ResponseWriter, r *http.Request) {
 		var statusCode int
 		var opErrRun error
 		_ = s.vmMgr.WithDiskLock(func() error {
-			if err := s.vmMgr.CheckDiskCapacity(ctx, int64(req.SizeGB)*1024, 16); err != nil {
+			if err := s.vmMgr.CheckDiskCapacity(ctx, int64(sizeGB)*1024, 16); err != nil {
 				statusCode = http.StatusTooManyRequests
 				opErrRun = err
 				return err
 			}
 
 			volID := "vol_" + strings.ReplaceAll(uuid.NewString()[:8], "-", "")
-			path, err := s.vmMgr.GetStorageManager().CreateDataVolume(volID, req.SizeGB, req.Filesystem)
+			path, err := s.vmMgr.GetStorageManager().CreateDataVolume(volID, sizeGB, req.Filesystem)
 			if err != nil {
 				statusCode = http.StatusBadRequest
 				opErrRun = fmt.Errorf("failed to allocate volume: %w", err)
@@ -274,7 +282,7 @@ func (s *Server) handleVolumes(w http.ResponseWriter, r *http.Request) {
 				OwnerID:    volOwner,
 				Name:       req.Name,
 				Pool:       req.Pool,
-				SizeGB:     req.SizeGB,
+				SizeGB:     sizeGB,
 				UsedGB:     0.0,
 				Status:     status,
 				AttachedVM: req.AttachedVM,
@@ -362,6 +370,10 @@ func (s *Server) handleVolumeActions(w http.ResponseWriter, r *http.Request) {
 			}
 			if strings.HasPrefix(vol.ID, "vol_root_") {
 				httpError(w, "rootfs volumes are managed automatically by their sandbox", http.StatusConflict)
+				return
+			}
+			if strings.EqualFold(vol.Status, "attached") || strings.TrimSpace(vol.AttachedVM) != "" {
+				httpError(w, fmt.Sprintf("volume %q is attached to sandbox %q; detach it before deleting", vol.Name, vol.AttachedVM), http.StatusConflict)
 				return
 			}
 			if vol.Path != "" {
@@ -818,9 +830,47 @@ func (s *Server) handleOTel(w http.ResponseWriter, r *http.Request) {
 		if cfg == nil {
 			cfg = &db.OTelConfig{}
 		}
-		if err := json.NewDecoder(r.Body).Decode(cfg); err != nil {
+		rawBody, readErr := io.ReadAll(r.Body)
+		if readErr != nil {
+			httpError(w, "invalid request body: "+readErr.Error(), http.StatusBadRequest)
+			return
+		}
+		// Accept numeric sample_rate in addition to string sample_rate.
+		var rawMap map[string]json.RawMessage
+		if err := json.Unmarshal(rawBody, &rawMap); err != nil {
 			httpError(w, "invalid request body: "+err.Error(), http.StatusBadRequest)
 			return
+		}
+		if srRaw, ok := rawMap["sample_rate"]; ok && len(srRaw) > 0 && srRaw[0] != '"' {
+			var srNum float64
+			if err := json.Unmarshal(srRaw, &srNum); err != nil {
+				httpError(w, "invalid sample_rate: must be a number between 0.0 and 1.0", http.StatusBadRequest)
+				return
+			}
+			srStr, _ := json.Marshal(strconv.FormatFloat(srNum, 'f', -1, 64))
+			rawMap["sample_rate"] = srStr
+			if patched, mErr := json.Marshal(rawMap); mErr == nil {
+				rawBody = patched
+			}
+		}
+		if err := json.Unmarshal(rawBody, cfg); err != nil {
+			httpError(w, "invalid request body: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		if proto := strings.ToLower(strings.TrimSpace(cfg.Protocol)); proto != "" {
+			switch proto {
+			case "http/protobuf", "http/json", "grpc", "otlp", "otlp/http", "otlp/grpc":
+			default:
+				httpError(w, fmt.Sprintf("invalid protocol %q: must be one of http/protobuf, http/json, grpc, otlp", cfg.Protocol), http.StatusBadRequest)
+				return
+			}
+		}
+		if sr := strings.TrimSpace(cfg.SampleRate); sr != "" {
+			v, parseErr := strconv.ParseFloat(sr, 64)
+			if parseErr != nil || v < 0.0 || v > 1.0 {
+				httpError(w, fmt.Sprintf("invalid sample_rate %q: must be a number between 0.0 and 1.0", cfg.SampleRate), http.StatusBadRequest)
+				return
+			}
 		}
 		if err := st.SaveOTelConfig(ctx, cfg); err != nil {
 			httpError(w, err.Error(), http.StatusInternalServerError)
@@ -938,28 +988,82 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 
 	switch r.Method {
 	case http.MethodGet:
-		events, err := st.ListAuditEvents(ctx, 100)
+		q := r.URL.Query()
+		limit := 100
+		if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+			n, parseErr := strconv.Atoi(rawLimit)
+			if parseErr != nil || n <= 0 {
+				httpError(w, "invalid limit: must be a positive integer", http.StatusBadRequest)
+				return
+			}
+			if n > 1000 {
+				n = 1000
+			}
+			limit = n
+		}
+		offset := 0
+		if rawOffset := strings.TrimSpace(q.Get("offset")); rawOffset != "" {
+			n, parseErr := strconv.Atoi(rawOffset)
+			if parseErr != nil || n < 0 {
+				httpError(w, "invalid offset: must be a non-negative integer", http.StatusBadRequest)
+				return
+			}
+			offset = n
+		}
+		filterType := strings.ToLower(strings.TrimSpace(firstNonEmpty(q.Get("type"), q.Get("event"))))
+		filterStatus := strings.ToLower(strings.TrimSpace(q.Get("status")))
+		filterActor := strings.ToLower(strings.TrimSpace(q.Get("actor")))
+		filterTarget := strings.ToLower(strings.TrimSpace(q.Get("target")))
+
+		fetchLimit := limit + offset
+		if filterType != "" || filterStatus != "" || filterActor != "" || filterTarget != "" {
+			if fetchLimit < 1000 {
+				fetchLimit = 1000
+			}
+		}
+		events, err := st.ListAuditEvents(ctx, fetchLimit)
 		if err != nil {
 			httpError(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		if _, isAdmin := s.currentOwnerID(r); !isAdmin {
-			username := ""
+		_, isAdmin := s.currentOwnerID(r)
+		username := ""
+		if !isAdmin {
 			if authCtx := auth.GetAuth(ctx); authCtx != nil && authCtx.User != nil {
 				username = authCtx.User.Username
 			}
-			filtered := make([]*db.AuditEvent, 0, len(events))
-			for _, evt := range events {
-				if evt != nil && username != "" && evt.Actor == username {
-					filtered = append(filtered, evt)
-				}
+		}
+		filtered := make([]*db.AuditEvent, 0, len(events))
+		for _, evt := range events {
+			if evt == nil {
+				continue
 			}
-			events = filtered
+			if !isAdmin && (username == "" || evt.Actor != username) {
+				continue
+			}
+			if filterType != "" && strings.ToLower(evt.Event) != filterType {
+				continue
+			}
+			if filterStatus != "" && strings.ToLower(evt.Status) != filterStatus {
+				continue
+			}
+			if filterActor != "" && strings.ToLower(evt.Actor) != filterActor {
+				continue
+			}
+			if filterTarget != "" && strings.ToLower(evt.Target) != filterTarget {
+				continue
+			}
+			filtered = append(filtered, evt)
 		}
-		if events == nil {
-			events = []*db.AuditEvent{}
+		if offset >= len(filtered) {
+			filtered = []*db.AuditEvent{}
+		} else {
+			filtered = filtered[offset:]
+			if len(filtered) > limit {
+				filtered = filtered[:limit]
+			}
 		}
-		json.NewEncoder(w).Encode(events)
+		json.NewEncoder(w).Encode(filtered)
 
 	case http.MethodPost:
 		var req struct {
@@ -1067,19 +1171,91 @@ func (s *Server) handleAccessAPIKeys(w http.ResponseWriter, r *http.Request) {
 
 	case http.MethodPost:
 		var req struct {
-			Name      string `json:"name"`
-			Role      string `json:"role"`
-			Scope     string `json:"scope"`
-			ExpiresAt string `json:"expires_at"`
+			Name      string   `json:"name"`
+			Role      string   `json:"role"`
+			Scope     string   `json:"scope"`
+			Scopes    []string `json:"scopes"`
+			ExpiresAt string   `json:"expires_at"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		name := req.Name
+		dec := json.NewDecoder(r.Body)
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil && err != io.EOF {
+			httpError(w, "invalid request body: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		name := strings.TrimSpace(req.Name)
 		if name == "" {
 			name = "Access API Key"
 		}
-		scope := req.Scope
-		if scope == "" {
-			scope = "admin"
+
+		// Collect scopes from both "scope" (string) and "scopes" ([]string).
+		var scopeParts []string
+		for _, part := range strings.FieldsFunc(req.Scope, func(r rune) bool { return r == ',' || r == ' ' }) {
+			if p := strings.TrimSpace(part); p != "" {
+				scopeParts = append(scopeParts, p)
+			}
+		}
+		for _, part := range req.Scopes {
+			for _, sub := range strings.FieldsFunc(part, func(r rune) bool { return r == ',' || r == ' ' }) {
+				if p := strings.TrimSpace(sub); p != "" {
+					scopeParts = append(scopeParts, p)
+				}
+			}
+		}
+
+		role := strings.ToLower(strings.TrimSpace(req.Role))
+		switch role {
+		case "", "admin", "operator", "developer", "user", "viewer", "readonly", "read-only":
+		default:
+			httpError(w, fmt.Sprintf("invalid role %q: must be one of admin, operator, developer, user, viewer", req.Role), http.StatusBadRequest)
+			return
+		}
+		isViewerRole := role == "viewer" || role == "readonly" || role == "read-only"
+
+		// Default to least-privilege read-only scope (never "admin").
+		if len(scopeParts) == 0 {
+			scopeParts = []string{"read:*"}
+		}
+
+		hasAdminScope := false
+		hasWriteOrAdminScope := false
+		for _, sc := range scopeParts {
+			scl := strings.ToLower(sc)
+			if scl == "admin" {
+				hasAdminScope = true
+				hasWriteOrAdminScope = true
+				continue
+			}
+			if scl == "*" || scl == "all" || scl == "user" {
+				hasWriteOrAdminScope = true
+				continue
+			}
+			if !strings.HasPrefix(scl, "read:") && !strings.HasSuffix(scl, ":read") && scl != "read" {
+				hasWriteOrAdminScope = true
+			}
+		}
+
+		if isViewerRole && hasWriteOrAdminScope {
+			httpError(w, "viewer role cannot be granted admin, wildcard, or write scopes", http.StatusBadRequest)
+			return
+		}
+		if s.authEnabled() {
+			_, callerIsAdmin := s.currentOwnerID(r)
+			if !callerIsAdmin && (role == "admin" || hasAdminScope) {
+				httpError(w, "only administrators can create admin-scoped API keys", http.StatusForbidden)
+				return
+			}
+		}
+
+		scope := strings.Join(scopeParts, ",")
+		if role == "" {
+			if hasAdminScope {
+				role = "admin"
+			} else if !hasWriteOrAdminScope {
+				role = "viewer"
+			} else {
+				role = "user"
+			}
 		}
 		expiresAt := normalizeAccessKeyExpiration(req.ExpiresAt)
 
@@ -1089,11 +1265,6 @@ func (s *Server) handleAccessAPIKeys(w http.ResponseWriter, r *http.Request) {
 		fullToken := "cmp_live_" + tokenHex
 		prefix := "cmp_live_" + tokenHex[:4] + "..." + tokenHex[len(tokenHex)-4:]
 		id := "key_live_" + tokenHex[:8]
-
-		role := req.Role
-		if role == "" && scope == "admin" {
-			role = "admin"
-		}
 
 		key := &db.AccessAPIKey{
 			ID:        id,
@@ -1322,7 +1493,12 @@ func (s *Server) handleEnvironmentActions(w http.ResponseWriter, r *http.Request
 		if !isAdmin || env.OwnerID == "" {
 			env.OwnerID = ownerID
 		}
-		if env.Version == 0 {
+		existing, _ := st.GetEnvironmentByOwner(ctx, env.OwnerID, name)
+		if existing != nil {
+			if env.Version <= existing.Version {
+				env.Version = existing.Version + 1
+			}
+		} else if env.Version == 0 {
 			env.Version = 1
 		}
 		if err := st.SaveEnvironment(ctx, &env); err != nil {
@@ -1338,13 +1514,20 @@ func (s *Server) handleEnvironmentActions(w http.ResponseWriter, r *http.Request
 			filterOwner := strings.TrimSpace(r.URL.Query().Get("owner_id"))
 			if filterOwner != "" {
 				targetOwner = filterOwner
+				existing, err := st.GetEnvironmentByOwner(ctx, targetOwner, name)
+				if err != nil || existing == nil {
+					httpError(w, "environment not found", http.StatusNotFound)
+					return
+				}
 			} else {
 				existing, _ := st.GetEnvironmentByOwner(ctx, ownerID, name)
 				if existing == nil {
 					anyEnv, _ := st.GetEnvironment(ctx, name)
-					if anyEnv != nil {
-						targetOwner = anyEnv.OwnerID
+					if anyEnv == nil {
+						httpError(w, "environment not found", http.StatusNotFound)
+						return
 					}
+					targetOwner = anyEnv.OwnerID
 				}
 			}
 		} else {

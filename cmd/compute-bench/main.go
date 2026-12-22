@@ -64,6 +64,7 @@ type BenchmarkReport struct {
 
 func main() {
 	daemonAddr := flag.String("daemon", "127.0.0.1:18080", "Daemon address (e.g. 127.0.0.1:18080)")
+	apiToken := flag.String("token", "", "API key or bearer token (defaults to COMPUTE_API_KEY or COMPUTE_TOKEN)")
 	apiIters := flag.Int("api-iterations", 50, "Number of iterations for API benchmarks")
 	lifecycleRuns := flag.Int("lifecycle-runs", 2, "Number of runs for full VM lifecycle benchmarks")
 	concurrency := flag.Int("concurrency", 10, "Concurrency level for API stress benchmarks")
@@ -117,8 +118,15 @@ func main() {
 	}
 
 	// Master Orchestrator Mode
-	if env := os.Getenv("COMPUTE_DAEMON"); env != "" && *daemonAddr == "127.0.0.1:18080" {
+	if env := strings.TrimSpace(os.Getenv("COMPUTE_DAEMON")); env != "" && *daemonAddr == "127.0.0.1:18080" {
 		*daemonAddr = env
+	}
+	token := strings.TrimSpace(*apiToken)
+	if token == "" {
+		token = strings.TrimSpace(os.Getenv("COMPUTE_API_KEY"))
+	}
+	if token == "" {
+		token = strings.TrimSpace(os.Getenv("COMPUTE_TOKEN"))
 	}
 
 	fmt.Println("==========================================================================")
@@ -135,17 +143,18 @@ func main() {
 	fmt.Println("==========================================================================")
 	fmt.Println()
 
-	client := NewDaemonClient(*daemonAddr)
+	client := NewDaemonClient(*daemonAddr, token)
 
 	// Quick health check to ensure daemon is online
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+*daemonAddr+"/api/v1/health", nil)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, client.baseURL+"/api/v1/health", nil)
 	resp, err := http.DefaultClient.Do(req)
 	cancel()
 	if err != nil || resp.StatusCode != http.StatusOK {
 		fmt.Fprintf(os.Stderr, "[-] ERROR: Cannot reach Compute daemon at %s: %v\n", *daemonAddr, err)
 		os.Exit(1)
 	}
+	resp.Body.Close()
 
 	report := BenchmarkReport{
 		Timestamp:   time.Now().UTC(),
@@ -204,11 +213,16 @@ func main() {
 	if *compareFile != "" {
 		compareWithBaseline(*compareFile, report)
 	}
+
+	if report.Metrics["api_health_latency"].Count == 0 || report.Metrics["api_list_vms_latency"].Count == 0 {
+		fmt.Fprintf(os.Stderr, "[-] ERROR: one or more required API benchmark phases recorded 0 successful requests\n")
+		os.Exit(1)
+	}
 }
 
 func runAPIBenchmarks(client *DaemonClient, addr string, iterations int, concurrency int, report *BenchmarkReport) {
-	healthURL := fmt.Sprintf("http://%s/api/v1/health", addr)
-	listURL := fmt.Sprintf("http://%s/api/v1/vms", addr)
+	healthURL := fmt.Sprintf("%s/api/v1/health", client.baseURL)
+	listURL := fmt.Sprintf("%s/api/v1/vms", client.baseURL)
 
 	// Single thread health latency
 	healthDurations := make([]time.Duration, 0, iterations)
@@ -218,7 +232,9 @@ func runAPIBenchmarks(client *DaemonClient, addr string, iterations int, concurr
 		r, err := http.DefaultClient.Do(req)
 		if err == nil {
 			r.Body.Close()
-			healthDurations = append(healthDurations, time.Since(start))
+			if r.StatusCode >= 200 && r.StatusCode < 300 {
+				healthDurations = append(healthDurations, time.Since(start))
+			}
 		}
 	}
 	report.Metrics["api_health_latency"] = calculateMetrics("API: GET /health Latency", healthDurations)
@@ -1043,15 +1059,17 @@ func gatherEnvInfo() map[string]string {
 // Client helper
 type DaemonClient struct {
 	baseURL    string
+	token      string
 	httpClient *http.Client
 }
 
-func NewDaemonClient(endpoint string) *DaemonClient {
+func NewDaemonClient(endpoint, token string) *DaemonClient {
 	if !strings.HasPrefix(endpoint, "http://") && !strings.HasPrefix(endpoint, "https://") {
 		endpoint = "http://" + endpoint
 	}
 	return &DaemonClient{
 		baseURL:    strings.TrimSuffix(endpoint, "/"),
+		token:      strings.TrimSpace(token),
 		httpClient: &http.Client{Timeout: 30 * time.Second},
 	}
 }
@@ -1073,6 +1091,9 @@ func (c *DaemonClient) doRequest(ctx context.Context, method, path string, body 
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {

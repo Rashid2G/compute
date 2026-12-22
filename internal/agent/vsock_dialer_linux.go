@@ -60,14 +60,42 @@ func (d KernelVsockDialer) Dial(ctx context.Context) (net.Conn, error) {
 		_ = unix.Close(fd)
 		return nil, fmt.Errorf("%w (cid=%d port=%d): failed to wrap fd", ErrVsockConnect, d.CID, port)
 	}
-	defer f.Close()
 
-	conn, err := net.FileConn(f)
-	if err != nil {
-		return nil, fmt.Errorf("%w (cid=%d port=%d): FileConn: %v", ErrVsockConnect, d.CID, port, err)
-	}
-	return conn, nil
+	return newVsockConn(f, d.CID, port), nil
 }
+
+type vsockAddr struct {
+	cid  uint32
+	port uint32
+}
+
+func (a vsockAddr) Network() string { return "vsock" }
+func (a vsockAddr) String() string  { return fmt.Sprintf("vsock(%d:%d)", a.cid, a.port) }
+
+// vsockConn wraps a non-blocking AF_VSOCK *os.File as a net.Conn without
+// calling net.FileConn (which fails with EAFNOSUPPORT in getsockname on AF_VSOCK).
+type vsockConn struct {
+	f      *os.File
+	local  vsockAddr
+	remote vsockAddr
+}
+
+func newVsockConn(f *os.File, remoteCID, remotePort uint32) net.Conn {
+	return &vsockConn{
+		f:      f,
+		local:  vsockAddr{cid: unix.VMADDR_CID_HOST, port: 0},
+		remote: vsockAddr{cid: remoteCID, port: remotePort},
+	}
+}
+
+func (c *vsockConn) Read(p []byte) (int, error)         { return c.f.Read(p) }
+func (c *vsockConn) Write(p []byte) (int, error)        { return c.f.Write(p) }
+func (c *vsockConn) Close() error                       { return c.f.Close() }
+func (c *vsockConn) LocalAddr() net.Addr                { return c.local }
+func (c *vsockConn) RemoteAddr() net.Addr               { return c.remote }
+func (c *vsockConn) SetDeadline(t time.Time) error      { return c.f.SetDeadline(t) }
+func (c *vsockConn) SetReadDeadline(t time.Time) error  { return c.f.SetReadDeadline(t) }
+func (c *vsockConn) SetWriteDeadline(t time.Time) error { return c.f.SetWriteDeadline(t) }
 
 func waitVsockConnect(ctx context.Context, fd int) error {
 	pollFds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLOUT}}

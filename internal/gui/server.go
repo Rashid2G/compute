@@ -67,6 +67,12 @@ func NewStaticAssetHandler() (http.Handler, error) {
 			return
 		}
 
+		// Never serve SPA index.html for missing static asset files.
+		if isStaticAssetPath(path) {
+			http.NotFound(w, r)
+			return
+		}
+
 		indexContent, readErr := fs.ReadFile(subFS, "index.html")
 		if readErr == nil {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -178,6 +184,12 @@ func NewHandler(daemonURL string) (http.Handler, error) {
 			return
 		}
 
+		// Never serve SPA index.html for missing static asset files.
+		if isStaticAssetPath(path) {
+			http.NotFound(w, r)
+			return
+		}
+
 		// Fallback to index.html for SPA routes
 		indexContent, readErr := fs.ReadFile(subFS, "index.html")
 		if readErr == nil {
@@ -194,6 +206,20 @@ func NewHandler(daemonURL string) (http.Handler, error) {
 // GetAssetsFS returns the embedded filesystem
 func GetAssetsFS() (fs.FS, error) {
 	return fs.Sub(assetsFS, "assets")
+}
+
+func isStaticAssetPath(path string) bool {
+	p := strings.TrimPrefix(path, "/")
+	if strings.HasPrefix(p, "assets/") || strings.HasPrefix(p, "static/") || strings.HasPrefix(p, "favicon") {
+		return true
+	}
+	lower := strings.ToLower(p)
+	for _, ext := range []string{".js", ".mjs", ".css", ".map", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp", ".woff", ".woff2", ".ttf", ".eot", ".wasm", ".json"} {
+		if strings.HasSuffix(lower, ext) {
+			return true
+		}
+	}
+	return false
 }
 
 // StartServer launches the HTTP GUI server and blocks until ctx is canceled
