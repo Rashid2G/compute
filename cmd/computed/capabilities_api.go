@@ -212,7 +212,7 @@ func (s *Server) buildClusterCapabilities(ctx context.Context) api.ClusterCapabi
 		DefaultImages: map[string]string{
 			"firecracker": defaultFCImage,
 			"qemu":        "ubuntu-24.04-cloudimg",
-			"podman":      "ubuntu:24.04",
+			"podman":      config.DefaultPodmanImageName,
 		},
 		SchedulingPolicy: policy,
 		Features:         features,

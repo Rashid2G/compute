@@ -358,6 +358,45 @@ func TestPrepareValidationAndPullPolicy(t *testing.T) {
 			t.Fatalf("expected unconditional pull, calls=%+v", runner.calls)
 		}
 	})
+
+	t.Run("default base image builds when missing", func(t *testing.T) {
+		runner := &fakeRunner{}
+		d := New(Config{Runner: runner, NetNS: &fakeNetNS{}})
+		runner.runFn = func(_ context.Context, spec CommandSpec) (CommandResult, error) {
+			if len(spec.Args) >= 3 && spec.Args[0] == "image" && spec.Args[1] == "exists" {
+				return CommandResult{ExitCode: 1}, nil
+			}
+			return CommandResult{}, nil
+		}
+		if _, err := d.Prepare(context.Background(), runtime.SandboxSpec{
+			ID:    "sb-default",
+			Kind:  runtime.KindPodman,
+			Image: DefaultBaseImageRef,
+		}); err != nil {
+			t.Fatalf("Prepare default base image failed: %v", err)
+		}
+		if !runner.hasCommand("build", "-t", DefaultBaseImageRef) {
+			t.Fatalf("expected podman build for default base image, calls=%+v", runner.calls)
+		}
+		if runner.hasCommand("pull", DefaultBaseImageRef) {
+			t.Fatalf("did not expect podman pull for default base image, calls=%+v", runner.calls)
+		}
+	})
+
+	t.Run("default base image reuses local build when present", func(t *testing.T) {
+		runner := &fakeRunner{}
+		d := New(Config{Runner: runner, NetNS: &fakeNetNS{}})
+		if _, err := d.Prepare(context.Background(), runtime.SandboxSpec{
+			ID:    "sb-default-cached",
+			Kind:  runtime.KindPodman,
+			Image: DefaultBaseImageRef,
+		}); err != nil {
+			t.Fatalf("Prepare cached default base image failed: %v", err)
+		}
+		if runner.hasCommand("build", DefaultBaseImageRef) {
+			t.Fatalf("did not expect podman build when default base image exists, calls=%+v", runner.calls)
+		}
+	})
 }
 
 func TestStartArgsKeepaliveAndStorageOptGating(t *testing.T) {

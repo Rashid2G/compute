@@ -59,7 +59,7 @@ const (
 	DefaultImageName       = "ubuntu-24"
 	DefaultRootfsName      = "ubuntu-24.04.ext4"
 	DefaultQEMUImageName   = "ubuntu-24.04-cloudimg"
-	DefaultPodmanImageName = "ubuntu:24.04"
+	DefaultPodmanImageName = "localhost/compute-base:ubuntu-24.04"
 
 	// ModeAllInOne runs both the control plane and the local Firecracker runtime.
 	ModeAllInOne = "all-in-one"

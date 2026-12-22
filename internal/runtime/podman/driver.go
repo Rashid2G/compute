@@ -479,7 +479,42 @@ func (d *Driver) Prepare(ctx context.Context, spec runtime.SandboxSpec) (*runtim
 	}, nil
 }
 
+// DefaultBaseImageRef is the default Podman sandbox image built with base
+// binaries and common utilities when no custom image is specified.
+const DefaultBaseImageRef = "localhost/compute-base:ubuntu-24.04"
+
+const defaultBaseContainerfile = `FROM ubuntu:24.04
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    wget \
+    git \
+    jq \
+    less \
+    nano \
+    vim-tiny \
+    procps \
+    iproute2 \
+    iputils-ping \
+    dnsutils \
+    net-tools \
+    openssh-client \
+    tar \
+    gzip \
+    xz-utils \
+    unzip \
+    zip \
+    sudo \
+    python3 \
+    tzdata \
+  && rm -rf /var/lib/apt/lists/*
+`
+
 func (d *Driver) ensureImage(ctx context.Context, imageRef, pullPolicy string) error {
+	if imageRef == DefaultBaseImageRef {
+		return d.ensureDefaultBaseImage(ctx, imageRef, pullPolicy)
+	}
 	switch pullPolicy {
 	case "always":
 		return d.pullImage(ctx, imageRef)
@@ -504,6 +539,55 @@ func (d *Driver) ensureImage(ctx context.Context, imageRef, pullPolicy string) e
 	default:
 		return fmt.Errorf("%w: invalid pull_policy %q (must be always, missing, or never)", runtime.ErrInvalidSpec, pullPolicy)
 	}
+}
+
+func (d *Driver) ensureDefaultBaseImage(ctx context.Context, imageRef, pullPolicy string) error {
+	switch pullPolicy {
+	case "always":
+		return d.buildDefaultBaseImage(ctx, imageRef)
+	case "missing":
+		exists, err := d.imageExists(ctx, imageRef)
+		if err != nil {
+			return err
+		}
+		if exists {
+			return nil
+		}
+		return d.buildDefaultBaseImage(ctx, imageRef)
+	case "never":
+		exists, err := d.imageExists(ctx, imageRef)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return fmt.Errorf("%w: image %q not present locally and pull_policy is \"never\"", runtime.ErrNotFound, imageRef)
+		}
+		return nil
+	default:
+		return fmt.Errorf("%w: invalid pull_policy %q (must be always, missing, or never)", runtime.ErrInvalidSpec, pullPolicy)
+	}
+}
+
+func (d *Driver) buildDefaultBaseImage(ctx context.Context, imageRef string) error {
+	tmpDir, err := os.MkdirTemp("", "compute-podman-base-*")
+	if err != nil {
+		return fmt.Errorf("create temp dir for default base image: %w", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	cfPath := filepath.Join(tmpDir, "Containerfile")
+	if err := os.WriteFile(cfPath, []byte(defaultBaseContainerfile), 0o600); err != nil {
+		return fmt.Errorf("write default base Containerfile: %w", err)
+	}
+
+	res, err := d.cfg.Runner.Run(ctx, CommandSpec{
+		Name: d.cfg.PodmanBin,
+		Args: []string{"build", "-t", imageRef, "-f", cfPath, tmpDir},
+	})
+	if err != nil || res.ExitCode != 0 {
+		return fmt.Errorf("build default base image %q: %s", imageRef, commandFailureDetail(res, err))
+	}
+	return nil
 }
 
 func (d *Driver) imageExists(ctx context.Context, imageRef string) (bool, error) {
