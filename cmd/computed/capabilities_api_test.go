@@ -77,8 +77,8 @@ func TestCapabilitiesEndpoint_AggregatesClusterRuntimes(t *testing.T) {
 	if got.Runtimes["firecracker"].ReasonUnavailable != "/dev/kvm not present" {
 		t.Fatalf("expected firecracker reason '/dev/kvm not present', got %q", got.Runtimes["firecracker"].ReasonUnavailable)
 	}
-	if got.DefaultImages["podman"] != "ubuntu:24.04" {
-		t.Fatalf("expected default podman image ubuntu:24.04, got %q", got.DefaultImages["podman"])
+	if got.DefaultImages["podman"] != config.DefaultPodmanImageName {
+		t.Fatalf("expected default podman image %q, got %q", config.DefaultPodmanImageName, got.DefaultImages["podman"])
 	}
 
 	// Verify /api/v1/nodes alias works alongside /api/v1/workers.
