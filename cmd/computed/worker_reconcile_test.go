@@ -9,6 +9,22 @@ import (
 	"github.com/Rashid2G/compute/internal/db"
 )
 
+func reconcileWorkerSync(t *testing.T, h *masterHarness, workerID string) ReconcileSummary {
+	t.Helper()
+	ctx := context.Background()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		sum := h.srv.reconcileWorkerStateDetailed(ctx, workerID, true)
+		if sum.SkippedInFlight == 0 {
+			return sum
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for in-flight reconcile of worker=%s", workerID)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func TestReconcileWorker_AdoptsUntrackedVMs(t *testing.T) {
 	h := newMasterHarness(t)
 	tok := createTestWorkerToken(t, h, "pool-adopt")
@@ -75,7 +91,7 @@ func TestReconcileWorker_AdoptsUntrackedVMs(t *testing.T) {
 	defer cancel()
 
 	// Ensure deterministic synchronous reconciliation.
-	h.srv.reconcileWorkerState(ctx, workerID)
+	reconcileWorkerSync(t, h, workerID)
 
 	vms, err := h.store.ListVMs(ctx)
 	if err != nil {
@@ -216,7 +232,7 @@ func TestReconcileWorker_RebindsFromOfflineWorker(t *testing.T) {
 	_, cancel, newWorkerID := connectMasterTestWorker(t, h, "worker-rejoined", "pool-new", tok, wMgr, workDir)
 	defer cancel()
 
-	h.srv.reconcileWorkerState(ctx, newWorkerID)
+	reconcileWorkerSync(t, h, newWorkerID)
 
 	gotRun, err := h.store.GetVM(ctx, "ins_rebind_run_1")
 	if err != nil || gotRun == nil {
@@ -294,7 +310,7 @@ func TestReconcileWorker_RebindsFromDeletedWorker(t *testing.T) {
 	_, cancel, newWorkerID := connectMasterTestWorker(t, h, "worker-after-delete", "default", tok, wMgr, workDir)
 	defer cancel()
 
-	h.srv.reconcileWorkerState(ctx, newWorkerID)
+	reconcileWorkerSync(t, h, newWorkerID)
 
 	got, err := h.store.GetVM(ctx, "ins_deleted_node_1")
 	if err != nil || got == nil {
@@ -405,7 +421,7 @@ func TestReconcileWorker_DoesNotStealFromConnectedWorker(t *testing.T) {
 	_, cancelB, workerBID := connectMasterTestWorker(t, h, "worker-b", "default", tokB, wMgrB, workDirB)
 	defer cancelB()
 
-	h.srv.reconcileWorkerState(ctx, workerBID)
+	reconcileWorkerSync(t, h, workerBID)
 
 	gotA, err := h.store.GetVM(ctx, "ins_owned_by_a_1")
 	if err != nil || gotA == nil {
@@ -457,7 +473,7 @@ func TestReconcileWorker_MarksMissingVMsStopped(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	h.srv.reconcileWorkerState(ctx, workerID)
+	reconcileWorkerSync(t, h, workerID)
 
 	got, err := h.store.GetVM(ctx, "ins_vanished_1")
 	if err != nil || got == nil {
@@ -522,7 +538,7 @@ func TestReconcileWorker_RebindMatchesByOwnerAndNameWhenLocalInternalIDMissing(t
 	_, cancel, newWorkerID := connectMasterTestWorker(t, h, "worker-legacy-rejoin", "pool-2", tok, wMgr, workDir)
 	defer cancel()
 
-	h.srv.reconcileWorkerState(ctx, newWorkerID)
+	reconcileWorkerSync(t, h, newWorkerID)
 
 	got, err := h.store.GetVMByOwner(ctx, "carol", "legacy-app")
 	if err != nil || got == nil {
@@ -530,5 +546,58 @@ func TestReconcileWorker_RebindMatchesByOwnerAndNameWhenLocalInternalIDMissing(t
 	}
 	if got.WorkerID != newWorkerID || got.PoolID != "pool-2" || got.Status != db.StatusRunning || got.IPAddress != "10.200.0.55" {
 		t.Fatalf("expected legacy VM rebound and updated, got %+v", got)
+	}
+}
+
+func TestReconcileWorker_RespectsCreateGracePeriodForBootingVM(t *testing.T) {
+	h := newMasterHarness(t)
+	ctx := context.Background()
+
+	tok := createTestWorkerToken(t, h, "default")
+	workDir := t.TempDir()
+	wMgr, _ := newTestWorkerVMManager(t, workDir, config.ResourceLimits{
+		MaxTotalVCPUs:    8,
+		MaxTotalMemoryMB: 8192,
+		MaxTotalDiskMB:   50000,
+	})
+	_, cancel, workerID := connectMasterTestWorker(t, h, "worker-grace", "default", tok, wMgr, workDir)
+	defer cancel()
+
+	// Wait for any initial reconnect reconcile to settle.
+	reconcileWorkerSync(t, h, workerID)
+
+	if err := h.store.SaveVM(ctx, &db.VM{
+		ID:             "booting-vm",
+		InternalID:     "ins_booting_grace_1",
+		OwnerID:        "default",
+		Name:           "booting-vm",
+		Status:         db.StatusBooting,
+		DesiredRunning: true,
+		Runtime:        "firecracker",
+		WorkerID:       workerID,
+		PoolID:         "default",
+		UpdatedAt:      time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-forced sweep must not flip a freshly created booting VM to stopped.
+	h.srv.reconcileWorkerStateDetailed(ctx, workerID, false)
+	got, err := h.store.GetVM(ctx, "ins_booting_grace_1")
+	if err != nil || got == nil {
+		t.Fatalf("get ins_booting_grace_1: %v", err)
+	}
+	if got.Status != db.StatusBooting {
+		t.Fatalf("expected booting VM preserved during CreateGracePeriod, got %s", got.Status)
+	}
+
+	// Forced reconcile must still flip missing booting VM to stopped.
+	reconcileWorkerSync(t, h, workerID)
+	got, err = h.store.GetVM(ctx, "ins_booting_grace_1")
+	if err != nil || got == nil {
+		t.Fatalf("get ins_booting_grace_1 after force: %v", err)
+	}
+	if got.Status != db.StatusStopped || got.PID != 0 {
+		t.Fatalf("expected booting VM stopped after forced reconcile, got status=%s pid=%d", got.Status, got.PID)
 	}
 }

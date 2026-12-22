@@ -661,17 +661,28 @@ func (s *Server) updateVMConfig(ctx context.Context, v *db.VM, req vm.UpdateVMCo
 	return exec.UpdateConfig(ctx, v, req)
 }
 
-// reconcileWorkerState queries a newly connected worker for its persisted/live VMs
+// reconcileWorkerState queries a connected worker for its persisted/live VMs
 // (Firecracker, QEMU, and Podman) and reconciles the master database so worker
 // restarts, transient disconnects, or worker node re-joins adopt untracked VMs and
 // re-bind VMs from offline/deleted worker IDs without stealing VMs from actively
 // connected workers.
 func (s *Server) reconcileWorkerState(ctx context.Context, workerID string) {
+	s.reconcileWorkerStateDetailed(ctx, workerID, true)
+}
+
+func (s *Server) reconcileWorkerStateDetailed(ctx context.Context, workerID string, force bool) ReconcileSummary {
+	var summary ReconcileSummary
 	st := s.getStore()
 	if st == nil || s.workers == nil || workerID == "" {
-		return
+		return summary
 	}
-	rpcCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	rec := s.getReconciler()
+	if !rec.tryBegin(workerID) {
+		summary.SkippedInFlight = 1
+		return summary
+	}
+
+	rpcCtx, cancel := context.WithTimeout(ctx, rec.cfg.RPCTimeout)
 	defer cancel()
 
 	nodePoolID := ""
@@ -681,13 +692,20 @@ func (s *Server) reconcileWorkerState(ctx context.Context, workerID string) {
 
 	var remoteVMs []*db.VM
 	if err := s.workers.CallRPC(rpcCtx, workerID, "vm.list", struct{}{}, &remoteVMs); err != nil {
-		log.Printf("[computed] worker=%s reconnect vm.list reconciliation skipped: %v", workerID, err)
-		return
+		rec.finish(workerID, err, 0)
+		summary.FailedWorkers = 1
+		log.Printf("[computed] worker=%s vm.list reconciliation skipped: %v", workerID, err)
+		return summary
 	}
 
-	localVMs, err := st.ListVMs(rpcCtx)
+	// Steady-state fast path: load only this worker's indexed VMs first.
+	// Only scan all VMs when at least one remote VM does not match this worker's
+	// own rows (adoption, rebind, or conflict candidate).
+	workerVMs, err := st.ListVMsByWorker(rpcCtx, workerID)
 	if err != nil {
-		return
+		rec.finish(workerID, err, 0)
+		summary.FailedWorkers = 1
+		return summary
 	}
 
 	vmOwner := func(v *db.VM) string {
@@ -745,10 +763,9 @@ func (s *Server) reconcileWorkerState(ctx context.Context, workerID string) {
 		}
 	}
 
-	localByInternalID := make(map[string]*db.VM, len(localVMs))
-	localByOwnerName := make(map[string]*db.VM, len(localVMs))
-	localByOwnerID := make(map[string]*db.VM, len(localVMs))
-	localByWorker := make(map[string][]*db.VM)
+	localByInternalID := make(map[string]*db.VM, len(workerVMs))
+	localByOwnerName := make(map[string]*db.VM, len(workerVMs))
+	localByOwnerID := make(map[string]*db.VM, len(workerVMs))
 
 	indexLocalVM := func(lv *db.VM) {
 		if lv == nil {
@@ -756,7 +773,9 @@ func (s *Server) reconcileWorkerState(ctx context.Context, workerID string) {
 		}
 		owner := vmOwner(lv)
 		if iid := strings.TrimSpace(lv.InternalID); iid != "" {
-			localByInternalID[iid] = lv
+			if _, exists := localByInternalID[iid]; !exists {
+				localByInternalID[iid] = lv
+			}
 		}
 		if name := strings.TrimSpace(lv.Name); name != "" {
 			k := ownerKey(owner, name)
@@ -772,17 +791,31 @@ func (s *Server) reconcileWorkerState(ctx context.Context, workerID string) {
 		}
 	}
 
-	for _, lv := range localVMs {
-		if lv == nil {
-			continue
-		}
+	for _, lv := range workerVMs {
 		indexLocalVM(lv)
-		if lv.WorkerID == workerID {
-			localByWorker[workerID] = append(localByWorker[workerID], lv)
-		}
 	}
 
-	matchedLocal := make(map[*db.VM]bool, len(remoteVMs))
+	fullIndexLoaded := false
+	ensureFullIndex := func() error {
+		if fullIndexLoaded {
+			return nil
+		}
+		allVMs, listErr := st.ListVMs(rpcCtx)
+		if listErr != nil {
+			return listErr
+		}
+		for _, lv := range allVMs {
+			if lv == nil || lv.WorkerID == workerID {
+				continue
+			}
+			indexLocalVM(lv)
+		}
+		fullIndexLoaded = true
+		return nil
+	}
+
+	now := time.Now().UTC()
+	matchedLocal := make(map[*db.VM]bool, len(workerVMs))
 	adopted, rebound, updated, stopped, skippedConflicts := 0, 0, 0, 0, 0
 
 	// Pass 1: process every VM returned by the worker's vm.list.
@@ -831,6 +864,20 @@ func (s *Server) reconcileWorkerState(ctx context.Context, workerID string) {
 				}
 			}
 		}
+
+		// Lazily load cross-worker VMs only when a remote VM did not match this worker's rows.
+		if lv == nil && !fullIndexLoaded {
+			if loadErr := ensureFullIndex(); loadErr != nil {
+				rec.finish(workerID, loadErr, 0)
+				summary.FailedWorkers = 1
+				log.Printf("[computed] worker=%s failed loading full VM index for reconciliation: %v", workerID, loadErr)
+				return summary
+			}
+			if rvInternalID != "" {
+				lv = localByInternalID[rvInternalID]
+			}
+		}
+
 		// 3. Fallback to owner+id / owner+name match on an offline/deleted/local worker.
 		// Never match two records with distinct non-empty InternalIDs.
 		if lv == nil {
@@ -948,7 +995,6 @@ func (s *Server) reconcileWorkerState(ctx context.Context, workerID string) {
 		}
 
 		// Case C: no match in master DB — adopt untracked VM from worker.
-		now := time.Now().UTC()
 		adoptedVM := *rv
 		adoptedVM.WorkerID = workerID
 		adoptedPool := nodePoolID
@@ -1018,21 +1064,42 @@ func (s *Server) reconcileWorkerState(ctx context.Context, workerID string) {
 			adoptedVM.Name, adoptedVM.InternalID, adoptedVM.OwnerID, adoptedVM.Runtime, adoptedVM.Status, workerID)
 	}
 
-	// Pass 2: mark VMs previously assigned to workerID that are absent from remoteVMs as stopped.
-	for _, lv := range localByWorker[workerID] {
-		if matchedLocal[lv] {
+	// Pass 2: mark active VMs previously assigned to workerID that are absent from remoteVMs as stopped.
+	for _, lv := range workerVMs {
+		if lv == nil || matchedLocal[lv] {
 			continue
 		}
-		if lv.Status == db.StatusRunning || lv.Status == db.StatusPaused || lv.Status == db.StatusRunningStartupScript || lv.Status == db.StatusRunningBuildScript {
+		if isActiveVMStatus(lv.Status) {
+			// Skip flipping newly created/updated VMs whose vm.create/start RPC may still be in flight.
+			if !force && rec.cfg.CreateGracePeriod > 0 {
+				refTime := lv.UpdatedAt
+				if refTime.IsZero() {
+					refTime = lv.CreatedAt
+				}
+				if !refTime.IsZero() && now.Sub(refTime) < rec.cfg.CreateGracePeriod {
+					continue
+				}
+			}
 			lv.Status = db.StatusStopped
 			lv.PID = 0
-			lv.UpdatedAt = time.Now().UTC()
+			lv.UpdatedAt = now
 			if err := s.saveVMRecord(rpcCtx, lv); err == nil {
 				stopped++
 			}
 		}
 	}
 
+	shouldLogOrphans := rec.finish(workerID, nil, skippedConflicts)
+	summary.ReconciledWorkers = 1
+	summary.UpdatedVMs = updated + stopped
+	summary.AdoptedVMs = adopted
+	summary.ReboundVMs = rebound
+	summary.Conflicts = skippedConflicts
+	summary.OrphanVMsDetected = skippedConflicts
+
+	if shouldLogOrphans {
+		log.Printf("[reconciler] skipped %d conflicting/orphan VM(s) on worker=%s (not auto-deleted)", skippedConflicts, workerID)
+	}
 	if adopted > 0 || rebound > 0 || updated > 0 || stopped > 0 {
 		log.Printf("[computed] reconciled worker=%s: adopted=%d rebound=%d updated=%d stopped=%d conflicts=%d",
 			workerID, adopted, rebound, updated, stopped, skippedConflicts)
@@ -1048,4 +1115,5 @@ func (s *Server) reconcileWorkerState(ctx context.Context, workerID string) {
 		log.Printf("[computed] reconciled worker=%s: adopted=0 rebound=0 updated=0 stopped=0 conflicts=%d",
 			workerID, skippedConflicts)
 	}
+	return summary
 }

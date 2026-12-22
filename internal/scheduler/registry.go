@@ -111,19 +111,20 @@ func (wt *workerTunnel) close() {
 
 // Worker is an authenticated, live worker stream.
 type Worker struct {
-	ID             string
-	PoolID         string
-	OrganizationID string
-	stateMu        sync.RWMutex
-	Labels         map[string]string
-	Capabilities   map[string]interface{}
-	Metrics        map[string]interface{}
-	Status         string
-	ConnectedAt    time.Time
-	conn           *websocket.Conn
-	writeMu        sync.Mutex
-	statusOpMu     sync.Mutex
-	heartbeatSeen  atomic.Bool
+	ID               string
+	PoolID           string
+	OrganizationID   string
+	stateMu          sync.RWMutex
+	Labels           map[string]string
+	Capabilities     map[string]interface{}
+	Metrics          map[string]interface{}
+	Status           string
+	ConnectedAt      time.Time
+	conn             *websocket.Conn
+	writeMu          sync.Mutex
+	statusOpMu       sync.Mutex
+	heartbeatSeen    atomic.Bool
+	lastSeenUnixNano atomic.Int64
 
 	rpcMu      sync.Mutex
 	closed     bool
@@ -178,6 +179,26 @@ func (w *Worker) SetStatus(status string) {
 	w.stateMu.Lock()
 	w.Status = status
 	w.stateMu.Unlock()
+}
+
+// Touch records inbound activity on the worker stream for liveness tracking.
+func (w *Worker) Touch() {
+	if w == nil {
+		return
+	}
+	w.lastSeenUnixNano.Store(time.Now().UTC().UnixNano())
+}
+
+// LastSeen returns the timestamp of the last inbound frame (or connection time if none yet).
+func (w *Worker) LastSeen() time.Time {
+	if w == nil {
+		return time.Time{}
+	}
+	ns := w.lastSeenUnixNano.Load()
+	if ns <= 0 {
+		return w.ConnectedAt
+	}
+	return time.Unix(0, ns).UTC()
 }
 
 // WithStatusLock serializes worker status transitions against concurrent heartbeats and disconnects.
@@ -238,6 +259,7 @@ func (r *WorkerRegistry) Register(w *Worker) error {
 		return errors.New("worker id and connection are required")
 	}
 	w.ConnectedAt = time.Now().UTC()
+	w.lastSeenUnixNano.Store(w.ConnectedAt.UnixNano())
 	w.rpcMu.Lock()
 	if w.pendingRPC == nil {
 		w.pendingRPC = make(map[string]chan rpcResult)
@@ -307,6 +329,55 @@ func (r *WorkerRegistry) Disconnect(id, reason string) bool {
 		_ = removed.conn.Close(websocket.StatusPolicyViolation, reason)
 	}
 	return true
+}
+
+// ReapStale removes and closes connected workers whose last inbound frame is older than timeout.
+// It re-checks worker identity under the write lock so a concurrent reconnect is never disrupted.
+func (r *WorkerRegistry) ReapStale(timeout time.Duration) []*Worker {
+	if timeout <= 0 {
+		return nil
+	}
+	now := time.Now().UTC()
+	r.mu.RLock()
+	var candidates []*Worker
+	for _, w := range r.workers {
+		if w == nil {
+			continue
+		}
+		last := w.LastSeen()
+		if !last.IsZero() && now.Sub(last) > timeout {
+			candidates = append(candidates, w)
+		}
+	}
+	r.mu.RUnlock()
+	if len(candidates) == 0 {
+		return nil
+	}
+
+	var reaped []*Worker
+	r.mu.Lock()
+	for _, cand := range candidates {
+		cur := r.workers[cand.ID]
+		if cur != cand {
+			continue
+		}
+		// Re-check under lock in case a frame arrived between RLock and Lock.
+		last := cand.LastSeen()
+		if !last.IsZero() && time.Since(last) <= timeout {
+			continue
+		}
+		delete(r.workers, cand.ID)
+		reaped = append(reaped, cand)
+	}
+	r.mu.Unlock()
+
+	for _, w := range reaped {
+		w.closeAll(errors.New("worker heartbeat timeout"))
+		if w.conn != nil {
+			_ = w.conn.Close(websocket.StatusPolicyViolation, "worker heartbeat timeout")
+		}
+	}
+	return reaped
 }
 
 func (r *WorkerRegistry) Get(id string) (*Worker, bool) {
@@ -713,6 +784,7 @@ func (r *WorkerRegistry) ServeStream(ctx context.Context, w *Worker, handle func
 		if err != nil {
 			return err
 		}
+		w.Touch()
 		var envelope api.WorkerMessage
 		if err = json.Unmarshal(b, &envelope); err != nil {
 			continue
@@ -750,16 +822,19 @@ func (r *WorkerRegistry) ServeStream(ctx context.Context, w *Worker, handle func
 
 // NewWorker constructs an active Worker stream object.
 func NewWorker(id, poolID string, capabilities map[string]interface{}, conn *websocket.Conn) *Worker {
-	return &Worker{
+	now := time.Now().UTC()
+	w := &Worker{
 		ID:           id,
 		PoolID:       poolID,
 		Status:       "ready",
 		Capabilities: capabilities,
-		ConnectedAt:  time.Now().UTC(),
+		ConnectedAt:  now,
 		conn:         conn,
 		pendingRPC:   make(map[string]chan rpcResult),
 		tunnels:      make(map[string]*workerTunnel),
 		shells:       make(map[string]*workerShell),
 		consoles:     make(map[string]*workerConsole),
 	}
+	w.lastSeenUnixNano.Store(now.UnixNano())
+	return w
 }
