@@ -935,21 +935,20 @@ func (c *Client) handleHostUninstallRPC(ctx context.Context, payload api.WorkerH
 		homeDir = DefaultWorkerHome
 	}
 	if c.OnUninstall != nil {
-		// Schedule teardown right after the RPC response is flushed to the control plane.
-		fn := c.OnUninstall
-		go func() {
-			time.Sleep(350 * time.Millisecond)
-			_ = fn(context.Background(), payload)
-		}()
+		// Schedule teardown synchronously before replying so detached uninstall
+		// (e.g. systemd-run) is registered before the control plane revokes the
+		// worker's credentials and triggers process exit.
+		if err := c.OnUninstall(ctx, payload); err != nil {
+			return api.WorkerHostUninstallResult{}, err
+		}
 	} else {
-		go func() {
-			time.Sleep(350 * time.Millisecond)
-			_, _ = UninstallHome(context.Background(), UninstallOptions{
-				HomeDir:     homeDir,
-				KeepData:    payload.KeepData,
-				PurgeLegacy: payload.PurgeLegacy,
-			})
-		}()
+		if err := ScheduleDetachedUninstall(ctx, UninstallOptions{
+			HomeDir:     homeDir,
+			KeepData:    payload.KeepData,
+			PurgeLegacy: payload.PurgeLegacy,
+		}); err != nil {
+			return api.WorkerHostUninstallResult{}, err
+		}
 	}
 	return api.WorkerHostUninstallResult{
 		Accepted: true,

@@ -252,3 +252,32 @@ func TestHostProvisionTriggersReinitRuntimeAndUninstallRPC(t *testing.T) {
 		t.Fatalf("expected OnUninstall callback to execute asynchronously")
 	}
 }
+
+func TestScheduleDetachedUninstallValidatesHomeAndRuns(t *testing.T) {
+	if err := ScheduleDetachedUninstall(context.Background(), UninstallOptions{
+		HomeDir:     "/",
+		SkipSystemd: true,
+	}); err == nil {
+		t.Fatalf("expected ScheduleDetachedUninstall to reject root directory /")
+	}
+
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "compute-worker")
+	if err := os.MkdirAll(filepath.Join(home, "bin"), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := ScheduleDetachedUninstall(context.Background(), UninstallOptions{
+		HomeDir:     home,
+		SkipSystemd: true,
+	}); err != nil {
+		t.Fatalf("ScheduleDetachedUninstall failed: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(home); os.IsNotExist(err) {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("expected ScheduleDetachedUninstall to remove %s", home)
+}

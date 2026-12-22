@@ -192,3 +192,57 @@ func TestLoadSnapshotWithOptions_OverridesPayload(t *testing.T) {
 		t.Fatalf("unexpected vsock override: %+v", got.VsockOverride)
 	}
 }
+
+func TestLoadSnapshotWithOptionsFallbackOnLegacyFirecracker(t *testing.T) {
+	tmpDir := t.TempDir()
+	sockPath := filepath.Join(tmpDir, "fc-legacy.sock")
+
+	l, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	defer l.Close()
+
+	var attempts int
+	var lastParams SnapshotLoadParams
+	server := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPut && r.URL.Path == "/snapshot/load" {
+				attempts++
+				var p SnapshotLoadParams
+				_ = json.NewDecoder(r.Body).Decode(&p)
+				lastParams = p
+				if len(p.NetworkOverrides) > 0 || p.VsockOverride != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = w.Write([]byte(`{"fault_message":"An error occurred when deserializing the json body of a request: unknown field ` + "`network_overrides`" + `"}`))
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			http.NotFound(w, r)
+		}),
+	}
+	go server.Serve(l)
+	defer server.Close()
+
+	client := NewClient(sockPath)
+	err = client.LoadSnapshotWithOptions(context.Background(), SnapshotLoadParams{
+		SnapshotPath: "/vms/v1/vm.snap",
+		MemFilePath:  "/vms/v1/vm.mem",
+		ResumeVM:     true,
+		NetworkOverrides: []NetworkOverride{
+			{IfaceID: "eth0", HostDevName: "mftap-new1"},
+		},
+		VsockOverride: &VsockOverride{UdsPath: "vsock.sock"},
+	})
+	if err != nil {
+		t.Fatalf("LoadSnapshotWithOptions fallback failed: %v", err)
+	}
+	if attempts != 2 {
+		t.Fatalf("expected 2 attempts (override then legacy fallback), got %d", attempts)
+	}
+	if len(lastParams.NetworkOverrides) != 0 || lastParams.VsockOverride != nil {
+		t.Fatalf("expected fallback request to omit overrides, got %+v", lastParams)
+	}
+}

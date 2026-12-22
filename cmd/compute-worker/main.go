@@ -579,14 +579,12 @@ func runWorkerCommand(args []string) {
 		if home == "" {
 			home = worker.DefaultWorkerHome
 		}
-		log.Printf("[worker] executing remote rollback/uninstall for home=%s keep_data=%t", home, req.KeepData)
-		_, err := worker.UninstallHome(uCtx, worker.UninstallOptions{
+		log.Printf("[worker] scheduling detached remote rollback/uninstall for home=%s keep_data=%t", home, req.KeepData)
+		return worker.ScheduleDetachedUninstall(uCtx, worker.UninstallOptions{
 			HomeDir:     home,
 			KeepData:    req.KeepData,
 			PurgeLegacy: req.PurgeLegacy,
 		})
-		cancel()
-		return err
 	}
 
 	stopHealth := startWorkerHealthServer(ctx, c.HealthListen, client)

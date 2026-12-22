@@ -348,3 +348,63 @@ func RollbackBinary(homeDir string) (string, error) {
 	}
 	return layout.BinaryPath, nil
 }
+
+// ScheduleDetachedUninstall schedules UninstallHome outside the worker's own
+// process and systemd cgroup so that remote two-sided rollback survives both
+// immediate credential revocation exit and `systemctl disable --now compute-worker`.
+// When systemd-run is available on a systemd host, it registers a 1-second
+// transient systemd timer synchronously before returning; otherwise it falls
+// back to a short delayed goroutine.
+func ScheduleDetachedUninstall(ctx context.Context, opts UninstallOptions) error {
+	layout := ResolveHomeLayout(opts.HomeDir)
+	if err := validateSafeUninstallHome(layout.HomeDir); err != nil {
+		return err
+	}
+	if !opts.SkipSystemd {
+		if systemdRun, err := exec.LookPath("systemd-run"); err == nil {
+			if _, statErr := os.Stat("/run/systemd/system"); statErr == nil {
+				binPath := layout.BinaryPath
+				if exe, exeErr := os.Executable(); exeErr == nil && strings.TrimSpace(exe) != "" {
+					binPath = exe
+				}
+				args := []string{
+					"--on-active=1s",
+					"--unit=compute-worker-uninstall",
+					"--description=Compute Worker Clean Rollback",
+					binPath,
+					"uninstall",
+					"--home", layout.HomeDir,
+					"--yes",
+				}
+				if opts.KeepData {
+					args = append(args, "--keep-data")
+				}
+				if opts.PurgeLegacy {
+					args = append(args, "--purge-legacy")
+				}
+				run := opts.RunCmd
+				if run == nil {
+					run = func(c context.Context, name string, a ...string) (string, error) {
+						cmd := exec.CommandContext(c, name, a...)
+						var buf bytes.Buffer
+						cmd.Stdout = &buf
+						cmd.Stderr = &buf
+						err := cmd.Run()
+						return strings.TrimSpace(buf.String()), err
+					}
+				}
+				// Reset any previous transient unit with the same name so re-enroll + rollback works cleanly.
+				_, _ = run(ctx, "systemctl", "reset-failed", "compute-worker-uninstall.service", "compute-worker-uninstall.timer")
+				if out, err := run(ctx, systemdRun, args...); err != nil {
+					return fmt.Errorf("schedule detached uninstall via systemd-run: %w (%s)", err, out)
+				}
+				return nil
+			}
+		}
+	}
+	go func() {
+		time.Sleep(350 * time.Millisecond)
+		_, _ = UninstallHome(context.Background(), opts)
+	}()
+	return nil
+}
