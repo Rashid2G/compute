@@ -23,8 +23,13 @@ import (
 // ProtocolVersion is the worker protocol version advertised by this agent.
 const ProtocolVersion = 2
 
+// FeaturePodmanDefaultBaseImage indicates the worker's Podman driver knows how
+// to build the local default base image (localhost/compute-base:ubuntu-24.04)
+// on demand instead of trying to pull it from a remote registry.
+const FeaturePodmanDefaultBaseImage = "podman_default_base_image"
+
 // DefaultWorkerFeatures lists the optional capabilities supported by this agent.
-var DefaultWorkerFeatures = []string{"multi_runtime", "virtual_networks", "node_dns"}
+var DefaultWorkerFeatures = []string{"multi_runtime", "virtual_networks", "node_dns", FeaturePodmanDefaultBaseImage}
 
 type runtimeProbe struct {
 	arch       string

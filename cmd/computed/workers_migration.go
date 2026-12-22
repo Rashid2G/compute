@@ -17,9 +17,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Rashid2G/compute/internal/config"
 	"github.com/Rashid2G/compute/internal/db"
 	"github.com/Rashid2G/compute/internal/scheduler"
 	"github.com/Rashid2G/compute/internal/vm"
+	"github.com/Rashid2G/compute/internal/worker"
 	"github.com/Rashid2G/compute/pkg/api"
 	"github.com/google/uuid"
 )
@@ -138,6 +140,45 @@ func (s *Server) resolveCreateSSHKeys(ctx context.Context, req vm.CreateRequest)
 	return explicitPubKey, globalKeys, nil
 }
 
+// legacyPodmanFallbackImage is used when dispatching the local default Podman
+// base image to a worker that predates on-demand base image builds.
+const legacyPodmanFallbackImage = "docker.io/library/ubuntu:24.04"
+
+func workerSupportsFeature(node *db.WorkerNode, feature string) bool {
+	if node == nil || strings.TrimSpace(node.FeaturesJSON) == "" {
+		return false
+	}
+	var features []string
+	if err := json.Unmarshal([]byte(node.FeaturesJSON), &features); err != nil {
+		return false
+	}
+	for _, f := range features {
+		if strings.EqualFold(strings.TrimSpace(f), feature) {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveRemotePodmanImage(image, runtimeName string, targetNode *db.WorkerNode) string {
+	if !strings.EqualFold(strings.TrimSpace(runtimeName), "podman") {
+		return image
+	}
+	if !strings.EqualFold(strings.TrimSpace(image), config.DefaultPodmanImageName) {
+		return image
+	}
+	if workerSupportsFeature(targetNode, worker.FeaturePodmanDefaultBaseImage) {
+		return image
+	}
+	nodeID := ""
+	if targetNode != nil {
+		nodeID = targetNode.ID
+	}
+	log.Printf("[computed] worker %s does not advertise %s; falling back from %q to %q (upgrade compute-worker to enable the local base image)",
+		nodeID, worker.FeaturePodmanDefaultBaseImage, image, legacyPodmanFallbackImage)
+	return legacyPodmanFallbackImage
+}
+
 // dispatchRemoteVMCreate sends vm.create RPC to targetNode and mirrors the resulting VM record locally.
 // AutoStart is always kept false on create so executeCreateVM starts the sandbox once via startVM without double-booting.
 func (s *Server) dispatchRemoteVMCreate(ctx context.Context, req vm.CreateRequest, targetNode *db.WorkerNode) (*db.VM, error) {
@@ -189,7 +230,7 @@ func (s *Server) dispatchRemoteVMCreate(ctx context.Context, req vm.CreateReques
 		DiskGB:            req.DiskGB,
 		Description:       req.Description,
 		AutoStart:         false, // Started explicitly by control plane after saving record.
-		Image:             req.Image,
+		Image:             resolveRemotePodmanImage(req.Image, req.Runtime, targetNode),
 		Template:          req.Template,
 		CloneFrom:         cloneSourceTargetID,
 		Runtime:           req.Runtime,

@@ -14,6 +14,8 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,6 +29,7 @@ type recordedCall struct {
 }
 
 type fakeRunner struct {
+	mu        sync.Mutex
 	calls     []recordedCall
 	runFn     func(ctx context.Context, spec CommandSpec) (CommandResult, error)
 	consoleFn func(ctx context.Context, spec CommandSpec) (io.ReadWriteCloser, error)
@@ -38,11 +41,13 @@ func (f *fakeRunner) Run(ctx context.Context, spec CommandSpec) (CommandResult, 
 		stdinBytes, _ = io.ReadAll(spec.Stdin)
 		spec.Stdin = bytes.NewReader(stdinBytes)
 	}
+	f.mu.Lock()
 	f.calls = append(f.calls, recordedCall{
 		name:  spec.Name,
 		args:  append([]string(nil), spec.Args...),
 		stdin: string(stdinBytes),
 	})
+	f.mu.Unlock()
 	if f.runFn != nil {
 		return f.runFn(ctx, spec)
 	}
@@ -50,10 +55,12 @@ func (f *fakeRunner) Run(ctx context.Context, spec CommandSpec) (CommandResult, 
 }
 
 func (f *fakeRunner) StartInteractive(ctx context.Context, spec CommandSpec) (io.ReadWriteCloser, error) {
+	f.mu.Lock()
 	f.calls = append(f.calls, recordedCall{
 		name: spec.Name,
 		args: append([]string(nil), spec.Args...),
 	})
+	f.mu.Unlock()
 	if f.consoleFn != nil {
 		return f.consoleFn(ctx, spec)
 	}
@@ -61,6 +68,8 @@ func (f *fakeRunner) StartInteractive(ctx context.Context, spec CommandSpec) (io
 }
 
 func (f *fakeRunner) hasCommand(prefix ...string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	for _, c := range f.calls {
 		if len(c.args) >= len(prefix) && slices.Equal(c.args[:len(prefix)], prefix) {
 			return true
@@ -395,6 +404,126 @@ func TestPrepareValidationAndPullPolicy(t *testing.T) {
 		}
 		if runner.hasCommand("build", DefaultBaseImageRef) {
 			t.Fatalf("did not expect podman build when default base image exists, calls=%+v", runner.calls)
+		}
+	})
+
+	t.Run("default base containerfile uses fully qualified ubuntu image", func(t *testing.T) {
+		if !strings.HasPrefix(defaultBaseContainerfile, "FROM docker.io/library/ubuntu:24.04\n") {
+			t.Fatalf("expected fully-qualified FROM docker.io/library/ubuntu:24.04, got:\n%s", defaultBaseContainerfile)
+		}
+	})
+
+	t.Run("concurrent default base image prepares serialize to a single build", func(t *testing.T) {
+		var built atomic.Bool
+		var buildCount atomic.Int32
+		runner := &fakeRunner{}
+		runner.runFn = func(_ context.Context, spec CommandSpec) (CommandResult, error) {
+			if len(spec.Args) >= 3 && spec.Args[0] == "image" && spec.Args[1] == "exists" {
+				if built.Load() {
+					return CommandResult{ExitCode: 0}, nil
+				}
+				return CommandResult{ExitCode: 1}, nil
+			}
+			if len(spec.Args) >= 1 && spec.Args[0] == "build" {
+				buildCount.Add(1)
+				time.Sleep(40 * time.Millisecond)
+				built.Store(true)
+				return CommandResult{ExitCode: 0}, nil
+			}
+			return CommandResult{}, nil
+		}
+		d := New(Config{Runner: runner, NetNS: &fakeNetNS{}})
+		const n = 10
+		var wg sync.WaitGroup
+		errs := make(chan error, n)
+		for i := 0; i < n; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				_, err := d.Prepare(context.Background(), runtime.SandboxSpec{
+					ID:    fmt.Sprintf("sb-concurrent-%d", idx),
+					Kind:  runtime.KindPodman,
+					Image: DefaultBaseImageRef,
+				})
+				if err != nil {
+					errs <- err
+				}
+			}(i)
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatalf("concurrent Prepare failed: %v", err)
+		}
+		if got := buildCount.Load(); got != 1 {
+			t.Fatalf("expected exactly 1 podman build across %d concurrent prepares, got %d", n, got)
+		}
+		if runner.hasCommand("pull", DefaultBaseImageRef) {
+			t.Fatalf("did not expect podman pull for default base image")
+		}
+	})
+
+	t.Run("non-default localhost image never pulls when missing", func(t *testing.T) {
+		runner := &fakeRunner{}
+		runner.runFn = func(_ context.Context, spec CommandSpec) (CommandResult, error) {
+			if len(spec.Args) >= 3 && spec.Args[0] == "image" && spec.Args[1] == "exists" {
+				return CommandResult{ExitCode: 1}, nil
+			}
+			return CommandResult{}, nil
+		}
+		d := New(Config{Runner: runner, NetNS: &fakeNetNS{}})
+		for _, policy := range []string{"missing", "always", "never"} {
+			_, err := d.Prepare(context.Background(), runtime.SandboxSpec{
+				ID:       "sb-local-missing-" + policy,
+				Kind:     runtime.KindPodman,
+				Image:    "localhost/custom-app:v1",
+				Metadata: map[string]string{metaRuntimeConfig: fmt.Sprintf(`{"pull_policy":%q}`, policy)},
+			})
+			if !errors.Is(err, runtime.ErrNotFound) {
+				t.Fatalf("policy=%s: expected ErrNotFound for missing localhost image, got %v", policy, err)
+			}
+		}
+		if runner.hasCommand("pull", "localhost/custom-app:v1") {
+			t.Fatalf("did not expect podman pull for localhost/ image, calls=%+v", runner.calls)
+		}
+	})
+
+	t.Run("non-default localhost image succeeds locally without pulling", func(t *testing.T) {
+		runner := &fakeRunner{}
+		d := New(Config{Runner: runner, NetNS: &fakeNetNS{}})
+		for _, policy := range []string{"missing", "always", "never"} {
+			if _, err := d.Prepare(context.Background(), runtime.SandboxSpec{
+				ID:       "sb-local-present-" + policy,
+				Kind:     runtime.KindPodman,
+				Image:    "localhost/custom-app:v1",
+				Metadata: map[string]string{metaRuntimeConfig: fmt.Sprintf(`{"pull_policy":%q}`, policy)},
+			}); err != nil {
+				t.Fatalf("policy=%s: Prepare local image failed: %v", policy, err)
+			}
+		}
+		if runner.hasCommand("pull", "localhost/custom-app:v1") {
+			t.Fatalf("did not expect podman pull for present localhost/ image, calls=%+v", runner.calls)
+		}
+	})
+
+	t.Run("localhost registry with explicit port still pulls when missing", func(t *testing.T) {
+		runner := &fakeRunner{}
+		runner.runFn = func(_ context.Context, spec CommandSpec) (CommandResult, error) {
+			if len(spec.Args) >= 3 && spec.Args[0] == "image" && spec.Args[1] == "exists" {
+				return CommandResult{ExitCode: 1}, nil
+			}
+			return CommandResult{}, nil
+		}
+		d := New(Config{Runner: runner, NetNS: &fakeNetNS{}})
+		if _, err := d.Prepare(context.Background(), runtime.SandboxSpec{
+			ID:    "sb-local-registry",
+			Kind:  runtime.KindPodman,
+			Image: "localhost:5000/custom-app:v1",
+		}); err != nil {
+			t.Fatalf("Prepare localhost:5000 image failed: %v", err)
+		}
+		if !runner.hasCommand("pull", "localhost:5000/custom-app:v1") {
+			t.Fatalf("expected podman pull for localhost:5000/ registry image, calls=%+v", runner.calls)
 		}
 	})
 }
