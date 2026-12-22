@@ -4934,7 +4934,17 @@ func (s *Server) handleVMSSH(w http.ResponseWriter, r *http.Request, vmID string
 		_ = wsConn.Close(websocket.StatusNormalClosure, "stdin pipe failed")
 		return
 	}
-	defer stdinPipe.Close()
+	var stdinMu sync.Mutex
+	var stdinClosed bool
+	closeStdin := func() {
+		stdinMu.Lock()
+		defer stdinMu.Unlock()
+		if !stdinClosed {
+			stdinClosed = true
+			_ = stdinPipe.Close()
+		}
+	}
+	defer closeStdin()
 
 	stdoutPipe, err := session.StdoutPipe()
 	if err != nil {
@@ -4990,7 +5000,7 @@ func (s *Server) handleVMSSH(w http.ResponseWriter, r *http.Request, vmID string
 		for {
 			msgType, data, rErr := wsConn.Read(ctx)
 			if rErr != nil {
-				_ = stdinPipe.Close()
+				closeStdin()
 				if !sessionDone.Load() {
 					_ = session.Close()
 				}
@@ -5010,12 +5020,19 @@ func (s *Server) handleVMSSH(w http.ResponseWriter, r *http.Request, vmID string
 						}
 						continue
 					case "eof":
-						_ = stdinPipe.Close()
+						closeStdin()
 						continue
 					}
 				}
 			}
-			if _, wErr := stdinPipe.Write(data); wErr != nil {
+			stdinMu.Lock()
+			if stdinClosed {
+				stdinMu.Unlock()
+				return
+			}
+			_, wErr := stdinPipe.Write(data)
+			stdinMu.Unlock()
+			if wErr != nil {
 				return
 			}
 		}
@@ -5023,7 +5040,7 @@ func (s *Server) handleVMSSH(w http.ResponseWriter, r *http.Request, vmID string
 
 	waitErr := session.Wait()
 	sessionDone.Store(true)
-	_ = stdinPipe.Close()
+	closeStdin()
 	// Flush all buffered stdout/stderr before signalling exit so the client
 	// never loses the tail of a short command.
 	outWG.Wait()

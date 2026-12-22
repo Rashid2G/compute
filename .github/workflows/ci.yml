@@ -119,7 +119,8 @@ jobs:
       - name: Validate Python SDK
         run: |
           python3 -m py_compile sdk/python/compute/__init__.py sdk/python/compute/sandbox.py sdk/python/compute/exceptions.py
-          pip install --no-deps --no-build-isolation ./sdk/python
+          python3 -m pip install setuptools
+          python3 -m pip install --no-deps --no-build-isolation ./sdk/python
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
