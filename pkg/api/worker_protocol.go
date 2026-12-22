@@ -424,12 +424,13 @@ type WorkerNetworkWGSync struct {
 	Peers     []WorkerWGPeer `json:"peers,omitempty"`
 }
 
-// WorkerShellOpen asks a worker to start an interactive PTY shell session on the host
-// (type: "worker.shell.open").
+// WorkerShellOpen asks a worker to start an interactive PTY shell session or run a
+// non-interactive command on the host (type: "worker.shell.open").
 type WorkerShellOpen struct {
 	WorkerMessage
 	SessionID string            `json:"session_id"`
 	Shell     string            `json:"shell,omitempty"`
+	Command   string            `json:"command,omitempty"`
 	Rows      uint16            `json:"rows,omitempty"`
 	Cols      uint16            `json:"cols,omitempty"`
 	Env       map[string]string `json:"env,omitempty"`

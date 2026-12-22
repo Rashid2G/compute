@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/Rashid2G/compute/pkg/api"
@@ -76,6 +77,30 @@ func runWorkerShellSession(
 
 	sessCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+
+	done := make(chan struct{})
+	defer close(done)
+
+	// Cancel and immediately tear down the WebSocket on SIGINT/SIGTERM or parent
+	// context cancellation so the CLI exits promptly instead of hanging.
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+	go func() {
+		select {
+		case <-sigCh:
+			cancel()
+			_ = conn.CloseNow()
+		case <-sessCtx.Done():
+			select {
+			case <-done:
+				return
+			default:
+				_ = conn.CloseNow()
+			}
+		case <-done:
+		}
+	}()
 
 	// Forward terminal resize events (SIGWINCH) to the worker PTY.
 	if isTTY {

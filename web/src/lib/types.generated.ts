@@ -1121,11 +1121,12 @@ export interface WorkerNetworkWGSync extends WorkerMessage {
   peers?: WorkerWGPeer[];
 }
 
-// WorkerShellOpen asks a worker to start an interactive PTY shell session on the host
-// (type: "worker.shell.open").
+// WorkerShellOpen asks a worker to start an interactive PTY shell session or run a
+// non-interactive command on the host (type: "worker.shell.open").
 export interface WorkerShellOpen extends WorkerMessage {
   session_id: string;
   shell?: string;
+  command?: string;
   rows?: number;
   cols?: number;
   env?: Record<string, string>;

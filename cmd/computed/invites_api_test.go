@@ -380,6 +380,80 @@ func TestJoinInstallScript_HardeningAndPOSIXSyntax(t *testing.T) {
 	}
 }
 
+func TestJoinInstallScript_RollbackOnJoinFailure(t *testing.T) {
+	shPath, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh not available")
+	}
+
+	srv, _ := newInvitesTestServer(t)
+	req := httptest.NewRequest(http.MethodGet, "/join/install.sh", nil)
+	rec := httptest.NewRecorder()
+	srv.handleJoinInstallScript(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /join/install.sh status=%d", rec.Code)
+	}
+
+	tmpDir := t.TempDir()
+	symlinkBin := filepath.Join(tmpDir, "bin", "compute-worker")
+	script := strings.ReplaceAll(rec.Body.String(), `SYMLINK_BIN="/usr/local/bin/compute-worker"`, `SYMLINK_BIN="`+symlinkBin+`"`)
+	scriptPath := filepath.Join(tmpDir, "install.sh")
+	if err := os.WriteFile(scriptPath, []byte(script), 0700); err != nil {
+		t.Fatalf("write install script: %v", err)
+	}
+
+	// Serve a stub compute-worker binary that fails during `join`.
+	fakeBin := []byte("#!/bin/sh\necho 'error: invalid join token' >&2\nexit 1\n")
+	sum := sha256.Sum256(fakeBin)
+	sumLine := hex.EncodeToString(sum[:]) + "  compute-worker\n"
+	binName := fmt.Sprintf("compute-worker-%s-%s", runtime.GOOS, runtime.GOARCH)
+	mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/downloads/" + binName:
+			_, _ = w.Write(fakeBin)
+		case "/downloads/" + binName + ".sha256":
+			_, _ = w.Write([]byte(sumLine))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mirror.Close()
+
+	// Case 1: Fresh WORKER_HOME -> must be cleaned up along with SYMLINK_BIN on join failure.
+	freshHome := filepath.Join(tmpDir, "fresh-worker")
+	cmd := exec.Command(shPath, scriptPath, "--control-plane", mirror.URL, "--home", freshHome, "--name", "bogus")
+	cmd.Env = append(os.Environ(), "COMPUTE_JOIN_TOKEN=bogus")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected install.sh to fail when join fails, output:\n%s", string(out))
+	}
+	if _, statErr := os.Stat(freshHome); !os.IsNotExist(statErr) {
+		t.Fatalf("expected fresh WORKER_HOME %s to be removed on failed join, statErr=%v output:\n%s", freshHome, statErr, string(out))
+	}
+	if _, statErr := os.Lstat(symlinkBin); !os.IsNotExist(statErr) {
+		t.Fatalf("expected symlink %s to be removed on failed join, statErr=%v output:\n%s", symlinkBin, statErr, string(out))
+	}
+
+	// Case 2: Pre-existing WORKER_HOME -> must NOT be deleted on failed join.
+	existingHome := filepath.Join(tmpDir, "existing-worker")
+	if err := os.MkdirAll(existingHome, 0755); err != nil {
+		t.Fatalf("mkdir existing home: %v", err)
+	}
+	sentinel := filepath.Join(existingHome, "keep.txt")
+	if err := os.WriteFile(sentinel, []byte("keep"), 0600); err != nil {
+		t.Fatalf("write sentinel: %v", err)
+	}
+	cmd2 := exec.Command(shPath, scriptPath, "--control-plane", mirror.URL, "--home", existingHome, "--name", "bogus")
+	cmd2.Env = append(os.Environ(), "COMPUTE_JOIN_TOKEN=bogus")
+	out2, err2 := cmd2.CombinedOutput()
+	if err2 == nil {
+		t.Fatalf("expected install.sh to fail on existing home when join fails, output:\n%s", string(out2))
+	}
+	if _, statErr := os.Stat(sentinel); statErr != nil {
+		t.Fatalf("expected pre-existing WORKER_HOME sentinel to be preserved, statErr=%v output:\n%s", statErr, string(out2))
+	}
+}
+
 func TestWorkerDownloads_AllowlistAndNoTraversal(t *testing.T) {
 	srv, _ := newInvitesTestServer(t)
 	dlDir := srv.downloadsDir()
