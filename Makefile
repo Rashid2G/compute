@@ -1,5 +1,11 @@
-.PHONY: help all build compute-agent build-ui dev-ui dev run test test-web test-coverage test-features vet docker-build docker-build-master docker-build-worker setup up down up-master down-master up-worker down-worker clean clean-hard clean-hard-all preflight host-prepare setup-host build-images validate-compose benchmark bench install systemd install-systemd uninstall-systemd release-tarballs
+.PHONY: help all build compute-agent web-deps build-ui dev-ui dev run test test-web test-coverage test-features vet docker-build docker-build-master docker-build-worker setup up down up-master down-master up-worker down-worker clean clean-hard clean-hard-all preflight host-prepare setup-host build-images validate-compose benchmark bench install systemd install-systemd uninstall-systemd release-tarballs
 
+SUDO := $(if $(filter 0,$(shell id -u)),,sudo)
+PREFIX ?= /usr/local
+BINDIR ?= $(PREFIX)/bin
+SHAREDIR ?= $(PREFIX)/share/compute
+SYSCONFDIR ?= /etc/compute
+DATADIR ?= /var/lib/compute
 VERSION ?= 0.1.0
 RELEASE_NAME ?= Compute
 GIT_COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo "dev")
@@ -32,11 +38,16 @@ compute-agent: ## Build compute-agent static binary
 	mkdir -p bin
 	CGO_ENABLED=0 go build $(LDFLAGS) -o bin/compute-agent ./cmd/compute-agent
 
-build-ui: ## Build the React/Vite Web UI into internal/gui/assets
-	cd web && (bun run build || npm run build)
+web-deps:
+	@cd web && if [ ! -d node_modules ]; then \
+		if command -v bun >/dev/null 2>&1; then bun install --frozen-lockfile; else npm ci; fi; \
+	fi
 
-dev-ui: ## Run the Vite Web UI development server
-	cd web && (bun run dev || npm run dev)
+build-ui: web-deps ## Build the React/Vite Web UI into internal/gui/assets
+	@cd web && if command -v bun >/dev/null 2>&1; then bun run build; else npm run build; fi
+
+dev-ui: web-deps ## Run the Vite Web UI development server
+	@cd web && if command -v bun >/dev/null 2>&1; then bun run dev; else npm run dev; fi
 
 dev: build setup-host ## Build binaries, configure host networking, and start computed locally
 	COMPUTE_ADMIN_PASSWORD=$${COMPUTE_ADMIN_PASSWORD:-admin} ./bin/computed -listen 127.0.0.1:18080
@@ -46,7 +57,7 @@ run: dev ## Alias for dev
 test: ## Run Go unit and integration tests
 	go test -count=1 ./cmd/... ./internal/... ./pkg/...
 
-test-web: ## Typecheck and run Web UI test suite
+test-web: web-deps ## Typecheck and run Web UI test suite
 	cd web && npm run typecheck && npm test
 
 test-coverage: ## Run Go tests with coverage report
@@ -68,8 +79,8 @@ docker-build-master: ## Build the unprivileged master control-plane Docker image
 docker-build-worker: ## Build the standalone compute-worker Docker image
 	docker compose -f docker-compose.worker.yml build
 
-setup: build ## Build from source and install Compute daemon & CLI (starts daemon; images bootstrap in background)
-	./scripts/install.sh --binary-dir "$(CURDIR)/bin"
+setup: build ## Build from source and install Compute daemon & CLI (requires root; starts daemon)
+	$(SUDO) ./scripts/install.sh --system --binary-dir "$(CURDIR)/bin"
 
 up: ## Build from source and start Compute stack via Docker Compose (daemon bootstraps base images automatically after startup)
 	@set -e; \
@@ -112,20 +123,20 @@ down-worker: ## Stop standalone compute-worker stack
 clean: ## Remove build artifacts and temporary coverage/benchmark outputs
 	rm -rf bin/ dist/ coverage.out benchmark-results.json
 
-clean-hard: ## Clean everything except rootfs and kernel base images
-	./scripts/clean.sh clean-hard
+clean-hard: ## Clean everything except rootfs and kernel base images (requires root)
+	$(SUDO) ./scripts/clean.sh clean-hard
 
-clean-hard-all: ## Clean everything including rootfs, kernel images, and base state
-	./scripts/clean.sh clean-hard-all
+clean-hard-all: ## Clean everything including rootfs, kernel images, and base state (requires root)
+	$(SUDO) ./scripts/clean.sh clean-hard-all
 
 preflight: ## Run read-only host readiness checks for KVM, Docker, and cgroups
 	./scripts/preflight.sh
 
 host-prepare: ## Apply idempotent Linux host kernel modules and sysctl settings (requires root)
-	sudo ./scripts/host-prepare.sh
+	$(SUDO) ./scripts/host-prepare.sh
 
-setup-host: ## Configure host bridge and NAT rules for Firecracker sandboxes
-	./scripts/setup-host.sh
+setup-host: ## Configure host bridge and NAT rules for Firecracker sandboxes (requires root)
+	$(SUDO) ./scripts/setup-host.sh
 
 build-images: ## Install the Firecracker kernel and build the rootfs into IMAGES_DIR
 	COMPUTE_KERNEL_SRC="$(COMPUTE_KERNEL_SRC)" \
@@ -143,49 +154,63 @@ benchmark: build ## Run automated control-plane and microVM lifecycle benchmarks
 bench: ## Run Go microbenchmarks for control-plane hot paths
 	go test ./cmd/computed ./internal/scheduler ./internal/db -run '^$$' -bench . -benchmem
 
-install: build ## Build from source and install binaries, helper scripts, and default config
-	sudo install -d /usr/local/bin /usr/local/share/compute /etc/compute
-	sudo install -m 755 bin/compute /usr/local/bin/compute
-	sudo install -m 755 bin/computed /usr/local/bin/computed
+install: build ## Build from source and install binaries, helper scripts, and default config (requires root)
+	$(SUDO) install -d "$(BINDIR)" "$(SHAREDIR)" "$(SYSCONFDIR)"
+	$(SUDO) install -m 755 bin/compute "$(BINDIR)/compute"
+	$(SUDO) install -m 755 bin/computed "$(BINDIR)/computed"
 	@if [ -f bin/compute-worker ]; then \
-		sudo install -m 755 bin/compute-worker /usr/local/bin/compute-worker; \
+		$(SUDO) install -m 755 bin/compute-worker "$(BINDIR)/compute-worker"; \
 		arch="$$(uname -m)"; \
 		case "$$arch" in x86_64|amd64) arch="amd64" ;; aarch64|arm64) arch="arm64" ;; *) arch="" ;; esac; \
 		if [ -n "$$arch" ]; then \
 			dl_name="compute-worker-linux-$$arch"; \
 			sha="$$(sha256sum bin/compute-worker 2>/dev/null | awk '{print $$1}' || true)"; \
-			for dl_dir in /var/lib/compute/data/downloads /var/lib/compute/downloads; do \
+			for dl_dir in "$(DATADIR)/data/downloads" "$(DATADIR)/downloads"; do \
 				if [ -d "$$dl_dir" ]; then \
-					sudo install -m 755 bin/compute-worker "$$dl_dir/$$dl_name"; \
+					$(SUDO) install -m 755 bin/compute-worker "$$dl_dir/$$dl_name"; \
 					if [ -n "$$sha" ]; then \
-						printf '%s  %s\n' "$$sha" "$$dl_name" | sudo tee "$$dl_dir/$$dl_name.sha256" >/dev/null; \
+						printf '%s  %s\n' "$$sha" "$$dl_name" | $(SUDO) tee "$$dl_dir/$$dl_name.sha256" >/dev/null; \
 					fi; \
 				fi; \
 			done; \
 		fi; \
 	fi
-	@if [ -f bin/compute-agent ]; then sudo install -m 755 bin/compute-agent /usr/local/bin/compute-agent; fi
-	@if [ -f bin/compute-bench ]; then sudo install -m 755 bin/compute-bench /usr/local/bin/compute-bench; fi
-	@if [ -f scripts/build-rootfs-chroot.sh ]; then sudo install -m 755 scripts/build-rootfs-chroot.sh /usr/local/share/compute/build-rootfs-chroot.sh; fi
-	@if [ -f config/daemon.json ] && [ ! -f /etc/compute/daemon.json ]; then sudo install -m 644 config/daemon.json /etc/compute/daemon.json; fi
-	@for b in compute computed compute-worker compute-agent; do \
+	@if [ -f bin/compute-agent ]; then $(SUDO) install -m 755 bin/compute-agent "$(BINDIR)/compute-agent"; fi
+	@if [ -f bin/compute-bench ]; then $(SUDO) install -m 755 bin/compute-bench "$(BINDIR)/compute-bench"; fi
+	@if [ -f scripts/build-rootfs-chroot.sh ]; then $(SUDO) install -m 755 scripts/build-rootfs-chroot.sh "$(SHAREDIR)/build-rootfs-chroot.sh"; fi
+	@if [ -f config/daemon.json ] && [ ! -f "$(SYSCONFDIR)/daemon.json" ]; then $(SUDO) install -m 644 config/daemon.json "$(SYSCONFDIR)/daemon.json"; fi
+	@shadow_dirs=""; \
+	if [ -n "$${HOME:-}" ] && [ "$$HOME/.local/bin" != "$(BINDIR)" ]; then shadow_dirs="$$HOME/.local/bin"; fi; \
+	if [ -n "$${SUDO_USER:-}" ]; then \
+		sudo_home="$$(getent passwd "$$SUDO_USER" 2>/dev/null | cut -d: -f6 || true)"; \
+		if [ -n "$$sudo_home" ] && [ "$$sudo_home/.local/bin" != "$(BINDIR)" ] && [ "$$sudo_home/.local/bin" != "$${HOME:-}/.local/bin" ]; then \
+			shadow_dirs="$$shadow_dirs $$sudo_home/.local/bin"; \
+		fi; \
+	fi; \
+	for b in compute computed compute-worker compute-agent compute-bench; do \
+		for sdir in $$shadow_dirs; do \
+			if [ -d "$$sdir" ] && [ ! -L "$$sdir" ] && { [ -e "$$sdir/$$b" ] || [ -L "$$sdir/$$b" ]; }; then \
+				rm -f "$$sdir/$$b" 2>/dev/null || $(SUDO) rm -f "$$sdir/$$b"; \
+				echo "Removed stale user binary $$sdir/$$b (was shadowing $(BINDIR)/$$b)"; \
+			fi; \
+		done; \
 		resolved="$$(command -v "$$b" 2>/dev/null || true)"; \
-		if [ -n "$$resolved" ] && [ "$$resolved" != "/usr/local/bin/$$b" ]; then \
-			echo "WARNING: '$$b' in PATH resolves to $$resolved (shadowing /usr/local/bin/$$b)" >&2; \
+		if [ -n "$$resolved" ] && [ "$$resolved" != "$(BINDIR)/$$b" ]; then \
+			echo "WARNING: '$$b' in PATH resolves to $$resolved (shadowing $(BINDIR)/$$b); remove $$resolved or adjust PATH" >&2; \
 		fi; \
 	done
 
-systemd: install ## Build, install binaries, and install systemd unit files to /etc/systemd/system
-	sudo install -d /etc/systemd/system
-	sudo install -m 644 config/systemd/computed.service /etc/systemd/system/computed.service
-	sudo install -m 644 config/systemd/compute-worker.service /etc/systemd/system/compute-worker.service
-	-sudo systemctl daemon-reload
+systemd: install ## Build, install binaries, and install systemd unit files to /etc/systemd/system (requires root)
+	$(SUDO) install -d /etc/systemd/system
+	$(SUDO) install -m 644 config/systemd/computed.service /etc/systemd/system/computed.service
+	$(SUDO) install -m 644 config/systemd/compute-worker.service /etc/systemd/system/compute-worker.service
+	-$(SUDO) systemctl daemon-reload
 
-install-systemd: install ## Build, install, enable on boot, and start computed as a native systemd service (no Docker)
-	sudo /usr/local/bin/computed service install
+install-systemd: install ## Build, install, enable on boot, and start computed as a native systemd service (requires root)
+	$(SUDO) "$(BINDIR)/computed" service install
 
-uninstall-systemd: ## Stop, disable, and remove the computed systemd service
-	sudo /usr/local/bin/computed service uninstall
+uninstall-systemd: ## Stop, disable, and remove the computed systemd service (requires root)
+	$(SUDO) "$(BINDIR)/computed" service uninstall
 
 release-tarballs: ## Build cross-platform release tarballs and SHA-256 checksums in dist/
 	mkdir -p dist
