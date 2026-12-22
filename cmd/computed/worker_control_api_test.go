@@ -99,6 +99,216 @@ func TestWorkerHostShell_EndToEnd(t *testing.T) {
 	}
 }
 
+func TestWorkerHostShell_CommandAndExitCode(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("host PTY shell test requires Linux")
+	}
+	if _, err := os.Stat("/dev/ptmx"); err != nil {
+		t.Skip("/dev/ptmx unavailable")
+	}
+
+	s, _ := newInvitesTestServer(t)
+	ts := httptest.NewServer(s.mux)
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	client := &worker.Client{
+		Config: worker.Config{
+			ControlPlaneURL: ts.URL,
+			WorkerID:        "wrk-shell-cmd",
+			Name:            "shell-cmd-node",
+			PoolID:          "default",
+			HostControlMode: worker.HostControlFull,
+		},
+	}
+	go func() { _ = client.Run(ctx) }()
+	waitForWorkerConnected(t, s, "wrk-shell-cmd", 5*time.Second)
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/v1/workers/wrk-shell-cmd/shell?shell=/bin/sh&cmd=printf+%27HOST_OK%5Cn%27%3B+exit+42"
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial worker shell ws: %v", err)
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "")
+
+	var out bytes.Buffer
+	gotExit := false
+	exitCode := -1
+	readCtx, cancelRead := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelRead()
+	for {
+		msgType, data, rErr := conn.Read(readCtx)
+		if rErr != nil {
+			break
+		}
+		if msgType == websocket.MessageText && len(data) > 0 && data[0] == '{' {
+			var evt struct {
+				Type     string `json:"type"`
+				ExitCode int    `json:"exit_code"`
+			}
+			if json.Unmarshal(data, &evt) == nil && evt.Type == "exit" {
+				gotExit = true
+				exitCode = evt.ExitCode
+				continue
+			}
+		}
+		out.Write(data)
+	}
+	if !strings.Contains(out.String(), "HOST_OK") {
+		t.Fatalf("expected HOST_OK in output, got %q", out.String())
+	}
+	if !gotExit || exitCode != 42 {
+		t.Fatalf("expected exit event with code 42, got gotExit=%t exitCode=%d", gotExit, exitCode)
+	}
+}
+
+func TestWorkerHostShell_DirectCommandEchoAndExit(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("host command shell test requires Linux")
+	}
+
+	s, _ := newInvitesTestServer(t)
+	ts := httptest.NewServer(s.mux)
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	client := &worker.Client{
+		Config: worker.Config{
+			ControlPlaneURL: ts.URL,
+			WorkerID:        "wrk-shell-direct",
+			Name:            "shell-direct-node",
+			PoolID:          "default",
+			HostControlMode: worker.HostControlFull,
+		},
+	}
+	go func() { _ = client.Run(ctx) }()
+	waitForWorkerConnected(t, s, "wrk-shell-direct", 5*time.Second)
+
+	runCmd := func(rawQuery string) (string, bool, int) {
+		t.Helper()
+		wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/v1/workers/wrk-shell-direct/shell?shell=/bin/sh&" + rawQuery
+		conn, _, err := websocket.Dial(ctx, wsURL, nil)
+		if err != nil {
+			t.Fatalf("dial worker shell ws (%s): %v", rawQuery, err)
+		}
+		defer conn.Close(websocket.StatusNormalClosure, "")
+
+		var out bytes.Buffer
+		gotExit := false
+		exitCode := -1
+		readCtx, cancelRead := context.WithTimeout(ctx, 5*time.Second)
+		defer cancelRead()
+		for {
+			msgType, data, rErr := conn.Read(readCtx)
+			if rErr != nil {
+				break
+			}
+			if msgType == websocket.MessageText && len(data) > 0 && data[0] == '{' {
+				var evt struct {
+					Type     string `json:"type"`
+					ExitCode int    `json:"exit_code"`
+				}
+				if json.Unmarshal(data, &evt) == nil && evt.Type == "exit" {
+					gotExit = true
+					exitCode = evt.ExitCode
+					continue
+				}
+			}
+			out.Write(data)
+		}
+		return out.String(), gotExit, exitCode
+	}
+
+	out, gotExit, code := runCmd("cmd=echo+HI")
+	if strings.TrimSpace(out) != "HI" {
+		t.Fatalf("expected output HI, got %q", out)
+	}
+	if !gotExit || code != 0 {
+		t.Fatalf("expected exit 0, got gotExit=%t code=%d", gotExit, code)
+	}
+
+	out, gotExit, code = runCmd("cmd=exit+42")
+	if out != "" {
+		t.Fatalf("expected empty output for exit 42, got %q", out)
+	}
+	if !gotExit || code != 42 {
+		t.Fatalf("expected exit 42, got gotExit=%t code=%d", gotExit, code)
+	}
+}
+
+func TestWorkerHostShell_PipedExitEvent(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("host PTY shell test requires Linux")
+	}
+	if _, err := os.Stat("/dev/ptmx"); err != nil {
+		t.Skip("/dev/ptmx unavailable")
+	}
+
+	s, _ := newInvitesTestServer(t)
+	ts := httptest.NewServer(s.mux)
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	client := &worker.Client{
+		Config: worker.Config{
+			ControlPlaneURL: ts.URL,
+			WorkerID:        "wrk-shell-pipe",
+			Name:            "shell-pipe-node",
+			PoolID:          "default",
+			HostControlMode: worker.HostControlFull,
+		},
+	}
+	go func() { _ = client.Run(ctx) }()
+	waitForWorkerConnected(t, s, "wrk-shell-pipe", 5*time.Second)
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/v1/workers/wrk-shell-pipe/shell?shell=/bin/sh&exit_event=1"
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial worker shell ws: %v", err)
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "")
+
+	if err := conn.Write(ctx, websocket.MessageBinary, []byte("echo PIPE_OK; exit 7\n")); err != nil {
+		t.Fatalf("write piped script: %v", err)
+	}
+
+	var out bytes.Buffer
+	gotExit := false
+	exitCode := -1
+	readCtx, cancelRead := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelRead()
+	for {
+		msgType, data, rErr := conn.Read(readCtx)
+		if rErr != nil {
+			break
+		}
+		if msgType == websocket.MessageText && len(data) > 0 && data[0] == '{' {
+			var evt struct {
+				Type     string `json:"type"`
+				ExitCode int    `json:"exit_code"`
+			}
+			if json.Unmarshal(data, &evt) == nil && evt.Type == "exit" {
+				gotExit = true
+				exitCode = evt.ExitCode
+				continue
+			}
+		}
+		out.Write(data)
+	}
+	if !strings.Contains(out.String(), "PIPE_OK") {
+		t.Fatalf("expected PIPE_OK in output, got %q", out.String())
+	}
+	if !gotExit || exitCode != 7 {
+		t.Fatalf("expected exit event with code 7, got gotExit=%t exitCode=%d", gotExit, exitCode)
+	}
+}
+
 func TestWorkerHostShell_PolicyDenied(t *testing.T) {
 	s, _ := newInvitesTestServer(t)
 	ts := httptest.NewServer(s.mux)
@@ -381,5 +591,96 @@ func TestWorkerDesiredStateProfile_AutoConvergeOnEnroll(t *testing.T) {
 	}
 	if !strings.Contains(updated.DesiredRuntimesJSON, "podman") || !strings.Contains(updated.DesiredRuntimesJSON, "qemu") {
 		t.Fatalf("unexpected desired_runtimes_json: %s", updated.DesiredRuntimesJSON)
+	}
+}
+
+func TestWorkerControl_DecommissionAndRollback(t *testing.T) {
+	s, st := newInvitesTestServer(t)
+	ts := httptest.NewServer(s.mux)
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// Create invite with custom worker_home and verify uninstall_command is returned.
+	invBody := `{"name":"rollback-node","pool_id":"default","worker_home":"/opt/custom-worker"}`
+	invResp, err := http.Post(ts.URL+"/api/v1/nodes/invites", "application/json", strings.NewReader(invBody))
+	if err != nil {
+		t.Fatalf("create invite: %v", err)
+	}
+	defer invResp.Body.Close()
+	var inv api.NodeInviteResponse
+	if err := json.NewDecoder(invResp.Body).Decode(&inv); err != nil {
+		t.Fatalf("decode invite: %v", err)
+	}
+	if !strings.Contains(inv.InstallCommand, "--home '/opt/custom-worker'") {
+		t.Fatalf("expected --home in install_command, got: %s", inv.InstallCommand)
+	}
+	if !strings.Contains(inv.UninstallCommand, "/join/uninstall.sh") {
+		t.Fatalf("expected uninstall_command, got: %s", inv.UninstallCommand)
+	}
+
+	joined, err := worker.JoinCluster(ctx, worker.JoinOptions{
+		ControlPlaneURL: ts.URL,
+		JoinToken:       inv.Token,
+		Name:            "rollback-node",
+	})
+	if err != nil {
+		t.Fatalf("join: %v", err)
+	}
+
+	var hostUninstalled atomic.Bool
+	client := &worker.Client{
+		Config: worker.Config{
+			HomeDir:         "/opt/custom-worker",
+			ControlPlaneURL: ts.URL,
+			WorkerID:        joined.NodeID,
+			Name:            joined.Name,
+			PoolID:          joined.PoolID,
+			Token:           joined.Credential,
+			HostControlMode: worker.HostControlFull,
+		},
+		OnUninstall: func(ctx context.Context, req api.WorkerHostUninstallRequest) error {
+			hostUninstalled.Store(true)
+			return nil
+		},
+	}
+	go func() { _ = client.Run(ctx) }()
+	waitForWorkerConnected(t, s, joined.NodeID, 5*time.Second)
+
+	// Trigger coordinated two-sided rollback (uninstall_host + remove_record).
+	decResp, err := http.Post(
+		ts.URL+"/api/v1/workers/"+joined.NodeID+"/decommission",
+		"application/json",
+		strings.NewReader(`{"uninstall_host":true,"keep_data":false,"remove_record":true}`),
+	)
+	if err != nil {
+		t.Fatalf("POST decommission: %v", err)
+	}
+	defer decResp.Body.Close()
+	if decResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on decommission, got %d", decResp.StatusCode)
+	}
+	var dec api.WorkerDecommissionResponse
+	if err := json.NewDecoder(decResp.Body).Decode(&dec); err != nil {
+		t.Fatalf("decode decommission: %v", err)
+	}
+	if dec.Status != "decommissioned" || !dec.HostUninstalled || !dec.RecordRemoved {
+		t.Fatalf("unexpected decommission response: %+v", dec)
+	}
+	if !strings.Contains(dec.LocalRollbackCommand, "/opt/custom-worker/bin/compute-worker uninstall") {
+		t.Fatalf("unexpected local_rollback_command: %s", dec.LocalRollbackCommand)
+	}
+
+	// Verify record removed from master DB and host uninstall callback executed.
+	if node, _ := st.GetWorkerNode(ctx, joined.NodeID); node != nil {
+		t.Fatalf("expected worker record removed from master DB, still present: %+v", node)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !hostUninstalled.Load() {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !hostUninstalled.Load() {
+		t.Fatalf("expected remote worker OnUninstall callback to fire")
 	}
 }

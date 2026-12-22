@@ -1006,6 +1006,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/v1/nodes/tailscale/serve", s.wrapAuth(s.handleTailscaleServeToggle))
 	s.mux.HandleFunc("/api/v1/nodes/join", s.handleNodeJoin)
 	s.mux.HandleFunc("/join/install.sh", s.handleJoinInstallScript)
+	s.mux.HandleFunc("/join/uninstall.sh", s.handleJoinUninstallScript)
 	s.mux.HandleFunc("/downloads/", s.handleWorkerDownloads)
 	s.mux.HandleFunc("/api/v1/pools", s.wrapAuth(s.handlePools))
 	s.mux.HandleFunc("/api/v1/pools/", s.wrapAuth(s.handlePoolActions))
@@ -5509,6 +5510,10 @@ func (s *Server) handleWorkerConnect(w http.ResponseWriter, r *http.Request) {
 			protoVer = 1
 		}
 
+		underlayIP := workerUnderlayIPFromRequest(hello.Capabilities, r)
+		if existing != nil && existing.UnderlayIP != "" && !isLoopbackOrUnspecifiedIP(existing.UnderlayIP) && isLoopbackOrUnspecifiedIP(underlayIP) {
+			underlayIP = existing.UnderlayIP
+		}
 		node := &db.WorkerNode{
 			ID:               workerID,
 			Name:             workerName,
@@ -5527,7 +5532,7 @@ func (s *Server) handleWorkerConnect(w http.ResponseWriter, r *http.Request) {
 			PhysicalDiskMB:   physDiskMB,
 			AgentVersion:     hello.AgentVersion,
 			FCVersion:        workerFCVersion,
-			UnderlayIP:       workerUnderlayIP(hello.Capabilities),
+			UnderlayIP:       underlayIP,
 			CapabilitiesJSON: string(capJSON),
 			RuntimesJSON:     runtimesJSON,
 			ProtocolVersion:  protoVer,
@@ -5939,12 +5944,84 @@ func (s *Server) enrichWorkerNodes(nodes []*db.WorkerNode) {
 
 // workerUnderlayIP extracts the node's network address from its capability map.
 func workerUnderlayIP(caps map[string]interface{}) string {
+	return workerUnderlayIPFromRequest(caps, nil)
+}
+
+// workerUnderlayIPFromRequest extracts the node's network address from its
+// capability map, falling back to the observed HTTP peer IP when the reported
+// address is missing, unspecified, or loopback on a non-loopback connection.
+func workerUnderlayIPFromRequest(caps map[string]interface{}, r *http.Request) string {
+	reported := ""
 	if caps != nil {
-		if v, ok := caps["underlay_ip"].(string); ok && v != "" {
-			return v
+		if v, ok := caps["underlay_ip"].(string); ok {
+			reported = strings.TrimSpace(v)
 		}
 	}
+	if reported != "" && !isLoopbackOrUnspecifiedIP(reported) {
+		if ip := net.ParseIP(reported); ip != nil {
+			if v4 := ip.To4(); v4 != nil {
+				return v4.String()
+			}
+			return ip.String()
+		}
+		return reported
+	}
+	if peer := requestPeerIP(r); peer != "" && !isLoopbackOrUnspecifiedIP(peer) {
+		return peer
+	}
+	if reported != "" {
+		return reported
+	}
 	return "127.0.0.1"
+}
+
+func isLoopbackOrUnspecifiedIP(raw string) bool {
+	ip := net.ParseIP(strings.TrimSpace(raw))
+	if ip == nil {
+		return false
+	}
+	return ip.IsLoopback() || ip.IsUnspecified()
+}
+
+func requestPeerIP(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	remote := strings.TrimSpace(r.RemoteAddr)
+	if host, _, err := net.SplitHostPort(remote); err == nil {
+		remote = host
+	}
+	remote = strings.Trim(remote, "[]")
+	remoteIP := net.ParseIP(remote)
+	// Trust forwarding headers only when the immediate peer is loopback (local proxy).
+	if remoteIP != nil && remoteIP.IsLoopback() {
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			for _, part := range strings.Split(xff, ",") {
+				cand := strings.Trim(strings.TrimSpace(part), "[]")
+				if ip := net.ParseIP(cand); ip != nil && !ip.IsLoopback() && !ip.IsUnspecified() {
+					if v4 := ip.To4(); v4 != nil {
+						return v4.String()
+					}
+					return ip.String()
+				}
+			}
+		}
+		if xri := strings.Trim(strings.TrimSpace(r.Header.Get("X-Real-IP")), "[]"); xri != "" {
+			if ip := net.ParseIP(xri); ip != nil && !ip.IsLoopback() && !ip.IsUnspecified() {
+				if v4 := ip.To4(); v4 != nil {
+					return v4.String()
+				}
+				return ip.String()
+			}
+		}
+	}
+	if remoteIP != nil {
+		if v4 := remoteIP.To4(); v4 != nil {
+			return v4.String()
+		}
+		return remoteIP.String()
+	}
+	return ""
 }
 
 func (s *Server) handleWorkers(w http.ResponseWriter, r *http.Request) {
@@ -6086,6 +6163,12 @@ func (s *Server) handleWorkerActions(w http.ResponseWriter, r *http.Request) {
 
 	parts := strings.Split(path, "/")
 	id := parts[0]
+	resolveNodeID := func() string {
+		if existing, err := st.GetWorkerNode(ctx, id); err == nil && existing != nil && existing.ID != "" {
+			return existing.ID
+		}
+		return id
+	}
 
 	if len(parts) == 1 {
 		switch r.Method {
@@ -6104,14 +6187,15 @@ func (s *Server) handleWorkerActions(w http.ResponseWriter, r *http.Request) {
 		case http.MethodPatch, http.MethodPut:
 			s.handleWorkerUpdate(w, r, id)
 		case http.MethodDelete:
+			nodeID := resolveNodeID()
 			if s.workers != nil {
-				s.workers.Disconnect(id, "worker deleted")
+				s.workers.Disconnect(nodeID, "worker deleted")
 			}
-			if err := st.DeleteWorkerNode(ctx, id); err != nil {
+			if err := st.DeleteWorkerNode(ctx, nodeID); err != nil {
 				httpError(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
-			s.recordEvent("worker.deleted", getActor(r), id, "delivered", 15, nil)
+			s.recordEvent("worker.deleted", getActor(r), nodeID, "delivered", 15, nil)
 			w.WriteHeader(http.StatusNoContent)
 		default:
 			httpError(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -6142,16 +6226,19 @@ func (s *Server) handleWorkerActions(w http.ResponseWriter, r *http.Request) {
 		s.handleWorkerProvision(w, r, id)
 	case "converge":
 		s.handleWorkerConverge(w, r, id)
+	case "decommission":
+		s.handleWorkerDecommission(w, r, id)
 	case "revoke":
 		s.handleNodeRevoke(w, r, id)
 	case "cordon":
+		nodeID := resolveNodeID()
 		var rw *scheduler.Worker
 		if s.workers != nil {
-			rw, _ = s.workers.Get(id)
+			rw, _ = s.workers.Get(nodeID)
 		}
 		var saveErr error
 		apply := func() {
-			saveErr = st.UpdateWorkerNodeStatus(ctx, id, "cordoned")
+			saveErr = st.UpdateWorkerNodeStatus(ctx, nodeID, "cordoned")
 			if saveErr == nil && rw != nil {
 				rw.SetStatus("cordoned")
 			}
@@ -6166,23 +6253,24 @@ func (s *Server) handleWorkerActions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.broadcastClusterUpdate()
-		s.recordEvent("worker.cordon", getActor(r), id, "delivered", 15, nil)
+		s.recordEvent("worker.cordon", getActor(r), nodeID, "delivered", 15, nil)
 		json.NewEncoder(w).Encode(map[string]string{"status": "cordoned"})
 	case "uncordon":
+		nodeID := resolveNodeID()
 		newStatus := "offline"
 		var rw *scheduler.Worker
 		if s.workers != nil {
-			rw, _ = s.workers.Get(id)
+			rw, _ = s.workers.Get(nodeID)
 		}
 		var saveErr error
 		apply := func() {
-			if id == "nod_host_local" && s.hasLocalRuntime() {
+			if nodeID == "nod_host_local" && s.hasLocalRuntime() {
 				newStatus = "ready"
 			} else if rw != nil {
 				newStatus = "ready"
 				rw.SetStatus("ready")
 			}
-			saveErr = st.UpdateWorkerNodeStatus(ctx, id, newStatus)
+			saveErr = st.UpdateWorkerNodeStatus(ctx, nodeID, newStatus)
 		}
 		if rw != nil {
 			rw.WithStatusLock(apply)
@@ -6194,11 +6282,11 @@ func (s *Server) handleWorkerActions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if rw != nil && newStatus == "ready" {
-			_ = s.workers.Send(ctx, id, api.WorkerMessage{
+			_ = s.workers.Send(ctx, nodeID, api.WorkerMessage{
 				Version:  1,
 				Type:     "worker.undrain",
 				ID:       uuid.NewString(),
-				WorkerID: id,
+				WorkerID: nodeID,
 			})
 		}
 		if newStatus == "ready" && s.scheduler != nil {
@@ -6207,16 +6295,17 @@ func (s *Server) handleWorkerActions(w http.ResponseWriter, r *http.Request) {
 			}()
 		}
 		s.broadcastClusterUpdate()
-		s.recordEvent("worker.uncordon", getActor(r), id, "delivered", 15, nil)
+		s.recordEvent("worker.uncordon", getActor(r), nodeID, "delivered", 15, nil)
 		json.NewEncoder(w).Encode(map[string]string{"status": newStatus})
 	case "drain":
+		nodeID := resolveNodeID()
 		var rw *scheduler.Worker
 		if s.workers != nil {
-			rw, _ = s.workers.Get(id)
+			rw, _ = s.workers.Get(nodeID)
 		}
 		var saveErr error
 		apply := func() {
-			saveErr = st.UpdateWorkerNodeStatus(ctx, id, "draining")
+			saveErr = st.UpdateWorkerNodeStatus(ctx, nodeID, "draining")
 			if saveErr == nil && rw != nil {
 				rw.SetStatus("draining")
 			}
@@ -6231,12 +6320,12 @@ func (s *Server) handleWorkerActions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if rw != nil {
-			_ = s.workers.Send(ctx, id, api.WorkerDrain{
+			_ = s.workers.Send(ctx, nodeID, api.WorkerDrain{
 				WorkerMessage: api.WorkerMessage{
 					Version:  1,
 					Type:     "worker.drain",
 					ID:       uuid.NewString(),
-					WorkerID: id,
+					WorkerID: nodeID,
 				},
 				Reason: "drain requested via control plane API",
 			})

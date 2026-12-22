@@ -788,6 +788,7 @@ type CreateNodeInviteRequest struct {
 	MaxUses          int               `json:"max_uses,omitempty"`
 	ExpiresInSeconds int64             `json:"expires_in_seconds,omitempty"`
 	ControlPlaneURL  string            `json:"control_plane_url,omitempty"`
+	WorkerHome       string            `json:"worker_home,omitempty"`
 }
 
 // NodeInviteRecord represents a node invite returned by /api/v1/nodes/invites.
@@ -810,6 +811,7 @@ type NodeInviteRecord struct {
 	ControlPlaneURL      string            `json:"control_plane_url,omitempty"`
 	ReachabilityWarning  string            `json:"reachability_warning,omitempty"`
 	InstallCommand       string            `json:"install_command,omitempty"`
+	UninstallCommand     string            `json:"uninstall_command,omitempty"`
 	DockerComposeCommand string            `json:"docker_compose_command,omitempty"`
 }
 
@@ -992,6 +994,14 @@ func (c *DaemonClient) ConvergeWorker(ctx context.Context, id string) (*api.Work
 	return &resp, nil
 }
 
+func (c *DaemonClient) DecommissionWorker(ctx context.Context, id string, req api.WorkerDecommissionRequest) (*api.WorkerDecommissionResponse, error) {
+	var resp api.WorkerDecommissionResponse
+	if err := c.doRequest(ctx, http.MethodPost, "/api/v1/workers/"+url.PathEscape(id)+"/decommission", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
 func (c *DaemonClient) GetOperation(ctx context.Context, id string) (*db.Operation, error) {
 	var op db.Operation
 	if err := c.doRequest(ctx, http.MethodGet, "/api/v1/operations/"+url.PathEscape(id), nil, &op); err != nil {
@@ -1001,6 +1011,10 @@ func (c *DaemonClient) GetOperation(ctx context.Context, id string) (*db.Operati
 }
 
 func (c *DaemonClient) DialWorkerShellWS(ctx context.Context, id, shell string, rows, cols int) (*websocket.Conn, error) {
+	return c.DialWorkerShellWSWithOptions(ctx, id, shell, rows, cols, "", false)
+}
+
+func (c *DaemonClient) DialWorkerShellWSWithOptions(ctx context.Context, id, shell string, rows, cols int, cmd string, exitEvent bool) (*websocket.Conn, error) {
 	q := url.Values{}
 	if strings.TrimSpace(shell) != "" {
 		q.Set("shell", strings.TrimSpace(shell))
@@ -1013,6 +1027,12 @@ func (c *DaemonClient) DialWorkerShellWS(ctx context.Context, id, shell string, 
 	}
 	if termEnv := strings.TrimSpace(os.Getenv("TERM")); termEnv != "" {
 		q.Set("term", termEnv)
+	}
+	if strings.TrimSpace(cmd) != "" {
+		q.Set("cmd", cmd)
+	}
+	if exitEvent {
+		q.Set("exit_event", "1")
 	}
 	wsURL := c.wsBaseURL() + "/api/v1/workers/" + url.PathEscape(id) + "/shell"
 	if encoded := q.Encode(); encoded != "" {

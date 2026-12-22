@@ -498,8 +498,12 @@ export function WorkersPage({
   const [joinBaseline, setJoinBaseline] = useState<JoinedNodeEvent | null>(null);
   const [joinedConfirmation, setJoinedConfirmation] = useState<JoinedNodeEvent | null>(null);
 
-  // Revoke Worker confirmation modal state
+  // Revoke / Rollback Worker confirmation modal state
   const [revokeNodeTarget, setRevokeNodeTarget] = useState<WorkerNodeRecord | null>(null);
+  const [rollbackUninstallHost, setRollbackUninstallHost] = useState(true);
+  const [rollbackKeepData, setRollbackKeepData] = useState(false);
+  const [rollbackRemoveRecord, setRollbackRemoveRecord] = useState(true);
+  const [rollingBack, setRollingBack] = useState(false);
   const [shellNodeTarget, setShellNodeTarget] = useState<WorkerNodeRecord | null>(null);
   const [provisionNodeTarget, setProvisionNodeTarget] = useState<WorkerNodeRecord | null>(null);
 
@@ -1028,18 +1032,51 @@ export function WorkersPage({
     e.preventDefault();
     if (!revokeNodeTarget) return;
     const target = revokeNodeTarget;
-    setRevokeNodeTarget(null);
+    const doDecommission = rollbackUninstallHost || rollbackRemoveRecord;
 
-    const toastID = toast.loading(`Revoking credentials for ${target.name}…`);
+    if (!doDecommission) {
+      setRevokeNodeTarget(null);
+      const toastID = toast.loading(`Revoking credentials for ${target.name}…`);
+      void api
+        .revokeWorker(target.id)
+        .then(async () => {
+          toast.success(`Revoked worker ${target.name}`, { id: toastID });
+          await loadData();
+          onRefresh?.();
+        })
+        .catch((err) => {
+          toast.error(errorMessage(err), { id: toastID });
+        });
+      return;
+    }
+
+    setRollingBack(true);
+    const toastID = toast.loading(`Rolling back worker ${target.name}…`);
     void api
-      .revokeWorker(target.id)
-      .then(async () => {
-        toast.success(`Revoked worker ${target.name}`, { id: toastID });
+      .decommissionWorker(target.id, {
+        uninstall_host: rollbackUninstallHost,
+        keep_data: rollbackKeepData,
+        remove_record: rollbackRemoveRecord,
+      })
+      .then(async (res) => {
+        setRevokeNodeTarget(null);
+        const detail = res.host_uninstalled
+          ? 'Host uninstalled & credentials revoked'
+          : res.host_error
+            ? `Revoked on master (${res.host_error})`
+            : 'Revoked on control plane';
+        toast.success(`Rolled back ${target.name}`, {
+          id: toastID,
+          description: detail,
+        });
         await loadData();
         onRefresh?.();
       })
       .catch((err) => {
         toast.error(errorMessage(err), { id: toastID });
+      })
+      .finally(() => {
+        setRollingBack(false);
       });
   }
 
@@ -1719,8 +1756,13 @@ export function WorkersPage({
                           {node.id !== 'nod_host_local' && isAdmin && (
                             <button
                               type="button"
-                              onClick={() => setRevokeNodeTarget(node)}
-                              title="Revoke Node Credentials"
+                              onClick={() => {
+                                setRollbackUninstallHost(node.status !== 'offline');
+                                setRollbackKeepData(false);
+                                setRollbackRemoveRecord(false);
+                                setRevokeNodeTarget(node);
+                              }}
+                              title="Revoke or Roll Back Worker"
                               className="inline-flex items-center gap-1 border border-border bg-background px-2 py-1 text-[11px] text-muted-foreground hover:border-destructive hover:text-destructive"
                             >
                               <Ban className="h-3 w-3" />
@@ -2971,14 +3013,92 @@ export function WorkersPage({
                             compact
                           />
                         </div>
-                        <div className="font-mono text-[11px] text-muted-foreground">
-                          {hasJoinedHardware ? (
-                            <>
-                              {joinedVcpus} vCPU · {formatMemory(joinedMemMb)}{' '}
-                              RAM · {Math.round(joinedDiskMb / 1024)} GB disk
-                            </>
-                          ) : (
-                            'Detecting hardware...'
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                          <div className="font-mono text-[11px] text-muted-foreground">
+                            {hasJoinedHardware ? (
+                              <>
+                                {joinedVcpus} vCPU · {formatMemory(joinedMemMb)}{' '}
+                                RAM · {Math.round(joinedDiskMb / 1024)} GB disk
+                              </>
+                            ) : (
+                              'Detecting hardware...'
+                            )}
+                          </div>
+                          {joinedConfirmation.node?.id && (
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const matched = workers.find(
+                                    (w) => w.id === joinedConfirmation.node?.id,
+                                  );
+                                  const target: WorkerNodeRecord = matched ?? {
+                                    id: joinedConfirmation.node?.id || '',
+                                    name:
+                                      joinedConfirmation.node?.name ||
+                                      joinedConfirmation.node?.id ||
+                                      'worker',
+                                    pool_id:
+                                      joinedConfirmation.node?.pool_id || 'default',
+                                    role: 'worker',
+                                    status: 'ready',
+                                    underlay_ip: '',
+                                    arch: 'amd64',
+                                    total_vcpus: joinedVcpus,
+                                    total_mem_mb: joinedMemMb,
+                                    total_disk_mb: joinedDiskMb,
+                                    agent_version: '',
+                                    fc_version: '',
+                                    labels_json: '{}',
+                                    capabilities_json: '{}',
+                                    created_at: '',
+                                    updated_at: '',
+                                  };
+                                  setInviteOpen(false);
+                                  setProvisionNodeTarget(target);
+                                }}
+                                className="inline-flex items-center gap-1 bg-primary px-2.5 py-1 text-[11px] font-medium text-primary-foreground hover:bg-primary-hover"
+                              >
+                                <Wrench className="h-3 w-3" />
+                                <span>Install Dependencies</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const matched = workers.find(
+                                    (w) => w.id === joinedConfirmation.node?.id,
+                                  );
+                                  const target: WorkerNodeRecord = matched ?? {
+                                    id: joinedConfirmation.node?.id || '',
+                                    name:
+                                      joinedConfirmation.node?.name ||
+                                      joinedConfirmation.node?.id ||
+                                      'worker',
+                                    pool_id:
+                                      joinedConfirmation.node?.pool_id || 'default',
+                                    role: 'worker',
+                                    status: 'ready',
+                                    underlay_ip: '',
+                                    arch: 'amd64',
+                                    total_vcpus: joinedVcpus,
+                                    total_mem_mb: joinedMemMb,
+                                    total_disk_mb: joinedDiskMb,
+                                    agent_version: '',
+                                    fc_version: '',
+                                    labels_json: '{}',
+                                    capabilities_json: '{}',
+                                    created_at: '',
+                                    updated_at: '',
+                                  };
+                                  setInviteOpen(false);
+                                  setShellNodeTarget(target);
+                                }}
+                                className="inline-flex items-center gap-1 border border-border bg-background px-2.5 py-1 text-[11px] text-foreground hover:border-primary"
+                              >
+                                <Terminal className="h-3 w-3" />
+                                <span>Host Shell</span>
+                              </button>
+                            </div>
                           )}
                         </div>
                       </div>
@@ -3081,7 +3201,9 @@ export function WorkersPage({
                               Downloads{' '}
                               <code className="font-mono">compute-worker</code>,
                               installs the systemd service, and connects
-                              automatically.
+                              automatically (everything stays in{' '}
+                              <code className="font-mono">/opt/compute-worker</code>{' '}
+                              for simple rollback).
                             </p>
                             <button
                               type="button"
@@ -3279,7 +3401,7 @@ export function WorkersPage({
         </div>
       )}
 
-      {/* Revoke Worker Confirmation Modal */}
+      {/* Revoke / Rollback Worker Confirmation Modal */}
       {revokeNodeTarget && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
@@ -3294,7 +3416,7 @@ export function WorkersPage({
             <div className="flex items-center justify-between border-b border-border pb-3">
               <div>
                 <h3 className="text-[14px] font-medium text-foreground">
-                  Revoke worker &ldquo;{revokeNodeTarget.name}&rdquo;?
+                  Revoke &amp; Roll Back &ldquo;{revokeNodeTarget.name}&rdquo;?
                 </h3>
                 <p className="font-mono text-[11px] text-muted-foreground">
                   {revokeNodeTarget.id} · pool:{revokeNodeTarget.pool_id}
@@ -3312,9 +3434,55 @@ export function WorkersPage({
 
             <p className="text-[12px] text-muted-foreground leading-relaxed">
               This invalidates the worker&apos;s bearer credential immediately
-              and disconnects it from the control plane. To rejoin this host
-              later, use Add Worker to generate a new join command.
+              and disconnects it from the control plane. Optionally uninstall
+              the unified <code className="font-mono text-foreground">/opt/compute-worker</code>{' '}
+              home on the host and remove the master record.
             </p>
+
+            <div className="space-y-2 border border-border bg-muted/15 p-3 text-[12px]">
+              <label className="flex items-center gap-2 text-foreground">
+                <input
+                  type="checkbox"
+                  checked={rollbackUninstallHost}
+                  disabled={revokeNodeTarget.status === 'offline'}
+                  onChange={(e) => setRollbackUninstallHost(e.target.checked)}
+                  className="accent-primary"
+                />
+                <span>
+                  Uninstall worker home &amp; systemd service on remote host
+                  {revokeNodeTarget.status === 'offline' ? ' (offline)' : ''}
+                </span>
+              </label>
+              {rollbackUninstallHost && (
+                <label className="flex items-center gap-2 pl-5 text-[11.5px] text-muted-foreground">
+                  <input
+                    type="checkbox"
+                    checked={rollbackKeepData}
+                    onChange={(e) => setRollbackKeepData(e.target.checked)}
+                    className="accent-primary"
+                  />
+                  <span>Preserve <code className="font-mono">data/</code> directory on host</span>
+                </label>
+              )}
+              <label className="flex items-center gap-2 text-foreground">
+                <input
+                  type="checkbox"
+                  checked={rollbackRemoveRecord}
+                  onChange={(e) => setRollbackRemoveRecord(e.target.checked)}
+                  className="accent-primary"
+                />
+                <span>Remove worker record from control plane</span>
+              </label>
+            </div>
+
+            <div className="space-y-1">
+              <div className="text-[10.5px] text-muted-foreground">
+                Manual local rollback command (if host is offline):
+              </div>
+              <pre className="overflow-x-auto bg-[#0a0a0b] px-2.5 py-1.5 font-mono text-[10.5px] text-[#f5f5f4]">
+                sudo /opt/compute-worker/bin/compute-worker uninstall --yes
+              </pre>
+            </div>
 
             <div className="flex justify-end gap-2 border-t border-border pt-3">
               <button
@@ -3326,9 +3494,15 @@ export function WorkersPage({
               </button>
               <button
                 type="submit"
-                className="h-8 bg-destructive px-3 text-[12px] font-medium text-destructive-foreground hover:opacity-90"
+                disabled={rollingBack}
+                className="inline-flex h-8 items-center gap-1.5 bg-destructive px-3 text-[12px] font-medium text-destructive-foreground hover:opacity-90 disabled:opacity-50"
               >
-                Revoke Credentials
+                {rollingBack && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                <span>
+                  {rollbackUninstallHost || rollbackRemoveRecord
+                    ? 'Revoke Credentials'
+                    : 'Revoke Credentials'}
+                </span>
               </button>
             </div>
           </form>
@@ -3717,6 +3891,11 @@ export function WorkersPage({
         <WorkerProvisionModal
           node={provisionNodeTarget}
           onClose={() => setProvisionNodeTarget(null)}
+          onOpenShell={() => {
+            const target = provisionNodeTarget;
+            setProvisionNodeTarget(null);
+            setShellNodeTarget(target);
+          }}
           onUpdated={() => {
             void loadData();
             onRefresh?.();

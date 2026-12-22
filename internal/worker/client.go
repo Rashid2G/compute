@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -15,17 +16,26 @@ import (
 	"time"
 
 	"github.com/Rashid2G/compute/internal/db"
+	"github.com/Rashid2G/compute/internal/sandbox"
 	"github.com/Rashid2G/compute/internal/vm"
 	"github.com/Rashid2G/compute/pkg/api"
 	"github.com/Rashid2G/compute/pkg/version"
 	"github.com/coder/websocket"
 )
 
+// ErrWorkerRevoked is returned by Client.Run when the control plane explicitly
+// revokes this worker's credentials so the daemon stops reconnecting cleanly.
+var ErrWorkerRevoked = errors.New("worker credentials revoked by control plane")
+
 type Client struct {
 	Config           Config
 	Supervisor       WorkloadSupervisor
 	VMManager        *vm.Manager
+	SandboxService   *sandbox.Service
 	Provisioner      *HostProvisioner
+	ReinitRuntime    func(context.Context) error
+	RuntimeReady     func() (bool, string)
+	OnUninstall      func(context.Context, api.WorkerHostUninstallRequest) error
 	OnNetworkDNSSync func(context.Context, api.WorkerNetworkDNSSync) error
 	OnNetworkWGSync  func(context.Context, api.WorkerNetworkWGSync) error
 	mu               sync.Mutex
@@ -46,6 +56,7 @@ type Client struct {
 
 	connected      atomic.Bool
 	draining       atomic.Bool
+	revoked        atomic.Bool
 	sessionHealthy atomic.Bool
 }
 
@@ -72,6 +83,16 @@ func (c *Client) getVMManager() *vm.Manager {
 	}
 	if sup, ok := c.Supervisor.(*MicroVMSupervisor); ok {
 		return sup.VMManager()
+	}
+	return nil
+}
+
+func (c *Client) getSandboxService() *sandbox.Service {
+	if c.SandboxService != nil {
+		return c.SandboxService
+	}
+	if sup, ok := c.Supervisor.(*MicroVMSupervisor); ok {
+		return sup.SandboxService()
 	}
 	return nil
 }
@@ -104,6 +125,9 @@ func (c *Client) send(ctx context.Context, v interface{}) error {
 
 func (c *Client) buildCapabilities() map[string]interface{} {
 	caps := DetectCapabilities()
+	if ip := DetectUnderlayIP(c.Config.ControlPlaneURL); ip != "" {
+		caps["underlay_ip"] = ip
+	}
 	if c.Config.MaxVCPUs > 0 {
 		caps["max_vcpus"] = c.Config.MaxVCPUs
 	}
@@ -128,8 +152,18 @@ func (c *Client) buildCapabilities() map[string]interface{} {
 	}
 	caps["jailer_enabled"] = c.Config.JailerEnabled
 	caps["protocol_version"] = ProtocolVersion
-	caps["features"] = append([]string(nil), DefaultWorkerFeatures...)
+	caps["features"] = c.Config.AdvertisedFeatures()
 	caps["runtimes"] = runtimes
+	if strings.TrimSpace(c.Config.HomeDir) != "" {
+		caps["home_dir"] = strings.TrimSpace(c.Config.HomeDir)
+	}
+	if c.RuntimeReady != nil {
+		ready, reason := c.RuntimeReady()
+		caps["runtime_ready"] = ready
+		if reason != "" {
+			caps["runtime_error"] = reason
+		}
+	}
 	return caps
 }
 
@@ -185,6 +219,10 @@ func (c *Client) Run(ctx context.Context) error {
 		started := time.Now()
 		c.sessionHealthy.Store(false)
 		err := c.runOnce(ctx)
+		if errors.Is(err, ErrWorkerRevoked) || c.revoked.Load() {
+			log.Printf("[worker] credentials revoked by control plane; stopping reconnect loop")
+			return ErrWorkerRevoked
+		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -420,6 +458,10 @@ func (c *Client) runOnce(ctx context.Context) error {
 			c.draining.Store(false)
 			log.Printf("[worker] drain cleared; resuming scheduling readiness")
 			_ = c.sendHeartbeat(ctx)
+		case "worker.revoked":
+			c.revoked.Store(true)
+			log.Printf("[worker] received revocation notice from control plane")
+			return ErrWorkerRevoked
 		case "worker.rpc.req":
 			var req api.WorkerRPCRequest
 			if err := json.Unmarshal(b, &req); err == nil {

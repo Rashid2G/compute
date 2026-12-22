@@ -287,7 +287,7 @@ func (d *Driver) ensureHostInfo(ctx context.Context) {
 	xfsPQuota := d.detectXFSPQuota(graphRoot)
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if !d.probed {
+	if !d.probed && infoErr == nil && infoRes.ExitCode == 0 {
 		d.probed = true
 		if d.lastCaps.Features == nil {
 			d.lastCaps.Features = map[string]bool{}

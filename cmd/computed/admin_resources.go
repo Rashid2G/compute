@@ -714,7 +714,7 @@ func (s *Server) computeAdminResources(ctx context.Context) adminResourcesRespon
 		limits = s.resourceLimits()
 		defaultDiskMB := s.defaultsConfig().DiskSizeMB
 		if defaultDiskMB <= 0 {
-			defaultDiskMB = 20480
+			defaultDiskMB = config.DefaultDiskSizeMB
 		}
 		if vms, err := s.listVMRecords(ctx); err == nil {
 			for _, v := range vms {

@@ -507,7 +507,7 @@ func sanitizeInviteLabels(in map[string]string) (map[string]string, error) {
 	return out, nil
 }
 
-func buildJoinInstallCommand(baseURL, rawToken, poolID, name string, runtimes []string) string {
+func buildJoinInstallCommand(baseURL, rawToken, poolID, name string, runtimes []string, workerHome ...string) string {
 	var args []string
 	args = append(args, "--control-plane", shellQuote(baseURL))
 	if poolID != "" {
@@ -521,6 +521,9 @@ func buildJoinInstallCommand(baseURL, rawToken, poolID, name string, runtimes []
 		rtCSV = strings.Join(runtimes, ",")
 	}
 	args = append(args, "--runtimes", shellQuote(rtCSV))
+	if len(workerHome) > 0 && strings.TrimSpace(workerHome[0]) != "" {
+		args = append(args, "--home", shellQuote(strings.TrimSpace(workerHome[0])))
+	}
 
 	return fmt.Sprintf(
 		`curl -fsSL %s/join/install.sh | sudo COMPUTE_JOIN_TOKEN="%s" sh -s -- %s`,
@@ -528,6 +531,17 @@ func buildJoinInstallCommand(baseURL, rawToken, poolID, name string, runtimes []
 		rawToken,
 		strings.Join(args, " "),
 	)
+}
+
+func buildJoinUninstallCommand(baseURL string, workerHome ...string) string {
+	home := ""
+	if len(workerHome) > 0 {
+		home = strings.TrimSpace(workerHome[0])
+	}
+	if home != "" {
+		return fmt.Sprintf(`curl -fsSL %s/join/uninstall.sh | sudo sh -s -- --home %s --yes`, baseURL, shellQuote(home))
+	}
+	return fmt.Sprintf(`curl -fsSL %s/join/uninstall.sh | sudo sh -s -- --yes`, baseURL)
 }
 
 func buildJoinComposeCommand(baseURL, rawToken, poolID, name string, runtimes []string) string {
@@ -730,6 +744,12 @@ func (s *Server) handleNodeInvites(w http.ResponseWriter, r *http.Request) {
 			baseURL = "http://127.0.0.1:18080"
 		}
 
+		workerHome := strings.TrimSpace(req.WorkerHome)
+		if workerHome != "" && (hasControlChars(workerHome) || !strings.HasPrefix(workerHome, "/")) {
+			httpError(w, "invalid worker_home: must be an absolute path", http.StatusBadRequest)
+			return
+		}
+
 		resp := nodeInviteToResponse(inv)
 		resp.Token = rawToken
 		resp.ControlPlaneURL = baseURL
@@ -741,7 +761,8 @@ func (s *Server) handleNodeInvites(w http.ResponseWriter, r *http.Request) {
 				baseURL,
 			)
 		}
-		resp.InstallCommand = buildJoinInstallCommand(baseURL, rawToken, poolID, name, runtimes)
+		resp.InstallCommand = buildJoinInstallCommand(baseURL, rawToken, poolID, name, runtimes, workerHome)
+		resp.UninstallCommand = buildJoinUninstallCommand(baseURL, workerHome)
 		resp.DockerComposeCommand = buildJoinComposeCommand(baseURL, rawToken, poolID, name, runtimes)
 
 		s.recordEvent("node.invite.created", actor, inv.ID, "delivered", 10, map[string]interface{}{
@@ -1030,7 +1051,7 @@ func (s *Server) handleNodeJoin(w http.ResponseWriter, r *http.Request) {
 		PoolID:              poolID,
 		Role:                "worker",
 		Status:              "joining",
-		UnderlayIP:          workerUnderlayIP(caps),
+		UnderlayIP:          workerUnderlayIPFromRequest(caps, r),
 		Arch:                strings.TrimSpace(req.Arch),
 		TotalVCPUs:          vcpus,
 		TotalMemMB:          memMB,
@@ -1240,6 +1261,23 @@ func (s *Server) handleJoinInstallScript(w http.ResponseWriter, r *http.Request)
 	_, _ = io.WriteString(w, joinInstallScript)
 }
 
+// handleJoinUninstallScript serves GET /join/uninstall.sh with a POSIX-compliant
+// rollback script that cleanly removes the unified worker home and systemd unit.
+func (s *Server) handleJoinUninstallScript(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		httpError(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Type", "text/x-shellscript; charset=utf-8")
+	if r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	_, _ = io.WriteString(w, joinUninstallScript)
+}
+
 func (s *Server) downloadsDir() string {
 	if envDir := strings.TrimSpace(os.Getenv("COMPUTE_DOWNLOADS_DIR")); envDir != "" {
 		return envDir
@@ -1386,7 +1424,13 @@ func (s *Server) handleWorkerDownloads(w http.ResponseWriter, r *http.Request) {
 const joinInstallScript = `#!/bin/sh
 set -eu
 
-# Compute worker join installer.
+# Compute worker connect-first installer.
+# 1. Installs binary, credentials, config, and data into ONE unified directory
+#    (default: /opt/compute-worker, override with --home).
+# 2. Enrolls and connects securely to the control plane FIRST with zero
+#    distro package-manager mutations.
+# 3. Dependencies (Firecracker, QEMU, Podman, network deps, base images) are
+#    installed cleanly afterwards via the control plane provisioning pipeline.
 # Reads COMPUTE_JOIN_TOKEN strictly from the environment (never from URL or argv).
 
 if [ -z "${COMPUTE_JOIN_TOKEN:-}" ]; then
@@ -1402,13 +1446,9 @@ CACERT=""
 PIN_SHA256=""
 VERSION="latest"
 GITHUB_REPO="Rashid2G/compute"
-FIRECRACKER_VERSION="v1.10.1"
-INSTALL_BIN="/usr/local/bin/compute-worker"
-CREDS_DIR="/etc/compute-worker"
-CREDS_FILE="/etc/compute-worker/credentials.json"
-ENV_FILE="/etc/compute-worker/compute-worker.env"
-STATE_DIR="/var/lib/compute-worker"
-IMAGES_DIR="/var/lib/compute/images"
+WORKER_HOME="${COMPUTE_WORKER_HOME:-/opt/compute-worker}"
+HOST_CONTROL="full"
+SYMLINK_BIN="/usr/local/bin/compute-worker"
 SYSTEMD_UNIT="/etc/systemd/system/compute-worker.service"
 
 while [ "$#" -gt 0 ]; do
@@ -1429,6 +1469,14 @@ while [ "$#" -gt 0 ]; do
       RUNTIMES="${2:-}"
       shift 2
       ;;
+    --home)
+      WORKER_HOME="${2:-}"
+      shift 2
+      ;;
+    --host-control)
+      HOST_CONTROL="${2:-}"
+      shift 2
+      ;;
     --cacert)
       CACERT="${2:-}"
       shift 2
@@ -1442,7 +1490,7 @@ while [ "$#" -gt 0 ]; do
       shift 2
       ;;
     -h|--help)
-      echo "Usage: COMPUTE_JOIN_TOKEN=... sh install.sh --control-plane <url> [--pool <pool>] [--name <name>] [--runtimes <csv>] [--cacert <path>] [--pin-sha256 <hex>] [--version <tag>]"
+      echo "Usage: COMPUTE_JOIN_TOKEN=... sh install.sh --control-plane <url> [--pool <pool>] [--name <name>] [--runtimes <csv>] [--home <dir>] [--host-control full|provision-only|off] [--cacert <path>] [--pin-sha256 <hex>] [--version <tag>]"
       exit 0
       ;;
     *)
@@ -1458,6 +1506,23 @@ if [ -z "$CONTROL_PLANE" ]; then
 fi
 
 CONTROL_PLANE="${CONTROL_PLANE%/}"
+WORKER_HOME="${WORKER_HOME%/}"
+case "$WORKER_HOME" in
+  /*) ;;
+  *)
+    echo "error: --home must be an absolute path (got: $WORKER_HOME)" >&2
+    exit 1
+    ;;
+esac
+
+BIN_DIR="${WORKER_HOME}/bin"
+CONFIG_DIR="${WORKER_HOME}/config"
+DATA_DIR="${WORKER_HOME}/data"
+INSTALL_BIN="${BIN_DIR}/compute-worker"
+PREV_BIN="${BIN_DIR}/compute-worker.prev"
+CREDS_FILE="${CONFIG_DIR}/credentials.json"
+ENV_FILE="${CONFIG_DIR}/worker.env"
+MANIFEST_FILE="${WORKER_HOME}/manifest.json"
 
 # Detect OS and architecture.
 RAW_OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
@@ -1472,23 +1537,13 @@ esac
 
 RAW_ARCH="$(uname -m)"
 case "$RAW_ARCH" in
-  x86_64|amd64) ARCH="amd64"; FC_ARCH="x86_64" ;;
-  aarch64|arm64) ARCH="arm64"; FC_ARCH="aarch64" ;;
+  x86_64|amd64) ARCH="amd64" ;;
+  aarch64|arm64) ARCH="arm64" ;;
   *)
     echo "error: unsupported architecture: $RAW_ARCH" >&2
     exit 1
     ;;
 esac
-
-# Detect package manager.
-PKG_MGR=""
-if command -v apt-get >/dev/null 2>&1; then
-  PKG_MGR="apt-get"
-elif command -v dnf >/dev/null 2>&1; then
-  PKG_MGR="dnf"
-elif command -v pacman >/dev/null 2>&1; then
-  PKG_MGR="pacman"
-fi
 
 # Build curl CA option (strict TLS; optional custom CA bundle).
 if [ -n "$CACERT" ] && [ ! -f "$CACERT" ]; then
@@ -1606,159 +1661,25 @@ if [ -n "$PIN_SHA256" ]; then
   fi
 fi
 
+# Prepare unified worker home directory.
+FRESH_HOME=0
+if [ ! -d "$WORKER_HOME" ]; then
+  FRESH_HOME=1
+fi
+mkdir -p "$BIN_DIR" "$CONFIG_DIR" "$DATA_DIR"
+chmod 0700 "$CONFIG_DIR"
+
+# Preserve previous binary for instant binary rollback if upgrading.
+if [ -f "$INSTALL_BIN" ]; then
+  cp -f "$INSTALL_BIN" "$PREV_BIN" || true
+fi
 install -m 0755 "$BIN_TMP" "$INSTALL_BIN"
-echo "Installed ${INSTALL_BIN} (sha256 ${ACTUAL_SHA})."
-
-# Idempotently install requested runtimes and networking prerequisites.
-pkg_install() {
-  if [ -z "$PKG_MGR" ]; then
-    echo "warning: no supported package manager found; skipping install of $*" >&2
-    return 0
-  fi
-  case "$PKG_MGR" in
-    apt-get)
-      DEBIAN_FRONTEND=noninteractive apt-get update -qq
-      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$@"
-      ;;
-    dnf)
-      dnf install -y -q "$@"
-      ;;
-    pacman)
-      pacman -Sy --noconfirm --needed "$@"
-      ;;
-  esac
-}
-
-install_firecracker() {
-  _fc_ver="$FIRECRACKER_VERSION"
-  _fc_tgz="firecracker-${_fc_ver}-${FC_ARCH}.tgz"
-  _fc_base="https://github.com/firecracker-microvm/firecracker/releases/download/${_fc_ver}"
-  _fc_tmp="${TMPDIR_JOIN}/${_fc_tgz}"
-  _fc_sum="${TMPDIR_JOIN}/${_fc_tgz}.sha256.txt"
-  _fc_dir="${TMPDIR_JOIN}/fc-extract"
-
-  echo "Installing Firecracker ${_fc_ver} (${FC_ARCH})..."
-  if ! download_github_file "${_fc_base}/${_fc_tgz}" "$_fc_tmp" 2>/dev/null; then
-    echo "warning: could not download Firecracker ${_fc_ver}; continuing without Firecracker." >&2
-    return 1
-  fi
-  if download_github_file "${_fc_base}/${_fc_tgz}.sha256.txt" "$_fc_sum" 2>/dev/null; then
-    _fc_expected="$(awk 'NR==1 {print $1}' "$_fc_sum" | tr '[:upper:]' '[:lower:]')"
-    _fc_actual="$(compute_sha256 "$_fc_tmp" | tr '[:upper:]' '[:lower:]')"
-    if [ -n "$_fc_expected" ] && [ "$_fc_actual" != "$_fc_expected" ]; then
-      echo "warning: Firecracker tarball SHA-256 mismatch (expected ${_fc_expected}, got ${_fc_actual}); skipping install." >&2
-      return 1
-    fi
-  fi
-  mkdir -p "$_fc_dir"
-  if ! tar -xzf "$_fc_tmp" -C "$_fc_dir" 2>/dev/null; then
-    echo "warning: failed to extract Firecracker archive; continuing without Firecracker." >&2
-    return 1
-  fi
-  _fc_bin="${_fc_dir}/release-${_fc_ver}-${FC_ARCH}/firecracker-${_fc_ver}-${FC_ARCH}"
-  if [ ! -f "$_fc_bin" ]; then
-    echo "warning: expected Firecracker binary not found in archive; continuing without Firecracker." >&2
-    return 1
-  fi
-  install -m 0755 "$_fc_bin" /usr/local/bin/firecracker
-  _jailer_bin="${_fc_dir}/release-${_fc_ver}-${FC_ARCH}/jailer-${_fc_ver}-${FC_ARCH}"
-  if [ -f "$_jailer_bin" ]; then
-    install -m 0755 "$_jailer_bin" /usr/local/bin/jailer
-  fi
-  echo "Installed /usr/local/bin/firecracker (${_fc_ver})."
-  return 0
-}
-
-HAS_KVM=0
-if [ -e /dev/kvm ]; then
-  HAS_KVM=1
-fi
-
-want_runtime() {
-  if [ "$RUNTIMES" = "auto" ] || [ "$RUNTIMES" = "all" ] || [ -z "$RUNTIMES" ]; then
-    return 0
-  fi
-  case ",${RUNTIMES}," in
-    *,"$1",*) return 0 ;;
-    *) return 1 ;;
-  esac
-}
-
-if [ "$OS" = "linux" ]; then
-  # Base networking tools (idempotent).
-  if ! command -v nft >/dev/null 2>&1; then
-    pkg_install nftables || true
-  fi
-  if ! command -v wg >/dev/null 2>&1; then
-    pkg_install wireguard-tools || true
-  fi
-
-  if want_runtime "podman"; then
-    if ! command -v podman >/dev/null 2>&1; then
-      pkg_install podman || true
-    fi
-  fi
-
-  if want_runtime "qemu"; then
-    if [ "$HAS_KVM" -eq 1 ]; then
-      if ! command -v qemu-system-x86_64 >/dev/null 2>&1 && ! command -v qemu-system-aarch64 >/dev/null 2>&1; then
-        case "$PKG_MGR" in
-          apt-get)
-            if [ "$ARCH" = "arm64" ]; then
-              pkg_install qemu-system-arm qemu-utils || true
-            else
-              pkg_install qemu-system-x86 qemu-utils || true
-            fi
-            ;;
-          dnf)
-            pkg_install qemu-kvm qemu-img || true
-            ;;
-          pacman)
-            pkg_install qemu-base || true
-            ;;
-        esac
-      fi
-    else
-      echo "note: /dev/kvm not present; skipping QEMU KVM runtime installation."
-    fi
-  fi
-
-  if want_runtime "firecracker"; then
-    if [ "$HAS_KVM" -eq 1 ]; then
-      if ! command -v firecracker >/dev/null 2>&1 && [ ! -x /usr/local/bin/firecracker ]; then
-        install_firecracker || true
-      fi
-    else
-      echo "note: /dev/kvm not present; skipping Firecracker runtime setup."
-    fi
-  fi
-fi
-
-# Detect final host runtime readiness so the worker starts cleanly without crash-looping.
-HAS_FIRECRACKER=0
-if command -v firecracker >/dev/null 2>&1 || [ -x /usr/local/bin/firecracker ]; then
-  HAS_FIRECRACKER=1
-fi
-HAS_PODMAN=0
-if command -v podman >/dev/null 2>&1; then
-  HAS_PODMAN=1
-fi
-HAS_QEMU=0
-if command -v qemu-system-x86_64 >/dev/null 2>&1 || command -v qemu-system-aarch64 >/dev/null 2>&1; then
-  HAS_QEMU=1
-fi
-HAS_IMAGES=0
-if [ -f "${IMAGES_DIR}/vmlinux" ] && [ -f "${IMAGES_DIR}/ubuntu-24.04.ext4" ]; then
-  HAS_IMAGES=1
-fi
-
-echo "Host runtime probe: kvm=${HAS_KVM} firecracker=${HAS_FIRECRACKER} qemu=${HAS_QEMU} podman=${HAS_PODMAN} images=${HAS_IMAGES}"
+mkdir -p "$(dirname "$SYMLINK_BIN")"
+ln -sfn "$INSTALL_BIN" "$SYMLINK_BIN"
+echo "Installed ${INSTALL_BIN} (sha256 ${ACTUAL_SHA}) into unified home ${WORKER_HOME}."
 
 # Register node with control plane using COMPUTE_JOIN_TOKEN from environment.
-mkdir -p "$CREDS_DIR" "$STATE_DIR"
-chmod 0700 "$CREDS_DIR"
-
-set -- join --control-plane "$CONTROL_PLANE" --pool "$POOL" --creds-file "$CREDS_FILE"
+set -- join --home "$WORKER_HOME" --control-plane "$CONTROL_PLANE" --pool "$POOL" --creds-file "$CREDS_FILE"
 if [ -n "$NODE_NAME" ]; then
   set -- "$@" --name "$NODE_NAME"
 fi
@@ -1769,29 +1690,47 @@ if [ -n "$CACERT" ]; then
   set -- "$@" --cacert "$CACERT"
 fi
 
-COMPUTE_JOIN_TOKEN="$COMPUTE_JOIN_TOKEN" "$INSTALL_BIN" "$@"
+if ! COMPUTE_JOIN_TOKEN="$COMPUTE_JOIN_TOKEN" "$INSTALL_BIN" "$@"; then
+  if [ "$FRESH_HOME" -eq 1 ]; then
+    if [ -n "$WORKER_HOME" ] && [ "$WORKER_HOME" != "/" ]; then
+      rm -rf "$WORKER_HOME"
+    fi
+    rm -f "$SYMLINK_BIN"
+  fi
+  exit 1
+fi
 
-# Always write /etc/compute-worker/compute-worker.env (mode 0600).
+# Write unified worker environment file (mode 0600).
 (
   umask 077
   : >"$ENV_FILE"
-  printf '# Managed by compute worker join installer.\n' >>"$ENV_FILE"
+  printf '# Managed by compute worker installer (home: %s).\n' "$WORKER_HOME" >>"$ENV_FILE"
+  printf 'COMPUTE_WORKER_HOME=%s\n' "$WORKER_HOME" >>"$ENV_FILE"
+  printf 'COMPUTE_WORKER_HOST_CONTROL=%s\n' "$HOST_CONTROL" >>"$ENV_FILE"
   if [ -n "$CACERT" ]; then
     printf 'COMPUTE_CA_CERT=%s\n' "$CACERT" >>"$ENV_FILE"
   fi
   if [ -n "$RUNTIMES" ] && [ "$RUNTIMES" != "auto" ]; then
     printf 'COMPUTE_RUNTIMES=%s\n' "$RUNTIMES" >>"$ENV_FILE"
   fi
-  if [ "$HAS_KVM" -eq 0 ] || [ "$HAS_FIRECRACKER" -eq 0 ] || [ "$HAS_IMAGES" -eq 0 ]; then
-    printf 'COMPUTE_ALLOW_UNREADY_STARTUP=true\n' >>"$ENV_FILE"
-  fi
 )
 chmod 0600 "$ENV_FILE"
 
-EXEC_ARGS="run --creds-file ${CREDS_FILE}"
-if [ "$HAS_KVM" -eq 1 ] && [ "$HAS_FIRECRACKER" -eq 1 ]; then
-  EXEC_ARGS="${EXEC_ARGS} --auto-init-images"
-fi
+# Record install manifest for clean inspection and rollback.
+cat >"$MANIFEST_FILE" <<EOF
+{
+  "schema_version": 1,
+  "home_dir": "${WORKER_HOME}",
+  "binary_path": "${INSTALL_BIN}",
+  "binary_sha256": "${ACTUAL_SHA}",
+  "control_plane_url": "${CONTROL_PLANE}",
+  "pool_id": "${POOL}",
+  "systemd_unit": "${SYSTEMD_UNIT}",
+  "symlink_path": "${SYMLINK_BIN}"
+}
+EOF
+
+EXEC_ARGS="run --home ${WORKER_HOME} --creds-file ${CREDS_FILE}"
 
 # Install and enable systemd unit when systemd is available.
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
@@ -1803,7 +1742,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=${STATE_DIR}
+WorkingDirectory=${DATA_DIR}
 EnvironmentFile=-${ENV_FILE}
 ExecStart=${INSTALL_BIN} ${EXEC_ARGS}
 Restart=always
@@ -1818,7 +1757,9 @@ EOF
   systemctl enable --now compute-worker.service
   sleep 1
   if systemctl is-active --quiet compute-worker.service; then
-    echo "compute-worker service is active and running."
+    echo "compute-worker is connected and running from ${WORKER_HOME}."
+    echo "Install host runtimes/dependencies anytime from the control plane UI or CLI: compute node setup <node> --runtimes firecracker,podman --base-images --wait"
+    echo "Roll back anytime with: sudo ${INSTALL_BIN} uninstall --yes"
   else
     echo "warning: compute-worker service failed to become active." >&2
     echo "Inspect logs with: journalctl -u compute-worker -n 40 --no-pager" >&2
@@ -1828,4 +1769,82 @@ EOF
 else
   echo "note: systemd not detected; start agent manually with: ${INSTALL_BIN} ${EXEC_ARGS}"
 fi
+`
+
+const joinUninstallScript = `#!/bin/sh
+set -eu
+
+# Compute worker clean rollback / uninstall script.
+WORKER_HOME="${COMPUTE_WORKER_HOME:-/opt/compute-worker}"
+KEEP_DATA=0
+PURGE_LEGACY=0
+YES=0
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --home)
+      WORKER_HOME="${2:-}"
+      shift 2
+      ;;
+    --keep-data)
+      KEEP_DATA=1
+      shift
+      ;;
+    --purge-legacy)
+      PURGE_LEGACY=1
+      shift
+      ;;
+    --yes|-y)
+      YES=1
+      shift
+      ;;
+    -h|--help)
+      echo "Usage: sh uninstall.sh [--home /opt/compute-worker] [--keep-data] [--purge-legacy] [--yes]"
+      exit 0
+      ;;
+    *)
+      echo "error: unknown argument: $1" >&2
+      exit 1
+      ;;
+  esac
+done
+
+WORKER_HOME="${WORKER_HOME%/}"
+if [ -x "${WORKER_HOME}/bin/compute-worker" ]; then
+  set -- uninstall --home "$WORKER_HOME"
+  [ "$KEEP_DATA" -eq 1 ] && set -- "$@" --keep-data
+  [ "$PURGE_LEGACY" -eq 1 ] && set -- "$@" --purge-legacy
+  [ "$YES" -eq 1 ] && set -- "$@" --yes
+  exec "${WORKER_HOME}/bin/compute-worker" "$@"
+fi
+
+if [ "$YES" -ne 1 ]; then
+  echo "Refusing to uninstall without --yes (target home: ${WORKER_HOME})." >&2
+  exit 2
+fi
+
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+  systemctl disable --now compute-worker.service >/dev/null 2>&1 || true
+fi
+if [ -f /etc/systemd/system/compute-worker.service ]; then
+  rm -f /etc/systemd/system/compute-worker.service
+  if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    systemctl daemon-reload || true
+  fi
+fi
+if [ -L /usr/local/bin/compute-worker ]; then
+  rm -f /usr/local/bin/compute-worker
+fi
+if [ -d "$WORKER_HOME" ]; then
+  if [ "$KEEP_DATA" -eq 1 ]; then
+    rm -rf "${WORKER_HOME}/bin" "${WORKER_HOME}/config" "${WORKER_HOME}/manifest.json"
+  else
+    rm -rf "$WORKER_HOME"
+  fi
+fi
+if [ "$PURGE_LEGACY" -eq 1 ]; then
+  rm -rf /etc/compute-worker
+  [ "$KEEP_DATA" -eq 1 ] || rm -rf /var/lib/compute-worker
+fi
+echo "Uninstalled Compute Worker from ${WORKER_HOME}."
 `

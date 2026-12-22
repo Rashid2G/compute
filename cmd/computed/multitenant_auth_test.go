@@ -1034,8 +1034,8 @@ func TestMultiTenant_DiskQuotaLiveEnforcement(t *testing.T) {
 		t.Fatalf("update quota: %v", err)
 	}
 
-	// A single default (50 GB) VM consumes the entire disk quota.
-	resp, _ := mtCreateVM(t, ts, apiKey, map[string]interface{}{"name": "disk-vm-1", "tier": "1vcpu", "memory_mb": 1024})
+	// A single 50 GB VM consumes the entire disk quota.
+	resp, _ := mtCreateVM(t, ts, apiKey, map[string]interface{}{"name": "disk-vm-1", "tier": "1vcpu", "memory_mb": 1024, "disk_gb": 50})
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("first VM should fit disk quota, got %d", resp.StatusCode)
 	}

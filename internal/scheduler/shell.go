@@ -15,12 +15,14 @@ import (
 	"github.com/google/uuid"
 )
 
-// WorkerShellOptions configures an interactive host shell session on a worker.
+// WorkerShellOptions configures an interactive host shell session or
+// non-interactive command execution on a worker.
 type WorkerShellOptions struct {
-	Shell string
-	Rows  uint16
-	Cols  uint16
-	Env   map[string]string
+	Shell   string
+	Command string
+	Rows    uint16
+	Cols    uint16
+	Env     map[string]string
 }
 
 type workerShell struct {
@@ -202,6 +204,7 @@ func (r *WorkerRegistry) OpenShell(ctx context.Context, workerID string, opts Wo
 		},
 		SessionID: sessionID,
 		Shell:     opts.Shell,
+		Command:   opts.Command,
 		Rows:      opts.Rows,
 		Cols:      opts.Cols,
 		Env:       opts.Env,
@@ -367,6 +370,10 @@ func (r *WorkerRegistry) HandleShellFrame(workerID string, msgType string, raw j
 			errMsg = "shell closed"
 		}
 		ws.signalReady(errors.New(errMsg))
-		ws.close()
+		// Close only writeCh so writeLoop drains all previously queued
+		// worker.shell.data frames into relayConn before calling ws.close().
+		// exitCode is already stored above, so callers observe the final
+		// exit code once relayConn reaches EOF.
+		ws.markRemoteEOF()
 	}
 }

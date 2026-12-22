@@ -350,10 +350,15 @@ func (s *Server) handleWorkerShell(w http.ResponseWriter, r *http.Request, id st
 		return
 	}
 
+	cmdStr := r.URL.Query().Get("cmd")
+	hasCmd := strings.TrimSpace(cmdStr) != ""
+	exitEvent := hasCmd || r.URL.Query().Get("exit_event") == "1" || strings.EqualFold(r.URL.Query().Get("exit_event"), "true")
+
 	opts := scheduler.WorkerShellOptions{
-		Shell: strings.TrimSpace(r.URL.Query().Get("shell")),
-		Rows:  parseConsoleDimension(r.URL.Query().Get("rows"), defaultConsoleRows),
-		Cols:  parseConsoleDimension(r.URL.Query().Get("cols"), defaultConsoleCols),
+		Shell:   strings.TrimSpace(r.URL.Query().Get("shell")),
+		Command: cmdStr,
+		Rows:    parseConsoleDimension(r.URL.Query().Get("rows"), defaultConsoleRows),
+		Cols:    parseConsoleDimension(r.URL.Query().Get("cols"), defaultConsoleCols),
 	}
 	if termVal := strings.TrimSpace(r.URL.Query().Get("term")); termVal != "" {
 		opts.Env = map[string]string{"TERM": termVal}
@@ -389,6 +394,7 @@ func (s *Server) handleWorkerShell(w http.ResponseWriter, r *http.Request, id st
 		"worker_name": node.Name,
 		"rows":        opts.Rows,
 		"cols":        opts.Cols,
+		"has_command": hasCmd,
 		"remote_addr": r.RemoteAddr,
 	})
 
@@ -403,14 +409,15 @@ func (s *Server) handleWorkerShell(w http.ResponseWriter, r *http.Request, id st
 		})
 	}()
 
-	errc := make(chan error, 2)
+	wsErrCh := make(chan error, 1)
+	ptyErrCh := make(chan error, 1)
 
 	// WebSocket -> Worker PTY
 	go func() {
 		for {
 			msgType, data, rErr := wsConn.Read(ctx)
 			if rErr != nil {
-				errc <- rErr
+				wsErrCh <- rErr
 				return
 			}
 			if msgType == websocket.MessageText && len(data) > 0 && data[0] == '{' {
@@ -426,26 +433,26 @@ func (s *Server) handleWorkerShell(w http.ResponseWriter, r *http.Request, id st
 			}
 			if len(data) > 0 {
 				if _, wErr := session.Write(data); wErr != nil {
-					errc <- wErr
+					wsErrCh <- wErr
 					return
 				}
 			}
 		}
 	}()
 
-	// Worker PTY -> WebSocket
+	// Worker PTY/command output -> WebSocket
 	go func() {
 		buf := make([]byte, 32*1024)
 		for {
 			n, rErr := session.Read(buf)
 			if n > 0 {
 				if wErr := wsConn.Write(ctx, websocket.MessageBinary, buf[:n]); wErr != nil {
-					errc <- wErr
+					ptyErrCh <- wErr
 					return
 				}
 			}
 			if rErr != nil {
-				errc <- rErr
+				ptyErrCh <- rErr
 				return
 			}
 		}
@@ -453,7 +460,15 @@ func (s *Server) handleWorkerShell(w http.ResponseWriter, r *http.Request, id st
 
 	select {
 	case <-ctx.Done():
-	case <-errc:
+	case <-wsErrCh:
+	case <-ptyErrCh:
+		if exitEvent {
+			exitPayload, _ := json.Marshal(map[string]interface{}{
+				"type":      "exit",
+				"exit_code": session.ExitCode(),
+			})
+			_ = wsConn.Write(ctx, websocket.MessageText, exitPayload)
+		}
 	}
 }
 
@@ -941,4 +956,135 @@ func (s *Server) convergeWorker(ctx context.Context, workerID, actor, ownerID st
 	res.OperationID = provResp.OperationID
 	res.Message = fmt.Sprintf("provisioning missing runtimes: %s", strings.Join(missing, ", "))
 	return res
+}
+
+func extractWorkerHomeDir(node *db.WorkerNode) string {
+	if node != nil && strings.TrimSpace(node.CapabilitiesJSON) != "" && node.CapabilitiesJSON != "{}" {
+		var caps map[string]interface{}
+		if json.Unmarshal([]byte(node.CapabilitiesJSON), &caps) == nil {
+			if raw, ok := caps["home_dir"].(string); ok && strings.TrimSpace(raw) != "" {
+				return strings.TrimSpace(raw)
+			}
+		}
+	}
+	return worker.DefaultWorkerHome
+}
+
+// handleWorkerDecommission handles POST /api/v1/workers/{id}/decommission.
+// It provides coordinated two-sided rollback: optionally tells a connected
+// worker to uninstall its unified home directory, revokes its credentials and
+// disconnects its WebSocket, and optionally removes the control-plane record.
+func (s *Server) handleWorkerDecommission(w http.ResponseWriter, r *http.Request, id string) {
+	if r.Method != http.MethodPost {
+		httpError(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.requireWorkerScope(w, r, "workers:provision") {
+		return
+	}
+	st := s.getStore()
+	if st == nil {
+		httpError(w, "store not available", http.StatusInternalServerError)
+		return
+	}
+	ctx := r.Context()
+	node, err := st.GetWorkerNode(ctx, id)
+	if err != nil {
+		httpError(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if node == nil {
+		httpError(w, "worker not found", http.StatusNotFound)
+		return
+	}
+	if node.ID == "nod_host_local" {
+		httpError(w, "cannot decommission the local control-plane host node", http.StatusBadRequest)
+		return
+	}
+
+	var req api.WorkerDecommissionRequest
+	if r.Body != nil {
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil && err != io.EOF {
+			httpError(w, "invalid request body: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+	}
+
+	homeDir := extractWorkerHomeDir(node)
+	localCmd := fmt.Sprintf("sudo %s/bin/compute-worker uninstall --home %s --yes", homeDir, shellQuote(homeDir))
+	if req.KeepData {
+		localCmd += " --keep-data"
+	}
+
+	resp := api.WorkerDecommissionResponse{
+		WorkerID:             node.ID,
+		Status:               "revoked",
+		LocalRollbackCommand: localCmd,
+	}
+
+	// 1. Optional remote host uninstall while control channel is still alive.
+	if req.UninstallHost {
+		if s.workers != nil {
+			if _, connected := s.workers.Get(node.ID); connected {
+				if strings.TrimSpace(node.FeaturesJSON) != "" && node.FeaturesJSON != "[]" && !workerHasFeature(node, "host_uninstall") {
+					resp.HostError = "worker does not allow remote uninstall (check --host-control policy)"
+				} else {
+					uCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+					var uRes api.WorkerHostUninstallResult
+					if rpcErr := s.workers.CallRPC(uCtx, node.ID, "host.uninstall", api.WorkerHostUninstallRequest{
+						KeepData: req.KeepData,
+					}, &uRes); rpcErr != nil {
+						resp.HostError = rpcErr.Error()
+					} else if uRes.Accepted {
+						resp.HostUninstalled = true
+					}
+					cancel()
+				}
+			} else {
+				resp.HostError = "worker is offline; run local_rollback_command on the host"
+			}
+		} else {
+			resp.HostError = "worker registry unavailable"
+		}
+	}
+
+	// 2. Always revoke credentials and disconnect the active WebSocket.
+	_ = st.RevokeWorkerNode(ctx, node.ID)
+	if s.workers != nil {
+		if rw, connected := s.workers.Get(node.ID); connected && rw != nil {
+			rw.WithStatusLock(func() {
+				rw.SetStatus("revoked")
+			})
+			sendCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			_ = s.workers.Send(sendCtx, node.ID, api.WorkerMessage{
+				Version:  2,
+				Type:     "worker.revoked",
+				ID:       "revoke-" + node.ID,
+				WorkerID: node.ID,
+			})
+			cancel()
+		}
+		s.workers.Disconnect(node.ID, "worker decommissioned")
+	}
+
+	// 3. Optionally remove the worker record from the control plane DB.
+	if req.RemoveRecord {
+		if err := st.DeleteWorkerNode(ctx, node.ID); err != nil {
+			httpError(w, "worker revoked but failed to remove record: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		resp.RecordRemoved = true
+		resp.Status = "decommissioned"
+	}
+
+	s.recordEvent("worker.decommissioned", getActor(r), node.ID, "delivered", 15, map[string]interface{}{
+		"worker_id":        node.ID,
+		"uninstall_host":   req.UninstallHost,
+		"host_uninstalled": resp.HostUninstalled,
+		"record_removed":   resp.RecordRemoved,
+	})
+	s.broadcastClusterUpdate()
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
 }

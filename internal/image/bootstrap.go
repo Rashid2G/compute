@@ -576,16 +576,98 @@ func ensureRootfsAliasSymlink(imagesDir, rootfsPath string) {
 	}
 }
 
+func resolveRootfsBuilderScript(findOnDisk func() (string, error)) (string, func(), error) {
+	if findOnDisk != nil {
+		if scriptPath, err := findOnDisk(); err == nil && strings.TrimSpace(scriptPath) != "" {
+			return scriptPath, func() {}, nil
+		}
+	}
+	if len(embeddedBuildRootfsChrootScript) == 0 {
+		if findOnDisk != nil {
+			_, err := findOnDisk()
+			return "", nil, err
+		}
+		return "", nil, fmt.Errorf("embedded rootfs builder script is empty")
+	}
+	f, err := os.CreateTemp("", "compute-build-rootfs-chroot-*.sh")
+	if err != nil {
+		return "", nil, fmt.Errorf("materialize embedded rootfs builder script: %w", err)
+	}
+	tmpPath := f.Name()
+	if _, err := f.Write(embeddedBuildRootfsChrootScript); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return "", nil, fmt.Errorf("write embedded rootfs builder script: %w", err)
+	}
+	if err := f.Chmod(0o700); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return "", nil, fmt.Errorf("chmod embedded rootfs builder script: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", nil, fmt.Errorf("close embedded rootfs builder script: %w", err)
+	}
+	return tmpPath, func() { _ = os.Remove(tmpPath) }, nil
+}
+
+type logLineWriter struct {
+	logf func(string, ...any)
+	buf  []byte
+}
+
+func (w *logLineWriter) Write(p []byte) (int, error) {
+	w.buf = append(w.buf, p...)
+	for {
+		idx := -1
+		for i, b := range w.buf {
+			if b == '\n' {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			break
+		}
+		line := strings.TrimSpace(string(w.buf[:idx]))
+		w.buf = w.buf[idx+1:]
+		if line != "" && w.logf != nil {
+			w.logf("[rootfs] %s", line)
+		}
+	}
+	return len(p), nil
+}
+
+func (w *logLineWriter) Flush() {
+	if line := strings.TrimSpace(string(w.buf)); line != "" && w.logf != nil {
+		w.logf("[rootfs] %s", line)
+	}
+	w.buf = nil
+}
+
 func buildRootfsChroot(ctx context.Context, opts BootstrapOptions, dstPath string) error {
-	scriptPath, err := findRootfsBuilderScript()
+	scriptPath, cleanup, err := resolveRootfsBuilderScript(findRootfsBuilderScript)
 	if err != nil {
 		return err
 	}
+	defer cleanup()
+
 	args := []string{scriptPath, dstPath, strconv.Itoa(opts.RootfsSizeMB)}
 	if strings.TrimSpace(opts.SSHKeyPath) != "" {
 		args = append(args, opts.SSHKeyPath+".pub")
 	}
 	cmd := exec.CommandContext(ctx, "bash", args...)
+	if opts.Logf != nil {
+		lw := &logLineWriter{logf: opts.Logf}
+		cmd.Stdout = lw
+		cmd.Stderr = lw
+		err = cmd.Run()
+		lw.Flush()
+		if err != nil {
+			return fmt.Errorf("build rootfs via %s: %w", scriptPath, err)
+		}
+		return nil
+	}
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {

@@ -569,7 +569,7 @@ func (s *Server) ownerUsage(ctx context.Context, ownerID string) (*storeDB.Quota
 		defaultDiskMB = defaults.DiskSizeMB
 	}
 	if defaultDiskMB <= 0 {
-		defaultDiskMB = config.DiskSize50GB
+		defaultDiskMB = config.DefaultDiskSizeMB
 	}
 	for _, v := range vms {
 		if v == nil {

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -129,8 +130,23 @@ func (c *Client) LoadSnapshot(ctx context.Context, snapshotPath, memFilePath str
 }
 
 // LoadSnapshotWithOptions loads a microVM snapshot with optional device overrides (TAP/vsock).
+// Older Firecracker releases (e.g. v1.10.x) reject unknown fields such as
+// network_overrides or vsock_override on PUT /snapshot/load; when Firecracker
+// reports an unknown override field, retry without those overrides.
 func (c *Client) LoadSnapshotWithOptions(ctx context.Context, params SnapshotLoadParams) error {
-	return c.request(ctx, http.MethodPut, "/snapshot/load", params)
+	err := c.request(ctx, http.MethodPut, "/snapshot/load", params)
+	if err == nil || (len(params.NetworkOverrides) == 0 && params.VsockOverride == nil) {
+		return err
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "status 400") && strings.Contains(msg, "unknown field") &&
+		(strings.Contains(msg, "network_overrides") || strings.Contains(msg, "vsock_override")) {
+		fallback := params
+		fallback.NetworkOverrides = nil
+		fallback.VsockOverride = nil
+		return c.request(ctx, http.MethodPut, "/snapshot/load", fallback)
+	}
+	return err
 }
 
 // SendCtrlAltDel sends Ctrl+Alt+Del for graceful reboot/shutdown

@@ -390,6 +390,7 @@ func handleNodeInviteCommand(ctx context.Context, client *DaemonClient, args []s
 	reusable := fs.Bool("reusable", false, "Allow multiple nodes to join with this invite")
 	maxUses := fs.Int("max-uses", 0, "Maximum number of joins allowed")
 	expires := fs.String("expires", "1h", "Invite expiration duration (e.g. 15m, 1h, 24h, 7d)")
+	workerHome := fs.String("home", "", "Unified worker home directory on the target host (default /opt/compute-worker)")
 	controlPlane := fs.String("control-plane", "", "Override the control-plane URL embedded in the join command (e.g. http://192.168.1.10:18080)")
 	useTailscale := fs.Bool("tailscale", false, "Use the host's Tailscale domain (when served) or Tailscale IP as the control-plane URL")
 	enableTailscaleServe := fs.Bool("tailscale-serve", false, "Enable Tailscale Serve on the control plane before creating the invite")
@@ -405,6 +406,7 @@ func handleNodeInviteCommand(ctx context.Context, client *DaemonClient, args []s
 		"label":          true,
 		"max-uses":       true,
 		"expires":        true,
+		"home":           true,
 		"control-plane":  true,
 		"tailscale-port": true,
 		"wait-timeout":   true,
@@ -486,6 +488,7 @@ func handleNodeInviteCommand(ctx context.Context, client *DaemonClient, args []s
 		MaxUses:          *maxUses,
 		ExpiresInSeconds: int64(expDur / time.Second),
 		ControlPlaneURL:  resolvedControlPlane,
+		WorkerHome:       strings.TrimSpace(*workerHome),
 	}
 
 	inv, err := client.CreateNodeInvite(ctx, req)
@@ -554,8 +557,13 @@ func handleNodeInviteCommand(ctx context.Context, client *DaemonClient, args []s
 		}
 		if installCmd != "" {
 			fmt.Println()
-			fmt.Println("Run on the target node:")
+			fmt.Println("Run on the target node (connect-first into /opt/compute-worker):")
 			fmt.Printf("  %s\n", installCmd)
+		}
+		if inv.UninstallCommand != "" {
+			fmt.Println()
+			fmt.Println("Rollback on the target node anytime:")
+			fmt.Printf("  %s\n", inv.UninstallCommand)
 		}
 		if inv.DockerComposeCommand != "" {
 			fmt.Println()
@@ -881,15 +889,21 @@ func handleWorkerCommand(ctx context.Context, client *DaemonClient, args []strin
 	case "converge":
 		handleWorkerConvergeCommand(ctx, client, args[1:])
 
+	case "rollback", "decommission":
+		handleWorkerRollbackCommand(ctx, client, args[1:])
+
 	case "revoke":
 		fs := flag.NewFlagSet("node revoke", flag.ContinueOnError)
 		fs.SetOutput(os.Stderr)
+		yes := fs.Bool("yes", false, "Skip interactive confirmation prompt")
+		fs.BoolVar(yes, "y", false, "Shorthand for --yes")
 		asJSON := fs.Bool("json", false, "Output result as JSON")
 		if err := fs.Parse(reorderFlagsFirst(args[1:], nil)); err != nil {
 			os.Exit(1)
 		}
+		_ = yes
 		if fs.NArg() < 1 {
-			printCommandError("missing required node ID or name.", "Usage: compute node revoke <id|name> [--json]", "node")
+			printCommandError("missing required node ID or name.", "Usage: compute node revoke <id|name> [--yes|-y] [--json]", "node")
 		}
 		target := fs.Arg(0)
 		if err := client.RevokeWorkerNode(ctx, target); err != nil {
@@ -941,15 +955,22 @@ func handleWorkerCommand(ctx context.Context, client *DaemonClient, args []strin
 		fmt.Printf("  sudo compute-worker run --control-plane %s --token %s%s --pool %s\n", client.BaseURL(), resp.Token, nameFlag, *pool)
 
 	case "info":
-		if len(args) < 2 {
-			printCommandError("missing required worker ID.", "Usage: compute worker info <id>", "worker")
+		fs := flag.NewFlagSet("node info", flag.ContinueOnError)
+		fs.SetOutput(os.Stderr)
+		asJSON := fs.Bool("json", false, "Output result as JSON")
+		if err := fs.Parse(reorderFlagsFirst(args[1:], nil)); err != nil {
+			os.Exit(1)
 		}
-		wrk, err := client.GetWorker(ctx, args[1])
+		if fs.NArg() < 1 {
+			printCommandError("missing required worker ID.", "Usage: compute worker info <id> [--json]", "worker")
+		}
+		target := fs.Arg(0)
+		wrk, err := client.GetWorker(ctx, target)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error getting worker: %v\n", err)
 			os.Exit(1)
 		}
-		if shouldJSON(false) {
+		if shouldJSON(*asJSON) {
 			data, _ := json.MarshalIndent(wrk, "", "  ")
 			fmt.Println(string(data))
 			return
@@ -962,47 +983,98 @@ func handleWorkerCommand(ctx context.Context, client *DaemonClient, args []strin
 		fmt.Printf("  Capabilities: %s\n", wrk.CapabilitiesJSON)
 
 	case "cordon":
-		if len(args) < 2 {
-			printCommandError("missing required worker ID.", "Usage: compute worker cordon <id>", "worker")
+		fs := flag.NewFlagSet("node cordon", flag.ContinueOnError)
+		fs.SetOutput(os.Stderr)
+		asJSON := fs.Bool("json", false, "Output result as JSON")
+		if err := fs.Parse(reorderFlagsFirst(args[1:], nil)); err != nil {
+			os.Exit(1)
 		}
-		if err := client.CordonWorker(ctx, args[1]); err != nil {
+		if fs.NArg() < 1 {
+			printCommandError("missing required worker ID.", "Usage: compute worker cordon <id> [--json]", "worker")
+		}
+		target := fs.Arg(0)
+		if err := client.CordonWorker(ctx, target); err != nil {
 			fmt.Fprintf(os.Stderr, "Error cordoning worker: %v\n", err)
 			os.Exit(1)
 		}
-		fmt.Printf("Worker %s cordoned\n", args[1])
+		if shouldJSON(*asJSON) {
+			data, _ := json.MarshalIndent(map[string]string{"status": "cordoned", "id": target}, "", "  ")
+			fmt.Println(string(data))
+			return
+		}
+		fmt.Printf("Worker %s cordoned\n", target)
 
 	case "uncordon":
-		if len(args) < 2 {
-			printCommandError("missing required worker ID.", "Usage: compute worker uncordon <id>", "worker")
+		fs := flag.NewFlagSet("node uncordon", flag.ContinueOnError)
+		fs.SetOutput(os.Stderr)
+		asJSON := fs.Bool("json", false, "Output result as JSON")
+		if err := fs.Parse(reorderFlagsFirst(args[1:], nil)); err != nil {
+			os.Exit(1)
 		}
-		if err := client.UncordonWorker(ctx, args[1]); err != nil {
+		if fs.NArg() < 1 {
+			printCommandError("missing required worker ID.", "Usage: compute worker uncordon <id> [--json]", "worker")
+		}
+		target := fs.Arg(0)
+		if err := client.UncordonWorker(ctx, target); err != nil {
 			fmt.Fprintf(os.Stderr, "Error uncordoning worker: %v\n", err)
 			os.Exit(1)
 		}
-		fmt.Printf("Worker %s uncordoned\n", args[1])
+		if shouldJSON(*asJSON) {
+			data, _ := json.MarshalIndent(map[string]string{"status": "ready", "id": target}, "", "  ")
+			fmt.Println(string(data))
+			return
+		}
+		fmt.Printf("Worker %s uncordoned\n", target)
 
 	case "drain":
-		if len(args) < 2 {
-			printCommandError("missing required worker ID.", "Usage: compute worker drain <id>", "worker")
+		fs := flag.NewFlagSet("node drain", flag.ContinueOnError)
+		fs.SetOutput(os.Stderr)
+		asJSON := fs.Bool("json", false, "Output result as JSON")
+		if err := fs.Parse(reorderFlagsFirst(args[1:], nil)); err != nil {
+			os.Exit(1)
 		}
-		if err := client.DrainWorker(ctx, args[1]); err != nil {
+		if fs.NArg() < 1 {
+			printCommandError("missing required worker ID.", "Usage: compute worker drain <id> [--json]", "worker")
+		}
+		target := fs.Arg(0)
+		if err := client.DrainWorker(ctx, target); err != nil {
 			fmt.Fprintf(os.Stderr, "Error draining worker: %v\n", err)
 			os.Exit(1)
 		}
-		fmt.Printf("Worker %s draining\n", args[1])
+		if shouldJSON(*asJSON) {
+			data, _ := json.MarshalIndent(map[string]string{"status": "draining", "id": target}, "", "  ")
+			fmt.Println(string(data))
+			return
+		}
+		fmt.Printf("Worker %s draining\n", target)
 
 	case "migrate":
 		handleWorkerMigrateCommand(ctx, client, args[1:])
 
 	case "delete", "rm":
-		if len(args) < 2 {
-			printCommandError("missing required worker ID.", "Usage: compute worker delete <id>", "worker")
+		fs := flag.NewFlagSet("node delete", flag.ContinueOnError)
+		fs.SetOutput(os.Stderr)
+		yes := fs.Bool("yes", false, "Skip interactive confirmation prompt")
+		fs.BoolVar(yes, "y", false, "Shorthand for --yes")
+		asJSON := fs.Bool("json", false, "Output result as JSON")
+		if err := fs.Parse(reorderFlagsFirst(args[1:], nil)); err != nil {
+			os.Exit(1)
 		}
-		if err := client.DeleteWorker(ctx, args[1]); err != nil {
+		_ = yes
+		if fs.NArg() < 1 {
+			printCommandError("missing required worker ID.", "Usage: compute worker delete <id> [--yes|-y] [--json]", "worker")
+		}
+		target := fs.Arg(0)
+		if err := client.DeleteWorker(ctx, target); err != nil {
 			fmt.Fprintf(os.Stderr, "Error deleting worker: %v\n", err)
 			os.Exit(1)
 		}
-		fmt.Printf("Worker %s removed\n", args[1])
+		if shouldJSON(*asJSON) {
+			data, _ := json.MarshalIndent(map[string]string{"status": "deleted", "id": target}, "", "  ")
+			fmt.Println(string(data))
+			return
+		}
+		fmt.Printf("Worker %s removed\n", target)
 
 	default:
 		printCommandError(fmt.Sprintf("unknown worker command '%s'.", sub), "", "worker")
@@ -1131,13 +1203,24 @@ func handlePoolCommand(ctx context.Context, client *DaemonClient, args []string)
 	sub := args[0]
 	switch sub {
 	case "create":
-		if len(args) < 2 {
-			printCommandError("missing required pool name.", "Usage: compute pool create <name>", "pool")
+		fs := flag.NewFlagSet("pool create", flag.ContinueOnError)
+		fs.SetOutput(os.Stderr)
+		asJSON := fs.Bool("json", false, "Output result as JSON")
+		if err := fs.Parse(reorderFlagsFirst(args[1:], nil)); err != nil {
+			os.Exit(1)
 		}
-		pool, err := client.CreatePool(ctx, args[1])
+		if fs.NArg() < 1 {
+			printCommandError("missing required pool name.", "Usage: compute pool create <name> [--json]", "pool")
+		}
+		pool, err := client.CreatePool(ctx, fs.Arg(0))
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error creating pool: %v\n", err)
 			os.Exit(1)
+		}
+		if shouldJSON(*asJSON) {
+			data, _ := json.MarshalIndent(pool, "", "  ")
+			fmt.Println(string(data))
+			return
 		}
 		fmt.Printf("Pool created: ID=%s Name=%s\n", pool.ID, pool.Name)
 
@@ -1145,14 +1228,26 @@ func handlePoolCommand(ctx context.Context, client *DaemonClient, args []string)
 		handlePoolMigrateCommand(ctx, client, args[1:])
 
 	case "delete", "rm":
-		if len(args) < 2 {
-			printCommandError("missing required pool ID.", "Usage: compute pool delete <id>", "pool")
+		fs := flag.NewFlagSet("pool delete", flag.ContinueOnError)
+		fs.SetOutput(os.Stderr)
+		asJSON := fs.Bool("json", false, "Output result as JSON")
+		if err := fs.Parse(reorderFlagsFirst(args[1:], nil)); err != nil {
+			os.Exit(1)
 		}
-		if err := client.DeletePool(ctx, args[1]); err != nil {
+		if fs.NArg() < 1 {
+			printCommandError("missing required pool ID.", "Usage: compute pool delete <id> [--json]", "pool")
+		}
+		target := fs.Arg(0)
+		if err := client.DeletePool(ctx, target); err != nil {
 			fmt.Fprintf(os.Stderr, "Error deleting pool: %v\n", err)
 			os.Exit(1)
 		}
-		fmt.Printf("Pool %s deleted\n", args[1])
+		if shouldJSON(*asJSON) {
+			data, _ := json.MarshalIndent(map[string]string{"status": "deleted", "id": target}, "", "  ")
+			fmt.Println(string(data))
+			return
+		}
+		fmt.Printf("Pool %s deleted\n", target)
 
 	default:
 		printCommandError(fmt.Sprintf("unknown pool command '%s'.", sub), "", "pool")

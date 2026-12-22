@@ -51,8 +51,10 @@ const (
 
 	MaxVCPUsPerVM = 16
 
-	DiskSize50GB  = 51200  // 50 GB in MB
-	DiskSize100GB = 102400 // 100 GB in MB
+	DiskSize10GB      = 10240  // 10 GB in MB
+	DiskSize50GB      = 51200  // 50 GB in MB
+	DiskSize100GB     = 102400 // 100 GB in MB
+	DefaultDiskSizeMB = DiskSize10GB
 
 	DefaultImageName       = "ubuntu-24"
 	DefaultRootfsName      = "ubuntu-24.04.ext4"
@@ -146,9 +148,9 @@ func ValidateAndNormalizeSpecs(vcpus, memoryMB, diskMB int) (int, int, int, erro
 		return 0, 0, 0, fmt.Errorf("invalid memory '%d MB': minimum memory is 128 MB", memoryMB)
 	}
 
-	// Disk size is customizable (defaults to 50 GB if omitted, supports values in GB or MB)
+	// Disk size is customizable (defaults to DefaultDiskSizeMB if omitted, supports values in GB or MB)
 	if diskMB <= 0 {
-		diskMB = DiskSize50GB
+		diskMB = DefaultDiskSizeMB
 	} else if diskMB < 512 {
 		// Value was provided in GB (e.g. 10, 20, 50, 100)
 		diskMB = diskMB * 1024
@@ -770,7 +772,7 @@ func DefaultConfig() GlobalConfig {
 		Defaults: DefaultsConfig{
 			VCPUs:      1,
 			MemoryMB:   2048,
-			DiskSizeMB: DiskSize50GB,
+			DiskSizeMB: DefaultDiskSizeMB,
 			Image:      DefaultImageName,
 		},
 		Images: ImagesConfig{
@@ -874,7 +876,7 @@ func LoadConfigFile(path string) (GlobalConfig, error) {
 		cfg.Defaults.MemoryMB = 2048
 	}
 	if cfg.Defaults.DiskSizeMB <= 0 {
-		cfg.Defaults.DiskSizeMB = DiskSize50GB
+		cfg.Defaults.DiskSizeMB = DefaultDiskSizeMB
 	}
 	if cfg.Defaults.Image == "" {
 		cfg.Defaults.Image = DefaultImageName

@@ -284,6 +284,16 @@ func (s *Server) validateCreateItem(ctx context.Context, r *http.Request, ownerI
 			return &httpStatusError{code: http.StatusNotFound, err: errors.New("clone source not found")}
 		}
 		req.CloneFrom = vmIdentifier(src)
+		srcWorkerID := strings.TrimSpace(src.WorkerID)
+		if srcWorkerID == "" {
+			srcWorkerID = "nod_host_local"
+		}
+		if reqWorkerID := strings.TrimSpace(req.WorkerID); reqWorkerID != "" && reqWorkerID != srcWorkerID {
+			return &httpStatusError{
+				code: http.StatusBadRequest,
+				err:  fmt.Errorf("cannot clone sandbox %q onto worker %q: source sandbox is on worker %q (cross-node cloning without migration is not supported)", req.CloneFrom, reqWorkerID, srcWorkerID),
+			}
+		}
 		if req.WorkerID == "" && src.WorkerID != "" {
 			req.WorkerID = src.WorkerID
 		}
@@ -474,6 +484,20 @@ func (s *Server) executeCreateVM(ctx context.Context, isAdmin bool, req vm.Creat
 	if !req.AutoStart && req.Start != nil && *req.Start {
 		req.AutoStart = true
 	}
+	if name := strings.TrimSpace(req.Name); name != "" {
+		if st := s.getStore(); st != nil {
+			owner := strings.TrimSpace(req.OwnerID)
+			if owner == "" {
+				owner = "default"
+			}
+			if existing, _ := st.GetVMByOwner(ctx, owner, name); existing != nil && (existing.Name == name || existing.ID == name) {
+				return nil, &httpStatusError{
+					code: http.StatusConflict,
+					err:  fmt.Errorf("sandbox with name %q already exists", name),
+				}
+			}
+		}
+	}
 	if netRef := strings.TrimSpace(req.NetworkID); netRef != "" && s.ipamCtrl != nil {
 		lookupOwner := req.OwnerID
 		if isAdmin {
@@ -550,6 +574,9 @@ func (s *Server) executeCreateVM(ctx context.Context, isAdmin bool, req vm.Creat
 		}
 		if strings.Contains(err.Error(), "base rootfs image not found") || strings.Contains(err.Error(), "image not found") || strings.Contains(err.Error(), "custom image rootfs not found") || (strings.Contains(err.Error(), "template '") && strings.Contains(err.Error(), "' not found")) {
 			return nil, &httpStatusError{code: http.StatusNotFound, err: err}
+		}
+		if strings.Contains(strings.ToLower(err.Error()), "already exists") {
+			return nil, &httpStatusError{code: http.StatusConflict, err: err}
 		}
 		if strings.Contains(err.Error(), "disk space issue") || strings.Contains(err.Error(), "invalid") || strings.Contains(err.Error(), "unsupported") || strings.Contains(err.Error(), "conflicting") {
 			return nil, &httpStatusError{code: http.StatusBadRequest, err: err}
@@ -681,6 +708,9 @@ func (s *Server) executeCloneVM(ctx context.Context, isAdmin bool, sourceVMID st
 		}
 		if strings.Contains(err.Error(), "ssh key not found") {
 			return nil, &httpStatusError{code: http.StatusNotFound, err: err}
+		}
+		if strings.Contains(strings.ToLower(err.Error()), "already exists") {
+			return nil, &httpStatusError{code: http.StatusConflict, err: err}
 		}
 		if strings.Contains(err.Error(), "disk space issue") || strings.Contains(err.Error(), "invalid") || strings.Contains(err.Error(), "unsupported") || strings.Contains(err.Error(), "conflicting") {
 			return nil, &httpStatusError{code: http.StatusBadRequest, err: err}

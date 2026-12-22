@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Rashid2G/compute/internal/sandbox"
 	"github.com/Rashid2G/compute/internal/vm"
 	"github.com/Rashid2G/compute/pkg/api"
 )
@@ -30,6 +31,7 @@ type WorkloadSupervisor interface {
 // MicroVMSupervisor executes job workloads inside isolated Firecracker microVMs.
 type MicroVMSupervisor struct {
 	vmMgr       *vm.Manager
+	sandboxSvc  *sandbox.Service
 	bootTimeout time.Duration
 }
 
@@ -50,6 +52,22 @@ func (s *MicroVMSupervisor) VMManager() *vm.Manager {
 		return nil
 	}
 	return s.vmMgr
+}
+
+// SetSandboxService attaches a multi-runtime sandbox service for Podman/QEMU dispatch.
+func (s *MicroVMSupervisor) SetSandboxService(svc *sandbox.Service) {
+	if s == nil {
+		return
+	}
+	s.sandboxSvc = svc
+}
+
+// SandboxService returns the attached multi-runtime sandbox service, if any.
+func (s *MicroVMSupervisor) SandboxService() *sandbox.Service {
+	if s == nil {
+		return nil
+	}
+	return s.sandboxSvc
 }
 
 func (s *MicroVMSupervisor) Execute(ctx context.Context, a api.WorkerAssignment, streamLog LogStreamFunc) (int, error) {

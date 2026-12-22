@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -73,6 +75,87 @@ var (
 	prevCPUTotal   uint64
 	hasPrevCPUSamp bool
 )
+
+// DetectUnderlayIP determines the worker host's primary non-loopback IP address
+// suitable for reaching controlPlaneAddr (URL, host:port, or bare host).
+// It prefers an outbound UDP route lookup toward the control plane and falls
+// back to enumerating active non-loopback network interfaces.
+func DetectUnderlayIP(controlPlaneAddr string) string {
+	if host := extractControlPlaneHost(controlPlaneAddr); host != "" {
+		if ip := dialLocalIP(host); ip != "" {
+			return ip
+		}
+	}
+	return firstNonLoopbackIPv4()
+}
+
+func extractControlPlaneHost(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.Contains(s, "://") {
+		if u, err := url.Parse(s); err == nil && u.Hostname() != "" {
+			return u.Hostname()
+		}
+	}
+	if h, _, err := net.SplitHostPort(s); err == nil && h != "" {
+		return h
+	}
+	return strings.Trim(s, "[]")
+}
+
+func dialLocalIP(host string) string {
+	target := net.JoinHostPort(host, "80")
+	conn, err := net.DialTimeout("udp", target, 2*time.Second)
+	if err != nil {
+		return ""
+	}
+	defer conn.Close()
+	addr, ok := conn.LocalAddr().(*net.UDPAddr)
+	if !ok || addr == nil || addr.IP == nil {
+		return ""
+	}
+	if addr.IP.IsLoopback() || addr.IP.IsUnspecified() {
+		return ""
+	}
+	if v4 := addr.IP.To4(); v4 != nil {
+		return v4.String()
+	}
+	return addr.IP.String()
+}
+
+func firstNonLoopbackIPv4() string {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return ""
+	}
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			var ip net.IP
+			switch v := a.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			if ip == nil || ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() {
+				continue
+			}
+			if v4 := ip.To4(); v4 != nil {
+				return v4.String()
+			}
+		}
+	}
+	return ""
+}
 
 func DetectCapabilities() map[string]interface{} {
 	var st syscall.Statfs_t

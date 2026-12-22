@@ -381,7 +381,11 @@ func (p *HostProvisioner) provisionComponent(
 	case ComponentFirecracker:
 		fcBin := strings.TrimSpace(cfg.FirecrackerBin)
 		if fcBin == "" {
-			fcBin = "/usr/local/bin/firecracker"
+			if strings.TrimSpace(cfg.HomeDir) != "" {
+				fcBin = ResolveHomeLayout(cfg.HomeDir).FirecrackerBin
+			} else {
+				fcBin = "/usr/local/bin/firecracker"
+			}
 		}
 		if p.hasBinary(fcBin) || p.hasBinary("firecracker") {
 			return api.WorkerProvisionComponentResult{

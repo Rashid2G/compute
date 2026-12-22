@@ -122,7 +122,7 @@ func NewManager(cfg Config, store *db.Store, netMgr *network.Manager, storMgr *s
 		cfg.Defaults.MemoryMB = 2048
 	}
 	if cfg.Defaults.DiskSizeMB <= 0 {
-		cfg.Defaults.DiskSizeMB = config.DiskSize50GB
+		cfg.Defaults.DiskSizeMB = config.DefaultDiskSizeMB
 	}
 	if cfg.Defaults.Image == "" {
 		if storMgr != nil && storMgr.GetConfig().DefaultRootfs != "" {
@@ -1639,7 +1639,7 @@ func (m *Manager) CreateVM(ctx context.Context, req CreateRequest) (*db.VM, erro
 	if diskMB <= 0 {
 		diskMB = m.defaults.DiskSizeMB
 		if diskMB <= 0 {
-			diskMB = config.DiskSize50GB
+			diskMB = config.DefaultDiskSizeMB
 		}
 	}
 
@@ -1739,6 +1739,9 @@ func (m *Manager) CreateVM(ctx context.Context, req CreateRequest) (*db.VM, erro
 		diskPath, err = m.storMgr.CloneVMDisk(srcDirID, internalID, diskMB)
 		if err != nil && srcDirID != srcVM.ID {
 			diskPath, err = m.storMgr.CloneVMDisk(srcVM.ID, internalID, diskMB)
+		}
+		if err != nil && srcVM.DiskPath != "" {
+			diskPath, err = m.storMgr.InitVMDiskFromImageWithResize(internalID, srcVM.DiskPath, diskMB)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("disk space issue: failed to clone disk from VM '%s': %w", req.CloneFrom, err)
@@ -2073,15 +2076,30 @@ func (m *Manager) CreateVM(ctx context.Context, req CreateRequest) (*db.VM, erro
 
 // CloneVM clones an existing VM's disk into a new VM with optional specification overrides
 func (m *Manager) CloneVM(ctx context.Context, srcVMID string, req CreateRequest) (*db.VM, error) {
-	srcLock := m.getVMLock(srcVMID)
-	srcLock.RLock()
-	defer srcLock.RUnlock()
-
 	req.CloneFrom = srcVMID
 	srcVM, _ := m.lookupVMForRequest(ctx, &req, srcVMID, req.OwnerID)
 	if srcVM == nil {
 		srcVM, _ = m.getVMUnsafe(ctx, srcVMID)
 	}
+	// Best-effort filesystem flush inside a running guest BEFORE acquiring
+	// srcLock.RLock() so ExecVM never re-enters the same RWMutex and dirty
+	// page-cache writes hit the backing rootfs file before CloneVMDisk runs.
+	if srcVM != nil && srcVM.Status == db.StatusRunning {
+		syncTarget := srcVM.InternalID
+		if syncTarget == "" {
+			syncTarget = srcVM.ID
+		}
+		syncCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		if _, syncErr := m.ExecVM(syncCtx, syncTarget, ExecRequest{Command: "sync", Timeout: 10}); syncErr != nil {
+			log.Printf("[vm-manager] Warning: guest sync before cloning VM %s failed: %v", syncTarget, syncErr)
+		}
+		cancel()
+	}
+
+	srcLock := m.getVMLock(srcVMID)
+	srcLock.RLock()
+	defer srcLock.RUnlock()
+
 	if srcVM != nil {
 		if req.Tier == "" && req.VCPUs <= 0 && srcVM.VCPUs > 0 {
 			req.VCPUs = srcVM.VCPUs
@@ -4565,32 +4583,50 @@ func (m *Manager) ExecVM(ctx context.Context, vmID string, req ExecRequest) (*Ex
 		}
 	}
 
-	vmLock.RLock()
-	cmd, _, cancel, err := m.newSSHExec(ctx, vmID, req)
-	vmLock.RUnlock()
-	if err != nil {
-		return nil, err
-	}
-	defer cancel()
-	unreg := m.registerExecCancel(vmID, cancel)
-	defer unreg()
-
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
 	start := time.Now()
-	runErr := cmd.Run()
-	durationMs := time.Since(start).Milliseconds()
-
+	const maxSSHBootRetries = 12
+	var stdout, stderr bytes.Buffer
 	exitCode := 0
-	if runErr != nil {
-		if exitErr, ok := runErr.(*exec.ExitError); ok {
-			exitCode = exitErr.ExitCode()
-		} else {
-			return nil, fmt.Errorf("command execution error: %w", runErr)
+	for attempt := 0; attempt <= maxSSHBootRetries; attempt++ {
+		vmLock.RLock()
+		cmd, _, cancel, err := m.newSSHExec(ctx, vmID, req)
+		vmLock.RUnlock()
+		if err != nil {
+			return nil, err
 		}
+		unreg := m.registerExecCancel(vmID, cancel)
+
+		stdout.Reset()
+		stderr.Reset()
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+
+		runErr := cmd.Run()
+		unreg()
+		cancel()
+
+		exitCode = 0
+		if runErr != nil {
+			if exitErr, ok := runErr.(*exec.ExitError); ok {
+				exitCode = exitErr.ExitCode()
+			} else {
+				return nil, fmt.Errorf("command execution error: %w", runErr)
+			}
+		}
+
+		// Retry transient SSH transport errors (exit 255) that occur right after
+		// VM boot or clone while guest sshd is still coming up.
+		if exitCode == 255 && attempt < maxSSHBootRetries && ctx.Err() == nil && isTransientSSHConnectErr(stderr.String()) {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(1 * time.Second):
+				continue
+			}
+		}
+		break
 	}
+	durationMs := time.Since(start).Milliseconds()
 
 	return &ExecResponse{
 		Stdout:     stdout.String(),
@@ -4683,6 +4719,15 @@ func (m *Manager) ExecVMInput(ctx context.Context, vmID string, req ExecRequest,
 		ExitCode:   exitCode,
 		DurationMs: durationMs,
 	}, nil
+}
+
+func isTransientSSHConnectErr(stderr string) bool {
+	lower := strings.ToLower(stderr)
+	return strings.Contains(lower, "connection refused") ||
+		strings.Contains(lower, "connection reset by peer") ||
+		strings.Contains(lower, "no route to host") ||
+		strings.Contains(lower, "connection timed out") ||
+		strings.Contains(lower, "kex_exchange_identification")
 }
 
 func shellQuoteVM(s string) string {
@@ -5060,7 +5105,7 @@ func (m *Manager) CreateTemplate(ctx context.Context, req CreateTemplateRequest)
 	if stat, err := os.Stat(tplDiskPath); err == nil && stat.Size() >= 1024*1024 {
 		diskMB = int(stat.Size() / (1024 * 1024))
 	} else if diskMB <= 0 {
-		diskMB = config.DiskSize50GB
+		diskMB = config.DefaultDiskSizeMB
 	}
 
 	tpl := &db.Template{

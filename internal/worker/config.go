@@ -12,6 +12,7 @@ import (
 )
 
 type Config struct {
+	HomeDir         string   `json:"home_dir,omitempty"`
 	ControlPlaneURL string   `json:"control_plane"`
 	WorkerID        string   `json:"worker_id,omitempty"`
 	Name            string   `json:"name"`
@@ -106,12 +107,55 @@ func (c Config) AdvertisedFeatures() []string {
 	feats := append([]string(nil), DefaultWorkerFeatures...)
 	feats = append(feats, "host_probe")
 	if c.AllowsHostProvision() {
-		feats = append(feats, "host_provision")
+		feats = append(feats, "host_provision", "host_uninstall")
 	}
 	if c.AllowsHostShell() {
 		feats = append(feats, "host_shell")
 	}
 	return feats
+}
+
+// ApplyHomeDefaults derives StateDir, VMsDir, ImagesDir, SSHKeyPath,
+// FirecrackerBin, JailerBinary, and CredentialsFile from HomeDir when HomeDir
+// is set and individual paths were not explicitly customized.
+func (c *Config) ApplyHomeDefaults() {
+	home := strings.TrimSpace(c.HomeDir)
+	if home == "" {
+		return
+	}
+	layout := ResolveHomeLayout(home)
+	c.HomeDir = layout.HomeDir
+	if c.StateDir == "" || c.StateDir == "/var/lib/compute-worker" {
+		c.StateDir = layout.DataDir
+	}
+	if c.VMsDir == "" || c.VMsDir == "/var/lib/compute-worker/vms" {
+		c.VMsDir = layout.VMsDir
+	}
+	if c.ImagesDir == "" || c.ImagesDir == "/var/lib/compute/images" {
+		c.ImagesDir = layout.ImagesDir
+	}
+	if c.SSHKeyPath == "" || c.SSHKeyPath == "/var/lib/compute/images/ssh/id_ed25519" {
+		c.SSHKeyPath = layout.SSHKeyPath
+	}
+	if c.FirecrackerBin == "" || c.FirecrackerBin == "/usr/local/bin/firecracker" {
+		if _, err := os.Stat(layout.FirecrackerBin); err == nil {
+			c.FirecrackerBin = layout.FirecrackerBin
+		} else if _, err := os.Stat("/usr/local/bin/firecracker"); err != nil {
+			c.FirecrackerBin = layout.FirecrackerBin
+		}
+	}
+	if c.JailerBinary == "" || c.JailerBinary == "/usr/local/bin/jailer" {
+		if _, err := os.Stat(layout.JailerBin); err == nil {
+			c.JailerBinary = layout.JailerBin
+		} else if _, err := os.Stat("/usr/local/bin/jailer"); err != nil {
+			c.JailerBinary = layout.JailerBin
+		}
+	}
+	if c.CredentialsFile == "" {
+		if _, err := os.Stat(layout.CredentialsFile); err == nil {
+			c.CredentialsFile = layout.CredentialsFile
+		}
+	}
 }
 
 func LoadConfig(path string) (Config, error) {
@@ -132,6 +176,7 @@ func LoadConfig(path string) (Config, error) {
 			*dst = v
 		}
 	}
+	env("COMPUTE_WORKER_HOME", &c.HomeDir)
 	env("COMPUTE_CONTROL_PLANE", &c.ControlPlaneURL)
 	env("COMPUTE_WORKER_ID", &c.WorkerID)
 	env("COMPUTE_WORKER_NAME", &c.Name)
@@ -263,6 +308,9 @@ func LoadConfig(path string) (Config, error) {
 			c.Name = "compute-worker"
 		}
 	}
+	if c.HomeDir != "" {
+		c.ApplyHomeDefaults()
+	}
 	if c.StateDir == "" {
 		c.StateDir = "/var/lib/compute-worker"
 	}
@@ -378,6 +426,8 @@ func parseTOML(b []byte, c *Config) {
 		}
 		k, v := strings.TrimSpace(p[0]), strings.Trim(strings.TrimSpace(p[1]), "\"'")
 		switch k {
+		case "home_dir", "worker_home":
+			c.HomeDir = v
 		case "control_plane", "control_plane_url":
 			c.ControlPlaneURL = v
 		case "worker_id":

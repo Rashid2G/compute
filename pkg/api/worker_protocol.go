@@ -242,6 +242,7 @@ type WorkerVMCreateRequest struct {
 	AutoStart         bool           `json:"auto_start,omitempty"`
 	Image             string         `json:"image,omitempty"`
 	Template          string         `json:"template,omitempty"`
+	CloneFrom         string         `json:"clone_from,omitempty"`
 	IPAddress         string         `json:"ip_address,omitempty"`
 	MACAddress        string         `json:"mac_address,omitempty"`
 	PublicIP          *bool          `json:"public_ip,omitempty"`
@@ -423,12 +424,13 @@ type WorkerNetworkWGSync struct {
 	Peers     []WorkerWGPeer `json:"peers,omitempty"`
 }
 
-// WorkerShellOpen asks a worker to start an interactive PTY shell session on the host
-// (type: "worker.shell.open").
+// WorkerShellOpen asks a worker to start an interactive PTY shell session or run a
+// non-interactive command on the host (type: "worker.shell.open").
 type WorkerShellOpen struct {
 	WorkerMessage
 	SessionID string            `json:"session_id"`
 	Shell     string            `json:"shell,omitempty"`
+	Command   string            `json:"command,omitempty"`
 	Rows      uint16            `json:"rows,omitempty"`
 	Cols      uint16            `json:"cols,omitempty"`
 	Env       map[string]string `json:"env,omitempty"`
@@ -464,6 +466,7 @@ type WorkerShellClose struct {
 // WorkerHostProbeResult is returned by the "host.probe" worker RPC.
 type WorkerHostProbeResult struct {
 	WorkerID        string                       `json:"worker_id,omitempty"`
+	HomeDir         string                       `json:"home_dir,omitempty"`
 	HostControlMode string                       `json:"host_control_mode,omitempty"`
 	Features        []string                     `json:"features,omitempty"`
 	Runtimes        map[string]RuntimeCapability `json:"runtimes,omitempty"`
@@ -471,8 +474,23 @@ type WorkerHostProbeResult struct {
 	OS              string                       `json:"os,omitempty"`
 	Distro          string                       `json:"distro,omitempty"`
 	PackageManager  string                       `json:"package_manager,omitempty"`
+	RuntimeReady    bool                         `json:"runtime_ready"`
+	RuntimeError    string                       `json:"runtime_error,omitempty"`
 	DoctorOK        bool                         `json:"doctor_ok"`
 	DoctorSummary   string                       `json:"doctor_summary,omitempty"`
+}
+
+// WorkerHostUninstallRequest is the payload for the "host.uninstall" worker RPC.
+type WorkerHostUninstallRequest struct {
+	KeepData    bool `json:"keep_data,omitempty"`
+	PurgeLegacy bool `json:"purge_legacy,omitempty"`
+}
+
+// WorkerHostUninstallResult is returned by the "host.uninstall" worker RPC.
+type WorkerHostUninstallResult struct {
+	Accepted bool   `json:"accepted"`
+	HomeDir  string `json:"home_dir,omitempty"`
+	Message  string `json:"message,omitempty"`
 }
 
 // WorkerProvisionRequest is the payload for the "host.provision" worker RPC.

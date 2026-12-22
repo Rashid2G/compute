@@ -554,8 +554,9 @@ func (e *remoteNodeExecutor) CloneVM(ctx context.Context, src *db.VM, req vm.Cre
 		poolID = "default"
 	}
 
+	srcTargetID := e.s.remoteVMTargetID(src)
 	rpcReq := api.WorkerVMCloneRequest{
-		SourceVMID: e.s.remoteVMTargetID(src),
+		SourceVMID: srcTargetID,
 		Create: api.WorkerVMCreateRequest{
 			Name:              req.Name,
 			OwnerID:           req.OwnerID,
@@ -565,6 +566,7 @@ func (e *remoteNodeExecutor) CloneVM(ctx context.Context, src *db.VM, req vm.Cre
 			DiskMB:            req.DiskMB,
 			DiskGB:            req.DiskGB,
 			Description:       req.Description,
+			CloneFrom:         srcTargetID,
 			AutoStart:         false, // Control plane explicitly starts after persistence & quota checks.
 			IPAddress:         req.IPAddress,
 			MACAddress:        req.MACAddress,
