@@ -67,32 +67,32 @@ docker-build-master: ## Build the unprivileged master control-plane Docker image
 docker-build-worker: ## Build the standalone compute-worker Docker image
 	docker compose -f docker-compose.worker.yml build
 
-setup: ## Install Compute daemon & CLI (starts daemon; images bootstrap in background)
-	./scripts/install.sh
+setup: build ## Build from source and install Compute daemon & CLI (starts daemon; images bootstrap in background)
+	./scripts/install.sh --binary-dir "$(CURDIR)/bin"
 
-up: ## Start Compute stack via Docker Compose (daemon bootstraps base images automatically after startup)
+up: ## Build from source and start Compute stack via Docker Compose (daemon bootstraps base images automatically after startup)
 	@set -e; \
 	if [ -f .env ]; then set -a; . ./.env; set +a; fi; \
 	data_dir="$${COMPUTE_HOST_DATA_DIR:-./data}"; \
 	mkdir -p "$$data_dir/data" "$$data_dir/images/ssh" "$$data_dir/vms" "$$data_dir/containers/storage"
-	docker compose up -d
+	docker compose up -d --build
 
 down: ## Stop Compute Docker Compose stack
 	docker compose --profile gui --profile worker down
 
-up-master: ## Start unprivileged control-plane master via docker-compose.master.yml
+up-master: ## Build from source and start unprivileged control-plane master via docker-compose.master.yml
 	@set -e; \
 	if [ -f .env ]; then set -a; . ./.env; set +a; fi; \
 	master_dir="$${COMPUTE_MASTER_DATA_DIR:-./data/master}"; \
 	uid="$${COMPUTE_UID:-$$(id -u)}"; \
 	gid="$${COMPUTE_GID:-$$(id -g)}"; \
 	mkdir -p "$$master_dir/data/ssh" 2>/dev/null || { sudo mkdir -p "$$master_dir/data/ssh" && sudo chown -R "$$uid:$$gid" "$$master_dir"; }; \
-	COMPUTE_UID="$$uid" COMPUTE_GID="$$gid" docker compose -f docker-compose.master.yml up -d
+	COMPUTE_UID="$$uid" COMPUTE_GID="$$gid" docker compose -f docker-compose.master.yml up -d --build
 
 down-master: ## Stop unprivileged master control-plane stack
 	docker compose -f docker-compose.master.yml down
 
-up-worker: ## Start standalone KVM compute-worker via docker-compose.worker.yml (bootstraps host/images if missing)
+up-worker: ## Build from source and start standalone KVM compute-worker via docker-compose.worker.yml (bootstraps host/images if missing)
 	@set -e; \
 	if [ -f .env ]; then set -a; . ./.env; set +a; fi; \
 	img_dir="$${COMPUTE_IMAGES_DIR:-$${COMPUTE_HOST_DATA_DIR:+$$COMPUTE_HOST_DATA_DIR/images}}"; \
@@ -103,7 +103,7 @@ up-worker: ## Start standalone KVM compute-worker via docker-compose.worker.yml 
 		echo "==> Base images or internal SSH key missing in $$img_dir; running ./scripts/install.sh --worker..."; \
 		./scripts/install.sh --worker; \
 	fi
-	docker compose -f docker-compose.worker.yml up -d
+	docker compose -f docker-compose.worker.yml up -d --build
 
 down-worker: ## Stop standalone compute-worker stack
 	docker compose -f docker-compose.worker.yml down
@@ -142,16 +142,39 @@ benchmark: build ## Run automated control-plane and microVM lifecycle benchmarks
 bench: ## Run Go microbenchmarks for control-plane hot paths
 	go test ./cmd/computed ./internal/scheduler ./internal/db -run '^$$' -bench . -benchmem
 
-install: build ## Install compiled binaries, helper scripts, and default config
+install: build ## Build from source and install binaries, helper scripts, and default config
 	sudo install -d /usr/local/bin /usr/local/share/compute /etc/compute
 	sudo install -m 755 bin/compute /usr/local/bin/compute
 	sudo install -m 755 bin/computed /usr/local/bin/computed
-	@if [ -f bin/compute-worker ]; then sudo install -m 755 bin/compute-worker /usr/local/bin/compute-worker; fi
+	@if [ -f bin/compute-worker ]; then \
+		sudo install -m 755 bin/compute-worker /usr/local/bin/compute-worker; \
+		arch="$$(uname -m)"; \
+		case "$$arch" in x86_64|amd64) arch="amd64" ;; aarch64|arm64) arch="arm64" ;; *) arch="" ;; esac; \
+		if [ -n "$$arch" ]; then \
+			dl_name="compute-worker-linux-$$arch"; \
+			sha="$$(sha256sum bin/compute-worker 2>/dev/null | awk '{print $$1}' || true)"; \
+			for dl_dir in /var/lib/compute/data/downloads /var/lib/compute/downloads; do \
+				if [ -d "$$dl_dir" ]; then \
+					sudo install -m 755 bin/compute-worker "$$dl_dir/$$dl_name"; \
+					if [ -n "$$sha" ]; then \
+						printf '%s  %s\n' "$$sha" "$$dl_name" | sudo tee "$$dl_dir/$$dl_name.sha256" >/dev/null; \
+					fi; \
+				fi; \
+			done; \
+		fi; \
+	fi
 	@if [ -f bin/compute-agent ]; then sudo install -m 755 bin/compute-agent /usr/local/bin/compute-agent; fi
+	@if [ -f bin/compute-bench ]; then sudo install -m 755 bin/compute-bench /usr/local/bin/compute-bench; fi
 	@if [ -f scripts/build-rootfs-chroot.sh ]; then sudo install -m 755 scripts/build-rootfs-chroot.sh /usr/local/share/compute/build-rootfs-chroot.sh; fi
 	@if [ -f config/daemon.json ] && [ ! -f /etc/compute/daemon.json ]; then sudo install -m 644 config/daemon.json /etc/compute/daemon.json; fi
+	@for b in compute computed compute-worker compute-agent; do \
+		resolved="$$(command -v "$$b" 2>/dev/null || true)"; \
+		if [ -n "$$resolved" ] && [ "$$resolved" != "/usr/local/bin/$$b" ]; then \
+			echo "WARNING: '$$b' in PATH resolves to $$resolved (shadowing /usr/local/bin/$$b)" >&2; \
+		fi; \
+	done
 
-systemd: ## Install systemd unit files to /etc/systemd/system
+systemd: install ## Build, install binaries, and install systemd unit files to /etc/systemd/system
 	sudo install -d /etc/systemd/system
 	sudo install -m 644 config/systemd/computed.service /etc/systemd/system/computed.service
 	sudo install -m 644 config/systemd/compute-worker.service /etc/systemd/system/compute-worker.service
