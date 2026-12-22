@@ -135,6 +135,9 @@ type Driver struct {
 	probed        bool
 	lastCaps      runtime.Capabilities
 	cgroupManager string
+
+	baseImageOnce sync.Once
+	baseImageSem  chan struct{}
 }
 
 var _ runtime.Driver = (*Driver)(nil)
@@ -483,7 +486,7 @@ func (d *Driver) Prepare(ctx context.Context, spec runtime.SandboxSpec) (*runtim
 // binaries and common utilities when no custom image is specified.
 const DefaultBaseImageRef = "localhost/compute-base:ubuntu-24.04"
 
-const defaultBaseContainerfile = `FROM ubuntu:24.04
+const defaultBaseContainerfile = `FROM docker.io/library/ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
@@ -511,9 +514,44 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   && rm -rf /var/lib/apt/lists/*
 `
 
+// isLocalOnlyImageRef reports whether imageRef uses Podman's local-only
+// "localhost/" prefix (without an explicit registry port such as
+// "localhost:5000/"). Such images live only in local container storage and
+// cannot be pulled from a remote registry.
+func isLocalOnlyImageRef(imageRef string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(imageRef)), "localhost/")
+}
+
+func (d *Driver) lockBaseImage(ctx context.Context) (func(), error) {
+	d.baseImageOnce.Do(func() {
+		d.baseImageSem = make(chan struct{}, 1)
+	})
+	select {
+	case d.baseImageSem <- struct{}{}:
+		return func() { <-d.baseImageSem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 func (d *Driver) ensureImage(ctx context.Context, imageRef, pullPolicy string) error {
-	if imageRef == DefaultBaseImageRef {
+	if strings.EqualFold(imageRef, DefaultBaseImageRef) {
 		return d.ensureDefaultBaseImage(ctx, imageRef, pullPolicy)
+	}
+	if isLocalOnlyImageRef(imageRef) {
+		switch pullPolicy {
+		case "always", "missing", "never":
+		default:
+			return fmt.Errorf("%w: invalid pull_policy %q (must be always, missing, or never)", runtime.ErrInvalidSpec, pullPolicy)
+		}
+		exists, err := d.imageExists(ctx, imageRef)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return fmt.Errorf("%w: local image %q not present in local Podman storage (images with the localhost/ prefix cannot be pulled from a remote registry)", runtime.ErrNotFound, imageRef)
+		}
+		return nil
 	}
 	switch pullPolicy {
 	case "always":
@@ -544,9 +582,28 @@ func (d *Driver) ensureImage(ctx context.Context, imageRef, pullPolicy string) e
 func (d *Driver) ensureDefaultBaseImage(ctx context.Context, imageRef, pullPolicy string) error {
 	switch pullPolicy {
 	case "always":
+		unlock, err := d.lockBaseImage(ctx)
+		if err != nil {
+			return err
+		}
+		defer unlock()
 		return d.buildDefaultBaseImage(ctx, imageRef)
 	case "missing":
 		exists, err := d.imageExists(ctx, imageRef)
+		if err != nil {
+			return err
+		}
+		if exists {
+			return nil
+		}
+		unlock, err := d.lockBaseImage(ctx)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		// Re-check after acquiring the build lock so concurrent sandbox
+		// creations share a single base-image build instead of racing.
+		exists, err = d.imageExists(ctx, imageRef)
 		if err != nil {
 			return err
 		}
