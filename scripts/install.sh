@@ -9,10 +9,10 @@
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/Rashid2G/compute/main/scripts/install.sh | sudo bash
-#   ./scripts/install.sh [options]
+#   sudo ./scripts/install.sh [options]
 #
 # Options:
-#   --system              Force system-wide install (/usr/local/bin, /var/lib/compute, /etc/compute)
+#   --system              System-wide install (/usr/local/bin, /var/lib/compute, /etc/compute) [default; requires root]
 #   --user                Install for current user (~/.local/bin, ~/.compute) without root
 #   --systemd             Configure, enable on boot, and start computed as a systemd service (system or --user)
 #   --no-systemd          Install binaries and config without setting up a systemd service
@@ -65,7 +65,7 @@ FIRECRACKER_VERSION="v1.17.0"
 FIRECRACKER_SHA256_X86_64="06094a1108ae9e82aa4c23a775aa92758f53f1175d422270d9d6162cb9ade558"
 FIRECRACKER_SHA256_AARCH64="e351ebe4f7a16b5873bbd51005d2e6767103cff4d5ebc829df2d3f95a93e2256"
 
-INSTALL_SCOPE="auto" # auto | system | user
+INSTALL_SCOPE="system" # system | user
 INSTALL_SYSTEMD="auto" # auto | 1 | 0
 DAEMON_MODE="${COMPUTE_MODE:-all-in-one}"
 FROM_SOURCE=0
@@ -472,17 +472,9 @@ case "${RAW_ARCH}" in
         ;;
 esac
 
-if [ "${INSTALL_SCOPE}" = "auto" ]; then
-    if [ "$(id -u)" -eq 0 ]; then
-        INSTALL_SCOPE="system"
-    else
-        INSTALL_SCOPE="user"
-    fi
-fi
-
 if [ "${INSTALL_SCOPE}" = "system" ]; then
     if [ "$(id -u)" -ne 0 ]; then
-        echo "Error: --system install requires root privileges (re-run with sudo, or use --user)." >&2
+        echo "Error: system install requires root privileges (re-run with sudo, or pass --user for a rootless ~/.local/bin install)." >&2
         exit 1
     fi
     BIN_DIR="${BIN_DIR:-/usr/local/bin}"
@@ -537,11 +529,35 @@ install_binaries_from_dir() {
         fi
         install -m 0755 "${src_dir}/${bin}" "${BIN_DIR}/${bin}"
     done
-    for opt_bin in compute-worker compute-agent; do
+    for opt_bin in compute-worker compute-agent compute-bench; do
         if [ -f "${src_dir}/${opt_bin}" ]; then
             install -m 0755 "${src_dir}/${opt_bin}" "${BIN_DIR}/${opt_bin}"
         fi
     done
+    # Remove stale user-scoped binaries in ~/.local/bin that would shadow a system install.
+    if [ "${INSTALL_SCOPE}" = "system" ]; then
+        local shadow_dirs=()
+        if [ -n "${HOME:-}" ] && [ "${HOME}/.local/bin" != "${BIN_DIR}" ]; then
+            shadow_dirs+=("${HOME}/.local/bin")
+        fi
+        if [ -n "${SUDO_USER:-}" ]; then
+            local sudo_home=""
+            sudo_home="$(getent passwd "${SUDO_USER}" 2>/dev/null | cut -d: -f6 || true)"
+            if [ -n "${sudo_home}" ] && [ "${sudo_home}/.local/bin" != "${BIN_DIR}" ] && [ "${sudo_home}/.local/bin" != "${HOME:-}/.local/bin" ]; then
+                shadow_dirs+=("${sudo_home}/.local/bin")
+            fi
+        fi
+        local sdir sbin
+        for sdir in "${shadow_dirs[@]}"; do
+            [ -d "${sdir}" ] && [ ! -L "${sdir}" ] || continue
+            for sbin in compute computed compute-worker compute-agent compute-bench; do
+                if [ -e "${sdir}/${sbin}" ] || [ -L "${sdir}/${sbin}" ]; then
+                    rm -f "${sdir}/${sbin}"
+                    echo "  removed stale user binary ${sdir}/${sbin} (was shadowing ${BIN_DIR}/${sbin})"
+                fi
+            done
+        done
+    fi
     # Populate the control-plane /downloads/ mirror so remote nodes can download
     # compute-worker directly from this instance without relying on GitHub Releases.
     # Stage into both <data_dir>/data/downloads (matched by filepath.Dir(db_path)/downloads)
