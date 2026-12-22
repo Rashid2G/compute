@@ -977,6 +977,72 @@ func TestSSHKeyEndpoints(t *testing.T) {
 	}
 }
 
+func TestSSHKeysAliasCRUD(t *testing.T) {
+	server := newTestServer(t)
+
+	validPubKey := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKVMQHURyGt9mXytbJpOeTM4z4jIIhwMQ+aeXq/vDwAj alias@host"
+	addReq, _ := json.Marshal(map[string]string{
+		"name":       "alias-key",
+		"public_key": validPubKey,
+	})
+	respAdd, err := http.Post(server.URL+"/api/v1/ssh-keys", "application/json", bytes.NewReader(addReq))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer respAdd.Body.Close()
+	if respAdd.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/v1/ssh-keys status = %d, want 201", respAdd.StatusCode)
+	}
+	var created db.SSHKey
+	if err := json.NewDecoder(respAdd.Body).Decode(&created); err != nil {
+		t.Fatal(err)
+	}
+	if created.ID == "" {
+		t.Fatalf("expected created key ID")
+	}
+
+	respGet, err := http.Get(server.URL + "/api/v1/ssh-keys/" + created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer respGet.Body.Close()
+	if respGet.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/ssh-keys/%s status = %d, want 200", created.ID, respGet.StatusCode)
+	}
+
+	patchBody, _ := json.Marshal(map[string]interface{}{"name": "alias-key-renamed"})
+	patchReq, _ := http.NewRequest(http.MethodPatch, server.URL+"/api/v1/ssh-keys/"+created.ID, bytes.NewReader(patchBody))
+	patchReq.Header.Set("Content-Type", "application/json")
+	respPatch, err := http.DefaultClient.Do(patchReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer respPatch.Body.Close()
+	if respPatch.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH /api/v1/ssh-keys/%s status = %d, want 200", created.ID, respPatch.StatusCode)
+	}
+
+	delReq, _ := http.NewRequest(http.MethodDelete, server.URL+"/api/v1/ssh-keys/"+created.ID, nil)
+	respDel, err := http.DefaultClient.Do(delReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer respDel.Body.Close()
+	if respDel.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(respDel.Body)
+		t.Fatalf("DELETE /api/v1/ssh-keys/%s status = %d (body=%s), want 200", created.ID, respDel.StatusCode, string(body))
+	}
+
+	respAfter, err := http.Get(server.URL + "/api/v1/ssh-keys/" + created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer respAfter.Body.Close()
+	if respAfter.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET after DELETE /api/v1/ssh-keys/%s status = %d, want 404", created.ID, respAfter.StatusCode)
+	}
+}
+
 func TestSSHKeyDefaultSelection(t *testing.T) {
 	server := newTestServer(t)
 

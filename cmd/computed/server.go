@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -4099,7 +4100,14 @@ func (s *Server) handleKeys(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleKeyActions(w http.ResponseWriter, r *http.Request) {
-	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/v1/keys/"), "/")
+	rest := r.URL.Path
+	switch {
+	case strings.HasPrefix(rest, "/api/v1/ssh-keys/"):
+		rest = strings.TrimPrefix(rest, "/api/v1/ssh-keys/")
+	default:
+		rest = strings.TrimPrefix(rest, "/api/v1/keys/")
+	}
+	rest = strings.Trim(rest, "/")
 	parts := strings.Split(rest, "/")
 	idOrName := ""
 	if len(parts) > 0 {
@@ -4914,22 +4922,30 @@ func (s *Server) handleVMSSH(w http.ResponseWriter, r *http.Request, vmID string
 		if err := session.RequestPty(termType, rows, cols, modes); err != nil {
 			errMsg := fmt.Sprintf("\r\n\x1b[31;1m[Compute PTY Allocation Failed]\x1b[0m %v\r\n", err)
 			_ = safeWrite(websocket.MessageText, []byte(errMsg))
+			sendExit(255)
+			_ = wsConn.Close(websocket.StatusNormalClosure, "pty failed")
 			return
 		}
 	}
 
 	stdinPipe, err := session.StdinPipe()
 	if err != nil {
+		sendExit(255)
+		_ = wsConn.Close(websocket.StatusNormalClosure, "stdin pipe failed")
 		return
 	}
 	defer stdinPipe.Close()
 
 	stdoutPipe, err := session.StdoutPipe()
 	if err != nil {
+		sendExit(255)
+		_ = wsConn.Close(websocket.StatusNormalClosure, "stdout pipe failed")
 		return
 	}
 	stderrPipe, err := session.StderrPipe()
 	if err != nil {
+		sendExit(255)
+		_ = wsConn.Close(websocket.StatusNormalClosure, "stderr pipe failed")
 		return
 	}
 
@@ -4941,6 +4957,8 @@ func (s *Server) handleVMSSH(w http.ResponseWriter, r *http.Request, vmID string
 	if err != nil {
 		errMsg := fmt.Sprintf("\r\n\x1b[31;1m[Compute Exec Failed]\x1b[0m %v\r\n", err)
 		_ = safeWrite(websocket.MessageText, []byte(errMsg))
+		sendExit(255)
+		_ = wsConn.Close(websocket.StatusNormalClosure, "exec failed")
 		return
 	}
 
@@ -4965,12 +4983,17 @@ func (s *Server) handleVMSSH(w http.ResponseWriter, r *http.Request, vmID string
 	go pipeOutput(stdoutPipe)
 	go pipeOutput(stderrPipe)
 
+	var sessionDone atomic.Bool
+
 	// Inbound loop: WebSocket -> SSH stdin / resize / eof
 	go func() {
 		for {
 			msgType, data, rErr := wsConn.Read(ctx)
 			if rErr != nil {
 				_ = stdinPipe.Close()
+				if !sessionDone.Load() {
+					_ = session.Close()
+				}
 				return
 			}
 			if msgType == websocket.MessageText && len(data) > 0 && data[0] == '{' {
@@ -4999,6 +5022,8 @@ func (s *Server) handleVMSSH(w http.ResponseWriter, r *http.Request, vmID string
 	}()
 
 	waitErr := session.Wait()
+	sessionDone.Store(true)
+	_ = stdinPipe.Close()
 	// Flush all buffered stdout/stderr before signalling exit so the client
 	// never loses the tail of a short command.
 	outWG.Wait()
@@ -5019,6 +5044,7 @@ func (s *Server) handleVMSSH(w http.ResponseWriter, r *http.Request, vmID string
 	writeMu.Lock()
 	_ = wsConn.Write(closeCtx, websocket.MessageText, exitMsg)
 	writeMu.Unlock()
+	cancel()
 	_ = wsConn.Close(websocket.StatusNormalClosure, fmt.Sprintf("exit %d", exitCode))
 }
 

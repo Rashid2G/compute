@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 
@@ -33,6 +36,46 @@ func TestSplitPortArgs(t *testing.T) {
 	}
 	if strings.Join(flags, " ") != "--private --subdomain app" {
 		t.Fatalf("flags = %v", flags)
+	}
+
+	negFlags, negPositional := splitPortArgs([]string{"v08", "-1"})
+	if len(negFlags) != 0 {
+		t.Fatalf("expected no flags for negative port, got %v", negFlags)
+	}
+	if len(negPositional) != 2 || negPositional[0] != "v08" || negPositional[1] != "-1" {
+		t.Fatalf("expected negative port as positional arg, got %v", negPositional)
+	}
+}
+
+func TestExposeInvalidPortSingleUsageBlock(t *testing.T) {
+	runExpose := func(args ...string) (string, error) {
+		t.Helper()
+		cmdArgs := append([]string{"-test.run=TestCLIHelperProcess", "--"}, args...)
+		cmd := exec.Command(os.Args[0], cmdArgs...)
+		cmd.Env = append(os.Environ(), "COMPUTE_TEST_HELPER=1", "COMPUTE_DAEMON=http://127.0.0.1:1")
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		return stderr.String(), err
+	}
+
+	stderr, err := runExpose("expose", "v08", "-1")
+	if err == nil {
+		t.Fatalf("expected non-zero exit for negative port")
+	}
+	if !strings.Contains(stderr, "invalid guest port") {
+		t.Fatalf("expected invalid guest port error, got:\n%s", stderr)
+	}
+	if count := strings.Count(stderr, "Usage:"); count != 1 {
+		t.Fatalf("expected exactly 1 Usage: block on stderr, got %d:\n%s", count, stderr)
+	}
+
+	stderrFlag, errFlag := runExpose("expose", "v08", "--not-a-real-flag")
+	if errFlag == nil {
+		t.Fatalf("expected non-zero exit for unknown flag")
+	}
+	if count := strings.Count(stderrFlag, "Usage:"); count != 1 {
+		t.Fatalf("expected exactly 1 Usage: block on stderr for bad flag, got %d:\n%s", count, stderrFlag)
 	}
 }
 

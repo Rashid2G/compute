@@ -1264,8 +1264,12 @@ func (c *DaemonClient) DialSSHWebSocket(ctx context.Context, vmID string, query 
 		header.Set("Authorization", "Bearer "+c.apiKey)
 		header.Set("X-API-Key", c.apiKey)
 	}
+	httpClient := c.streamClient
+	if httpClient == nil {
+		httpClient = c.httpClient
+	}
 	opts := &websocket.DialOptions{
-		HTTPClient: c.httpClient,
+		HTTPClient: httpClient,
 		HTTPHeader: header,
 	}
 	conn, _, err := websocket.Dial(ctx, wsURL, opts)

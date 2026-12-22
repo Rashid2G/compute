@@ -1109,6 +1109,8 @@ func connectSandboxConsole(ctx context.Context, client *DaemonClient, v *db.VM) 
 		_, _ = os.Stdout.Write(data)
 	}
 
+	wsCancel()
+	_ = wsConn.CloseNow()
 	if oldState != nil {
 		_ = term.Restore(int(os.Stdin.Fd()), oldState)
 		oldState = nil
@@ -1304,8 +1306,9 @@ func handleSandboxSSH(ctx context.Context, client *DaemonClient, args []string) 
 			}
 		}
 
+		interrupted := wsCtx.Err() != nil && ctx.Err() == nil
 		wsCancel()
-		if wsCtx.Err() != nil && ctx.Err() == nil {
+		if interrupted {
 			os.Exit(130)
 		}
 		return
@@ -1448,6 +1451,8 @@ func handleSandboxSSH(ctx context.Context, client *DaemonClient, args []string) 
 		_, _ = os.Stdout.Write(data)
 	}
 
+	wsCancel()
+	_ = wsConn.CloseNow()
 	if oldState != nil {
 		_ = term.Restore(int(os.Stdin.Fd()), oldState)
 		oldState = nil

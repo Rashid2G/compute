@@ -2203,3 +2203,91 @@ func TestCapabilitiesAndGlobalJSONCLI(t *testing.T) {
 		t.Fatal("commandHelp missing capabilities entry")
 	}
 }
+
+func TestSandboxSSHNonInteractiveAndProxyExit(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/vms/v04-vm", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintln(w, `{"id":"v04-vm","internal_id":"ins_v04","name":"v04-vm","runtime":"firecracker","status":"running"}`)
+	})
+	mux.HandleFunc("/api/v1/vms/ins_v04/ssh", func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		if r.URL.Query().Get("stream") == "raw" || r.URL.Query().Get("mode") == "stdio" {
+			defer conn.Close(websocket.StatusNormalClosure, "tunnel closed")
+			for {
+				if _, _, rErr := conn.Read(r.Context()); rErr != nil {
+					return
+				}
+			}
+		}
+		cmd := r.URL.Query().Get("cmd")
+		pty := r.URL.Query().Get("pty")
+		_ = conn.Write(r.Context(), websocket.MessageBinary, []byte(fmt.Sprintf("cmd=%s pty=%s\n", cmd, pty)))
+		_ = conn.Write(r.Context(), websocket.MessageText, []byte(`{"type":"exit","code":0}`))
+		_ = conn.Close(websocket.StatusNormalClosure, "exit 0")
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// 1. Non-interactive command with an open stdin pipe that NEVER closes.
+	t.Run("non_interactive_open_stdin_exits_promptly", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=TestCLIHelperProcess", "--", "sandbox", "ssh", "v04-vm", "--", "whoami && sudo whoami")
+		cmd.Env = append(os.Environ(), "COMPUTE_TEST_HELPER=1", "COMPUTE_DAEMON="+srv.URL)
+		stdinPipe, err := cmd.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stdinPipe.Close() // deliberately kept open while CLI runs
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("sandbox ssh failed (ctx=%v): %v\nstdout: %s\nstderr: %s", ctx.Err(), err, stdout.String(), stderr.String())
+		}
+		if got, want := strings.TrimSpace(stdout.String()), "cmd=whoami && sudo whoami pty=false"; got != want {
+			t.Fatalf("stdout = %q, want %q", got, want)
+		}
+	})
+
+	// 2. Non-interactive command with -T flag and open stdin pipe.
+	t.Run("non_interactive_dash_T_open_stdin_exits_promptly", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=TestCLIHelperProcess", "--", "sandbox", "ssh", "-T", "v04-vm", "--", "echo SSH_T_OK")
+		cmd.Env = append(os.Environ(), "COMPUTE_TEST_HELPER=1", "COMPUTE_DAEMON="+srv.URL)
+		stdinPipe, err := cmd.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stdinPipe.Close()
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("sandbox ssh -T failed (ctx=%v): %v\nstdout: %s\nstderr: %s", ctx.Err(), err, stdout.String(), stderr.String())
+		}
+		if got, want := strings.TrimSpace(stdout.String()), "cmd=echo SSH_T_OK pty=false"; got != want {
+			t.Fatalf("stdout = %q, want %q", got, want)
+		}
+	})
+
+	// 3. Proxy mode with immediate stdin EOF must exit cleanly with code 0 (not 130).
+	t.Run("proxy_stdin_eof_exits_zero", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=TestCLIHelperProcess", "--", "sandbox", "ssh", "--proxy", "v04-vm")
+		cmd.Env = append(os.Environ(), "COMPUTE_TEST_HELPER=1", "COMPUTE_DAEMON="+srv.URL)
+		cmd.Stdin = strings.NewReader("")
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("sandbox ssh --proxy failed on clean stdin EOF: %v\nstdout: %s\nstderr: %s", err, stdout.String(), stderr.String())
+		}
+	})
+}

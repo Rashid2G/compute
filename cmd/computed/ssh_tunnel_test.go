@@ -688,6 +688,18 @@ func startMockGuestSSHServer(t *testing.T, addr string, authorizedPub ssh.Public
 								if req.WantReply {
 									_ = req.Reply(true, nil)
 								}
+							case "exec":
+								if req.WantReply {
+									_ = req.Reply(true, nil)
+								}
+								var payload struct {
+									Command string
+								}
+								_ = ssh.Unmarshal(req.Payload, &payload)
+								_, _ = ch.Write([]byte("exec-out:" + payload.Command + "\n"))
+								_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{Status: 0}))
+								_ = ch.Close()
+								return
 							case "shell":
 								if req.WantReply {
 									_ = req.Reply(true, nil)
@@ -1070,5 +1082,118 @@ func TestSSHWebSocketPasswordDoesNotFallbackToPubkey(t *testing.T) {
 	}
 	if gotExitCode == 0 || gotExitCode == -1 {
 		t.Fatalf("expected non-zero exit code on rejected password auth, got %d (output=%q)", gotExitCode, combined.String())
+	}
+}
+
+func TestSSHWebSocketNonInteractiveExecExitsPromptlyWithoutClientStdinEOF(t *testing.T) {
+	root := t.TempDir()
+	store, err := db.NewStore(filepath.Join(root, "db", "test.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	imagesDir := filepath.Join(root, "images")
+	_ = os.MkdirAll(filepath.Join(imagesDir, "ssh"), 0o755)
+	_ = os.WriteFile(filepath.Join(imagesDir, "rootfs.ext4"), []byte("test rootfs"), 0o600)
+	hostKeyPath := filepath.Join(imagesDir, "ssh", "id_ed25519")
+
+	storMgr, err := storage.NewManager(storage.Config{
+		BaseImagesDir: imagesDir,
+		VMsDir:        filepath.Join(root, "vms"),
+		DefaultRootfs: "rootfs.ext4",
+		SSHKeyPath:    hostKeyPath,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	netMgr, err := network.NewManager(network.Config{SubnetCIDR: "192.168.51.0/24"}, testRunner{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.Images.ImagesDir = imagesDir
+	cfg.Images.SSHKeyPath = hostKeyPath
+	withTestHostCapacity(&cfg)
+
+	srv := NewServer(vm.NewManager(vm.Config{Resources: cfg.Resources}, store, netMgr, storMgr), cfg)
+	_, hostPubStr, err := srv.EnsureHostSSHKey()
+	if err != nil {
+		t.Fatalf("EnsureHostSSHKey: %v", err)
+	}
+	hostPub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(hostPubStr))
+	if err != nil {
+		t.Fatalf("ParseAuthorizedKey: %v", err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sshAddr := ln.Addr().String()
+	_ = ln.Close()
+	startMockGuestSSHServer(t, sshAddr, hostPub)
+	sshHost, sshPort, _ := net.SplitHostPort(sshAddr)
+
+	if err := store.SaveVM(context.Background(), &db.VM{
+		ID:         "vm-exec-exit-test",
+		InternalID: "ins_exec_exit_test",
+		Name:       "vm-exec-exit-test",
+		OwnerID:    "default",
+		Status:     db.StatusRunning,
+		IPAddress:  sshHost,
+		SSHKeyPath: hostKeyPath,
+		CreatedAt:  time.Now().UTC(),
+		UpdatedAt:  time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	// Deliberately never send {"type":"eof"} from client; server must still
+	// emit the exit frame and close the WebSocket promptly when exec finishes.
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") +
+		"/api/v1/vms/vm-exec-exit-test/ssh?user=compute&port=" + sshPort +
+		"&cmd=" + url.QueryEscape("whoami && sudo whoami") + "&pty=false"
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	wsConn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial ssh ws: %v", err)
+	}
+	defer wsConn.CloseNow()
+
+	var stdout strings.Builder
+	gotExitCode := -1
+	for {
+		msgType, data, rErr := wsConn.Read(ctx)
+		if rErr != nil {
+			if ctx.Err() != nil {
+				t.Fatalf("timed out waiting for server to close SSH WebSocket: %v (stdout=%q, exit=%d)", rErr, stdout.String(), gotExitCode)
+			}
+			break
+		}
+		if msgType == websocket.MessageText && len(data) > 0 && data[0] == '{' {
+			var ctrl struct {
+				Type string `json:"type"`
+				Code int    `json:"code"`
+			}
+			if json.Unmarshal(data, &ctrl) == nil && ctrl.Type == "exit" {
+				gotExitCode = ctrl.Code
+				continue
+			}
+		}
+		stdout.Write(data)
+	}
+
+	if gotExitCode != 0 {
+		t.Fatalf("expected exit code 0, got %d (stdout=%q)", gotExitCode, stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "exec-out:whoami && sudo whoami") {
+		t.Fatalf("expected exec output, got %q", stdout.String())
 	}
 }
