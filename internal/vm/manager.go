@@ -4583,32 +4583,50 @@ func (m *Manager) ExecVM(ctx context.Context, vmID string, req ExecRequest) (*Ex
 		}
 	}
 
-	vmLock.RLock()
-	cmd, _, cancel, err := m.newSSHExec(ctx, vmID, req)
-	vmLock.RUnlock()
-	if err != nil {
-		return nil, err
-	}
-	defer cancel()
-	unreg := m.registerExecCancel(vmID, cancel)
-	defer unreg()
-
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
 	start := time.Now()
-	runErr := cmd.Run()
-	durationMs := time.Since(start).Milliseconds()
-
+	const maxSSHBootRetries = 12
+	var stdout, stderr bytes.Buffer
 	exitCode := 0
-	if runErr != nil {
-		if exitErr, ok := runErr.(*exec.ExitError); ok {
-			exitCode = exitErr.ExitCode()
-		} else {
-			return nil, fmt.Errorf("command execution error: %w", runErr)
+	for attempt := 0; attempt <= maxSSHBootRetries; attempt++ {
+		vmLock.RLock()
+		cmd, _, cancel, err := m.newSSHExec(ctx, vmID, req)
+		vmLock.RUnlock()
+		if err != nil {
+			return nil, err
 		}
+		unreg := m.registerExecCancel(vmID, cancel)
+
+		stdout.Reset()
+		stderr.Reset()
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+
+		runErr := cmd.Run()
+		unreg()
+		cancel()
+
+		exitCode = 0
+		if runErr != nil {
+			if exitErr, ok := runErr.(*exec.ExitError); ok {
+				exitCode = exitErr.ExitCode()
+			} else {
+				return nil, fmt.Errorf("command execution error: %w", runErr)
+			}
+		}
+
+		// Retry transient SSH transport errors (exit 255) that occur right after
+		// VM boot or clone while guest sshd is still coming up.
+		if exitCode == 255 && attempt < maxSSHBootRetries && ctx.Err() == nil && isTransientSSHConnectErr(stderr.String()) {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(1 * time.Second):
+				continue
+			}
+		}
+		break
 	}
+	durationMs := time.Since(start).Milliseconds()
 
 	return &ExecResponse{
 		Stdout:     stdout.String(),
@@ -4701,6 +4719,15 @@ func (m *Manager) ExecVMInput(ctx context.Context, vmID string, req ExecRequest,
 		ExitCode:   exitCode,
 		DurationMs: durationMs,
 	}, nil
+}
+
+func isTransientSSHConnectErr(stderr string) bool {
+	lower := strings.ToLower(stderr)
+	return strings.Contains(lower, "connection refused") ||
+		strings.Contains(lower, "connection reset by peer") ||
+		strings.Contains(lower, "no route to host") ||
+		strings.Contains(lower, "connection timed out") ||
+		strings.Contains(lower, "kex_exchange_identification")
 }
 
 func shellQuoteVM(s string) string {

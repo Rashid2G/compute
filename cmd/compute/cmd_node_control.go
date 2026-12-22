@@ -49,7 +49,15 @@ func handleWorkerShellCommand(ctx context.Context, client *DaemonClient, args []
 		}
 	}
 
-	exitCode, err := runWorkerShellSession(ctx, client, target, *shell, remoteCmd, os.Stdin, os.Stdout, rows, cols, isTTY, fd)
+	var shellStdin io.Reader = os.Stdin
+	if remoteCmd != "" && term.IsTerminal(fd) {
+		// Never read from a controlling terminal in non-interactive command mode:
+		// under `timeout`, subshells, or background job control, reading from a
+		// controlling TTY triggers SIGTTIN and stops the process until SIGKILL.
+		shellStdin = nil
+	}
+
+	exitCode, err := runWorkerShellSession(ctx, client, target, *shell, remoteCmd, shellStdin, os.Stdout, rows, cols, isTTY, fd)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error connecting to worker host shell: %v\n", err)
 		os.Exit(1)
