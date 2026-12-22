@@ -6163,6 +6163,12 @@ func (s *Server) handleWorkerActions(w http.ResponseWriter, r *http.Request) {
 
 	parts := strings.Split(path, "/")
 	id := parts[0]
+	resolveNodeID := func() string {
+		if existing, err := st.GetWorkerNode(ctx, id); err == nil && existing != nil && existing.ID != "" {
+			return existing.ID
+		}
+		return id
+	}
 
 	if len(parts) == 1 {
 		switch r.Method {
@@ -6181,14 +6187,15 @@ func (s *Server) handleWorkerActions(w http.ResponseWriter, r *http.Request) {
 		case http.MethodPatch, http.MethodPut:
 			s.handleWorkerUpdate(w, r, id)
 		case http.MethodDelete:
+			nodeID := resolveNodeID()
 			if s.workers != nil {
-				s.workers.Disconnect(id, "worker deleted")
+				s.workers.Disconnect(nodeID, "worker deleted")
 			}
-			if err := st.DeleteWorkerNode(ctx, id); err != nil {
+			if err := st.DeleteWorkerNode(ctx, nodeID); err != nil {
 				httpError(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
-			s.recordEvent("worker.deleted", getActor(r), id, "delivered", 15, nil)
+			s.recordEvent("worker.deleted", getActor(r), nodeID, "delivered", 15, nil)
 			w.WriteHeader(http.StatusNoContent)
 		default:
 			httpError(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -6224,13 +6231,14 @@ func (s *Server) handleWorkerActions(w http.ResponseWriter, r *http.Request) {
 	case "revoke":
 		s.handleNodeRevoke(w, r, id)
 	case "cordon":
+		nodeID := resolveNodeID()
 		var rw *scheduler.Worker
 		if s.workers != nil {
-			rw, _ = s.workers.Get(id)
+			rw, _ = s.workers.Get(nodeID)
 		}
 		var saveErr error
 		apply := func() {
-			saveErr = st.UpdateWorkerNodeStatus(ctx, id, "cordoned")
+			saveErr = st.UpdateWorkerNodeStatus(ctx, nodeID, "cordoned")
 			if saveErr == nil && rw != nil {
 				rw.SetStatus("cordoned")
 			}
@@ -6245,23 +6253,24 @@ func (s *Server) handleWorkerActions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.broadcastClusterUpdate()
-		s.recordEvent("worker.cordon", getActor(r), id, "delivered", 15, nil)
+		s.recordEvent("worker.cordon", getActor(r), nodeID, "delivered", 15, nil)
 		json.NewEncoder(w).Encode(map[string]string{"status": "cordoned"})
 	case "uncordon":
+		nodeID := resolveNodeID()
 		newStatus := "offline"
 		var rw *scheduler.Worker
 		if s.workers != nil {
-			rw, _ = s.workers.Get(id)
+			rw, _ = s.workers.Get(nodeID)
 		}
 		var saveErr error
 		apply := func() {
-			if id == "nod_host_local" && s.hasLocalRuntime() {
+			if nodeID == "nod_host_local" && s.hasLocalRuntime() {
 				newStatus = "ready"
 			} else if rw != nil {
 				newStatus = "ready"
 				rw.SetStatus("ready")
 			}
-			saveErr = st.UpdateWorkerNodeStatus(ctx, id, newStatus)
+			saveErr = st.UpdateWorkerNodeStatus(ctx, nodeID, newStatus)
 		}
 		if rw != nil {
 			rw.WithStatusLock(apply)
@@ -6273,11 +6282,11 @@ func (s *Server) handleWorkerActions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if rw != nil && newStatus == "ready" {
-			_ = s.workers.Send(ctx, id, api.WorkerMessage{
+			_ = s.workers.Send(ctx, nodeID, api.WorkerMessage{
 				Version:  1,
 				Type:     "worker.undrain",
 				ID:       uuid.NewString(),
-				WorkerID: id,
+				WorkerID: nodeID,
 			})
 		}
 		if newStatus == "ready" && s.scheduler != nil {
@@ -6286,16 +6295,17 @@ func (s *Server) handleWorkerActions(w http.ResponseWriter, r *http.Request) {
 			}()
 		}
 		s.broadcastClusterUpdate()
-		s.recordEvent("worker.uncordon", getActor(r), id, "delivered", 15, nil)
+		s.recordEvent("worker.uncordon", getActor(r), nodeID, "delivered", 15, nil)
 		json.NewEncoder(w).Encode(map[string]string{"status": newStatus})
 	case "drain":
+		nodeID := resolveNodeID()
 		var rw *scheduler.Worker
 		if s.workers != nil {
-			rw, _ = s.workers.Get(id)
+			rw, _ = s.workers.Get(nodeID)
 		}
 		var saveErr error
 		apply := func() {
-			saveErr = st.UpdateWorkerNodeStatus(ctx, id, "draining")
+			saveErr = st.UpdateWorkerNodeStatus(ctx, nodeID, "draining")
 			if saveErr == nil && rw != nil {
 				rw.SetStatus("draining")
 			}
@@ -6310,12 +6320,12 @@ func (s *Server) handleWorkerActions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if rw != nil {
-			_ = s.workers.Send(ctx, id, api.WorkerDrain{
+			_ = s.workers.Send(ctx, nodeID, api.WorkerDrain{
 				WorkerMessage: api.WorkerMessage{
 					Version:  1,
 					Type:     "worker.drain",
 					ID:       uuid.NewString(),
-					WorkerID: id,
+					WorkerID: nodeID,
 				},
 				Reason: "drain requested via control plane API",
 			})

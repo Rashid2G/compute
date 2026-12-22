@@ -982,7 +982,7 @@ func newMicroVMSupervisor(ctx context.Context, c worker.Config) (*worker.MicroVM
 		Defaults: config.DefaultsConfig{
 			VCPUs:      1,
 			MemoryMB:   2048,
-			DiskSizeMB: config.DiskSize50GB,
+			DiskSizeMB: config.DefaultDiskSizeMB,
 			Image:      "ubuntu-24",
 		},
 		Resources: config.ResourceLimits{
