@@ -49,3 +49,31 @@ func TestVersionGet(t *testing.T) {
 		t.Errorf("unmarshaled info mismatch: %+v", unmarshaled)
 	}
 }
+
+func TestVersionBranchAndCommit(t *testing.T) {
+	info := Info{
+		Name:        "Compute CLI",
+		Service:     "compute",
+		Project:     "Compute",
+		Version:     "0.1.0",
+		ReleaseName: "Compute",
+		GitBranch:   "dev",
+		GitCommit:   "abc1234",
+		GoVersion:   "go1.26.0",
+		OS:          "linux",
+		Arch:        "amd64",
+	}
+
+	str := info.String()
+	if !strings.Contains(str, "dev@abc1234") {
+		t.Errorf("expected String to contain branch@commit, got: %s", str)
+	}
+
+	detailed := info.Detailed("  ")
+	if !strings.Contains(detailed, "  Git Branch:  dev\n") {
+		t.Errorf("expected Detailed to contain Git Branch, got: %s", detailed)
+	}
+	if !strings.Contains(detailed, "  Git Commit:  abc1234\n") {
+		t.Errorf("expected Detailed to contain Git Commit, got: %s", detailed)
+	}
+}
