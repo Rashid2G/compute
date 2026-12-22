@@ -379,13 +379,13 @@ export function CreateVMDialog({
   if (!open) return null;
 
   const minMemoryMb = runtime === 'podman' ? 64 : 128;
-  const minDiskGb = runtime === 'podman' ? 0 : 1;
+  const minDiskGb = 1;
   const parsedMemory = Number(memoryMbInput);
   const memoryMb = Math.max(
     minMemoryMb,
     Math.round(Number.isFinite(parsedMemory) && parsedMemory > 0 ? parsedMemory : 512),
   );
-  const parsedDisk = diskGbInput.trim() === '' ? (runtime === 'podman' ? 0 : DEFAULT_DISK_GB) : Number(diskGbInput);
+  const parsedDisk = diskGbInput.trim() === '' ? DEFAULT_DISK_GB : Number(diskGbInput);
   const diskGb = Math.max(
     minDiskGb,
     Math.round(Number.isFinite(parsedDisk) ? parsedDisk : DEFAULT_DISK_GB),
@@ -408,9 +408,7 @@ export function CreateVMDialog({
     }
     parts.push('--vcpus', String(vcpus));
     parts.push('--memory', String(memoryMb));
-    if (diskGb > 0 || runtime !== 'podman') {
-      parts.push('--disk', String(diskGb));
-    }
+    parts.push('--disk', String(diskGb));
     if (runtime === 'firecracker') {
       if (fromSource.startsWith('tpl:')) {
         parts.push('--template', shellQuote(fromSource.slice(4)));
@@ -473,9 +471,7 @@ export function CreateVMDialog({
     if (cap && !cap.available) return;
     runtimeTouchedRef.current = true;
     setRuntime(next);
-    if (next === 'podman') {
-      setDiskGbInput('0');
-    } else if (diskGbInput === '0') {
+    if (diskGbInput === '0' || diskGbInput.trim() === '') {
       setDiskGbInput(String(DEFAULT_DISK_GB));
     }
   }
@@ -483,8 +479,7 @@ export function CreateVMDialog({
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     const baseName = sandboxName.trim();
-    const calculatedDiskMb =
-      runtime === 'podman' && diskGb === 0 ? 0 : Math.max(1, Math.round(diskGb)) * 1024;
+    const calculatedDiskMb = Math.max(1, Math.round(diskGb)) * 1024;
     const totalToCreate = Math.max(1, count);
 
     let runtimeConfig: Record<string, unknown> | undefined;
@@ -803,10 +798,10 @@ export function CreateVMDialog({
             <div className="space-y-1.5">
               <div className="flex items-center justify-between">
                 <label className="block text-[12px] text-muted-foreground">
-                  {runtime === 'podman' ? 'Disk (0=ephemeral)' : 'Disk size'}
+                  Disk size
                 </label>
                 <div className="flex items-center gap-1">
-                  {(runtime === 'podman' ? [0, 10, 20, 50] : [10, 20, 50, 100]).map((preset) => (
+                  {[10, 20, 50, 100].map((preset) => (
                     <button
                       key={preset}
                       type="button"
