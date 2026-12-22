@@ -1740,6 +1740,9 @@ func (m *Manager) CreateVM(ctx context.Context, req CreateRequest) (*db.VM, erro
 		if err != nil && srcDirID != srcVM.ID {
 			diskPath, err = m.storMgr.CloneVMDisk(srcVM.ID, internalID, diskMB)
 		}
+		if err != nil && srcVM.DiskPath != "" {
+			diskPath, err = m.storMgr.InitVMDiskFromImageWithResize(internalID, srcVM.DiskPath, diskMB)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("disk space issue: failed to clone disk from VM '%s': %w", req.CloneFrom, err)
 		}
@@ -2073,23 +2076,31 @@ func (m *Manager) CreateVM(ctx context.Context, req CreateRequest) (*db.VM, erro
 
 // CloneVM clones an existing VM's disk into a new VM with optional specification overrides
 func (m *Manager) CloneVM(ctx context.Context, srcVMID string, req CreateRequest) (*db.VM, error) {
-	srcLock := m.getVMLock(srcVMID)
-	srcLock.RLock()
-	defer srcLock.RUnlock()
-
 	req.CloneFrom = srcVMID
 	srcVM, _ := m.lookupVMForRequest(ctx, &req, srcVMID, req.OwnerID)
 	if srcVM == nil {
 		srcVM, _ = m.getVMUnsafe(ctx, srcVMID)
 	}
-	if srcVM != nil {
-		// Best-effort filesystem flush inside a running guest so dirty page-cache
-		// writes hit the backing rootfs file before CloneVMDisk runs.
-		if srcVM.Status == db.StatusRunning {
-			syncCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			_, _ = m.ExecVM(syncCtx, srcVM.ID, ExecRequest{Command: "sync", Timeout: 2})
-			cancel()
+	// Best-effort filesystem flush inside a running guest BEFORE acquiring
+	// srcLock.RLock() so ExecVM never re-enters the same RWMutex and dirty
+	// page-cache writes hit the backing rootfs file before CloneVMDisk runs.
+	if srcVM != nil && srcVM.Status == db.StatusRunning {
+		syncTarget := srcVM.InternalID
+		if syncTarget == "" {
+			syncTarget = srcVM.ID
 		}
+		syncCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		if _, syncErr := m.ExecVM(syncCtx, syncTarget, ExecRequest{Command: "sync", Timeout: 10}); syncErr != nil {
+			log.Printf("[vm-manager] Warning: guest sync before cloning VM %s failed: %v", syncTarget, syncErr)
+		}
+		cancel()
+	}
+
+	srcLock := m.getVMLock(srcVMID)
+	srcLock.RLock()
+	defer srcLock.RUnlock()
+
+	if srcVM != nil {
 		if req.Tier == "" && req.VCPUs <= 0 && srcVM.VCPUs > 0 {
 			req.VCPUs = srcVM.VCPUs
 		}

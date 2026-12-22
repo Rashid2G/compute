@@ -110,8 +110,11 @@ func TestFailedCreateLeavesFailedOperation(t *testing.T) {
 		t.Fatalf("first create: %d %s", resp.StatusCode, string(body))
 	}
 	resp, body := create()
-	if resp.StatusCode == http.StatusCreated {
-		t.Fatalf("duplicate create unexpectedly succeeded: %s", string(body))
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("duplicate create status = %d, want 409 Conflict; body=%s", resp.StatusCode, string(body))
+	}
+	if !strings.Contains(strings.ToLower(string(body)), "already exists") {
+		t.Fatalf("duplicate create body = %q, want 'already exists'", string(body))
 	}
 	opID := resp.Header.Get("X-Compute-Operation-ID")
 	if opID == "" {
@@ -123,6 +126,15 @@ func TestFailedCreateLeavesFailedOperation(t *testing.T) {
 	}
 	if !strings.Contains(strings.ToLower(op.ErrorMsg), "already exists") {
 		t.Fatalf("error_msg = %q, want duplicate-name reason", op.ErrorMsg)
+	}
+
+	// Deleting the sandbox must allow reusing the same name again.
+	delResp, delBody := doJSONRequest(t, http.MethodDelete, h.ts.URL+"/api/v1/vms/op-dup", nil)
+	if delResp.StatusCode != http.StatusOK && delResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete op-dup: %d %s", delResp.StatusCode, string(delBody))
+	}
+	if reuseResp, reuseBody := create(); reuseResp.StatusCode != http.StatusCreated {
+		t.Fatalf("recreate after delete: %d %s", reuseResp.StatusCode, string(reuseBody))
 	}
 }
 
