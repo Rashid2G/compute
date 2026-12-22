@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -227,6 +228,38 @@ func TestEnsureDataDirectories(t *testing.T) {
 		info, err := os.Stat(filepath.Join(root, sub))
 		if err != nil || !info.IsDir() {
 			t.Fatalf("expected directory %s to exist: err=%v", sub, err)
+		}
+	}
+}
+
+func TestEnsureDataDirectoriesPermissionHint(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory permission checks")
+	}
+	roDir := filepath.Join(t.TempDir(), "readonly")
+	if err := os.MkdirAll(roDir, 0555); err != nil {
+		t.Fatalf("mkdir readonly dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(roDir, 0755) })
+
+	cfg := config.DefaultConfig()
+	cfg.ConfigPath = "config/daemon.json"
+	cfg.Server.DBPath = filepath.Join(roDir, "data", "state.db")
+	cfg.Images.ImagesDir = filepath.Join(roDir, "images")
+	cfg.Images.VMsDir = filepath.Join(roDir, "vms")
+	cfg.Images.SSHKeyPath = filepath.Join(roDir, "images", "ssh", "id_ed25519")
+
+	err := ensureDataDirectories(cfg)
+	if err == nil {
+		t.Fatal("expected permission error, got nil")
+	}
+	if !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("expected errors.Is(err, os.ErrPermission) to be true, got %v", err)
+	}
+	msg := err.Error()
+	for _, want := range []string{`resolved config "config/daemon.json"`, "sudo make dev", "COMPUTE_DB_PATH"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("expected error message to contain %q, got:\n%s", want, msg)
 		}
 	}
 }
