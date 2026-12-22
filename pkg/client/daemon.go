@@ -1011,6 +1011,10 @@ func (c *DaemonClient) GetOperation(ctx context.Context, id string) (*db.Operati
 }
 
 func (c *DaemonClient) DialWorkerShellWS(ctx context.Context, id, shell string, rows, cols int) (*websocket.Conn, error) {
+	return c.DialWorkerShellWSWithOptions(ctx, id, shell, rows, cols, "", false)
+}
+
+func (c *DaemonClient) DialWorkerShellWSWithOptions(ctx context.Context, id, shell string, rows, cols int, cmd string, exitEvent bool) (*websocket.Conn, error) {
 	q := url.Values{}
 	if strings.TrimSpace(shell) != "" {
 		q.Set("shell", strings.TrimSpace(shell))
@@ -1023,6 +1027,12 @@ func (c *DaemonClient) DialWorkerShellWS(ctx context.Context, id, shell string, 
 	}
 	if termEnv := strings.TrimSpace(os.Getenv("TERM")); termEnv != "" {
 		q.Set("term", termEnv)
+	}
+	if strings.TrimSpace(cmd) != "" {
+		q.Set("cmd", cmd)
+	}
+	if exitEvent {
+		q.Set("exit_event", "1")
 	}
 	wsURL := c.wsBaseURL() + "/api/v1/workers/" + url.PathEscape(id) + "/shell"
 	if encoded := q.Encode(); encoded != "" {

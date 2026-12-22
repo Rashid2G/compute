@@ -24,25 +24,22 @@ func handleWorkerShellCommand(ctx context.Context, client *DaemonClient, args []
 		os.Exit(1)
 	}
 	if fs.NArg() < 1 {
-		printCommandError("missing required worker ID or name.", "Usage: compute node ssh <id|name> [--shell /bin/bash]", "node")
+		printCommandError("missing required worker ID or name.", "Usage: compute node ssh <id|name> [--shell /bin/bash] [-- <command...>]", "node")
 	}
 	target := resolveWorkerID(ctx, client, fs.Arg(0))
+	remoteCmd := ""
+	if fs.NArg() > 1 {
+		remoteCmd = strings.Join(fs.Args()[1:], " ")
+	}
 
 	rows, cols := 24, 80
 	fd := int(os.Stdin.Fd())
-	isTTY := term.IsTerminal(fd)
+	isTTY := term.IsTerminal(fd) && remoteCmd == ""
 	if isTTY {
 		if w, h, err := term.GetSize(fd); err == nil && w > 0 && h > 0 {
 			cols, rows = w, h
 		}
 	}
-
-	conn, err := client.DialWorkerShellWS(ctx, target, *shell, rows, cols)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error connecting to worker host shell: %v\n", err)
-		os.Exit(1)
-	}
-	defer conn.Close(websocket.StatusNormalClosure, "")
 
 	if isTTY {
 		oldState, err := term.MakeRaw(fd)
@@ -50,6 +47,32 @@ func handleWorkerShellCommand(ctx context.Context, client *DaemonClient, args []
 			defer term.Restore(fd, oldState)
 		}
 	}
+
+	exitCode, err := runWorkerShellSession(ctx, client, target, *shell, remoteCmd, os.Stdin, os.Stdout, rows, cols, isTTY, fd)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error connecting to worker host shell: %v\n", err)
+		os.Exit(1)
+	}
+	if exitCode != 0 {
+		os.Exit(exitCode)
+	}
+}
+
+func runWorkerShellSession(
+	ctx context.Context,
+	client *DaemonClient,
+	target, shell, remoteCmd string,
+	stdin io.Reader,
+	stdout io.Writer,
+	rows, cols int,
+	isTTY bool,
+	ttyFD int,
+) (int, error) {
+	conn, err := client.DialWorkerShellWSWithOptions(ctx, target, shell, rows, cols, remoteCmd, true)
+	if err != nil {
+		return 1, err
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "")
 
 	sessCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -65,7 +88,7 @@ func handleWorkerShellCommand(ctx context.Context, client *DaemonClient, args []
 				case <-sessCtx.Done():
 					return
 				case <-winchCh:
-					if w, h, err := term.GetSize(fd); err == nil && w > 0 && h > 0 {
+					if w, h, err := term.GetSize(ttyFD); err == nil && w > 0 && h > 0 {
 						payload, _ := json.Marshal(map[string]interface{}{
 							"type": "resize",
 							"rows": h,
@@ -78,48 +101,50 @@ func handleWorkerShellCommand(ctx context.Context, client *DaemonClient, args []
 		}()
 	}
 
-	errc := make(chan error, 2)
-
-	// Stdin -> WebSocket
-	go func() {
-		buf := make([]byte, 4096)
-		for {
-			n, rErr := os.Stdin.Read(buf)
-			if n > 0 {
-				if wErr := conn.Write(sessCtx, websocket.MessageBinary, buf[:n]); wErr != nil {
-					errc <- wErr
+	// Stdin -> WebSocket.
+	// On EOF in piped/non-TTY mode, stop sending without tearing down the WebSocket
+	// so the remote shell can finish writing output and exit cleanly.
+	if stdin != nil {
+		go func() {
+			buf := make([]byte, 4096)
+			for {
+				n, rErr := stdin.Read(buf)
+				if n > 0 {
+					if wErr := conn.Write(sessCtx, websocket.MessageBinary, buf[:n]); wErr != nil {
+						return
+					}
+				}
+				if rErr != nil {
 					return
 				}
 			}
-			if rErr != nil {
-				if rErr != io.EOF {
-					errc <- rErr
-				} else {
-					errc <- nil
-				}
-				return
-			}
-		}
-	}()
-
-	// WebSocket -> Stdout
-	go func() {
-		for {
-			_, data, rErr := conn.Read(sessCtx)
-			if len(data) > 0 {
-				_, _ = os.Stdout.Write(data)
-			}
-			if rErr != nil {
-				errc <- rErr
-				return
-			}
-		}
-	}()
-
-	select {
-	case <-sessCtx.Done():
-	case <-errc:
+		}()
 	}
+
+	// WebSocket -> Stdout.
+	exitCode := 0
+	for {
+		msgType, data, rErr := conn.Read(sessCtx)
+		if rErr != nil {
+			break
+		}
+		if msgType == websocket.MessageText && len(data) > 0 && data[0] == '{' {
+			var evt struct {
+				Type     string `json:"type"`
+				ExitCode int    `json:"exit_code"`
+			}
+			if json.Unmarshal(data, &evt) == nil && evt.Type == "exit" {
+				exitCode = evt.ExitCode
+				continue
+			}
+		}
+		if len(data) > 0 {
+			if _, wErr := stdout.Write(data); wErr != nil {
+				return exitCode, wErr
+			}
+		}
+	}
+	return exitCode, nil
 }
 
 func handleWorkerProbeCommand(ctx context.Context, client *DaemonClient, args []string) {
@@ -287,19 +312,65 @@ func handleWorkerProfileCommand(ctx context.Context, client *DaemonClient, args 
 	if err := fs.Parse(reorderFlagsFirst(args, map[string]bool{"runtimes": true})); err != nil {
 		os.Exit(1)
 	}
+	runtimesSet := false
+	convergeSet := false
 	fs.Visit(func(fl *flag.Flag) {
-		if fl.Name == "auto-provision" {
+		switch fl.Name {
+		case "runtimes":
+			runtimesSet = true
+		case "auto-provision":
 			autoProvSet = true
+		case "converge":
+			convergeSet = true
 		}
 	})
 	if fs.NArg() < 1 {
-		printCommandError("missing required worker ID or name.", "Usage: compute node profile <id|name> --runtimes podman,firecracker [--auto-provision] [--converge]", "node")
+		printCommandError("missing required worker ID or name.", "Usage: compute node profile <id|name> [--runtimes podman,firecracker] [--auto-provision] [--converge] [--json]", "node")
 	}
 	target := resolveWorkerID(ctx, client, fs.Arg(0))
 
-	parsedRuntimes, err := parseInviteRuntimes(*runtimes)
-	if err != nil {
-		printCommandError(err.Error(), "Usage: compute node profile <id|name> --runtimes podman,firecracker", "node")
+	// Read-only mode when no mutating flags are supplied.
+	if !runtimesSet && !autoProvSet && !convergeSet {
+		wrk, err := client.GetWorker(ctx, target)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error fetching worker profile: %v\n", err)
+			os.Exit(1)
+		}
+		if shouldJSON(*asJSON) {
+			data, _ := json.MarshalIndent(map[string]interface{}{
+				"worker": wrk,
+			}, "", "  ")
+			fmt.Println(string(data))
+			return
+		}
+		desired := strings.TrimSpace(wrk.DesiredRuntimesJSON)
+		if desired == "" {
+			desired = "[]"
+		}
+		fmt.Printf("Profile for %s: desired_runtimes=%s auto_provision=%t\n", wrk.ID, desired, wrk.AutoProvision)
+		return
+	}
+
+	var parsedRuntimes []string
+	var err error
+	if runtimesSet {
+		parsedRuntimes, err = parseInviteRuntimes(*runtimes)
+		if err != nil {
+			printCommandError(err.Error(), "Usage: compute node profile <id|name> --runtimes podman,firecracker", "node")
+		}
+	} else {
+		// Preserve existing desired_runtimes when only toggling --auto-provision or --converge.
+		existing, getErr := client.GetWorker(ctx, target)
+		if getErr != nil {
+			fmt.Fprintf(os.Stderr, "Error fetching current worker profile: %v\n", getErr)
+			os.Exit(1)
+		}
+		if raw := strings.TrimSpace(existing.DesiredRuntimesJSON); raw != "" && raw != "[]" {
+			if unmarshalErr := json.Unmarshal([]byte(raw), &parsedRuntimes); unmarshalErr != nil {
+				fmt.Fprintf(os.Stderr, "Error parsing current desired_runtimes: %v\n", unmarshalErr)
+				os.Exit(1)
+			}
+		}
 	}
 	req := api.WorkerProfileUpdateRequest{
 		DesiredRuntimes: parsedRuntimes,

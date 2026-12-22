@@ -99,6 +99,146 @@ func TestWorkerHostShell_EndToEnd(t *testing.T) {
 	}
 }
 
+func TestWorkerHostShell_CommandAndExitCode(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("host PTY shell test requires Linux")
+	}
+	if _, err := os.Stat("/dev/ptmx"); err != nil {
+		t.Skip("/dev/ptmx unavailable")
+	}
+
+	s, _ := newInvitesTestServer(t)
+	ts := httptest.NewServer(s.mux)
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	client := &worker.Client{
+		Config: worker.Config{
+			ControlPlaneURL: ts.URL,
+			WorkerID:        "wrk-shell-cmd",
+			Name:            "shell-cmd-node",
+			PoolID:          "default",
+			HostControlMode: worker.HostControlFull,
+		},
+	}
+	go func() { _ = client.Run(ctx) }()
+	waitForWorkerConnected(t, s, "wrk-shell-cmd", 5*time.Second)
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/v1/workers/wrk-shell-cmd/shell?shell=/bin/sh&cmd=printf+%27HOST_OK%5Cn%27%3B+exit+42"
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial worker shell ws: %v", err)
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "")
+
+	var out bytes.Buffer
+	gotExit := false
+	exitCode := -1
+	readCtx, cancelRead := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelRead()
+	for {
+		msgType, data, rErr := conn.Read(readCtx)
+		if rErr != nil {
+			break
+		}
+		if msgType == websocket.MessageText && len(data) > 0 && data[0] == '{' {
+			var evt struct {
+				Type     string `json:"type"`
+				ExitCode int    `json:"exit_code"`
+			}
+			if json.Unmarshal(data, &evt) == nil && evt.Type == "exit" {
+				gotExit = true
+				exitCode = evt.ExitCode
+				continue
+			}
+		}
+		out.Write(data)
+	}
+	if !strings.Contains(out.String(), "HOST_OK") {
+		t.Fatalf("expected HOST_OK in output, got %q", out.String())
+	}
+	if strings.Contains(out.String(), "__COMPUTE_CMD_START_") {
+		t.Fatalf("expected start marker to be stripped from output, got %q", out.String())
+	}
+	if !gotExit || exitCode != 42 {
+		t.Fatalf("expected exit event with code 42, got gotExit=%t exitCode=%d", gotExit, exitCode)
+	}
+}
+
+func TestWorkerHostShell_PipedExitEvent(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("host PTY shell test requires Linux")
+	}
+	if _, err := os.Stat("/dev/ptmx"); err != nil {
+		t.Skip("/dev/ptmx unavailable")
+	}
+
+	s, _ := newInvitesTestServer(t)
+	ts := httptest.NewServer(s.mux)
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	client := &worker.Client{
+		Config: worker.Config{
+			ControlPlaneURL: ts.URL,
+			WorkerID:        "wrk-shell-pipe",
+			Name:            "shell-pipe-node",
+			PoolID:          "default",
+			HostControlMode: worker.HostControlFull,
+		},
+	}
+	go func() { _ = client.Run(ctx) }()
+	waitForWorkerConnected(t, s, "wrk-shell-pipe", 5*time.Second)
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/v1/workers/wrk-shell-pipe/shell?shell=/bin/sh&exit_event=1"
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial worker shell ws: %v", err)
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "")
+
+	// Brief delay before exit avoids a pre-existing drain race in
+	// internal/scheduler/shell.go where worker.shell.close closes relayConn
+	// before writeLoop drains queued worker.shell.data frames.
+	if err := conn.Write(ctx, websocket.MessageBinary, []byte("echo PIPE_OK; sleep 0.05; exit 7\n")); err != nil {
+		t.Fatalf("write piped script: %v", err)
+	}
+
+	var out bytes.Buffer
+	gotExit := false
+	exitCode := -1
+	readCtx, cancelRead := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelRead()
+	for {
+		msgType, data, rErr := conn.Read(readCtx)
+		if rErr != nil {
+			break
+		}
+		if msgType == websocket.MessageText && len(data) > 0 && data[0] == '{' {
+			var evt struct {
+				Type     string `json:"type"`
+				ExitCode int    `json:"exit_code"`
+			}
+			if json.Unmarshal(data, &evt) == nil && evt.Type == "exit" {
+				gotExit = true
+				exitCode = evt.ExitCode
+				continue
+			}
+		}
+		out.Write(data)
+	}
+	if !strings.Contains(out.String(), "PIPE_OK") {
+		t.Fatalf("expected PIPE_OK in output, got %q", out.String())
+	}
+	if !gotExit || exitCode != 7 {
+		t.Fatalf("expected exit event with code 7, got gotExit=%t exitCode=%d", gotExit, exitCode)
+	}
+}
+
 func TestWorkerHostShell_PolicyDenied(t *testing.T) {
 	s, _ := newInvitesTestServer(t)
 	ts := httptest.NewServer(s.mux)
