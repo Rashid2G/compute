@@ -9,14 +9,19 @@
 # sandbox subnet.
 #
 # Usage:
-#   sudo ./scripts/host-prepare.sh [--no-persist]
+#   sudo ./scripts/host-prepare.sh [--no-persist | --revert]
 set -euo pipefail
 
 PERSIST=1
+REVERT=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --no-persist)
             PERSIST=0
+            shift
+            ;;
+        --revert|--undo)
+            REVERT=1
             shift
             ;;
         -h|--help)
@@ -24,7 +29,7 @@ while [ $# -gt 0 ]; do
             exit 0
             ;;
         *)
-            echo "Unknown option: $1 (usage: host-prepare.sh [--no-persist])" >&2
+            echo "Unknown option: $1 (usage: host-prepare.sh [--no-persist | --revert])" >&2
             exit 2
             ;;
     esac
@@ -42,6 +47,26 @@ if [ "$(id -u)" -ne 0 ]; then
         echo "Error: root privileges or sudo are required." >&2
         exit 1
     fi
+fi
+
+if [ "${REVERT}" -eq 1 ]; then
+    echo "==> Reverting Compute host preparation"
+    for f in /etc/modules-load.d/compute.conf /etc/sysctl.d/99-compute.conf; do
+        if [ -f "${f}" ]; then
+            $SUDO rm -f "${f}"
+            echo "  removed ${f}"
+        fi
+    done
+    if command -v sysctl >/dev/null 2>&1; then
+        $SUDO sysctl --system >/dev/null 2>&1 || true
+    fi
+    if command -v ip >/dev/null 2>&1 && ip link show "${BRIDGE_NAME}" >/dev/null 2>&1; then
+        $SUDO ip link set "${BRIDGE_NAME}" down 2>/dev/null || true
+        $SUDO ip link delete "${BRIDGE_NAME}" type bridge 2>/dev/null || true
+        echo "  removed bridge ${BRIDGE_NAME}"
+    fi
+    echo "==> Host preparation reverted (loaded kernel modules left active for other services)."
+    exit 0
 fi
 
 echo "==> Loading kernel modules"

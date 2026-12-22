@@ -1,4 +1,9 @@
-.PHONY: help all build compute-agent web-deps build-ui dev-ui dev run test test-web test-coverage test-features vet docker-build docker-build-master docker-build-worker setup up down up-master down-master up-worker down-worker clean clean-hard clean-hard-all preflight host-prepare setup-host build-images validate-compose benchmark bench install systemd install-systemd uninstall-systemd release-tarballs
+.PHONY: help \
+	build build-ui build-all dev dev-ui fmt typegen web-deps \
+	check vet test test-race test-web test-features validate-compose bench smoke preflight \
+	install uninstall install-systemd uninstall-systemd host-prepare host-unprepare build-images clean-images \
+	up down up-master down-master up-worker down-worker \
+	clean clean-vms clean-all purge
 
 SUDO := $(if $(filter 0,$(shell id -u)),,sudo)
 PREFIX ?= /usr/local
@@ -17,14 +22,16 @@ IMAGES_DIR ?= ./data/images
 
 .DEFAULT_GOAL := help
 
-help: ## Show available Make targets
-	@echo "Compute v$(VERSION) — Build & Operations Targets"
+help: ## Show available Make targets grouped by category
+	@echo "Compute v$(VERSION) — Development, System Install & Cleanup Targets"
+	@awk 'BEGIN {FS = ":.*?## "} \
+		/^##@ / {printf "\n\033[1m%s\033[0m\n", substr($$0, 5)} \
+		/^[a-zA-Z0-9_-]+:.*?## / {printf "  \033[36m%-20s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 	@echo ""
-	@awk 'BEGIN {FS = ":.*?## "} /^[a-zA-Z0-9_-]+:.*?## / {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
-all: build ## Build Go binaries
+##@ Development & Build
 
-build: ## Build compute, computed, compute-worker, compute-bench, and compute-agent binaries
+build: ## Build Go binaries (compute, computed, compute-worker, compute-bench, compute-agent)
 	@command -v go >/dev/null 2>&1 || { echo "Error: 'go' is not installed or not in PATH (Go 1.26+ required)" >&2; exit 127; }
 	mkdir -p bin
 	go build $(LDFLAGS) -o bin/compute ./cmd/compute
@@ -33,128 +40,75 @@ build: ## Build compute, computed, compute-worker, compute-bench, and compute-ag
 	go build $(LDFLAGS) -o bin/compute-bench ./cmd/compute-bench
 	CGO_ENABLED=0 go build $(LDFLAGS) -o bin/compute-agent ./cmd/compute-agent
 
-compute-agent: ## Build compute-agent static binary
-	@command -v go >/dev/null 2>&1 || { echo "Error: 'go' is not installed or not in PATH (Go 1.26+ required)" >&2; exit 127; }
-	mkdir -p bin
-	CGO_ENABLED=0 go build $(LDFLAGS) -o bin/compute-agent ./cmd/compute-agent
-
 web-deps:
 	@cd web && if [ ! -d node_modules ]; then \
 		if command -v bun >/dev/null 2>&1; then bun install --frozen-lockfile; else npm ci; fi; \
 	fi
 
-build-ui: web-deps ## Build the React/Vite Web UI into internal/gui/assets
+build-ui: web-deps ## Build React/Vite Web UI into internal/gui/assets
 	@cd web && if command -v bun >/dev/null 2>&1; then bun run build; else npm run build; fi
 
-dev-ui: web-deps ## Run the Vite Web UI development server
-	@cd web && if command -v bun >/dev/null 2>&1; then bun run dev; else npm run dev; fi
+build-all: build-ui build ## Build Web UI assets and all Go binaries
 
-dev: build setup-host ## Build binaries, configure host networking, and start computed locally
+dev: build ## Build and run computed locally on 127.0.0.1:18080 (no host mutation)
 	COMPUTE_ADMIN_PASSWORD=$${COMPUTE_ADMIN_PASSWORD:-admin} ./bin/computed -listen 127.0.0.1:18080
 
-run: dev ## Alias for dev
+dev-ui: web-deps ## Run Vite Web UI development server
+	@cd web && if command -v bun >/dev/null 2>&1; then bun run dev; else npm run dev; fi
 
-test: ## Run Go unit and integration tests
-	go test -count=1 ./cmd/... ./internal/... ./pkg/...
+fmt: ## Format Go source files with gofmt
+	gofmt -w ./cmd ./internal ./pkg
 
-test-web: web-deps ## Typecheck and run Web UI test suite
-	cd web && npm run typecheck && npm test
+typegen: ## Regenerate web/src/lib/types.generated.ts from pkg/api
+	go run ./cmd/compute-typegen -in pkg/api -out web/src/lib/types.generated.ts
 
-test-coverage: ## Run Go tests with coverage report
-	go test -coverprofile=coverage.out ./cmd/... ./internal/... ./pkg/...
-	go tool cover -func=coverage.out
+##@ Testing & Verification
 
-test-features: build ## Run end-to-end Firecracker feature test suite (requires KVM + running daemon)
-	./scripts/test-all-features.sh ./bin/compute 127.0.0.1:18080
+check: vet test test-web validate-compose ## Run local CI checks (gofmt, vet, typegen drift, Go/Web tests, compose, shellcheck)
+	@unformatted="$$(gofmt -l ./cmd ./internal ./pkg)"; \
+	if [ -n "$$unformatted" ]; then \
+		echo "Unformatted Go files (run 'make fmt'):" >&2; \
+		echo "$$unformatted" >&2; \
+		exit 1; \
+	fi
+	@go run ./cmd/compute-typegen -in pkg/api -out web/src/lib/types.generated.ts
+	@git diff --exit-code web/src/lib/types.generated.ts || { echo "TypeScript API types drifted (run 'make typegen' and commit)" >&2; exit 1; }
+	@if command -v shellcheck >/dev/null 2>&1; then \
+		shellcheck -S error scripts/*.sh; \
+	else \
+		echo "Skipping shellcheck (not installed)"; \
+	fi
 
 vet: ## Run go vet across all packages
 	go vet ./...
 
-docker-build: ## Build Docker Compose images for daemon and worker
-	docker compose build
+test: ## Run Go unit and integration tests
+	go test -count=1 ./cmd/... ./internal/... ./pkg/...
 
-docker-build-master: ## Build the unprivileged master control-plane Docker image
-	docker compose -f docker-compose.master.yml build
+test-race: ## Run Go tests with -race detector (matching CI)
+	go test -race -timeout 15m -count=1 ./cmd/computed ./internal/... ./pkg/...
 
-docker-build-worker: ## Build the standalone compute-worker Docker image
-	docker compose -f docker-compose.worker.yml build
+test-web: web-deps ## Typecheck and run Web UI test suite
+	cd web && npm run typecheck && npm test
 
-setup: build ## Build from source and install Compute daemon & CLI (requires root; starts daemon)
-	$(SUDO) ./scripts/install.sh --system --binary-dir "$(CURDIR)/bin"
-
-up: ## Build from source and start Compute stack via Docker Compose (daemon bootstraps base images automatically after startup)
-	@set -e; \
-	if [ -f .env ]; then set -a; . ./.env; set +a; fi; \
-	data_dir="$${COMPUTE_HOST_DATA_DIR:-./data}"; \
-	mkdir -p "$$data_dir/data" "$$data_dir/images/ssh" "$$data_dir/vms" "$$data_dir/containers/storage"
-	docker compose up -d --build
-
-down: ## Stop Compute Docker Compose stack
-	docker compose --profile gui --profile worker down
-
-up-master: ## Build from source and start unprivileged control-plane master via docker-compose.master.yml
-	@set -e; \
-	if [ -f .env ]; then set -a; . ./.env; set +a; fi; \
-	master_dir="$${COMPUTE_MASTER_DATA_DIR:-./data/master}"; \
-	uid="$${COMPUTE_UID:-$$(id -u)}"; \
-	gid="$${COMPUTE_GID:-$$(id -g)}"; \
-	mkdir -p "$$master_dir/data/ssh" 2>/dev/null || { sudo mkdir -p "$$master_dir/data/ssh" && sudo chown -R "$$uid:$$gid" "$$master_dir"; }; \
-	COMPUTE_UID="$$uid" COMPUTE_GID="$$gid" docker compose -f docker-compose.master.yml up -d --build
-
-down-master: ## Stop unprivileged master control-plane stack
-	docker compose -f docker-compose.master.yml down
-
-up-worker: ## Build from source and start standalone KVM compute-worker via docker-compose.worker.yml (bootstraps host/images if missing)
-	@set -e; \
-	if [ -f .env ]; then set -a; . ./.env; set +a; fi; \
-	img_dir="$${COMPUTE_IMAGES_DIR:-$${COMPUTE_HOST_DATA_DIR:+$$COMPUTE_HOST_DATA_DIR/images}}"; \
-	img_dir="$${img_dir:-$(IMAGES_DIR)}"; \
-	worker_dir="$${COMPUTE_WORKER_DATA_DIR:-./data/worker}"; \
-	mkdir -p "$$worker_dir"; \
-	if [ ! -f "$$img_dir/vmlinux" ] || [ ! -f "$$img_dir/ubuntu-24.04.ext4" ] || [ ! -f "$$img_dir/ssh/id_ed25519" ] || { [ ! -f "$$img_dir/ubuntu-24.04-cloudimg.img" ] && [ ! -f "$$img_dir/ubuntu-24.04-cloudimg.qcow2" ]; }; then \
-		echo "==> Base images or internal SSH key missing in $$img_dir; running ./scripts/install.sh --worker..."; \
-		./scripts/install.sh --worker; \
-	fi
-	docker compose -f docker-compose.worker.yml up -d --build
-
-down-worker: ## Stop standalone compute-worker stack
-	docker compose -f docker-compose.worker.yml down
-
-clean: ## Remove build artifacts and temporary coverage/benchmark outputs
-	rm -rf bin/ dist/ coverage.out benchmark-results.json
-
-clean-hard: ## Clean everything except rootfs and kernel base images (requires root)
-	$(SUDO) ./scripts/clean.sh clean-hard
-
-clean-hard-all: ## Clean everything including rootfs, kernel images, and base state (requires root)
-	$(SUDO) ./scripts/clean.sh clean-hard-all
-
-preflight: ## Run read-only host readiness checks for KVM, Docker, and cgroups
-	./scripts/preflight.sh
-
-host-prepare: ## Apply idempotent Linux host kernel modules and sysctl settings (requires root)
-	$(SUDO) ./scripts/host-prepare.sh
-
-setup-host: ## Configure host bridge and NAT rules for Firecracker sandboxes (requires root)
-	$(SUDO) ./scripts/setup-host.sh
-
-build-images: ## Install the Firecracker kernel and build the rootfs into IMAGES_DIR
-	COMPUTE_KERNEL_SRC="$(COMPUTE_KERNEL_SRC)" \
-	COMPUTE_KERNEL_URL="$(COMPUTE_KERNEL_URL)" \
-	COMPUTE_KERNEL_SHA256="$(COMPUTE_KERNEL_SHA256)" \
-	./scripts/build-kernel.sh $(IMAGES_DIR)
-	./scripts/build-rootfs.sh $(IMAGES_DIR) 2048
+test-features: build ## Run E2E Firecracker feature suite (requires KVM + running daemon)
+	./scripts/test-all-features.sh ./bin/compute 127.0.0.1:18080
 
 validate-compose: ## Validate docker-compose.yml and .env.example contract
 	./scripts/validate-compose.sh
 
-benchmark: build ## Run automated control-plane and microVM lifecycle benchmarks
-	./scripts/benchmark.sh 127.0.0.1:18080 benchmark-results.json
-
 bench: ## Run Go microbenchmarks for control-plane hot paths
 	go test ./cmd/computed ./internal/scheduler ./internal/db -run '^$$' -bench . -benchmem
 
-install: build ## Build from source and install binaries, helper scripts, and default config (requires root)
+smoke: ## Run live post-deploy smoke test against running daemon
+	./scripts/smoke-deploy.sh
+
+preflight: ## Run read-only host readiness checks for KVM, Docker, and cgroups
+	./scripts/preflight.sh
+
+##@ System Install & Revert (Paired)
+
+install: build ## Build and install binaries, helper script, and default config to PREFIX (requires root)
 	$(SUDO) install -d "$(BINDIR)" "$(SHAREDIR)" "$(SYSCONFDIR)"
 	$(SUDO) install -m 755 bin/compute "$(BINDIR)/compute"
 	$(SUDO) install -m 755 bin/computed "$(BINDIR)/computed"
@@ -200,33 +154,128 @@ install: build ## Build from source and install binaries, helper scripts, and de
 		fi; \
 	done
 
-systemd: install ## Build, install binaries, and install systemd unit files to /etc/systemd/system (requires root)
-	$(SUDO) install -d /etc/systemd/system
-	$(SUDO) install -m 644 config/systemd/computed.service /etc/systemd/system/computed.service
-	$(SUDO) install -m 644 config/systemd/compute-worker.service /etc/systemd/system/compute-worker.service
-	-$(SUDO) systemctl daemon-reload
+uninstall: ## Revert install: remove binaries, helper script, worker downloads, and config (requires root)
+	@for b in compute computed compute-worker compute-agent compute-bench; do \
+		if [ -e "$(BINDIR)/$$b" ] || [ -L "$(BINDIR)/$$b" ]; then \
+			$(SUDO) rm -f "$(BINDIR)/$$b"; \
+			echo "Removed $(BINDIR)/$$b"; \
+		fi; \
+	done
+	@if [ -e "$(SHAREDIR)/build-rootfs-chroot.sh" ]; then \
+		$(SUDO) rm -f "$(SHAREDIR)/build-rootfs-chroot.sh"; \
+		echo "Removed $(SHAREDIR)/build-rootfs-chroot.sh"; \
+	fi
+	@$(SUDO) rmdir "$(SHAREDIR)" 2>/dev/null || true
+	@for dl_dir in "$(DATADIR)/data/downloads" "$(DATADIR)/downloads"; do \
+		if [ -d "$$dl_dir" ]; then \
+			$(SUDO) rm -f "$$dl_dir"/compute-worker-linux-*; \
+		fi; \
+	done
+	@if [ -e "$(SYSCONFDIR)/daemon.json" ]; then \
+		$(SUDO) rm -f "$(SYSCONFDIR)/daemon.json"; \
+		echo "Removed $(SYSCONFDIR)/daemon.json"; \
+	fi
+	@$(SUDO) rmdir "$(SYSCONFDIR)" 2>/dev/null || true
 
-install-systemd: install ## Build, install, enable on boot, and start computed as a native systemd service (requires root)
+install-systemd: install ## Build, install binaries, configure host, enable and start computed.service (requires root)
 	$(SUDO) "$(BINDIR)/computed" service install
 
-uninstall-systemd: ## Stop, disable, and remove the computed systemd service (requires root)
-	$(SUDO) "$(BINDIR)/computed" service uninstall
+uninstall-systemd: ## Revert install-systemd: stop/remove service, sysctls, config, and all binaries (requires root)
+	@if [ -x "$(BINDIR)/computed" ]; then \
+		$(SUDO) "$(BINDIR)/computed" service uninstall --purge-sysctl || true; \
+	else \
+		if command -v systemctl >/dev/null 2>&1; then \
+			$(SUDO) systemctl stop computed.service compute-worker.service 2>/dev/null || true; \
+			$(SUDO) systemctl disable computed.service compute-worker.service 2>/dev/null || true; \
+		fi; \
+		$(SUDO) rm -f /etc/systemd/system/computed.service /etc/systemd/system/compute-worker.service; \
+		$(SUDO) rm -f /etc/modules-load.d/compute.conf /etc/sysctl.d/99-compute.conf; \
+		if command -v systemctl >/dev/null 2>&1; then \
+			$(SUDO) systemctl daemon-reload 2>/dev/null || true; \
+			$(SUDO) systemctl reset-failed computed.service compute-worker.service 2>/dev/null || true; \
+		fi; \
+	fi
+	@if [ -e "$(SYSCONFDIR)/compute.env" ]; then \
+		$(SUDO) rm -f "$(SYSCONFDIR)/compute.env"; \
+		echo "Removed $(SYSCONFDIR)/compute.env"; \
+	fi
+	@$(MAKE) uninstall
 
-release-tarballs: ## Build cross-platform release tarballs and SHA-256 checksums in dist/
-	mkdir -p dist
-	@for arch in amd64 arm64; do \
-		echo "Building linux/$${arch}..."; \
-		mkdir -p dist/linux-$${arch}; \
-		GOOS=linux GOARCH=$${arch} CGO_ENABLED=0 go build $(LDFLAGS) -o dist/linux-$${arch}/compute ./cmd/compute; \
-		GOOS=linux GOARCH=$${arch} CGO_ENABLED=0 go build $(LDFLAGS) -o dist/linux-$${arch}/computed ./cmd/computed; \
-		GOOS=linux GOARCH=$${arch} CGO_ENABLED=0 go build $(LDFLAGS) -o dist/linux-$${arch}/compute-worker ./cmd/compute-worker; \
-		GOOS=linux GOARCH=$${arch} CGO_ENABLED=0 go build $(LDFLAGS) -o dist/linux-$${arch}/compute-bench ./cmd/compute-bench; \
-		GOOS=linux GOARCH=$${arch} CGO_ENABLED=0 go build $(LDFLAGS) -o dist/linux-$${arch}/compute-agent ./cmd/compute-agent; \
-		tar -czf dist/compute_$(VERSION)_linux_$${arch}.tar.gz -C dist/linux-$${arch} compute; \
-		tar -czf dist/computed_$(VERSION)_linux_$${arch}.tar.gz -C dist/linux-$${arch} computed; \
-		tar -czf dist/compute-worker_$(VERSION)_linux_$${arch}.tar.gz -C dist/linux-$${arch} compute-worker; \
-		tar -czf dist/compute-bench_$(VERSION)_linux_$${arch}.tar.gz -C dist/linux-$${arch} compute-bench; \
-		tar -czf dist/compute-agent_$(VERSION)_linux_$${arch}.tar.gz -C dist/linux-$${arch} compute-agent; \
-		tar -czf dist/compute-suite_$(VERSION)_linux_$${arch}.tar.gz -C dist/linux-$${arch} compute computed compute-worker compute-bench compute-agent; \
-	done
-	cd dist && sha256sum *.tar.gz > checksums.txt
+host-prepare: ## Load kernel modules and persist Compute sysctls for boot (requires root)
+	$(SUDO) ./scripts/host-prepare.sh
+
+host-unprepare: ## Revert host-prepare: remove persisted modules/sysctls and Compute bridge (requires root)
+	$(SUDO) ./scripts/host-prepare.sh --revert
+
+build-images: ## Download Firecracker kernel and build Ubuntu rootfs into IMAGES_DIR
+	COMPUTE_KERNEL_SRC="$(COMPUTE_KERNEL_SRC)" \
+	COMPUTE_KERNEL_URL="$(COMPUTE_KERNEL_URL)" \
+	COMPUTE_KERNEL_SHA256="$(COMPUTE_KERNEL_SHA256)" \
+	./scripts/build-kernel.sh $(IMAGES_DIR)
+	./scripts/build-rootfs.sh $(IMAGES_DIR) 2048
+
+CLEAN_EXTRA_ARGS := $(if $(filter command line environment,$(origin IMAGES_DIR)),--images-dir "$(IMAGES_DIR)") $(if $(filter command line environment,$(origin DATADIR)),--native-dir "$(DATADIR)")
+
+clean-images: ## Revert build-images: remove base kernel, rootfs images, and SSH keys (requires root)
+	$(SUDO) ./scripts/clean.sh clean-images --native $(CLEAN_EXTRA_ARGS)
+
+##@ Docker Compose (Paired)
+
+up: ## Build and start Compute stack via Docker Compose
+	@set -e; \
+	if [ -f .env ]; then set -a; . ./.env; set +a; fi; \
+	data_dir="$${COMPUTE_HOST_DATA_DIR:-./data}"; \
+	mkdir -p "$$data_dir/data" "$$data_dir/images/ssh" "$$data_dir/vms" "$$data_dir/containers/storage"
+	docker compose up -d --build
+
+down: ## Stop and remove Compute Docker Compose stack
+	docker compose --profile gui --profile worker down --remove-orphans
+
+up-master: ## Build and start unprivileged control-plane master via docker-compose.master.yml
+	@set -e; \
+	if [ -f .env ]; then set -a; . ./.env; set +a; fi; \
+	master_dir="$${COMPUTE_MASTER_DATA_DIR:-./data/master}"; \
+	uid="$${COMPUTE_UID:-$$(id -u)}"; \
+	gid="$${COMPUTE_GID:-$$(id -g)}"; \
+	mkdir -p "$$master_dir/data/ssh" 2>/dev/null || { sudo mkdir -p "$$master_dir/data/ssh" && sudo chown -R "$$uid:$$gid" "$$master_dir"; }; \
+	COMPUTE_UID="$$uid" COMPUTE_GID="$$gid" docker compose -f docker-compose.master.yml up -d --build
+
+down-master: ## Stop and remove unprivileged master control-plane stack
+	docker compose -f docker-compose.master.yml down --remove-orphans
+
+up-worker: ## Build and start standalone KVM worker via docker-compose.worker.yml
+	@set -e; \
+	if [ -f .env ]; then set -a; . ./.env; set +a; fi; \
+	img_dir="$${COMPUTE_IMAGES_DIR:-$${COMPUTE_HOST_DATA_DIR:+$$COMPUTE_HOST_DATA_DIR/images}}"; \
+	img_dir="$${img_dir:-$(IMAGES_DIR)}"; \
+	worker_dir="$${COMPUTE_WORKER_DATA_DIR:-./data/worker}"; \
+	mkdir -p "$$worker_dir"; \
+	if [ ! -f "$$img_dir/vmlinux" ] || [ ! -f "$$img_dir/ubuntu-24.04.ext4" ] || [ ! -f "$$img_dir/ssh/id_ed25519" ] || { [ ! -f "$$img_dir/ubuntu-24.04-cloudimg.img" ] && [ ! -f "$$img_dir/ubuntu-24.04-cloudimg.qcow2" ]; }; then \
+		echo "==> Base images or internal SSH key missing in $$img_dir; running ./scripts/install.sh --worker..."; \
+		./scripts/install.sh --worker; \
+	fi
+	docker compose -f docker-compose.worker.yml up -d --build
+
+down-worker: ## Stop and remove standalone KVM worker stack
+	docker compose -f docker-compose.worker.yml down --remove-orphans
+
+##@ Cleanup & System Reset
+
+clean: ## Remove workspace build artifacts (bin/, dist/, coverage, bench outputs)
+	rm -rf bin/ dist/ coverage.out benchmark-results.json
+
+clean-vms: ## Stop VMs/processes, clean network/bridge, delete VMs/disks/volumes/DBs/logs (keeps base images; requires root)
+	$(SUDO) ./scripts/clean.sh clean-vms --native $(CLEAN_EXTRA_ARGS)
+
+clean-all: ## Delete everything in clean-vms plus base images, ./data, /var/lib/compute, and ~/.compute (requires root)
+	$(SUDO) ./scripts/clean.sh clean-all --native $(CLEAN_EXTRA_ARGS)
+
+purge: ## Full system reset: uninstall systemd & binaries, revert host prep, stop Docker, and wipe all VMs/disks/images (requires root)
+	@$(MAKE) uninstall-systemd
+	@$(MAKE) host-unprepare
+	@if command -v docker >/dev/null 2>&1; then \
+		$(MAKE) down 2>/dev/null || true; \
+		$(MAKE) down-master 2>/dev/null || true; \
+		$(MAKE) down-worker 2>/dev/null || true; \
+	fi
+	@$(MAKE) clean-all
