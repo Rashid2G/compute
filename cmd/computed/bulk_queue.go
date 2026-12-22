@@ -659,6 +659,9 @@ func (s *Server) executeCreateVM(ctx context.Context, isAdmin bool, req vm.Creat
 				s.schedulePostBootSetup(ctx, created)
 				startupScript := strings.TrimSpace(created.StartupScript)
 				buildCommand := strings.TrimSpace(req.Command)
+				if buildCommand == "" {
+					buildCommand = strings.TrimSpace(req.BuildCommand)
+				}
 				if startupScript != "" || buildCommand != "" {
 					s.runPostBootScripts(ctx, created, startupScript, buildCommand, req.ExecUser)
 					if refreshed, gErr := s.getVMRecord(ctx, created.ID); gErr == nil && refreshed != nil {
@@ -773,6 +776,9 @@ func (s *Server) executeCloneVM(ctx context.Context, isAdmin bool, sourceVMID st
 			cloned = started
 			if cloned.Status == db.StatusRunning {
 				s.schedulePostBootSetup(ctx, cloned)
+				if strings.TrimSpace(cloned.StartupScript) != "" {
+					s.schedulePostBootStartupScript(ctx, cloned, cloned.StartupScript, "")
+				}
 			}
 		}
 		if startErr != nil {

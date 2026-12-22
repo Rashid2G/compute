@@ -416,6 +416,26 @@ check_host_dependencies() {
     fi
 
     if [ "${DAEMON_MODE}" != "master" ]; then
+        local qemu_bin="qemu-system-x86_64"
+        if [ "$(uname -m)" = "aarch64" ] || [ "$(uname -m)" = "arm64" ]; then
+            qemu_bin="qemu-system-aarch64"
+        fi
+        if ! command -v "${qemu_bin}" >/dev/null 2>&1 || ! command -v qemu-img >/dev/null 2>&1; then
+            echo "  [INFO] Optional QEMU full-VM runtime incomplete (${qemu_bin} / qemu-img missing)." >&2
+            if command -v apt-get >/dev/null 2>&1; then
+                echo "         To enable --full-vm sandboxes: sudo apt-get install -y qemu-system-x86 qemu-utils" >&2
+            elif command -v dnf >/dev/null 2>&1; then
+                echo "         To enable --full-vm sandboxes: sudo dnf install -y qemu-kvm qemu-img" >&2
+            fi
+        fi
+        if ! command -v podman >/dev/null 2>&1; then
+            echo "  [INFO] Optional Podman container runtime not found." >&2
+            if command -v apt-get >/dev/null 2>&1; then
+                echo "         To enable --container sandboxes: sudo apt-get install -y podman" >&2
+            elif command -v dnf >/dev/null 2>&1; then
+                echo "         To enable --container sandboxes: sudo dnf install -y podman" >&2
+            fi
+        fi
         if [ ! -c /dev/kvm ]; then
             echo "  [WARN] /dev/kvm not found: Firecracker/QEMU microVMs require hardware virtualization (VT-x/AMD-V or nested virtualization)." >&2
             echo "         Podman container sandboxes can still run without /dev/kvm." >&2

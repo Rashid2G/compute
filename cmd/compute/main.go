@@ -1131,6 +1131,7 @@ func handleTemplateCommand(ctx context.Context, client *DaemonClient, args []str
 		tier := launchCmd.String("tier", "", "VM tier ('1vcpu', '2vcpu', '4vcpu')")
 		networkIsolation := launchCmd.String("network-isolation", "", "Sandbox network isolation mode: 'account' or 'isolated'")
 		isolated := launchCmd.Bool("isolated", false, "Isolate this sandbox on its own network")
+		jsonOut := launchCmd.Bool("json", false, "Output launched sandbox as JSON")
 		launchCmd.Parse(args[2:])
 
 		isolatedSet := false
@@ -1154,6 +1155,12 @@ func handleTemplateCommand(ctx context.Context, client *DaemonClient, args []str
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error launching VM from template %s: %v\n", tplName, err)
 			os.Exit(1)
+		}
+		if shouldJSON(*jsonOut) {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(v)
+			return
 		}
 		fmt.Printf("Sandbox Launched from template '%s': ID=%s Name=%s IP=%s Status=%s\n",
 			tplName, v.ID, v.Name, v.IPAddress, v.Status)

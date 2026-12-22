@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
@@ -753,16 +754,30 @@ func runRollbackBinaryCommand(args []string) {
 }
 
 func bootstrapWorkerImages(ctx context.Context, c worker.Config, mode string) error {
+	_, qemuErr := exec.LookPath("qemu-system-x86_64")
+	if qemuErr != nil {
+		_, qemuErr = exec.LookPath("qemu-system-aarch64")
+	}
+	skipCloud := strings.TrimSpace(os.Getenv("COMPUTE_SKIP_CLOUDIMG"))
+	forceCloud := strings.TrimSpace(os.Getenv("COMPUTE_INCLUDE_CLOUDIMG"))
+	includeCloudImg := qemuErr == nil && !strings.EqualFold(skipCloud, "true") && skipCloud != "1"
+	if strings.EqualFold(forceCloud, "true") || forceCloud == "1" {
+		includeCloudImg = true
+	}
 	res, err := image.Bootstrap(ctx, image.BootstrapOptions{
-		Mode:         mode,
-		ManifestURL:  os.Getenv("COMPUTE_IMAGE_MANIFEST_URL"),
-		ImagesDir:    c.ImagesDir,
-		KernelName:   c.DefaultKernel,
-		RootfsName:   c.DefaultRootfs,
-		SSHKeyPath:   c.SSHKeyPath,
-		KernelSrc:    os.Getenv("COMPUTE_KERNEL_SRC"),
-		KernelURL:    os.Getenv("COMPUTE_KERNEL_URL"),
-		KernelSHA256: os.Getenv("COMPUTE_KERNEL_SHA256"),
+		Mode:            mode,
+		ManifestURL:     os.Getenv("COMPUTE_IMAGE_MANIFEST_URL"),
+		ImagesDir:       c.ImagesDir,
+		KernelName:      c.DefaultKernel,
+		RootfsName:      c.DefaultRootfs,
+		SSHKeyPath:      c.SSHKeyPath,
+		KernelSrc:       os.Getenv("COMPUTE_KERNEL_SRC"),
+		KernelURL:       os.Getenv("COMPUTE_KERNEL_URL"),
+		KernelSHA256:    os.Getenv("COMPUTE_KERNEL_SHA256"),
+		IncludeCloudImg: includeCloudImg,
+		CloudImgSrc:     strings.TrimSpace(os.Getenv("COMPUTE_CLOUDIMG_SRC")),
+		CloudImgURL:     strings.TrimSpace(os.Getenv("COMPUTE_CLOUDIMG_URL")),
+		CloudImgSHA256:  strings.TrimSpace(os.Getenv("COMPUTE_CLOUDIMG_SHA256")),
 		Logf: func(format string, args ...any) {
 			log.Printf("[worker-images] "+format, args...)
 		},

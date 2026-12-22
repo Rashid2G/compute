@@ -381,3 +381,38 @@ func TestNormalizeKillSignal(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveLocalQEMUImagePath_ISOValidation(t *testing.T) {
+	dir := t.TempDir()
+	isoFile := filepath.Join(dir, "boot.iso")
+	if err := os.WriteFile(isoFile, []byte("iso"), 0o600); err != nil {
+		t.Fatalf("write iso: %v", err)
+	}
+
+	srv := &Server{}
+	srv.cfg.Images.ImagesDir = dir
+
+	// Missing ISO must fail with HTTP 400.
+	_, err := srv.resolveQEMUImagePath(context.Background(), vm.CreateRequest{
+		RuntimeConfig: map[string]interface{}{"iso_path": filepath.Join(dir, "missing.iso")},
+	}, "ubuntu-24.04-cloudimg")
+	if err == nil || !strings.Contains(err.Error(), "not accessible") {
+		t.Fatalf("expected not accessible error for missing iso_path, got %v", err)
+	}
+
+	// Directory ISO must fail.
+	_, err = srv.resolveQEMUImagePath(context.Background(), vm.CreateRequest{
+		RuntimeConfig: map[string]interface{}{"iso_path": dir},
+	}, "ubuntu-24.04-cloudimg")
+	if err == nil || !strings.Contains(err.Error(), "is a directory") {
+		t.Fatalf("expected directory error for iso_path, got %v", err)
+	}
+
+	// Existing ISO succeeds for ISO-only boot.
+	p, err := srv.resolveQEMUImagePath(context.Background(), vm.CreateRequest{
+		RuntimeConfig: map[string]interface{}{"iso_path": isoFile},
+	}, "ubuntu-24.04-cloudimg")
+	if err != nil || p != "" {
+		t.Fatalf("expected empty path and nil error for valid iso_path, got path=%q err=%v", p, err)
+	}
+}

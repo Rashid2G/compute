@@ -337,6 +337,14 @@ func (c *Client) resolveWorkerQEMUImagePath(ctx context.Context, mgr *vm.Manager
 
 	// ISO-only boot is valid for QEMU when runtime_config.iso_path is supplied.
 	if isoPath, ok := req.RuntimeConfig["iso_path"].(string); ok && strings.TrimSpace(isoPath) != "" {
+		iso := filepath.Clean(strings.TrimSpace(isoPath))
+		fi, err := os.Stat(iso)
+		if err != nil {
+			return "", fmt.Errorf("qemu iso_path %q not accessible: %w", iso, err)
+		}
+		if fi.IsDir() {
+			return "", fmt.Errorf("qemu iso_path %q is a directory, expected an ISO file", iso)
+		}
 		return "", nil
 	}
 
@@ -344,7 +352,7 @@ func (c *Client) resolveWorkerQEMUImagePath(ctx context.Context, mgr *vm.Manager
 	if len(searchDirs) > 0 {
 		baseDir = searchDirs[0]
 	}
-	return "", fmt.Errorf("qemu image %q not found in %s", normalizedImage, baseDir)
+	return "", fmt.Errorf("qemu image %q not found in %s (download a cloud image e.g. `curl -fSL -o %s/ubuntu-24.04-cloudimg.img https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img` or pass runtime_config.iso_path)", normalizedImage, baseDir, baseDir)
 }
 
 func (c *Client) createDriverSandbox(ctx context.Context, mgr *vm.Manager, svc *sandbox.Service, req vm.CreateRequest, kind cruntime.Kind) (*db.VM, error) {
