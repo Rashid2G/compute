@@ -1403,6 +1403,13 @@ func handleSandboxSSH(ctx context.Context, client *DaemonClient, args []string) 
 	go func() {
 		select {
 		case <-sigCtx.Done():
+			// defer close(sshDone) runs before defer sigStop(), which cancels
+			// sigCtx on normal return; avoid exiting 130 if the command already finished.
+			select {
+			case <-sshDone:
+				return
+			default:
+			}
 			if oldState != nil {
 				_ = term.Restore(int(os.Stdin.Fd()), oldState)
 			}
