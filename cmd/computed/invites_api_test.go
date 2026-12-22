@@ -958,3 +958,321 @@ func TestWorkerDownloads_DataDirAndLocalBinaryFallback(t *testing.T) {
 		t.Fatalf("local binary .sha256 fallback failed: status=%d got=%q want=%q", recSum.Code, recSum.Body.String(), wantSum)
 	}
 }
+
+func TestLocalWorkerBinary_CompatibilityScan(t *testing.T) {
+	dir := t.TempDir()
+	elfMagic := []byte{0x7f, 'E', 'L', 'F', 0x02, 0x01, 0x01, 0x00}
+	machOMagic := []byte{0xcf, 0xfa, 0xed, 0xfe}
+	legacyUsage := []byte("usage: compute-worker run --control-plane URL --token TOKEN --name NAME --pool POOL")
+	modernJoin := []byte("compute-worker join [flags]")
+	modernAgent := []byte("Compute Worker Agent — Firecracker microVM and job executor")
+
+	writeFile := func(name string, content []byte) string {
+		t.Helper()
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, content, 0755); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		return p
+	}
+
+	legacyELF := writeFile("legacy-elf", append(append([]byte{}, elfMagic...), legacyUsage...))
+	if isWorkerBinaryCompatibleWithJoin(legacyELF) {
+		t.Fatalf("expected legacy ELF to be incompatible")
+	}
+
+	legacyMachO := writeFile("legacy-macho", append(append([]byte{}, machOMagic...), legacyUsage...))
+	if isWorkerBinaryCompatibleWithJoin(legacyMachO) {
+		t.Fatalf("expected legacy Mach-O to be incompatible")
+	}
+
+	// Marker straddling the 1 MiB scan chunk boundary must still be detected.
+	padding := bytes.Repeat([]byte{'A'}, workerBinaryScanChunkSize-len(elfMagic)-10)
+	splitBuf := append([]byte{}, elfMagic...)
+	splitBuf = append(splitBuf, padding...)
+	splitBuf = append(splitBuf, legacyUsage...)
+	splitLegacyELF := writeFile("legacy-elf-split", splitBuf)
+	if isWorkerBinaryCompatibleWithJoin(splitLegacyELF) {
+		t.Fatalf("expected legacy ELF with chunk-boundary-spanning marker to be incompatible")
+	}
+
+	modernJoinELF := writeFile("modern-join-elf", append(append([]byte{}, elfMagic...), modernJoin...))
+	if !isWorkerBinaryCompatibleWithJoin(modernJoinELF) {
+		t.Fatalf("expected modern ELF containing 'compute-worker join' to be compatible")
+	}
+
+	modernAgentELF := writeFile("modern-agent-elf", append(append([]byte{}, elfMagic...), modernAgent...))
+	if !isWorkerBinaryCompatibleWithJoin(modernAgentELF) {
+		t.Fatalf("expected modern ELF containing 'Compute Worker Agent' to be compatible")
+	}
+
+	modernWithLegacyELF := writeFile("modern-with-legacy-elf", append(append(append([]byte{}, elfMagic...), legacyUsage...), modernJoin...))
+	if !isWorkerBinaryCompatibleWithJoin(modernWithLegacyELF) {
+		t.Fatalf("expected ELF containing both legacy usage and 'compute-worker join' to be compatible")
+	}
+
+	// Non-executable test fixtures and short files stay compatible.
+	dummyPayload := writeFile("dummy", []byte("native-worker-binary-bytes"))
+	if !isWorkerBinaryCompatibleWithJoin(dummyPayload) {
+		t.Fatalf("expected non-ELF dummy payload to be compatible")
+	}
+	shortFile := writeFile("short", []byte("hi"))
+	if !isWorkerBinaryCompatibleWithJoin(shortFile) {
+		t.Fatalf("expected short file to be compatible")
+	}
+}
+
+func TestLocalWorkerBinary_PrefersSiblingAndSkipsLegacy(t *testing.T) {
+	dir := t.TempDir()
+	elfMagic := []byte{0x7f, 'E', 'L', 'F', 0x02, 0x01, 0x01, 0x00}
+	legacyBytes := append(append([]byte{}, elfMagic...), []byte("usage: compute-worker run --control-plane URL --token TOKEN --name NAME --pool POOL")...)
+	modernBytes := append(append([]byte{}, elfMagic...), []byte("compute-worker join [flags]")...)
+
+	exeDir := filepath.Join(dir, "release")
+	legacyDir := filepath.Join(dir, "usr-local-bin")
+	if err := os.MkdirAll(exeDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(legacyDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	exePath := filepath.Join(exeDir, "computed")
+	siblingWorker := filepath.Join(exeDir, "compute-worker")
+	legacyWorker := filepath.Join(legacyDir, "compute-worker")
+
+	if err := os.WriteFile(siblingWorker, modernBytes, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyWorker, legacyBytes, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Sibling preferred over legacy path.
+	if got := findLocalWorkerBinaryFrom(exePath, legacyWorker); got != siblingWorker {
+		t.Fatalf("findLocalWorkerBinaryFrom = %q, want sibling %q", got, siblingWorker)
+	}
+
+	// Even when legacy is also modern, sibling still wins.
+	if err := os.WriteFile(legacyWorker, modernBytes, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if got := findLocalWorkerBinaryFrom(exePath, legacyWorker); got != siblingWorker {
+		t.Fatalf("findLocalWorkerBinaryFrom with two compatible binaries = %q, want sibling %q", got, siblingWorker)
+	}
+
+	// Incompatible sibling is skipped in favor of compatible legacy fallback.
+	if err := os.WriteFile(siblingWorker, legacyBytes, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if got := findLocalWorkerBinaryFrom(exePath, legacyWorker); got != legacyWorker {
+		t.Fatalf("findLocalWorkerBinaryFrom with legacy sibling = %q, want compatible legacy %q", got, legacyWorker)
+	}
+
+	// Both incompatible -> returns empty string.
+	if err := os.WriteFile(legacyWorker, legacyBytes, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if got := findLocalWorkerBinaryFrom(exePath, legacyWorker); got != "" {
+		t.Fatalf("findLocalWorkerBinaryFrom with only legacy binaries = %q, want empty", got)
+	}
+}
+
+func TestWorkerDownloads_SkipsIncompatibleELFAndOrphanedChecksum(t *testing.T) {
+	srv, _ := newInvitesTestServer(t)
+	dlDir := srv.downloadsDir()
+	if err := os.MkdirAll(dlDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	elfMagic := []byte{0x7f, 'E', 'L', 'F', 0x02, 0x01, 0x01, 0x00}
+	legacyBytes := append(append([]byte{}, elfMagic...), []byte("usage: compute-worker run --control-plane URL --token TOKEN --name NAME --pool POOL")...)
+	modernBytes := append(append([]byte{}, elfMagic...), []byte("compute-worker join [flags]")...)
+
+	nativeName := fmt.Sprintf("compute-worker-%s-%s", runtime.GOOS, runtime.GOARCH)
+	legacySum := sha256.Sum256(legacyBytes)
+	if err := os.WriteFile(filepath.Join(dlDir, nativeName), legacyBytes, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dlDir, nativeName+".sha256"), []byte(hex.EncodeToString(legacySum[:])+"  "+nativeName+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	origExe := currentExecutablePath
+	origLocal := localWorkerBinaryPath
+	t.Cleanup(func() {
+		currentExecutablePath = origExe
+		localWorkerBinaryPath = origLocal
+	})
+
+	// Case 1: With a compatible sibling binary, both binary and .sha256 skip downloadsDir and serve sibling.
+	exeDir := filepath.Join(t.TempDir(), "bin")
+	if err := os.MkdirAll(exeDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	siblingWorker := filepath.Join(exeDir, "compute-worker")
+	if err := os.WriteFile(siblingWorker, modernBytes, 0755); err != nil {
+		t.Fatal(err)
+	}
+	legacyFallback := filepath.Join(t.TempDir(), "legacy-worker")
+	if err := os.WriteFile(legacyFallback, legacyBytes, 0755); err != nil {
+		t.Fatal(err)
+	}
+	currentExecutablePath = func() (string, error) { return filepath.Join(exeDir, "computed"), nil }
+	localWorkerBinaryPath = legacyFallback
+
+	recBin := httptest.NewRecorder()
+	srv.handleWorkerDownloads(recBin, httptest.NewRequest(http.MethodGet, "/downloads/"+nativeName, nil))
+	if recBin.Code != http.StatusOK || !bytes.Equal(recBin.Body.Bytes(), modernBytes) {
+		t.Fatalf("expected compatible sibling binary fallback, got status=%d len=%d", recBin.Code, recBin.Body.Len())
+	}
+	if got := recBin.Header().Get("X-Compute-Worker-Compat"); got != "join" {
+		t.Fatalf("expected X-Compute-Worker-Compat=join, got %q", got)
+	}
+
+	recSum := httptest.NewRecorder()
+	srv.handleWorkerDownloads(recSum, httptest.NewRequest(http.MethodGet, "/downloads/"+nativeName+".sha256", nil))
+	modernSum := sha256.Sum256(modernBytes)
+	wantSum := fmt.Sprintf("%s  %s\n", hex.EncodeToString(modernSum[:]), nativeName)
+	if recSum.Code != http.StatusOK || recSum.Body.String() != wantSum {
+		t.Fatalf("expected compatible sibling checksum, got status=%d body=%q want=%q", recSum.Code, recSum.Body.String(), wantSum)
+	}
+	if got := recSum.Header().Get("X-Compute-Worker-Compat"); got != "join" {
+		t.Fatalf("expected X-Compute-Worker-Compat=join on checksum, got %q", got)
+	}
+
+	// Case 2: Without any compatible fallback, return 404 for both binary and orphaned .sha256.
+	currentExecutablePath = func() (string, error) { return filepath.Join(t.TempDir(), "computed"), nil }
+	localWorkerBinaryPath = legacyFallback
+
+	rec404Bin := httptest.NewRecorder()
+	srv.handleWorkerDownloads(rec404Bin, httptest.NewRequest(http.MethodGet, "/downloads/"+nativeName, nil))
+	if rec404Bin.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 when only incompatible binary exists, got %d", rec404Bin.Code)
+	}
+
+	rec404Sum := httptest.NewRecorder()
+	srv.handleWorkerDownloads(rec404Sum, httptest.NewRequest(http.MethodGet, "/downloads/"+nativeName+".sha256", nil))
+	if rec404Sum.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for orphaned checksum of incompatible binary, got %d", rec404Sum.Code)
+	}
+}
+
+func TestJoinInstallScript_RejectsLegacyBinaryWithoutJoin(t *testing.T) {
+	shPath, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh not available")
+	}
+
+	srv, _ := newInvitesTestServer(t)
+	rec := httptest.NewRecorder()
+	srv.handleJoinInstallScript(rec, httptest.NewRequest(http.MethodGet, "/join/install.sh", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /join/install.sh status=%d", rec.Code)
+	}
+
+	tmpDir := t.TempDir()
+	symlinkBin := filepath.Join(tmpDir, "bin", "compute-worker")
+	script := strings.ReplaceAll(rec.Body.String(), `SYMLINK_BIN="/usr/local/bin/compute-worker"`, `SYMLINK_BIN="`+symlinkBin+`"`)
+	scriptPath := filepath.Join(tmpDir, "install.sh")
+	if err := os.WriteFile(scriptPath, []byte(script), 0700); err != nil {
+		t.Fatalf("write install script: %v", err)
+	}
+
+	// Verify POSIX syntax of the updated script.
+	if out, err := exec.Command(shPath, "-n", scriptPath).CombinedOutput(); err != nil {
+		t.Fatalf("install.sh failed POSIX sh -n check: %v: %s", err, string(out))
+	}
+
+	// Mock legacy compute-worker that prints old usage string without 'join'.
+	legacyBin := []byte("#!/bin/sh\necho 'usage: compute-worker run --control-plane URL --token TOKEN --name NAME --pool POOL' >&2\nexit 1\n")
+	sum := sha256.Sum256(legacyBin)
+	sumLine := hex.EncodeToString(sum[:]) + "  compute-worker\n"
+	binName := fmt.Sprintf("compute-worker-%s-%s", runtime.GOOS, runtime.GOARCH)
+	mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/downloads/" + binName:
+			_, _ = w.Write(legacyBin)
+		case "/downloads/" + binName + ".sha256":
+			_, _ = w.Write([]byte(sumLine))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mirror.Close()
+
+	freshHome := filepath.Join(tmpDir, "fresh-worker")
+	cmd := exec.Command(shPath, scriptPath, "--control-plane", mirror.URL, "--home", freshHome, "--name", "legacy-test")
+	cmd.Env = append(os.Environ(), "COMPUTE_JOIN_TOKEN=cmpj_test")
+	out, runErr := cmd.CombinedOutput()
+	if runErr == nil {
+		t.Fatalf("expected install.sh to reject legacy binary without join subcommand, output:\n%s", string(out))
+	}
+	outStr := string(out)
+	for _, want := range []string{"outdated", "join", "--version"} {
+		if !strings.Contains(outStr, want) {
+			t.Fatalf("expected actionable error containing %q, got:\n%s", want, outStr)
+		}
+	}
+	if _, statErr := os.Stat(freshHome); !os.IsNotExist(statErr) {
+		t.Fatalf("expected fresh WORKER_HOME %s to be rolled back, statErr=%v output:\n%s", freshHome, statErr, outStr)
+	}
+	if _, statErr := os.Lstat(symlinkBin); !os.IsNotExist(statErr) {
+		t.Fatalf("expected symlink %s to be rolled back, statErr=%v output:\n%s", symlinkBin, statErr, outStr)
+	}
+
+	// Also verify a binary whose help output simply lacks "join" is rejected.
+	noJoinBin := []byte("#!/bin/sh\necho 'usage: compute-worker serve' >&2\nexit 0\n")
+	sum2 := sha256.Sum256(noJoinBin)
+	sumLine2 := hex.EncodeToString(sum2[:]) + "  compute-worker\n"
+	mirror2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/downloads/" + binName:
+			_, _ = w.Write(noJoinBin)
+		case "/downloads/" + binName + ".sha256":
+			_, _ = w.Write([]byte(sumLine2))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mirror2.Close()
+
+	freshHome2 := filepath.Join(tmpDir, "fresh-worker-2")
+	cmd2 := exec.Command(shPath, scriptPath, "--control-plane", mirror2.URL, "--home", freshHome2)
+	cmd2.Env = append(os.Environ(), "COMPUTE_JOIN_TOKEN=cmpj_test")
+	out2, runErr2 := cmd2.CombinedOutput()
+	if runErr2 == nil {
+		t.Fatalf("expected install.sh to reject binary whose help omits 'join', output:\n%s", string(out2))
+	}
+	if !strings.Contains(string(out2), "join") {
+		t.Fatalf("expected actionable error mentioning 'join', got:\n%s", string(out2))
+	}
+	if _, statErr := os.Stat(freshHome2); !os.IsNotExist(statErr) {
+		t.Fatalf("expected fresh WORKER_HOME %s to be rolled back, statErr=%v", freshHome2, statErr)
+	}
+
+	// Upgrading an existing home (FRESH_HOME=0) must restore the previous binary if the new one lacks 'join'.
+	existingHome := filepath.Join(tmpDir, "existing-worker")
+	existingBinDir := filepath.Join(existingHome, "bin")
+	if err := os.MkdirAll(existingBinDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	existingBin := filepath.Join(existingBinDir, "compute-worker")
+	prevMarker := []byte("#!/bin/sh\necho 'compute-worker join ok'\n")
+	if err := os.WriteFile(existingBin, prevMarker, 0755); err != nil {
+		t.Fatal(err)
+	}
+	cmd3 := exec.Command(shPath, scriptPath, "--control-plane", mirror.URL, "--home", existingHome)
+	cmd3.Env = append(os.Environ(), "COMPUTE_JOIN_TOKEN=cmpj_test")
+	out3, runErr3 := cmd3.CombinedOutput()
+	if runErr3 == nil {
+		t.Fatalf("expected install.sh upgrade to reject legacy binary, output:\n%s", string(out3))
+	}
+	gotBin, readErr := os.ReadFile(existingBin)
+	if readErr != nil {
+		t.Fatalf("expected previous binary restored at %s: %v", existingBin, readErr)
+	}
+	if !bytes.Equal(gotBin, prevMarker) {
+		t.Fatalf("expected previous binary content restored, got %q", string(gotBin))
+	}
+}

@@ -463,6 +463,46 @@ type WorkerShellClose struct {
 	Error     string `json:"error,omitempty"`
 }
 
+// WorkerConsoleOpen asks a worker to attach an interactive console stream to a
+// sandbox (type: "worker.console.open"). Distinct from worker.shell.open so
+// older workers never confuse a sandbox console request with a host shell.
+type WorkerConsoleOpen struct {
+	WorkerMessage
+	SessionID   string `json:"session_id"`
+	VMID        string `json:"vm_id"`
+	Rows        uint16 `json:"rows,omitempty"`
+	Cols        uint16 `json:"cols,omitempty"`
+	Term        string `json:"term,omitempty"`
+	AttachStdin bool   `json:"attach_stdin,omitempty"`
+}
+
+// WorkerConsoleData carries base64-encoded sandbox console stream bytes over the
+// worker WebSocket (type: "worker.console.data").
+type WorkerConsoleData struct {
+	WorkerMessage
+	SessionID string `json:"session_id"`
+	Data      string `json:"data,omitempty"`
+	EOF       bool   `json:"eof,omitempty"`
+}
+
+// WorkerConsoleResize updates the PTY window dimensions for an active sandbox
+// console session (type: "worker.console.resize").
+type WorkerConsoleResize struct {
+	WorkerMessage
+	SessionID string `json:"session_id"`
+	Rows      uint16 `json:"rows"`
+	Cols      uint16 `json:"cols"`
+}
+
+// WorkerConsoleClose terminates a sandbox console session or reports exit/error
+// (type: "worker.console.close").
+type WorkerConsoleClose struct {
+	WorkerMessage
+	SessionID string `json:"session_id"`
+	ExitCode  int    `json:"exit_code,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
 // WorkerHostProbeResult is returned by the "host.probe" worker RPC.
 type WorkerHostProbeResult struct {
 	WorkerID        string                       `json:"worker_id,omitempty"`

@@ -79,6 +79,9 @@ type ReconcileSummary struct {
 	ReconciledWorkers  int `json:"reconciled_workers"`
 	FailedWorkers      int `json:"failed_workers"`
 	UpdatedVMs         int `json:"updated_vms"`
+	AdoptedVMs         int `json:"adopted_vms"`
+	ReboundVMs         int `json:"rebound_vms"`
+	Conflicts          int `json:"conflicts"`
 	DanglingVMsStopped int `json:"dangling_vms_stopped"`
 	DeletedWorkerVMs   int `json:"deleted_worker_vms_stopped"`
 	OfflineWorkerVMs   int `json:"offline_worker_vms_stopped"`
@@ -402,6 +405,9 @@ func (s *Server) reconcileClusterOnce(ctx context.Context, force bool) Reconcile
 				summary.ReconciledWorkers += res.ReconciledWorkers
 				summary.FailedWorkers += res.FailedWorkers
 				summary.UpdatedVMs += res.UpdatedVMs
+				summary.AdoptedVMs += res.AdoptedVMs
+				summary.ReboundVMs += res.ReboundVMs
+				summary.Conflicts += res.Conflicts
 				summary.OrphanVMsDetected += res.OrphanVMsDetected
 				summary.SkippedInFlight += res.SkippedInFlight
 				sumMu.Unlock()

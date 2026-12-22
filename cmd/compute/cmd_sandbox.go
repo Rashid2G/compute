@@ -984,7 +984,27 @@ func handleSandboxConsole(ctx context.Context, client *DaemonClient, args []stri
 	connectSandboxConsole(ctx, client, v)
 }
 
+func formatConsoleConflictMessage(name, detail string, fromSSH bool) string {
+	tip := fmt.Sprintf("Tip: ensure the sandbox is running and supports console attach (or try 'compute ssh %s').", name)
+	if fromSSH {
+		tip = fmt.Sprintf("Tip: ensure the sandbox and its worker are online, or try 'compute ssh --force-ssh %s' or 'compute exec %s -- /bin/sh'.", name, name)
+	}
+	return fmt.Sprintf("Console unavailable for '%s' (HTTP 409 Conflict): %s\n%s\n", name, detail, tip)
+}
+
+func formatConsoleNotImplementedMessage(name, runtimeLabel, detail string, fromSSH bool) string {
+	tip := fmt.Sprintf("Tip: use 'compute ssh %s' to connect instead.", name)
+	if fromSSH {
+		tip = fmt.Sprintf("Tip: try 'compute ssh --force-ssh %s' or 'compute exec %s -- /bin/sh' instead.", name, name)
+	}
+	return fmt.Sprintf("Interactive console is not supported for sandbox '%s' (runtime=%s, HTTP 501 Not Implemented): %s\n%s\n", name, runtimeLabel, detail, tip)
+}
+
 func connectSandboxConsole(ctx context.Context, client *DaemonClient, v *db.VM) {
+	connectSandboxConsoleWithOpts(ctx, client, v, false)
+}
+
+func connectSandboxConsoleWithOpts(ctx context.Context, client *DaemonClient, v *db.VM, fromSSH bool) {
 	canonicalID := v.InternalID
 	if canonicalID == "" {
 		canonicalID = v.ID
@@ -1013,10 +1033,10 @@ func connectSandboxConsole(ctx context.Context, client *DaemonClient, v *db.VM) 
 		if resp != nil {
 			switch resp.StatusCode {
 			case http.StatusConflict:
-				fmt.Fprintf(os.Stderr, "Console unavailable for '%s' (HTTP 409 Conflict): %s\nTip: ensure the sandbox is running and supports console attach (or try 'compute ssh %s').\n", v.Name, detail, v.Name)
+				fmt.Fprint(os.Stderr, formatConsoleConflictMessage(v.Name, detail, fromSSH))
 				os.Exit(1)
 			case http.StatusNotImplemented:
-				fmt.Fprintf(os.Stderr, "Interactive console is not supported for sandbox '%s' (runtime=%s, HTTP 501 Not Implemented): %s\nTip: use 'compute ssh %s' to connect instead.\n", v.Name, vmRuntimeLabel(v), detail, v.Name)
+				fmt.Fprint(os.Stderr, formatConsoleNotImplementedMessage(v.Name, vmRuntimeLabel(v), detail, fromSSH))
 				os.Exit(1)
 			}
 		}
@@ -1239,7 +1259,7 @@ func handleSandboxSSH(ctx context.Context, client *DaemonClient, args []string) 
 
 	if strings.EqualFold(strings.TrimSpace(v.Runtime), "podman") && !forceSSH && !proxyMode && len(command) == 0 {
 		fmt.Fprintf(os.Stderr, "Connecting to container %s via console PTY (use --force-ssh for SSH)...\n", v.Name)
-		connectSandboxConsole(ctx, client, v)
+		connectSandboxConsoleWithOpts(ctx, client, v, true)
 		return
 	}
 
