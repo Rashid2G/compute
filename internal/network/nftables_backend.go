@@ -77,6 +77,29 @@ func (m *Manager) buildNFTablesConfigLocked() nftfw.FirewallConfig {
 		BlockHostBridgePorts:   m.cfg.BlockHostBridgePorts,
 	}
 
+	networks := make([]nftfw.NetworkPolicy, 0, 1+len(m.managedNetworks))
+	networks = append(networks, nw)
+
+	managedBridges := make([]string, 0, len(m.managedNetworks))
+	for br := range m.managedNetworks {
+		managedBridges = append(managedBridges, br)
+	}
+	sort.Strings(managedBridges)
+	for _, br := range managedBridges {
+		mn := m.managedNetworks[br]
+		airgapped := mn.EgressMode == "none" || m.cfg.Mode == ModeNoInternet || m.cfg.Mode == ModeAirgapped
+		networks = append(networks, nftfw.NetworkPolicy{
+			BridgeName:             mn.BridgeName,
+			GatewayIP:              mn.GatewayIP,
+			SubnetCIDR:             mn.CIDR,
+			NATEnabled:             !airgapped && m.cfg.Mode == ModeNAT,
+			Airgapped:              airgapped,
+			AllowPeers:             true,
+			EgressFirewallDisabled: !m.cfg.IsEgressFirewallEnabled(),
+			BlockHostBridgePorts:   m.cfg.BlockHostBridgePorts,
+		})
+	}
+
 	taps := make([]string, 0, len(m.isolationConfigs))
 	for tap := range m.isolationConfigs {
 		taps = append(taps, tap)
@@ -98,11 +121,24 @@ func (m *Manager) buildNFTablesConfigLocked() nftfw.FirewallConfig {
 			}
 			if cfg.MACAddress != "" {
 				if _, err := net.ParseMAC(cfg.MACAddress); err == nil && net.ParseIP(cfg.IPAddress) != nil {
+					br := cfg.BridgeName
+					if br == "" {
+						br = m.cfg.BridgeName
+					}
+					_, isManagedNet := m.managedNetworks[br]
+					restrictPeers := !isManagedNet && !isPortIsolated(cfg)
+					var allowedPeers []string
+					if restrictPeers && len(cfg.AllowedPeerTAPs) > 0 {
+						allowedPeers = append([]string(nil), cfg.AllowedPeerTAPs...)
+						sort.Strings(allowedPeers)
+					}
 					guests = append(guests, nftfw.GuestRule{
-						IfName:     cfg.TAPDevice,
-						IP:         cfg.IPAddress,
-						MAC:        cfg.MACAddress,
-						BridgeName: m.cfg.BridgeName,
+						IfName:         cfg.TAPDevice,
+						IP:             cfg.IPAddress,
+						MAC:            cfg.MACAddress,
+						BridgeName:     br,
+						RestrictPeers:  restrictPeers,
+						AllowedPeerIfs: allowedPeers,
 					})
 				}
 			}
@@ -116,7 +152,7 @@ func (m *Manager) buildNFTablesConfigLocked() nftfw.FirewallConfig {
 	sort.Strings(blockedIPs)
 
 	return nftfw.FirewallConfig{
-		Networks:         []nftfw.NetworkPolicy{nw},
+		Networks:         networks,
 		Guests:           guests,
 		EgressAllowCIDRs: append([]string(nil), m.cfg.EgressAllowCIDRs...),
 		EgressDenyCIDRs:  m.cfg.EffectiveEgressDenyCIDRs(),
@@ -141,25 +177,29 @@ func (m *Manager) reconcileNFTablesLocked(ctx context.Context) error {
 	// On Docker hosts where another table (ip filter FORWARD) enforces policy DROP,
 	// ensure a pair of idempotent bridge-level pass-through rules so packets
 	// accepted by `table inet compute` are not dropped by Docker's FORWARD policy.
-	if m.nftFw.HasDropForwardPolicy() && m.cfg.BridgeName != "" {
-		m.ensureDockerForwardPassthroughLocked(ctx)
+	if m.nftFw.HasDropForwardPolicy() {
+		for _, nw := range cfg.Networks {
+			if nw.BridgeName != "" {
+				m.ensureDockerForwardPassthroughForBridgeLocked(ctx, nw.BridgeName)
+			}
+		}
 	}
 	return nil
 }
 
-func (m *Manager) ensureDockerForwardPassthroughLocked(ctx context.Context) {
+func (m *Manager) ensureDockerForwardPassthroughForBridgeLocked(ctx context.Context, bridgeName string) {
 	chain := "FORWARD"
 	if _, err := m.runner.Run(ctx, "iptables", "-n", "-L", "DOCKER-USER"); err == nil {
 		chain = "DOCKER-USER"
 	}
-	if _, err := m.runner.Run(ctx, "iptables", "-C", chain, "-i", m.cfg.BridgeName, "-j", "ACCEPT"); err != nil {
-		if _, addErr := m.runner.Run(ctx, "iptables", "-I", chain, "1", "-i", m.cfg.BridgeName, "-j", "ACCEPT"); addErr != nil {
-			log.Printf("[WARN] nftables docker passthrough (%s -i %s): %v", chain, m.cfg.BridgeName, addErr)
+	if _, err := m.runner.Run(ctx, "iptables", "-C", chain, "-i", bridgeName, "-j", "ACCEPT"); err != nil {
+		if _, addErr := m.runner.Run(ctx, "iptables", "-I", chain, "1", "-i", bridgeName, "-j", "ACCEPT"); addErr != nil {
+			log.Printf("[WARN] nftables docker passthrough (%s -i %s): %v", chain, bridgeName, addErr)
 		}
 	}
-	if _, err := m.runner.Run(ctx, "iptables", "-C", chain, "-o", m.cfg.BridgeName, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"); err != nil {
-		if _, addErr := m.runner.Run(ctx, "iptables", "-I", chain, "1", "-o", m.cfg.BridgeName, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"); addErr != nil {
-			log.Printf("[WARN] nftables docker passthrough (%s -o %s): %v", chain, m.cfg.BridgeName, addErr)
+	if _, err := m.runner.Run(ctx, "iptables", "-C", chain, "-o", bridgeName, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"); err != nil {
+		if _, addErr := m.runner.Run(ctx, "iptables", "-I", chain, "1", "-o", bridgeName, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"); addErr != nil {
+			log.Printf("[WARN] nftables docker passthrough (%s -o %s): %v", chain, bridgeName, addErr)
 		}
 	}
 }

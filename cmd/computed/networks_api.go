@@ -166,6 +166,9 @@ func (s *Server) handleNetworkActions(w http.ResponseWriter, r *http.Request) {
 				httpError(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
+			if s.vmMgr != nil && s.vmMgr.GetNetworkManager() != nil {
+				_ = s.vmMgr.GetNetworkManager().RemoveManagedNetwork(ctx, uint32(netRec.VNI), netRec.ID)
+			}
 			s.recordEvent("network.deleted", getActor(r), netRec.Name, "delivered", 15, map[string]interface{}{
 				"network_id": netRec.ID,
 			})
@@ -261,7 +264,7 @@ func (s *Server) buildNetworkAllocationResponses(ctx context.Context, netRec *db
 }
 
 func (s *Server) syncNetworkDNSToWorkers(ctx context.Context, networkID string) {
-	if s.ipamCtrl == nil || s.workers == nil || strings.TrimSpace(networkID) == "" {
+	if s.ipamCtrl == nil || strings.TrimSpace(networkID) == "" {
 		return
 	}
 	netRec, err := s.ipamCtrl.GetNetwork(ctx, "", networkID)
@@ -270,6 +273,12 @@ func (s *Server) syncNetworkDNSToWorkers(ctx context.Context, networkID string) 
 	}
 	netName, records, err := s.ipamCtrl.BuildDNSRecords(ctx, netRec.ID)
 	if err != nil {
+		return
+	}
+	if s.vmMgr != nil && s.vmMgr.GetNetworkManager() != nil {
+		s.vmMgr.GetNetworkManager().SyncManagedNetworkDNS(netRec.ID, netName, netRec.GatewayIP, netRec.EgressMode == "none", records)
+	}
+	if s.workers == nil {
 		return
 	}
 	msg := api.WorkerNetworkDNSSync{

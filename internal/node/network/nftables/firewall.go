@@ -69,12 +69,14 @@ type NetworkPolicy struct {
 }
 
 // GuestRule describes a sandbox host-side interface (cmptap-* or cmpveth-*)
-// for L2 anti-spoofing in table bridge compute_l2.
+// for L2 anti-spoofing and optional per-port peer filtering in table bridge compute_l2.
 type GuestRule struct {
-	IfName     string
-	IP         string
-	MAC        string
-	BridgeName string
+	IfName         string
+	IP             string
+	MAC            string
+	BridgeName     string
+	RestrictPeers  bool
+	AllowedPeerIfs []string
 }
 
 // FirewallConfig is the complete desired ruleset state for atomic nftables reconciliation.
@@ -671,6 +673,33 @@ func buildGuestAntiSpoofRules(table *nftables.Table, chain *nftables.Chain, ifNa
 	return rules, nil
 }
 
+// BuildBridgeL2ForwardRules builds L2 peer-isolation rules in table bridge compute_l2 forward.
+// For guests on a shared default bridge with RestrictPeers=true (e.g. account-mode VMs),
+// only frames forwarded to AllowedPeerIfs are accepted; all other cross-port L2 frames
+// from that guest are dropped, preventing cross-tenant L2 communication.
+func BuildBridgeL2ForwardRules(table *nftables.Table, chain *nftables.Chain, guests []GuestRule) []*nftables.Rule {
+	var rules []*nftables.Rule
+	for _, g := range guests {
+		if !g.RestrictPeers || g.IfName == "" {
+			continue
+		}
+		iif := ifNameExactExprs(expr.MetaKeyIIFNAME, g.IfName)
+		for _, peerIf := range g.AllowedPeerIfs {
+			if peerIf == "" || peerIf == g.IfName {
+				continue
+			}
+			allow := append([]expr.Any{}, iif...)
+			allow = append(allow, ifNameExactExprs(expr.MetaKeyOIFNAME, peerIf)...)
+			allow = append(allow, &expr.Verdict{Kind: expr.VerdictAccept})
+			rules = append(rules, &nftables.Rule{Table: table, Chain: chain, Exprs: allow})
+		}
+		drop := append([]expr.Any{}, iif...)
+		drop = append(drop, &expr.Verdict{Kind: expr.VerdictDrop})
+		rules = append(rules, &nftables.Rule{Table: table, Chain: chain, Exprs: drop})
+	}
+	return rules
+}
+
 // ApplyAtomic atomically replaces table inet compute and table bridge compute_l2
 // in a single netlink transaction.
 func (f *Firewall) ApplyAtomic(cfg FirewallConfig) error {
@@ -746,6 +775,21 @@ func (f *Firewall) ApplyAtomic(cfg FirewallConfig) error {
 
 	for _, r := range l2Rules {
 		f.conn.AddRule(r)
+	}
+
+	bridgeForward := &nftables.Chain{
+		Name:     "forward",
+		Table:    tableBridge,
+		Type:     nftables.ChainTypeFilter,
+		Hooknum:  nftables.ChainHookForward,
+		Priority: nftables.ChainPriorityFilter,
+	}
+	l2ForwardRules := BuildBridgeL2ForwardRules(tableBridge, bridgeForward, cfg.Guests)
+	if len(l2ForwardRules) > 0 {
+		f.conn.AddChain(bridgeForward)
+		for _, r := range l2ForwardRules {
+			f.conn.AddRule(r)
+		}
 	}
 
 	return f.conn.Flush()

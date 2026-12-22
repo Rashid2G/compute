@@ -30,6 +30,7 @@ import (
 	"github.com/Rashid2G/compute/internal/firecracker"
 	"github.com/Rashid2G/compute/internal/image"
 	"github.com/Rashid2G/compute/internal/network"
+	nodenet "github.com/Rashid2G/compute/internal/node/network"
 	jailer "github.com/Rashid2G/compute/internal/node/runtime/firecracker"
 	cruntime "github.com/Rashid2G/compute/internal/runtime"
 	"github.com/Rashid2G/compute/internal/storage"
@@ -1440,7 +1441,58 @@ func (m *Manager) listVMsForIsolation(ctx context.Context) []*db.VM {
 	return out
 }
 
-func (m *Manager) buildIsolationConfigForVM(targetVM *db.VM, allVMs []*db.VM) network.IsolationConfig {
+// resolveVMNetwork resolves the host bridge, gateway IP, netmask, and optional
+// ManagedNetwork for a VM. VMs attached to a named shared subnet (NetworkID != "")
+// use that network's dedicated cmpbr-<vni> bridge and gateway instead of the default bridge.
+func (m *Manager) resolveVMNetwork(ctx context.Context, vm *db.VM) (bridgeName, gwIP, netmask string, managed *network.ManagedNetwork, err error) {
+	if vm != nil && strings.TrimSpace(vm.NetworkID) != "" && m.store != nil {
+		netRec, gErr := m.store.GetNetwork(ctx, "", strings.TrimSpace(vm.NetworkID))
+		if gErr != nil {
+			return "", "", "", nil, fmt.Errorf("lookup network %q: %w", vm.NetworkID, gErr)
+		}
+		if netRec == nil {
+			return "", "", "", nil, fmt.Errorf("network %q not found", vm.NetworkID)
+		}
+		_, ipNet, cErr := net.ParseCIDR(strings.TrimSpace(netRec.CIDR))
+		if cErr != nil {
+			return "", "", "", nil, fmt.Errorf("invalid CIDR %q for network %q: %w", netRec.CIDR, netRec.Name, cErr)
+		}
+		nm := fmt.Sprintf("%d.%d.%d.%d", ipNet.Mask[0], ipNet.Mask[1], ipNet.Mask[2], ipNet.Mask[3])
+		br := nodenet.BridgeName(uint32(netRec.VNI))
+		mn := &network.ManagedNetwork{
+			ID:         netRec.ID,
+			Name:       netRec.Name,
+			VNI:        uint32(netRec.VNI),
+			BridgeName: br,
+			CIDR:       netRec.CIDR,
+			GatewayIP:  netRec.GatewayIP,
+			Netmask:    nm,
+			EgressMode: netRec.EgressMode,
+			DNSEnabled: netRec.DNSEnabled,
+		}
+		return br, netRec.GatewayIP, nm, mn, nil
+	}
+	return m.netMgr.GetConfig().BridgeName, m.netMgr.GetGatewayIP(), m.netMgr.GetNetmask(), nil, nil
+}
+
+func (m *Manager) buildIsolationConfigForVM(ctx context.Context, targetVM *db.VM, allVMs []*db.VM) network.IsolationConfig {
+	// Named shared subnets use their own dedicated per-network bridge (cmpbr-<vni>).
+	// Intra-subnet peer connectivity is enabled on that bridge, while inter-network
+	// isolation and airgapping (egress_mode == "none") are enforced at L3 by nftables.
+	if targetVM != nil && strings.TrimSpace(targetVM.NetworkID) != "" && m.store != nil {
+		if netRec, err := m.store.GetNetwork(ctx, "", strings.TrimSpace(targetVM.NetworkID)); err == nil && netRec != nil {
+			return network.IsolationConfig{
+				TAPDevice:        targetVM.TAPDevice,
+				BridgeName:       nodenet.BridgeName(uint32(netRec.VNI)),
+				IPAddress:        targetVM.IPAddress,
+				MACAddress:       targetVM.MACAddress,
+				OwnerID:          targetVM.OwnerID,
+				Isolated:         false,
+				AllowSameAccount: true,
+			}
+		}
+	}
+
 	isolated := db.IsNetworkIsolated(targetVM)
 	isoMode := ""
 	if db.IsNetworkNoInternet(targetVM) {
@@ -1460,6 +1512,9 @@ func (m *Manager) buildIsolationConfigForVM(targetVM *db.VM, allVMs []*db.VM) ne
 	}
 	for _, peer := range allVMs {
 		if peer == nil || peer.TAPDevice == "" || peer.TAPDevice == targetVM.TAPDevice {
+			continue
+		}
+		if strings.TrimSpace(peer.NetworkID) != "" {
 			continue
 		}
 		if peer.InternalID != "" && targetVM.InternalID != "" {
@@ -1487,7 +1542,7 @@ func (m *Manager) applyVMNetworkIsolation(ctx context.Context, targetVM *db.VM) 
 		return
 	}
 	allVMs := m.listVMsForIsolation(ctx)
-	isoCfg := m.buildIsolationConfigForVM(targetVM, allVMs)
+	isoCfg := m.buildIsolationConfigForVM(ctx, targetVM, allVMs)
 	_ = m.netMgr.ApplyAntiSpoofAndIsolation(ctx, isoCfg)
 }
 
@@ -1503,7 +1558,7 @@ func (m *Manager) reconcileAccountNetworkIsolation(ctx context.Context, ownerID 
 		if !sameAccountOwners(v.OwnerID, ownerID) {
 			continue
 		}
-		isoCfg := m.buildIsolationConfigForVM(v, allVMs)
+		isoCfg := m.buildIsolationConfigForVM(ctx, v, allVMs)
 		_ = m.netMgr.ApplyAntiSpoofAndIsolation(ctx, isoCfg)
 	}
 }
@@ -2231,11 +2286,37 @@ func (m *Manager) startVMProcessWithCPUWeight(ctx context.Context, vm *db.VM, cp
 	// 1. Ensure Network & TAP
 	releaseTAP := m.markTAPInUse(vm.TAPDevice)
 	defer releaseTAP()
-	if err := m.netMgr.EnsureNetwork(ctx); err != nil {
-		return fmt.Errorf("failed to ensure network: %w", err)
+	bridgeName, gwIP, netmask, managedNet, netErr := m.resolveVMNetwork(ctx, vm)
+	if netErr != nil {
+		return fmt.Errorf("failed to resolve network: %w", netErr)
 	}
-	if err := m.netMgr.SetupTAP(ctx, vm.TAPDevice); err != nil {
-		return fmt.Errorf("failed to setup TAP device: %w", err)
+	if managedNet != nil {
+		if _, err := m.netMgr.EnsureManagedNetwork(ctx, *managedNet); err != nil {
+			return fmt.Errorf("failed to ensure managed network %s: %w", managedNet.Name, err)
+		}
+		if err := m.netMgr.SetupTAPOnBridge(ctx, vm.TAPDevice, bridgeName); err != nil {
+			return fmt.Errorf("failed to setup TAP device on %s: %w", bridgeName, err)
+		}
+		if managedNet.DNSEnabled && m.storMgr != nil && vm.DiskPath != "" {
+			nameservers := []string{managedNet.GatewayIP}
+			if managedNet.EgressMode != "none" {
+				nameservers = append(nameservers, "1.1.1.1")
+			}
+			searchDomain := ""
+			if managedNet.Name != "" {
+				searchDomain = managedNet.Name + ".internal"
+			}
+			if err := m.storMgr.ConfigureResolvConf(vm.DiskPath, nameservers, searchDomain); err != nil {
+				log.Printf("[vm-manager] warning: failed to configure /etc/resolv.conf for %s: %v", vm.ID, err)
+			}
+		}
+	} else {
+		if err := m.netMgr.EnsureNetwork(ctx); err != nil {
+			return fmt.Errorf("failed to ensure network: %w", err)
+		}
+		if err := m.netMgr.SetupTAP(ctx, vm.TAPDevice); err != nil {
+			return fmt.Errorf("failed to setup TAP device: %w", err)
+		}
 	}
 
 	// Apply L2/L3 Anti-Spoofing and Bridge Port Isolation
@@ -2297,9 +2378,7 @@ func (m *Manager) startVMProcessWithCPUWeight(ctx context.Context, vm *db.VM, cp
 		}
 	}()
 
-	// Resolve boot arguments
-	gwIP := m.netMgr.GetGatewayIP()
-	netmask := m.netMgr.GetNetmask()
+	// Resolve boot arguments using the VM's network gateway and netmask
 	var bootArgs string
 	if vm.IPAddress == "dhcp" || vm.IPAddress == "" {
 		bootArgs = "console=ttyS0 reboot=k panic=1 pci=off ip=dhcp root=/dev/vda rw quiet"
@@ -3253,11 +3332,24 @@ func (m *Manager) resumeVMCore(ctx context.Context, vmID string) (*db.VM, bool, 
 	// 1. Ensure Network & TAP
 	releaseTAP := m.markTAPInUse(vm.TAPDevice)
 	defer releaseTAP()
-	if err := m.netMgr.EnsureNetwork(ctx); err != nil {
-		return nil, false, "", 0, fmt.Errorf("failed to ensure network: %w", err)
+	bridgeName, _, _, managedNet, netErr := m.resolveVMNetwork(ctx, vm)
+	if netErr != nil {
+		return nil, false, "", 0, fmt.Errorf("failed to resolve network: %w", netErr)
 	}
-	if err := m.netMgr.SetupTAP(ctx, vm.TAPDevice); err != nil {
-		return nil, false, "", 0, fmt.Errorf("failed to setup TAP device: %w", err)
+	if managedNet != nil {
+		if _, err := m.netMgr.EnsureManagedNetwork(ctx, *managedNet); err != nil {
+			return nil, false, "", 0, fmt.Errorf("failed to ensure managed network %s: %w", managedNet.Name, err)
+		}
+		if err := m.netMgr.SetupTAPOnBridge(ctx, vm.TAPDevice, bridgeName); err != nil {
+			return nil, false, "", 0, fmt.Errorf("failed to setup TAP device on %s: %w", bridgeName, err)
+		}
+	} else {
+		if err := m.netMgr.EnsureNetwork(ctx); err != nil {
+			return nil, false, "", 0, fmt.Errorf("failed to ensure network: %w", err)
+		}
+		if err := m.netMgr.SetupTAP(ctx, vm.TAPDevice); err != nil {
+			return nil, false, "", 0, fmt.Errorf("failed to setup TAP device: %w", err)
+		}
 	}
 	m.applyVMNetworkIsolation(ctx, vm)
 

@@ -520,3 +520,37 @@ func TestFirewall_ApplyAtomicIntegration(t *testing.T) {
 		t.Fatalf("ApplyAtomic failed: %v", err)
 	}
 }
+
+func TestBuildBridgeL2ForwardRules_CrossTenantIsolation(t *testing.T) {
+	table := &nftables.Table{Family: nftables.TableFamilyBridge, Name: BridgeTableName}
+	chain := &nftables.Chain{Name: "forward", Table: table}
+
+	rules := BuildBridgeL2ForwardRules(table, chain, []GuestRule{
+		{
+			IfName:         "mftap-a1",
+			IP:             "172.16.0.2",
+			MAC:            "06:00:ac:10:00:02",
+			RestrictPeers:  true,
+			AllowedPeerIfs: []string{"mftap-a2"},
+		},
+		{
+			IfName:        "mftap-sub1",
+			IP:            "10.64.0.2",
+			MAC:           "02:00:01:00:00:02",
+			RestrictPeers: false,
+		},
+	})
+
+	if len(rules) != 2 {
+		t.Fatalf("expected 2 bridge forward rules (1 allow + 1 drop for mftap-a1), got %d", len(rules))
+	}
+	if !hasMetaCmp(rules[0], expr.MetaKeyIIFNAME, expr.CmpOpEq, []byte("mftap-a1\x00")) ||
+		!hasMetaCmp(rules[0], expr.MetaKeyOIFNAME, expr.CmpOpEq, []byte("mftap-a2\x00")) ||
+		!hasVerdict(rules[0], expr.VerdictAccept) {
+		t.Fatalf("expected first rule to accept mftap-a1 -> mftap-a2")
+	}
+	if !hasMetaCmp(rules[1], expr.MetaKeyIIFNAME, expr.CmpOpEq, []byte("mftap-a1\x00")) ||
+		!hasVerdict(rules[1], expr.VerdictDrop) {
+		t.Fatalf("expected second rule to drop other bridge-forwarded frames from mftap-a1")
+	}
+}

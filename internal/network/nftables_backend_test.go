@@ -167,3 +167,123 @@ func TestManager_LegacyIptablesIdempotentAndCleanup(t *testing.T) {
 		}
 	}
 }
+
+func TestManager_ManagedNetworkAndCrossTenantAccountIsolation(t *testing.T) {
+	runner := &trackingRunner{present: map[string]bool{}}
+	cfg := DefaultNATConfig()
+	cfg.BridgeName = "mft3br0"
+	cfg.BridgeIP = "172.16.0.1/16"
+	cfg.SubnetCIDR = "172.16.0.0/16"
+	cfg.GatewayIP = "172.16.0.1"
+
+	mgr, err := NewManager(cfg, runner)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	fw := &fakeNFTFirewall{dropForwardHost: true}
+	mgr.SetNFTablesFirewall(fw)
+
+	ctx := context.Background()
+	br, err := mgr.EnsureManagedNetwork(ctx, ManagedNetwork{
+		ID:         "net_1",
+		Name:       "subnet1",
+		VNI:        1,
+		CIDR:       "10.64.0.0/24",
+		GatewayIP:  "10.64.0.1",
+		EgressMode: "nat",
+		DNSEnabled: true,
+	})
+	if err != nil {
+		t.Fatalf("EnsureManagedNetwork: %v", err)
+	}
+	if br != "cmpbr-000001" {
+		t.Fatalf("expected bridge cmpbr-000001, got %q", br)
+	}
+
+	// Verify nftables config includes both default bridge and cmpbr-000001 with AllowPeers=true & NATEnabled=true.
+	last := fw.configs[len(fw.configs)-1]
+	if len(last.Networks) != 2 {
+		t.Fatalf("expected 2 networks in nftables config, got %d: %+v", len(last.Networks), last.Networks)
+	}
+	var foundManaged bool
+	for _, n := range last.Networks {
+		if n.BridgeName == "cmpbr-000001" {
+			foundManaged = true
+			if !n.AllowPeers || !n.NATEnabled || n.Airgapped || n.GatewayIP != "10.64.0.1" || n.SubnetCIDR != "10.64.0.0/24" {
+				t.Fatalf("unexpected managed NetworkPolicy: %+v", n)
+			}
+		}
+	}
+	if !foundManaged {
+		t.Fatalf("managed network policy not found in %+v", last.Networks)
+	}
+
+	// Attach a VM on the shared subnet (should NOT have RestrictPeers=true) and
+	// an account-mode VM on the default bridge (MUST have RestrictPeers=true with its peer list).
+	if err := mgr.SetupTAPOnBridge(ctx, "mftap-sub1", br); err != nil {
+		t.Fatalf("SetupTAPOnBridge: %v", err)
+	}
+	if err := mgr.ApplyAntiSpoofAndIsolation(ctx, IsolationConfig{
+		TAPDevice:        "mftap-sub1",
+		BridgeName:       br,
+		IPAddress:        "10.64.0.6",
+		MACAddress:       "02:00:01:aa:bb:cc",
+		Isolated:         false,
+		AllowSameAccount: true,
+	}); err != nil {
+		t.Fatalf("ApplyAntiSpoofAndIsolation (shared subnet): %v", err)
+	}
+	if err := mgr.ApplyAntiSpoofAndIsolation(ctx, IsolationConfig{
+		TAPDevice:        "mftap-acct1",
+		IPAddress:        "172.16.0.10",
+		MACAddress:       "06:00:ac:10:00:0a",
+		Isolated:         false,
+		AllowSameAccount: true,
+		AllowedPeerTAPs:  []string{"mftap-acct2"},
+	}); err != nil {
+		t.Fatalf("ApplyAntiSpoofAndIsolation (account mode 1): %v", err)
+	}
+	// Applying account-mode isolation for acct2 must NOT scrub acct2 from acct1's AllowedPeerIfs.
+	if err := mgr.ApplyAntiSpoofAndIsolation(ctx, IsolationConfig{
+		TAPDevice:        "mftap-acct2",
+		IPAddress:        "172.16.0.11",
+		MACAddress:       "06:00:ac:10:00:0b",
+		Isolated:         false,
+		AllowSameAccount: true,
+		AllowedPeerTAPs:  []string{"mftap-acct1"},
+	}); err != nil {
+		t.Fatalf("ApplyAntiSpoofAndIsolation (account mode 2): %v", err)
+	}
+
+	last = fw.configs[len(fw.configs)-1]
+	var subGuest, acctGuest, acctGuest2 *nftfw.GuestRule
+	for i := range last.Guests {
+		g := &last.Guests[i]
+		switch g.IfName {
+		case "mftap-sub1":
+			subGuest = g
+		case "mftap-acct1":
+			acctGuest = g
+		case "mftap-acct2":
+			acctGuest2 = g
+		}
+	}
+	if subGuest == nil || subGuest.BridgeName != "cmpbr-000001" || subGuest.RestrictPeers {
+		t.Fatalf("unexpected shared-subnet GuestRule: %+v", subGuest)
+	}
+	if acctGuest == nil || acctGuest.BridgeName != "mft3br0" || !acctGuest.RestrictPeers || len(acctGuest.AllowedPeerIfs) != 1 || acctGuest.AllowedPeerIfs[0] != "mftap-acct2" {
+		t.Fatalf("unexpected account-mode GuestRule 1: %+v", acctGuest)
+	}
+	if acctGuest2 == nil || acctGuest2.BridgeName != "mft3br0" || !acctGuest2.RestrictPeers || len(acctGuest2.AllowedPeerIfs) != 1 || acctGuest2.AllowedPeerIfs[0] != "mftap-acct1" {
+		t.Fatalf("unexpected account-mode GuestRule 2: %+v", acctGuest2)
+	}
+
+	// Teardown removes cmpbr-000001 from nftables config and deletes the bridge.
+	if err := mgr.RemoveManagedNetwork(ctx, 1, "net_1"); err != nil {
+		t.Fatalf("RemoveManagedNetwork: %v", err)
+	}
+	final := fw.configs[len(fw.configs)-1]
+	if len(final.Networks) != 1 || final.Networks[0].BridgeName != "mft3br0" {
+		t.Fatalf("expected only default bridge after RemoveManagedNetwork, got %+v", final.Networks)
+	}
+}

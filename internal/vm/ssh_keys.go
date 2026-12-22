@@ -258,6 +258,7 @@ func (m *Manager) writeAuthorizedKeysRunning(ctx context.Context, vm *db.VM, con
 	bcryptHash := string(bcryptHashBytes)
 
 	script := fmt.Sprintf(`set -e
+pw_hash='%s'
 for u in root compute; do
   home="$(getent passwd "$u" | cut -d: -f6)"
   [ -n "$home" ] || continue
@@ -272,12 +273,12 @@ for u in root compute; do
     pw_field="$(printf '%%s' "$shadow_entry" | cut -d: -f2)"
     case "$pw_field" in
       '!'*|'*'*|'')
-        sed -i "s|^${u}:[^:]*:|${u}:%s:|" /etc/shadow 2>/dev/null || true
+        awk -F: -v OFS=: -v u="$u" -v h="$pw_hash" '$1 == u { $2 = h } { print }' /etc/shadow > /etc/shadow.compute.tmp 2>/dev/null && mv /etc/shadow.compute.tmp /etc/shadow && chmod 640 /etc/shadow || rm -f /etc/shadow.compute.tmp
         ;;
     esac
   fi
 done
-`, encoded, bcryptHash)
+`, bcryptHash, encoded)
 
 	target := vm.InternalID
 	if target == "" {
@@ -288,7 +289,14 @@ done
 		return err
 	}
 	if res.ExitCode != 0 {
-		return fmt.Errorf("write authorized_keys: %s", strings.TrimSpace(res.Stderr))
+		detail := strings.TrimSpace(res.Stderr)
+		if detail == "" {
+			detail = strings.TrimSpace(res.Stdout)
+		}
+		if detail == "" {
+			return fmt.Errorf("write authorized_keys: guest exec exited with code %d (no output)", res.ExitCode)
+		}
+		return fmt.Errorf("write authorized_keys (exit %d): %s", res.ExitCode, detail)
 	}
 	return nil
 }
