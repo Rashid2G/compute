@@ -248,35 +248,38 @@ async function withBrowser(t, fn) {
     { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, TMPDIR: '/tmp', XDG_RUNTIME_DIR: '/tmp' } },
   );
 
-  let wsEndpoint;
-  let logs = '';
-  await new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => reject(new Error(`Chromium timeout:\n${logs}`)), 10000);
-    const onData = (buf) => {
-      logs += buf.toString();
-      const m = logs.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-      if (m) {
-        wsEndpoint = m[1];
-        clearTimeout(timeout);
-        resolve();
-      }
-    };
-    chrome.stderr.on('data', onData);
-    chrome.stdout.on('data', onData);
-  });
-
-  const targetsRes = await fetch(wsEndpoint.replace(/^ws:/, 'http:').replace(/\/devtools\/browser\/.*/, '/json/list'));
-  const targets = await targetsRes.json();
-  const pageTarget = targets.find((tg) => tg.type === 'page');
-  const cdp = new CDPClient(pageTarget.webSocketDebuggerUrl);
-  await cdp.connect();
-  await cdp.send('Page.enable');
-  await cdp.send('Runtime.enable');
-
+  let cdp = null;
   try {
+    let wsEndpoint;
+    let logs = '';
+    await new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => reject(new Error(`Chromium timeout:\n${logs}`)), 30000);
+      const onData = (buf) => {
+        logs += buf.toString();
+        const m = logs.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+        if (m) {
+          wsEndpoint = m[1];
+          clearTimeout(timeout);
+          resolve();
+        }
+      };
+      chrome.stderr.on('data', onData);
+      chrome.stdout.on('data', onData);
+    });
+
+    const targetsRes = await fetch(wsEndpoint.replace(/^ws:/, 'http:').replace(/\/devtools\/browser\/.*/, '/json/list'));
+    const targets = await targetsRes.json();
+    const pageTarget = targets.find((tg) => tg.type === 'page');
+    cdp = new CDPClient(pageTarget.webSocketDebuggerUrl);
+    await cdp.connect();
+    await cdp.send('Page.enable');
+    await cdp.send('Runtime.enable');
+
     await fn(cdp);
   } finally {
-    try { cdp.close(); } catch {}
+    if (cdp) {
+      try { cdp.close(); } catch {}
+    }
     chrome.kill('SIGKILL');
     if (chrome.exitCode === null && chrome.signalCode === null) {
       await Promise.race([
