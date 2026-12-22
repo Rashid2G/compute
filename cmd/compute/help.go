@@ -62,7 +62,7 @@ Supports Firecracker microVMs, QEMU full VMs, and Podman containers.
 Usage:
   compute sandbox list [--runtime <firecracker|qemu|podman>] [--json]
   compute sandbox create [flags]
-  compute sandbox start|stop|save-state|resume|delete <name|id|pattern>...
+  compute sandbox start|stop|pause|save-state|resume|delete <name|id|pattern>...
   compute sandbox protect|unprotect <name|id>
   compute sandbox network-isolation <name|id> <account|isolated>
   compute sandbox migrate <name|id> [--worker <id|name>] [--pool <id|name>] [--start=true|false]
@@ -83,7 +83,7 @@ Commands:
   create                   Create a sandbox (--name, --tier, --vcpus, --memory, --disk, --image, --template, --runtime <firecracker|qemu|podman>, --microvm, --full-vm, --container, --uefi, --iso <path>, --cmd <command>, --network <name>, --ssh-key <name|path>, --ssh-password, --startup-script <script|file|->, --startup-script-file <path>, --command <cmd>, --network-isolation <account|isolated>, --isolated, --protected, --start/--boot).
   start, run               Start one or more sandboxes.
   stop                     Stop one or more sandboxes.
-  save-state, snapshot     Save a running sandbox snapshot.
+  pause, save-state        Pause a running sandbox (Firecracker snapshot or QEMU QMP pause).
   resume                   Resume a sandbox from its snapshot.
   delete, rm               Delete one or more sandboxes.
   protect                  Enable deletion protection on a sandbox.

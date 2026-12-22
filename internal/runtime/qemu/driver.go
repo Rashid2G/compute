@@ -36,6 +36,8 @@ const (
 	metaOVMFVars      = "ovmf_vars"
 	metaStartupScript = "startup_script"
 	metaForce         = "force"
+	metaCloneFromDisk = "clone_from_disk"
+	metaQMPSock       = "qmp_sock"
 )
 
 var (
@@ -406,8 +408,7 @@ func (d *Driver) Kind() runtime.Kind {
 func (d *Driver) Probe(ctx context.Context) runtime.Capabilities {
 	caps := d.cfg.ProbeFunc(ctx)
 	caps.Kind = runtime.KindQEMU
-	// Phase 2 does not implement live VM suspend/resume for QEMU.
-	caps.SupportsSuspend = false
+	caps.SupportsSuspend = true
 	if caps.Features == nil {
 		caps.Features = make(map[string]bool)
 	}
@@ -450,7 +451,13 @@ func (d *Driver) Prepare(ctx context.Context, spec runtime.SandboxSpec) (*runtim
 
 	overlayPath := ""
 	baseRootfs := ""
-	if strings.TrimSpace(spec.RootfsPath) != "" {
+	cloneFromDisk := strings.TrimSpace(spec.Metadata[metaCloneFromDisk])
+	if cloneFromDisk != "" {
+		overlayPath = filepath.Join(dir, "disk.qcow2")
+		if err := d.qcow2.CloneDisk(ctx, cloneFromDisk, overlayPath, spec.DiskSizeMB); err != nil {
+			return nil, fmt.Errorf("clone qcow2 disk: %w", err)
+		}
+	} else if strings.TrimSpace(spec.RootfsPath) != "" {
 		baseRootfs = filepath.Clean(spec.RootfsPath)
 		overlayPath = filepath.Join(dir, "disk.qcow2")
 		if err := d.qcow2.CreateOverlay(ctx, baseRootfs, overlayPath, spec.DiskSizeMB); err != nil {
@@ -502,6 +509,9 @@ func (d *Driver) Prepare(ctx context.Context, spec runtime.SandboxSpec) (*runtim
 
 	meta := make(map[string]string, len(spec.Metadata)+5)
 	for k, v := range spec.Metadata {
+		if k == metaCloneFromDisk {
+			continue
+		}
 		meta[k] = v
 	}
 	meta["vcpus"] = strconv.Itoa(spec.VCPUs)
@@ -886,14 +896,30 @@ func (d *Driver) Stop(ctx context.Context, inst *runtime.SandboxInstance, timeou
 		qc, err := d.cfg.QMPDialFn(qmpCtx, qmpSock)
 		cancel()
 		if err == nil {
-			pdCtx, pdCancel := context.WithTimeout(ctx, minDuration(timeout, 2*time.Second))
-			_ = qc.SystemPowerdown(pdCtx)
-			pdCancel()
-			_ = qc.Close()
+			// Skip ACPI powerdown when vCPUs are already paused since the guest
+			// cannot handle ACPI events while halted; escalate straight to quit.
+			isPaused := false
+			stCtx, stCancel := context.WithTimeout(ctx, time.Second)
+			if qs, qErr := qc.QueryStatus(stCtx); qErr == nil && qs != nil {
+				switch strings.ToLower(qs.Status) {
+				case "paused", "suspended", "inmigrate":
+					isPaused = true
+				}
+			}
+			stCancel()
 
-			if d.waitStopped(proc, pid, timeout) {
-				d.removeProc(inst.ID)
-				return nil
+			if !isPaused {
+				pdCtx, pdCancel := context.WithTimeout(ctx, minDuration(timeout, 2*time.Second))
+				_ = qc.SystemPowerdown(pdCtx)
+				pdCancel()
+				_ = qc.Close()
+
+				if d.waitStopped(proc, pid, timeout) {
+					d.removeProc(inst.ID)
+					return nil
+				}
+			} else {
+				_ = qc.Close()
 			}
 		}
 	}
@@ -1173,14 +1199,96 @@ func (d *Driver) ExportTemplate(ctx context.Context, inst *runtime.SandboxInstan
 	}, nil
 }
 
-// Suspend is unsupported by the QEMU driver in Phase 2.
-func (d *Driver) Suspend(_ context.Context, _ *runtime.SandboxInstance, _ runtime.SuspendDest) (runtime.SuspendResult, error) {
-	return runtime.SuspendResult{}, fmt.Errorf("%w: QEMU suspend is not yet implemented", runtime.ErrUnsupported)
+// Suspend pauses guest vCPU execution via QMP `stop`.
+func (d *Driver) Suspend(ctx context.Context, inst *runtime.SandboxInstance, _ runtime.SuspendDest) (runtime.SuspendResult, error) {
+	if inst == nil || strings.TrimSpace(inst.ID) == "" {
+		return runtime.SuspendResult{}, fmt.Errorf("%w: sandbox instance is required", runtime.ErrInvalidSpec)
+	}
+	qmpSock := d.resolveQMPSock(inst)
+	if qmpSock == "" {
+		return runtime.SuspendResult{}, fmt.Errorf("%w: QMP socket path not configured for %q", runtime.ErrNotFound, inst.ID)
+	}
+	if d.cfg.QMPDialFn == nil {
+		return runtime.SuspendResult{}, fmt.Errorf("%w: QMP dialer not configured", runtime.ErrRuntimeUnavailable)
+	}
+
+	qCtx, cancel := context.WithTimeout(ctx, defaultSocketTimeout)
+	defer cancel()
+
+	qc, err := d.cfg.QMPDialFn(qCtx, qmpSock)
+	if err != nil {
+		return runtime.SuspendResult{}, fmt.Errorf("connect to QEMU QMP socket %q to pause %q: %w", qmpSock, inst.ID, err)
+	}
+	defer func() { _ = qc.Close() }()
+
+	if err := qc.Stop(qCtx); err != nil {
+		return runtime.SuspendResult{}, fmt.Errorf("pause QEMU sandbox %q via QMP stop: %w", inst.ID, err)
+	}
+	return runtime.SuspendResult{}, nil
 }
 
-// Resume is unsupported by the QEMU driver in Phase 2.
-func (d *Driver) Resume(_ context.Context, _ runtime.SandboxSpec, _ runtime.SuspendDest, _ *runtime.NetAttachment) (runtime.RuntimeHandle, error) {
-	return runtime.RuntimeHandle{}, fmt.Errorf("%w: QEMU resume is not yet implemented", runtime.ErrUnsupported)
+// Resume resumes paused guest vCPU execution via QMP `cont`.
+func (d *Driver) Resume(ctx context.Context, spec runtime.SandboxSpec, src runtime.SuspendDest, _ *runtime.NetAttachment) (runtime.RuntimeHandle, error) {
+	if strings.TrimSpace(spec.ID) == "" {
+		return runtime.RuntimeHandle{}, fmt.Errorf("%w: sandbox ID is required", runtime.ErrInvalidSpec)
+	}
+
+	dir := spec.RootDir
+	if dir == "" {
+		dir = src.Dir
+	}
+	if dir == "" && d.cfg.WorkDir != "" {
+		dir = filepath.Join(d.cfg.WorkDir, spec.ID)
+	}
+
+	qmpSock := ""
+	if spec.Metadata != nil {
+		qmpSock = strings.TrimSpace(spec.Metadata[metaQMPSock])
+	}
+	if qmpSock == "" && dir != "" {
+		qmpSock = filepath.Join(dir, "qmp.sock")
+	}
+	if qmpSock == "" {
+		return runtime.RuntimeHandle{}, fmt.Errorf("%w: QMP socket path not configured for %q", runtime.ErrNotFound, spec.ID)
+	}
+	if d.cfg.QMPDialFn == nil {
+		return runtime.RuntimeHandle{}, fmt.Errorf("%w: QMP dialer not configured", runtime.ErrRuntimeUnavailable)
+	}
+
+	qCtx, cancel := context.WithTimeout(ctx, defaultSocketTimeout)
+	defer cancel()
+
+	qc, err := d.cfg.QMPDialFn(qCtx, qmpSock)
+	if err != nil {
+		return runtime.RuntimeHandle{}, fmt.Errorf("connect to QEMU QMP socket %q to resume %q (process may have exited; stop and start the sandbox instead): %w", qmpSock, spec.ID, err)
+	}
+	defer func() { _ = qc.Close() }()
+
+	if err := qc.Cont(qCtx); err != nil {
+		return runtime.RuntimeHandle{}, fmt.Errorf("resume QEMU sandbox %q via QMP cont: %w", spec.ID, err)
+	}
+
+	d.mu.Lock()
+	proc := d.procs[spec.ID]
+	d.mu.Unlock()
+
+	pid := d.resolvePID(&runtime.SandboxInstance{ID: spec.ID, Dir: dir}, proc)
+	serialSock := ""
+	if spec.Metadata != nil {
+		serialSock = strings.TrimSpace(spec.Metadata[metaSerialSock])
+	}
+	if serialSock == "" && dir != "" {
+		serialSock = filepath.Join(dir, "serial.sock")
+	}
+	cid, _ := d.cids.Lookup(spec.ID)
+
+	return runtime.RuntimeHandle{
+		PID:         pid,
+		RuntimeID:   spec.ID,
+		SocketPath:  qmpSock,
+		ConsolePath: serialSock,
+		VsockCID:    cid,
+	}, nil
 }
 
 func (d *Driver) resolveQMPSock(inst *runtime.SandboxInstance) string {

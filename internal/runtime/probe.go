@@ -92,7 +92,7 @@ func ProbeQEMU(bin string) Capabilities {
 	caps := Capabilities{
 		Kind:               KindQEMU,
 		RequiresKVM:        true,
-		SupportsSuspend:    false,
+		SupportsSuspend:    true,
 		SupportsDiskExport: true,
 		SupportsConsole:    true,
 		SupportsBridgeNet:  true,

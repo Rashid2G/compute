@@ -409,6 +409,21 @@ func (c *Client) dispatchRPC(ctx context.Context, req api.WorkerRPCRequest) (int
 			return nil, fmt.Errorf("source_vm_id is required")
 		}
 		cloneReq := vmCreateRequestFromWorkerPayload(payload.Create)
+		if src, gerr := mgr.GetVM(ctx, payload.SourceVMID); gerr == nil && isDriverManagedVM(src) {
+			cloned, err := c.cloneDriverSandbox(ctx, mgr, c.getSandboxService(), src, cloneReq)
+			if err != nil {
+				return nil, err
+			}
+			if payload.Create.AutoStart {
+				started, runErr := c.startDriverSandbox(ctx, mgr, c.getSandboxService(), cloned)
+				if runErr != nil {
+					_ = c.deleteDriverSandbox(context.Background(), mgr, c.getSandboxService(), cloned)
+					return nil, runErr
+				}
+				cloned = started
+			}
+			return cloned, nil
+		}
 		cloned, err := mgr.CloneVM(ctx, payload.SourceVMID, cloneReq)
 		if err != nil {
 			return nil, err
@@ -504,7 +519,7 @@ func (c *Client) dispatchRPC(ctx context.Context, req api.WorkerRPCRequest) (int
 			return nil, fmt.Errorf("invalid vm.save_state payload: %w", err)
 		}
 		if v, gerr := mgr.GetVM(ctx, payload.VMID); gerr == nil && isDriverManagedVM(v) {
-			return nil, fmt.Errorf("%w: save-state/suspend is not supported for %s sandboxes", cruntime.ErrUnsupported, v.Runtime)
+			return c.suspendDriverSandbox(ctx, mgr, c.getSandboxService(), v)
 		}
 		if err := mgr.SaveState(ctx, payload.VMID); err != nil {
 			return nil, err
@@ -517,7 +532,7 @@ func (c *Client) dispatchRPC(ctx context.Context, req api.WorkerRPCRequest) (int
 			return nil, fmt.Errorf("invalid vm.resume payload: %w", err)
 		}
 		if v, gerr := mgr.GetVM(ctx, payload.VMID); gerr == nil && isDriverManagedVM(v) {
-			return nil, fmt.Errorf("%w: resume is not supported for %s sandboxes", cruntime.ErrUnsupported, v.Runtime)
+			return c.resumeDriverSandbox(ctx, mgr, c.getSandboxService(), v)
 		}
 		if err := mgr.ResumeVM(ctx, payload.VMID); err != nil {
 			return nil, err

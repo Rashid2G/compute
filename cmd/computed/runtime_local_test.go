@@ -31,6 +31,8 @@ type stubRuntimeDriver struct {
 	startedIDs    []string
 	stoppedIDs    []string
 	deletedIDs    []string
+	suspendedIDs  []string
+	resumedIDs    []string
 	execReqs      []cruntime.ExecRequest
 	execFn        func(req cruntime.ExecRequest) (cruntime.ExecResult, error)
 }
@@ -42,6 +44,7 @@ func (d *stubRuntimeDriver) Probe(context.Context) cruntime.Capabilities {
 		Kind:               d.kind,
 		Available:          true,
 		Version:            "test-1.0",
+		SupportsSuspend:    d.kind == cruntime.KindQEMU,
 		SupportsDiskExport: true,
 		SupportsConsole:    true,
 		SupportsBridgeNet:  true,
@@ -64,6 +67,7 @@ func (d *stubRuntimeDriver) Prepare(_ context.Context, spec cruntime.SandboxSpec
 	}
 	if d.kind == cruntime.KindQEMU {
 		prep.RootfsPath = filepath.Join(dir, "disk.qcow2")
+		_ = os.WriteFile(prep.RootfsPath, []byte("QFI\xfbstub"), 0o600)
 		prep.SocketPath = filepath.Join(dir, "qmp.sock")
 		prep.ConfigPath = filepath.Join(dir, "cidata.iso")
 		prep.VsockCID = 42
@@ -132,12 +136,30 @@ func (d *stubRuntimeDriver) ExportTemplate(_ context.Context, _ *cruntime.Sandbo
 	return cruntime.ExportResult{}, cruntime.ErrUnsupported
 }
 
-func (d *stubRuntimeDriver) Suspend(_ context.Context, _ *cruntime.SandboxInstance, _ cruntime.SuspendDest) (cruntime.SuspendResult, error) {
-	return cruntime.SuspendResult{}, cruntime.ErrUnsupported
+func (d *stubRuntimeDriver) Suspend(_ context.Context, inst *cruntime.SandboxInstance, _ cruntime.SuspendDest) (cruntime.SuspendResult, error) {
+	if d.kind != cruntime.KindQEMU {
+		return cruntime.SuspendResult{}, cruntime.ErrUnsupported
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.suspendedIDs = append(d.suspendedIDs, inst.ID)
+	return cruntime.SuspendResult{}, nil
 }
 
-func (d *stubRuntimeDriver) Resume(_ context.Context, _ cruntime.SandboxSpec, _ cruntime.SuspendDest, _ *cruntime.NetAttachment) (cruntime.RuntimeHandle, error) {
-	return cruntime.RuntimeHandle{}, cruntime.ErrUnsupported
+func (d *stubRuntimeDriver) Resume(_ context.Context, spec cruntime.SandboxSpec, _ cruntime.SuspendDest, _ *cruntime.NetAttachment) (cruntime.RuntimeHandle, error) {
+	if d.kind != cruntime.KindQEMU {
+		return cruntime.RuntimeHandle{}, cruntime.ErrUnsupported
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.resumedIDs = append(d.resumedIDs, spec.ID)
+	return cruntime.RuntimeHandle{
+		PID:         4242,
+		RuntimeID:   "qemu-" + spec.ID,
+		SocketPath:  spec.Metadata["qmp_sock"],
+		ConsolePath: spec.Metadata["serial_sock"],
+		VsockCID:    42,
+	}, nil
 }
 
 func newMultiRuntimeTestServer(t *testing.T, podmanDrv, qemuDrv *stubRuntimeDriver) (*Server, *httptest.Server, string) {
@@ -414,5 +436,108 @@ func TestResolveLocalQEMUImagePath_ISOValidation(t *testing.T) {
 	}, "ubuntu-24.04-cloudimg")
 	if err != nil || p != "" {
 		t.Fatalf("expected empty path and nil error for valid iso_path, got path=%q err=%v", p, err)
+	}
+}
+
+func TestLocalQEMUCloneAndPauseResume(t *testing.T) {
+	podmanDrv := &stubRuntimeDriver{kind: cruntime.KindPodman}
+	qemuDrv := &stubRuntimeDriver{kind: cruntime.KindQEMU}
+	_, ts, _ := newMultiRuntimeTestServer(t, podmanDrv, qemuDrv)
+
+	// 1. Create and auto-start a QEMU sandbox.
+	resp, err := http.Post(ts.URL+"/api/v1/sandboxes", "application/json", strings.NewReader(`{
+		"name": "qemu-src",
+		"runtime": "qemu",
+		"image": "ubuntu-24.04-cloudimg",
+		"vcpus": 2,
+		"memory_mb": 2048,
+		"disk_mb": 4096,
+		"auto_start": true
+	}`))
+	if err != nil {
+		t.Fatalf("POST qemu create: %v", err)
+	}
+	var srcVM db.VM
+	if err := json.NewDecoder(resp.Body).Decode(&srcVM); err != nil {
+		t.Fatalf("decode srcVM: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 creating qemu-src, got %d", resp.StatusCode)
+	}
+	if srcVM.Runtime != "qemu" || srcVM.Status != db.StatusRunning {
+		t.Fatalf("expected running qemu sandbox, got runtime=%q status=%q", srcVM.Runtime, srcVM.Status)
+	}
+
+	// 2. Clone/replicate the QEMU sandbox with auto_start=true.
+	cloneResp, err := http.Post(ts.URL+"/api/v1/vms/"+srcVM.ID+"/clone", "application/json", strings.NewReader(`{
+		"name": "qemu-clone",
+		"auto_start": true
+	}`))
+	if err != nil {
+		t.Fatalf("POST qemu clone: %v", err)
+	}
+	var clonedVM db.VM
+	if err := json.NewDecoder(cloneResp.Body).Decode(&clonedVM); err != nil {
+		t.Fatalf("decode clonedVM: %v", err)
+	}
+	cloneResp.Body.Close()
+	if cloneResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 cloning qemu-src, got %d", cloneResp.StatusCode)
+	}
+	if clonedVM.Runtime != "qemu" {
+		t.Fatalf("expected cloned sandbox runtime=qemu, got %q", clonedVM.Runtime)
+	}
+	if clonedVM.Status != db.StatusRunning {
+		t.Fatalf("expected cloned QEMU sandbox status=running, got %q", clonedVM.Status)
+	}
+	if len(qemuDrv.preparedSpecs) != 2 {
+		t.Fatalf("expected 2 QEMU Prepare calls (src + clone), got %d", len(qemuDrv.preparedSpecs))
+	}
+	if qemuDrv.preparedSpecs[1].Metadata["clone_from_disk"] != srcVM.DiskPath {
+		t.Fatalf("expected clone_from_disk=%q, got %q", srcVM.DiskPath, qemuDrv.preparedSpecs[1].Metadata["clone_from_disk"])
+	}
+	if len(qemuDrv.startedIDs) != 2 {
+		t.Fatalf("expected 2 QEMU Start calls (src + clone), got %d", len(qemuDrv.startedIDs))
+	}
+
+	// 3. Pause the cloned QEMU sandbox via /pause.
+	pauseResp, err := http.Post(ts.URL+"/api/v1/vms/"+clonedVM.ID+"/pause", "application/json", nil)
+	if err != nil {
+		t.Fatalf("POST qemu pause: %v", err)
+	}
+	var pausedVM db.VM
+	if err := json.NewDecoder(pauseResp.Body).Decode(&pausedVM); err != nil {
+		t.Fatalf("decode pausedVM: %v", err)
+	}
+	pauseResp.Body.Close()
+	if pauseResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 pausing qemu-clone, got %d", pauseResp.StatusCode)
+	}
+	if pausedVM.Status != db.StatusPaused {
+		t.Fatalf("expected status=paused after /pause, got %q", pausedVM.Status)
+	}
+	if len(qemuDrv.suspendedIDs) != 1 || qemuDrv.suspendedIDs[0] != clonedVM.InternalID {
+		t.Fatalf("expected QEMU Suspend for %q, got %v", clonedVM.InternalID, qemuDrv.suspendedIDs)
+	}
+
+	// 4. Resume the paused QEMU sandbox via /resume.
+	resumeResp, err := http.Post(ts.URL+"/api/v1/vms/"+clonedVM.ID+"/resume", "application/json", nil)
+	if err != nil {
+		t.Fatalf("POST qemu resume: %v", err)
+	}
+	var resumedVM db.VM
+	if err := json.NewDecoder(resumeResp.Body).Decode(&resumedVM); err != nil {
+		t.Fatalf("decode resumedVM: %v", err)
+	}
+	resumeResp.Body.Close()
+	if resumeResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 resuming qemu-clone, got %d", resumeResp.StatusCode)
+	}
+	if resumedVM.Status != db.StatusRunning {
+		t.Fatalf("expected status=running after /resume, got %q", resumedVM.Status)
+	}
+	if len(qemuDrv.resumedIDs) != 1 || qemuDrv.resumedIDs[0] != clonedVM.InternalID {
+		t.Fatalf("expected QEMU Resume for %q, got %v", clonedVM.InternalID, qemuDrv.resumedIDs)
 	}
 }
