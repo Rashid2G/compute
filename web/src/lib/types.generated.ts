@@ -941,6 +941,7 @@ export interface WorkerVMCreateRequest {
   auto_start?: boolean;
   image?: string;
   template?: string;
+  clone_from?: string;
   ip_address?: string;
   mac_address?: string;
   public_ip?: boolean | null;
