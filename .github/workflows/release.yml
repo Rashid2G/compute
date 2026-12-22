@@ -57,18 +57,20 @@ jobs:
           echo "tag=${TAG}" >> $GITHUB_OUTPUT
           echo "version=${VERSION}" >> $GITHUB_OUTPUT
           echo "commit=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
+          echo "branch=$(git rev-parse --abbrev-ref HEAD)" >> $GITHUB_OUTPUT
           echo "date=$(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> $GITHUB_OUTPUT
 
       - name: Compile Cross-Platform Binaries
         env:
           VERSION: ${{ steps.vars.outputs.version }}
           GIT_COMMIT: ${{ steps.vars.outputs.commit }}
+          GIT_BRANCH: ${{ steps.vars.outputs.branch }}
           BUILD_DATE: ${{ steps.vars.outputs.date }}
           PKG_VERSION: github.com/Rashid2G/compute/pkg/version
         run: |
           mkdir -p dist
 
-          LDFLAGS="-s -w -X '${PKG_VERSION}.Version=${VERSION}' -X '${PKG_VERSION}.ReleaseName=Compute' -X '${PKG_VERSION}.GitCommit=${GIT_COMMIT}' -X '${PKG_VERSION}.BuildDate=${BUILD_DATE}'"
+          LDFLAGS="-s -w -X '${PKG_VERSION}.Version=${VERSION}' -X '${PKG_VERSION}.ReleaseName=Compute' -X '${PKG_VERSION}.GitCommit=${GIT_COMMIT}' -X '${PKG_VERSION}.GitBranch=${GIT_BRANCH}' -X '${PKG_VERSION}.BuildDate=${BUILD_DATE}'"
 
           # 1. Linux binaries (compute, computed, compute-worker, compute-agent, compute-bench, compute-suite)
           for arch in amd64 arm64; do
