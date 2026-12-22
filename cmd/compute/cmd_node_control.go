@@ -373,12 +373,15 @@ func handleWorkerRollbackCommand(ctx context.Context, client *DaemonClient, args
 	uninstallHost := fs.Bool("uninstall-host", true, "Ask the connected worker to stop its service and remove its unified home directory")
 	keepData := fs.Bool("keep-data", false, "When uninstalling the host, preserve <home>/data (SQLite state, VMs, images)")
 	keepRecord := fs.Bool("keep-record", false, "Keep the revoked worker record in the control plane instead of removing it")
+	yes := fs.Bool("yes", false, "Skip interactive confirmation prompt")
+	fs.BoolVar(yes, "y", false, "Shorthand for --yes")
 	asJSON := fs.Bool("json", false, "Output result as JSON")
 	if err := fs.Parse(reorderFlagsFirst(args, nil)); err != nil {
 		os.Exit(1)
 	}
+	_ = yes
 	if fs.NArg() < 1 {
-		printCommandError("missing required worker ID or name.", "Usage: compute node rollback <id|name> [--uninstall-host=true|false] [--keep-data] [--keep-record] [--json]", "node")
+		printCommandError("missing required worker ID or name.", "Usage: compute node rollback <id|name> [--uninstall-host=true|false] [--keep-data] [--keep-record] [--yes|-y] [--json]", "node")
 	}
 	target := resolveWorkerID(ctx, client, fs.Arg(0))
 	res, err := client.DecommissionWorker(ctx, target, api.WorkerDecommissionRequest{

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -19,14 +20,37 @@ import (
 // account-wide ("all sandboxes") are embedded into every sandbox the account
 // creates and propagated to existing sandboxes.
 func handleKeysCommand(ctx context.Context, client *DaemonClient, args []string) {
+	args, found, jsonVal := extractLeadingJSONFlag(args)
+	if found {
+		globalJSON = jsonVal
+	}
 	if printHelpIfRequested("keys", args) {
 		return
 	}
 	if len(args) == 0 || args[0] == "list" || args[0] == "ls" {
+		var listArgs []string
+		if len(args) > 1 {
+			listArgs = args[1:]
+		}
+		fs := flag.NewFlagSet("keys list", flag.ContinueOnError)
+		fs.SetOutput(os.Stderr)
+		asJSON := fs.Bool("json", false, "Output keys as JSON")
+		if err := fs.Parse(reorderFlagsFirst(listArgs, nil)); err != nil {
+			os.Exit(1)
+		}
 		keys, err := client.ListKeys(ctx)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error listing SSH keys: %v\n", err)
 			os.Exit(1)
+		}
+		if shouldJSON(*asJSON) {
+			if keys == nil {
+				keys = []*db.SSHKey{}
+			}
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(keys)
+			return
 		}
 		if len(keys) == 0 {
 			fmt.Println("No SSH keys saved. Add one with: compute keys add --name <name> --key-file ~/.ssh/id_ed25519.pub")

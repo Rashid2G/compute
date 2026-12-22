@@ -419,7 +419,7 @@ func handleSandboxURL(ctx context.Context, client *DaemonClient, args []string) 
 		}
 	}
 
-	if *asJSON {
+	if shouldJSON(*asJSON) {
 		_ = json.NewEncoder(os.Stdout).Encode(acc)
 		return
 	}

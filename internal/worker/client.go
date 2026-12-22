@@ -113,6 +113,9 @@ func (c *Client) send(ctx context.Context, v interface{}) error {
 
 func (c *Client) buildCapabilities() map[string]interface{} {
 	caps := DetectCapabilities()
+	if ip := DetectUnderlayIP(c.Config.ControlPlaneURL); ip != "" {
+		caps["underlay_ip"] = ip
+	}
 	if c.Config.MaxVCPUs > 0 {
 		caps["max_vcpus"] = c.Config.MaxVCPUs
 	}

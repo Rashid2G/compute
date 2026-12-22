@@ -191,7 +191,33 @@ func handleSandboxCommandWithDefaults(ctx context.Context, client *DaemonClient,
 		execUser := createCmd.String("user", "compute", "User to run the build command as (default: compute)")
 		startNow := createCmd.Bool("start", false, "Immediately boot/start the sandbox after creation")
 		bootNow := createCmd.Bool("boot", false, "Alias for --start")
-		createCmd.Parse(subArgs)
+		asJSON := createCmd.Bool("json", false, "Output result as JSON")
+		createCmd.Parse(reorderFlagsFirst(subArgs, map[string]bool{
+			"name":                true,
+			"tier":                true,
+			"vcpus":               true,
+			"memory":              true,
+			"disk":                true,
+			"image":               true,
+			"template":            true,
+			"clone-from":          true,
+			"runtime":             true,
+			"iso":                 true,
+			"cmd":                 true,
+			"network":             true,
+			"ssh-key":             true,
+			"ssh-password":        true,
+			"network-isolation":   true,
+			"startup-script":      true,
+			"startup-script-file": true,
+			"command":             true,
+			"build-command":       true,
+			"user":                true,
+		}))
+		if strings.TrimSpace(*name) == "" && createCmd.NArg() == 1 {
+			*name = strings.TrimSpace(createCmd.Arg(0))
+		}
+		wantJSON := shouldJSON(*asJSON)
 
 		resolvedRuntime, err := resolveCreateRuntime(*runtimeFlag, *microvmFlag, *fullVMFlag, *containerFlag, defaultRuntime)
 		if err != nil {
@@ -315,63 +341,75 @@ func handleSandboxCommandWithDefaults(ctx context.Context, client *DaemonClient,
 			fmt.Fprintf(os.Stderr, "Error creating sandbox: %v\n", err)
 			os.Exit(1)
 		}
-		protMsg := ""
-		if v.Protected {
-			protMsg = " [protected]"
-		}
-		netMode := v.NetworkIsolation
-		if netMode == "" {
-			netMode = db.NetworkIsolationAccount
-		}
-		rtLabel := v.Runtime
-		if rtLabel == "" {
-			rtLabel = resolvedRuntime
-		}
-		if rtLabel == "" {
-			rtLabel = "firecracker"
-		}
-		fmt.Printf("Sandbox Created: ID=%s Name=%s Runtime=%s IP=%s Status=%s Network=%s%s (vCPUs=%d, RAM=%dMB)\n",
-			v.ID, v.Name, rtLabel, v.IPAddress, v.Status, netMode, protMsg, v.VCPUs, v.MemoryMB)
-		if v.NetworkID != "" {
-			fmt.Printf("Network ID:      %s\n", v.NetworkID)
-		}
-		if v.SSHPasswordEnabled {
-			fmt.Println("SSH auth:        password enabled for compute and root (embedded public keys also accepted)")
-		} else {
-			fmt.Println("SSH auth:        public key only (no SSH password configured)")
-		}
-		if v.StartupScript != "" {
-			fmt.Printf("Startup script:  configured (%d bytes bash script)\n", len(v.StartupScript))
+		if !wantJSON {
+			protMsg := ""
+			if v.Protected {
+				protMsg = " [protected]"
+			}
+			netMode := v.NetworkIsolation
+			if netMode == "" {
+				netMode = db.NetworkIsolationAccount
+			}
+			rtLabel := v.Runtime
+			if rtLabel == "" {
+				rtLabel = resolvedRuntime
+			}
+			if rtLabel == "" {
+				rtLabel = "firecracker"
+			}
+			fmt.Printf("Sandbox Created: ID=%s Name=%s Runtime=%s IP=%s Status=%s Network=%s%s (vCPUs=%d, RAM=%dMB)\n",
+				v.ID, v.Name, rtLabel, v.IPAddress, v.Status, netMode, protMsg, v.VCPUs, v.MemoryMB)
+			if v.NetworkID != "" {
+				fmt.Printf("Network ID:      %s\n", v.NetworkID)
+			}
+			if v.SSHPasswordEnabled {
+				fmt.Println("SSH auth:        password enabled for compute and root (embedded public keys also accepted)")
+			} else {
+				fmt.Println("SSH auth:        public key only (no SSH password configured)")
+			}
+			if v.StartupScript != "" {
+				fmt.Printf("Startup script:  configured (%d bytes bash script)\n", len(v.StartupScript))
+			}
 		}
 
 		if *startNow || *bootNow {
-			fmt.Printf("Booting sandbox %s...\n", v.Name)
+			if !wantJSON {
+				fmt.Printf("Booting sandbox %s...\n", v.Name)
+			}
 			runningVM, err := client.RunVM(ctx, v.ID)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "Error booting sandbox %s: %v\n", v.Name, err)
 				os.Exit(1)
 			}
 			v = runningVM
-			fmt.Printf("Sandbox Started: ID=%s Name=%s IP=%s Status=%s\n",
-				v.ID, v.Name, v.IPAddress, v.Status)
-			if v.Status == db.StatusQueued {
-				printQueuedHint(ctx, client, v)
+			if !wantJSON {
+				fmt.Printf("Sandbox Started: ID=%s Name=%s IP=%s Status=%s\n",
+					v.ID, v.Name, v.IPAddress, v.Status)
+				if v.Status == db.StatusQueued {
+					printQueuedHint(ctx, client, v)
+				}
 			}
 		}
 
 		if *buildCommand != "" {
 			if !(*startNow || *bootNow) {
-				fmt.Printf("Booting sandbox %s for build command execution...\n", v.Name)
+				if !wantJSON {
+					fmt.Printf("Booting sandbox %s for build command execution...\n", v.Name)
+				}
 				runningVM, err := client.RunVM(ctx, v.ID)
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "Error booting sandbox %s: %v\n", v.Name, err)
 					os.Exit(1)
 				}
 				v = runningVM
-				fmt.Printf("Sandbox Started: ID=%s Name=%s IP=%s Status=%s\n",
-					v.ID, v.Name, v.IPAddress, v.Status)
+				if !wantJSON {
+					fmt.Printf("Sandbox Started: ID=%s Name=%s IP=%s Status=%s\n",
+						v.ID, v.Name, v.IPAddress, v.Status)
+				}
 			}
-			fmt.Printf("Executing build command on %s (%s):\n", v.Name, *buildCommand)
+			if !wantJSON {
+				fmt.Printf("Executing build command on %s (%s):\n", v.Name, *buildCommand)
+			}
 			exitCode := 0
 			streamErr := ""
 			err := client.ExecVMStream(ctx, v.ID, vm.ExecRequest{
@@ -379,7 +417,7 @@ func handleSandboxCommandWithDefaults(ctx context.Context, client *DaemonClient,
 				User:    *execUser,
 			}, func(ev vm.ExecStreamEvent) error {
 				if ev.Data != "" {
-					if ev.Stream == "stderr" {
+					if ev.Stream == "stderr" || wantJSON {
 						fmt.Fprint(os.Stderr, ev.Data)
 					} else {
 						fmt.Fprint(os.Stdout, ev.Data)
@@ -404,14 +442,31 @@ func handleSandboxCommandWithDefaults(ctx context.Context, client *DaemonClient,
 				fmt.Fprintf(os.Stderr, "Build command exited with code %d\n", exitCode)
 				os.Exit(exitCode)
 			}
-			fmt.Printf("Build command completed successfully (exit 0).\n")
+			if !wantJSON {
+				fmt.Printf("Build command completed successfully (exit 0).\n")
+			}
+		}
+
+		if wantJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			if err := enc.Encode(v); err != nil {
+				fmt.Fprintf(os.Stderr, "Error encoding JSON: %v\n", err)
+				os.Exit(1)
+			}
 		}
 
 	case "start", "run":
-		if len(subArgs) < 1 {
-			printCommandError("missing required argument for 'sandbox start'.", "Usage: compute sandbox start <name|id|pattern>...", "sandbox")
+		startFS := flag.NewFlagSet(helpKey+" start", flag.ContinueOnError)
+		startFS.SetOutput(os.Stderr)
+		asJSON := startFS.Bool("json", false, "Output result as JSON")
+		if err := startFS.Parse(reorderFlagsFirst(subArgs, nil)); err != nil {
+			os.Exit(1)
 		}
-		targets, err := resolveSandboxTargets(ctx, client, subArgs)
+		if startFS.NArg() < 1 {
+			printCommandError("missing required argument for 'sandbox start'.", "Usage: compute sandbox start <name|id|pattern>... [--json]", "sandbox")
+		}
+		targets, err := resolveSandboxTargets(ctx, client, startFS.Args())
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error resolving sandbox targets: %v\n", err)
 			os.Exit(1)
@@ -433,16 +488,29 @@ func handleSandboxCommandWithDefaults(ctx context.Context, client *DaemonClient,
 		}
 		wg.Wait()
 		hasErr := false
+		started := make([]*db.VM, 0, len(results))
 		for _, res := range results {
 			if res.err != nil {
 				fmt.Fprintf(os.Stderr, "Error starting sandbox %s: %v\n", res.id, res.err)
 				hasErr = true
 			} else if res.v != nil {
-				fmt.Printf("Sandbox Started: ID=%s Name=%s IP=%s Status=%s", res.v.ID, res.v.Name, res.v.IPAddress, res.v.Status)
-				if res.v.PID > 0 {
-					fmt.Printf(" PID=%d", res.v.PID)
+				started = append(started, res.v)
+				if !shouldJSON(*asJSON) {
+					fmt.Printf("Sandbox Started: ID=%s Name=%s IP=%s Status=%s", res.v.ID, res.v.Name, res.v.IPAddress, res.v.Status)
+					if res.v.PID > 0 {
+						fmt.Printf(" PID=%d", res.v.PID)
+					}
+					fmt.Println()
 				}
-				fmt.Println()
+			}
+		}
+		if shouldJSON(*asJSON) {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			if len(started) == 1 && !hasErr {
+				_ = enc.Encode(started[0])
+			} else {
+				_ = enc.Encode(started)
 			}
 		}
 		if hasErr {
@@ -450,10 +518,16 @@ func handleSandboxCommandWithDefaults(ctx context.Context, client *DaemonClient,
 		}
 
 	case "stop":
-		if len(subArgs) < 1 {
-			printCommandError("missing required argument for 'sandbox stop'.", "Usage: compute sandbox stop <name|id|pattern>...", "sandbox")
+		stopFS := flag.NewFlagSet(helpKey+" stop", flag.ContinueOnError)
+		stopFS.SetOutput(os.Stderr)
+		asJSON := stopFS.Bool("json", false, "Output result as JSON")
+		if err := stopFS.Parse(reorderFlagsFirst(subArgs, nil)); err != nil {
+			os.Exit(1)
 		}
-		targets, err := resolveSandboxTargets(ctx, client, subArgs)
+		if stopFS.NArg() < 1 {
+			printCommandError("missing required argument for 'sandbox stop'.", "Usage: compute sandbox stop <name|id|pattern>... [--json]", "sandbox")
+		}
+		targets, err := resolveSandboxTargets(ctx, client, stopFS.Args())
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error resolving sandbox targets: %v\n", err)
 			os.Exit(1)
@@ -475,12 +549,25 @@ func handleSandboxCommandWithDefaults(ctx context.Context, client *DaemonClient,
 		}
 		wg.Wait()
 		hasErr := false
+		stopped := make([]*db.VM, 0, len(results))
 		for _, res := range results {
 			if res.err != nil {
 				fmt.Fprintf(os.Stderr, "Error stopping sandbox %s: %v\n", res.id, res.err)
 				hasErr = true
 			} else if res.v != nil {
-				fmt.Printf("Sandbox Stopped: ID=%s Name=%s Status=%s\n", res.v.ID, res.v.Name, res.v.Status)
+				stopped = append(stopped, res.v)
+				if !shouldJSON(*asJSON) {
+					fmt.Printf("Sandbox Stopped: ID=%s Name=%s Status=%s\n", res.v.ID, res.v.Name, res.v.Status)
+				}
+			}
+		}
+		if shouldJSON(*asJSON) {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			if len(stopped) == 1 && !hasErr {
+				_ = enc.Encode(stopped[0])
+			} else {
+				_ = enc.Encode(stopped)
 			}
 		}
 		if hasErr {
@@ -488,10 +575,16 @@ func handleSandboxCommandWithDefaults(ctx context.Context, client *DaemonClient,
 		}
 
 	case "save-state", "snapshot":
-		if len(subArgs) < 1 {
-			printCommandError("missing required argument for 'sandbox save-state'.", "Usage: compute sandbox save-state <name|id>", "sandbox")
+		snapFS := flag.NewFlagSet(helpKey+" save-state", flag.ContinueOnError)
+		snapFS.SetOutput(os.Stderr)
+		asJSON := snapFS.Bool("json", false, "Output result as JSON")
+		if err := snapFS.Parse(reorderFlagsFirst(subArgs, nil)); err != nil {
+			os.Exit(1)
 		}
-		targets, err := resolveSandboxTargets(ctx, client, subArgs[:1])
+		if snapFS.NArg() < 1 {
+			printCommandError("missing required argument for 'sandbox save-state'.", "Usage: compute sandbox save-state <name|id> [--json]", "sandbox")
+		}
+		targets, err := resolveSandboxTargets(ctx, client, snapFS.Args()[:1])
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error resolving sandbox target: %v\n", err)
 			os.Exit(1)
@@ -501,14 +594,26 @@ func handleSandboxCommandWithDefaults(ctx context.Context, client *DaemonClient,
 			fmt.Fprintf(os.Stderr, "Error saving sandbox state: %v\n", err)
 			os.Exit(1)
 		}
+		if shouldJSON(*asJSON) {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(v)
+			return
+		}
 		fmt.Printf("Sandbox Snapshot Saved: ID=%s Name=%s Status=%s Snapshot=%s\n",
 			v.ID, v.Name, v.Status, v.SnapshotPath)
 
 	case "resume":
-		if len(subArgs) < 1 {
-			printCommandError("missing required argument for 'sandbox resume'.", "Usage: compute sandbox resume <name|id>", "sandbox")
+		resFS := flag.NewFlagSet(helpKey+" resume", flag.ContinueOnError)
+		resFS.SetOutput(os.Stderr)
+		asJSON := resFS.Bool("json", false, "Output result as JSON")
+		if err := resFS.Parse(reorderFlagsFirst(subArgs, nil)); err != nil {
+			os.Exit(1)
 		}
-		targets, err := resolveSandboxTargets(ctx, client, subArgs[:1])
+		if resFS.NArg() < 1 {
+			printCommandError("missing required argument for 'sandbox resume'.", "Usage: compute sandbox resume <name|id> [--json]", "sandbox")
+		}
+		targets, err := resolveSandboxTargets(ctx, client, resFS.Args()[:1])
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error resolving sandbox target: %v\n", err)
 			os.Exit(1)
@@ -518,13 +623,25 @@ func handleSandboxCommandWithDefaults(ctx context.Context, client *DaemonClient,
 			fmt.Fprintf(os.Stderr, "Error resuming sandbox: %v\n", err)
 			os.Exit(1)
 		}
+		if shouldJSON(*asJSON) {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(v)
+			return
+		}
 		fmt.Printf("Sandbox Resumed: ID=%s Name=%s Status=%s\n", v.ID, v.Name, v.Status)
 
 	case "delete", "rm":
-		if len(subArgs) < 1 {
-			printCommandError("missing required argument for 'sandbox delete'.", "Usage: compute sandbox delete <name|id|pattern>...", "sandbox")
+		delFS := flag.NewFlagSet(helpKey+" delete", flag.ContinueOnError)
+		delFS.SetOutput(os.Stderr)
+		asJSON := delFS.Bool("json", false, "Output result as JSON")
+		if err := delFS.Parse(reorderFlagsFirst(subArgs, nil)); err != nil {
+			os.Exit(1)
 		}
-		targets, err := resolveSandboxTargets(ctx, client, subArgs)
+		if delFS.NArg() < 1 {
+			printCommandError("missing required argument for 'sandbox delete'.", "Usage: compute sandbox delete <name|id|pattern>... [--json]", "sandbox")
+		}
+		targets, err := resolveSandboxTargets(ctx, client, delFS.Args())
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error resolving sandbox targets: %v\n", err)
 			os.Exit(1)
@@ -545,12 +662,25 @@ func handleSandboxCommandWithDefaults(ctx context.Context, client *DaemonClient,
 		}
 		wg.Wait()
 		hasErr := false
+		deleted := make([]string, 0, len(results))
 		for _, res := range results {
 			if res.err != nil {
 				fmt.Fprintf(os.Stderr, "Error deleting sandbox %s: %v\n", res.id, res.err)
 				hasErr = true
 			} else {
-				fmt.Printf("Sandbox Deleted: ID=%s\n", res.id)
+				deleted = append(deleted, res.id)
+				if !shouldJSON(*asJSON) {
+					fmt.Printf("Sandbox Deleted: ID=%s\n", res.id)
+				}
+			}
+		}
+		if shouldJSON(*asJSON) {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			if len(deleted) == 1 && !hasErr {
+				_ = enc.Encode(map[string]string{"status": "deleted", "id": deleted[0]})
+			} else {
+				_ = enc.Encode(map[string]interface{}{"status": "deleted", "ids": deleted})
 			}
 		}
 		if hasErr {
@@ -567,15 +697,21 @@ func handleSandboxCommandWithDefaults(ctx context.Context, client *DaemonClient,
 		handleSandboxConsole(context.Background(), client, subArgs)
 
 	case "info", "inspect", "show":
-		if len(subArgs) < 1 {
-			printCommandError("missing required sandbox name or ID.", "Usage: compute sandbox info <name|id|hostname>", helpKey)
+		infoFS := flag.NewFlagSet(helpKey+" info", flag.ContinueOnError)
+		infoFS.SetOutput(os.Stderr)
+		asJSON := infoFS.Bool("json", false, "Output result as JSON")
+		if err := infoFS.Parse(reorderFlagsFirst(subArgs, nil)); err != nil {
+			os.Exit(1)
 		}
-		v, err := resolveSandboxReference(ctx, client, subArgs[0])
+		if infoFS.NArg() < 1 {
+			printCommandError("missing required sandbox name or ID.", "Usage: compute sandbox info <name|id|hostname> [--json]", helpKey)
+		}
+		v, err := resolveSandboxReference(ctx, client, infoFS.Arg(0))
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error inspecting sandbox: %v\n", err)
 			os.Exit(1)
 		}
-		if shouldJSON(false) {
+		if shouldJSON(*asJSON) {
 			enc := json.NewEncoder(os.Stdout)
 			enc.SetIndent("", "  ")
 			if err := enc.Encode(v); err != nil {
@@ -712,12 +848,13 @@ func handleSandboxMigrateCommand(ctx context.Context, client *DaemonClient, args
 	targetWorker := fs.String("worker", "", "Destination worker node ID or name")
 	targetPool := fs.String("pool", "", "Destination worker pool ID or name")
 	startFlag := fs.Bool("start", false, "Start sandbox on target after migration (defaults to keeping current run state)")
+	asJSON := fs.Bool("json", false, "Output result as JSON")
 	_ = fs.Parse(reorderFlagsFirst(args, map[string]bool{
 		"worker": true,
 		"pool":   true,
 	}))
 	if fs.NArg() < 1 {
-		printCommandError("missing required sandbox name or ID.", "Usage: compute sandbox migrate <name|id> [--worker <id|name>] [--pool <id|name>] [--start=true|false]", "sandbox")
+		printCommandError("missing required sandbox name or ID.", "Usage: compute sandbox migrate <name|id> [--worker <id|name>] [--pool <id|name>] [--start=true|false] [--json]", "sandbox")
 	}
 
 	targetRef, err := resolveSandboxReference(ctx, client, fs.Arg(0))
@@ -745,6 +882,12 @@ func handleSandboxMigrateCommand(ctx context.Context, client *DaemonClient, args
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error migrating sandbox %s: %v\n", targetRef.ID, err)
 		os.Exit(1)
+	}
+	if shouldJSON(*asJSON) {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(migrated)
+		return
 	}
 	fmt.Printf("Sandbox %s (%s): migrated to worker %s (pool=%s status=%s)\n",
 		migrated.Name, migrated.ID, migrated.WorkerID, migrated.PoolID, migrated.Status)

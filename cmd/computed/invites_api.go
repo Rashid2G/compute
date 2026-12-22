@@ -1051,7 +1051,7 @@ func (s *Server) handleNodeJoin(w http.ResponseWriter, r *http.Request) {
 		PoolID:              poolID,
 		Role:                "worker",
 		Status:              "joining",
-		UnderlayIP:          workerUnderlayIP(caps),
+		UnderlayIP:          workerUnderlayIPFromRequest(caps, r),
 		Arch:                strings.TrimSpace(req.Arch),
 		TotalVCPUs:          vcpus,
 		TotalMemMB:          memMB,
