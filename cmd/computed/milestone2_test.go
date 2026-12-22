@@ -328,6 +328,16 @@ func TestMilestone2_MultiWorkerPlacementAndRemoteVMLifecycle(t *testing.T) {
 		t.Fatalf("create vm-on-b-2 failed: %d %s", rB2.StatusCode, string(bB2))
 	}
 
+	// Move both workers into the default pool before testing automatic default-pool
+	// bin_pack and least_loaded placement (pool boundaries prevent default-pool
+	// requests from spilling into dedicated custom pools).
+	for _, wid := range []string{wA.id, wB.id} {
+		if wRec, err := h.srv.getStore().GetWorkerNode(context.Background(), wid); err == nil && wRec != nil {
+			wRec.PoolID = "default"
+			_ = h.srv.getStore().SaveWorkerNode(context.Background(), wRec)
+		}
+	}
+
 	// Set policy to bin_pack -> should choose wB (higher utilization)
 	polResp, polBody := doJSONRequest(t, http.MethodPut, h.ts.URL+"/api/v1/scheduler/policy", map[string]interface{}{
 		"strategy": "bin_pack",

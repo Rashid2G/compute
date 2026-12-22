@@ -232,6 +232,13 @@ func (s *Server) handleProjectEnvActions(w http.ResponseWriter, r *http.Request)
 				httpError(w, "project environment not found", http.StatusNotFound)
 				return
 			}
+			if ref := strings.TrimSpace(env.ArtifactRef); ref != "" {
+				if backingVM, vmErr := st.GetVM(ctx, ref); vmErr == nil && backingVM != nil {
+					if exec, execErr := s.executorForVM(backingVM); execErr == nil {
+						_ = exec.DeleteVM(ctx, isAdmin, false, backingVM)
+					}
+				}
+			}
 			if err := st.DeleteProjectEnvironment(ctx, lookupOwner, env.ID); err != nil {
 				httpError(w, err.Error(), http.StatusInternalServerError)
 				return

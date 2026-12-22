@@ -852,12 +852,38 @@ func reorderFlagsFirst(args []string, valueFlags map[string]bool) []string {
 
 // handleDoctorCommand renders the daemon readiness report with remediation.
 func handleDoctorCommand(ctx context.Context, client *DaemonClient, args []string) {
-	_ = args
+	if printHelpIfRequested("doctor", args) {
+		return
+	}
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	asJSON := fs.Bool("json", false, "Output readiness report as JSON")
+	fs.Usage = func() {
+		fmt.Println("Usage: compute doctor [--json]")
+		fmt.Println("\nRun daemon readiness checks and print remediation guidance.")
+		fmt.Println("\nFlags:")
+		fmt.Println("  --json    Output readiness report as JSON")
+	}
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return
+		}
+		os.Exit(2)
+	}
 	report, err := client.GetReadiness(ctx)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: cannot reach the Compute daemon: %v\n", err)
 		fmt.Fprintln(os.Stderr, "Check that the daemon is running and COMPUTE_DAEMON points at it (default 127.0.0.1:18080).")
 		os.Exit(1)
+	}
+	if shouldJSON(*asJSON) {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(report)
+		if !report.OK {
+			os.Exit(1)
+		}
+		return
 	}
 	for _, check := range report.Checks {
 		status := "OK"
@@ -959,15 +985,24 @@ func handleImageCommand(ctx context.Context, client *DaemonClient, args []string
 			os.Exit(1)
 		}
 		fmt.Printf("Image Details: %s\n", img.Name)
-		fmt.Printf("  ID:       %s\n", img.ID)
+		fmt.Printf("  ID:          %s\n", img.ID)
 		kind := img.Kind
 		if kind == "" {
 			kind = "custom"
 		}
-		fmt.Printf("  Kind:     %s\n", kind)
-		fmt.Printf("  Status:   %s\n", img.Status)
-		fmt.Printf("  Size:     %d MB\n", img.SizeMB)
-		fmt.Printf("  Packages: %s\n", strings.Join(img.Packages, ", "))
+		fmt.Printf("  Kind:        %s\n", kind)
+		fmt.Printf("  Status:      %s\n", img.Status)
+		fmt.Printf("  Size:        %d MB\n", img.SizeMB)
+		if img.BaseImage != "" {
+			fmt.Printf("  Base Image:  %s\n", img.BaseImage)
+		}
+		if img.Description != "" {
+			fmt.Printf("  Description: %s\n", img.Description)
+		}
+		if img.CreatedAt != "" {
+			fmt.Printf("  Created At:  %s\n", img.CreatedAt)
+		}
+		fmt.Printf("  Packages:    %s\n", strings.Join(img.Packages, ", "))
 
 	case "delete", "rm":
 		if len(args) < 2 {

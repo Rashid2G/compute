@@ -201,7 +201,7 @@ printf '\n==> Shell syntax\n'
 if [ ! -x "scripts/install.sh" ]; then
     say_fail "scripts/install.sh is missing or not executable"
 fi
-for script in scripts/install.sh scripts/preflight.sh scripts/host-prepare.sh scripts/setup-host.sh scripts/build-kernel.sh scripts/build-rootfs.sh scripts/build-rootfs-chroot.sh scripts/validate-compose.sh; do
+for script in scripts/install.sh scripts/preflight.sh scripts/host-prepare.sh scripts/setup-host.sh scripts/build-kernel.sh scripts/build-rootfs.sh scripts/build-rootfs-chroot.sh scripts/validate-compose.sh scripts/clean.sh scripts/smoke-deploy.sh; do
     if [ -f "${script}" ] && bash -n "${script}"; then
         say_ok "bash -n ${script}"
     fi

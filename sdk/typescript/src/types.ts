@@ -2,6 +2,8 @@ export type NetworkIsolationMode = 'account' | 'isolated';
 
 export interface SandboxCreateOptions {
   template?: string;
+  image?: string;
+  runtime?: string;
   tier?: '1vcpu' | '2vcpu' | '4vcpu' | string;
   vcpus?: number;
   memoryMb?: number;

@@ -355,8 +355,15 @@ func (s *Server) handleGetTask(w http.ResponseWriter, r *http.Request) {
 		httpError(w, "task not found", http.StatusNotFound)
 		return
 	}
+	out := *rec
+	if out.Succeeded == nil {
+		out.Succeeded = []string{}
+	}
+	if out.Failed == nil {
+		out.Failed = []api.BulkVMItemError{}
+	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(rec)
+	json.NewEncoder(w).Encode(&out)
 }
 
 // headerSafe makes an error message safe for use as an HTTP header value.

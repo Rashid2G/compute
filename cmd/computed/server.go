@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -931,7 +932,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/v1/setup/bootstrap", s.wrapAuth(s.handleSetupBootstrap))
 	s.mux.HandleFunc("/api/v1/version", s.handleVersion)
 	s.mux.HandleFunc("/api/v1/serve/authorize", s.wrapAuth(s.handleServeAuthorize))
-	s.mux.HandleFunc("/api/v1/stats", s.handleStats)
+	s.mux.HandleFunc("/api/v1/stats", s.wrapAuth(s.handleStats))
 	s.mux.HandleFunc("/api/v1/tiers", s.handleTiers)
 	s.mux.HandleFunc("/api/v1/capabilities", s.wrapAuth(s.handleCapabilities))
 
@@ -941,6 +942,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/v1/auth/login", s.handleAuthLogin)
 	s.mux.HandleFunc("/api/v1/auth/logout", s.handleAuthLogout)
 	s.mux.HandleFunc("/api/v1/auth/me", s.wrapAuth(s.handleAuthMe))
+	s.mux.HandleFunc("/api/v1/auth/whoami", s.wrapAuth(s.handleAuthMe))
 	s.mux.HandleFunc("/api/v1/auth/keys", s.wrapAuth(s.handleAuthKeys))
 	s.mux.HandleFunc("/api/v1/auth/keys/", s.wrapAuth(s.handleAuthKeyActions))
 	s.mux.HandleFunc("/api/v1/users", s.wrapAuth(s.handleUsers))
@@ -985,6 +987,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/v1/templates/", s.wrapAuth(s.handleTemplateActions))
 	s.mux.HandleFunc("/api/v1/keys", s.wrapAuth(s.handleKeys))
 	s.mux.HandleFunc("/api/v1/keys/", s.wrapAuth(s.handleKeyActions))
+	s.mux.HandleFunc("/api/v1/ssh-keys", s.wrapAuth(s.handleKeys))
+	s.mux.HandleFunc("/api/v1/ssh-keys/", s.wrapAuth(s.handleKeyActions))
 	s.mux.HandleFunc("/api/v1/ws", s.wrapAuth(s.handleWS))
 	s.mux.HandleFunc("/api/v1/worker/connect", s.handleWorkerConnect)
 	s.mux.HandleFunc("/api/v1/worker-tokens", s.wrapAuth(s.handleWorkerTokens))
@@ -1164,8 +1168,27 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.ingressProxy.ServeHTTP(w, r)
 		return
 	}
+	if r.Header.Get("Upgrade") == "" {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+	}
 	if strings.HasPrefix(r.URL.Path, "/api/") && r.Header.Get("Upgrade") == "" {
 		w.Header().Set("Content-Type", "application/json")
+		// Reject explicitly unsupported non-JSON Content-Type on JSON API mutation routes.
+		if (r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch) && r.ContentLength > 0 {
+			ct := strings.ToLower(strings.TrimSpace(strings.Split(r.Header.Get("Content-Type"), ";")[0]))
+			pathLower := strings.ToLower(r.URL.Path)
+			isBinaryOrWebhook := strings.Contains(pathLower, "/files") ||
+				strings.Contains(pathLower, "/upload") ||
+				strings.Contains(pathLower, "/import") ||
+				strings.Contains(pathLower, "/webhooks") ||
+				strings.Contains(pathLower, "/github")
+			if ct != "" && ct != "application/json" && !strings.HasSuffix(ct, "+json") && !isBinaryOrWebhook {
+				httpError(w, fmt.Sprintf("unsupported media type %q: expected application/json", ct), http.StatusUnsupportedMediaType)
+				return
+			}
+		}
 	}
 
 	// Rate limiting on API routes
@@ -1973,10 +1996,34 @@ func (s *Server) handleVMs(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(vms)
 
 	case http.MethodPost:
+		rawBody, readErr := io.ReadAll(r.Body)
+		if readErr != nil {
+			httpError(w, "invalid request payload: "+readErr.Error(), http.StatusBadRequest)
+			return
+		}
 		var req vm.CreateRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := json.Unmarshal(rawBody, &req); err != nil {
 			httpError(w, "invalid request payload: "+err.Error(), http.StatusBadRequest)
 			return
+		}
+		var rawFields map[string]json.RawMessage
+		if json.Unmarshal(rawBody, &rawFields) == nil {
+			if _, has := rawFields["vcpus"]; has && req.VCPUs <= 0 {
+				httpError(w, fmt.Sprintf("invalid vcpus '%d': must be greater than 0", req.VCPUs), http.StatusBadRequest)
+				return
+			}
+			if _, has := rawFields["memory_mb"]; has && req.MemoryMB <= 0 {
+				httpError(w, fmt.Sprintf("invalid memory_mb '%d': must be greater than 0", req.MemoryMB), http.StatusBadRequest)
+				return
+			}
+			if _, has := rawFields["disk_mb"]; has && req.DiskMB <= 0 {
+				httpError(w, fmt.Sprintf("invalid disk_mb '%d': must be greater than 0", req.DiskMB), http.StatusBadRequest)
+				return
+			}
+			if _, has := rawFields["disk_gb"]; has && req.DiskGB <= 0 {
+				httpError(w, fmt.Sprintf("invalid disk_gb '%d': must be greater than 0", req.DiskGB), http.StatusBadRequest)
+				return
+			}
 		}
 		ownerID, isAdmin, ok := s.authorizeCreateRequest(w, r, &req)
 		if !ok {
@@ -2410,6 +2457,10 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 		if s.rejectIfVMMigrating(w, r, &v) {
 			return
 		}
+		if v.Status != db.StatusPaused {
+			httpError(w, fmt.Sprintf("sandbox %q cannot be resumed from status %q (must be paused)", displayName, v.Status), http.StatusConflict)
+			return
+		}
 		_, isAdmin := s.currentOwnerID(r)
 		actor := getActor(r)
 		op, opErr := s.createOperation(ctx, operationSpec{
@@ -2721,7 +2772,11 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 			httpError(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		json.NewEncoder(w).Encode(updated)
+		if updated == nil {
+			json.NewEncoder(w).Encode(map[string]interface{}{"status": "ok", "protected": true})
+			return
+		}
+		s.encodeVM(w, updated)
 
 	case "unprotect":
 		actor := getActor(r)
@@ -2741,7 +2796,11 @@ func (s *Server) handleVMActions(w http.ResponseWriter, r *http.Request) {
 			httpError(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		json.NewEncoder(w).Encode(updated)
+		if updated == nil {
+			json.NewEncoder(w).Encode(map[string]interface{}{"status": "ok", "protected": false})
+			return
+		}
+		s.encodeVM(w, updated)
 
 	case "reconcile-ssh", "reconcile":
 		syncErr, disconnected := runDetachedErr(r, func(bgCtx context.Context) error {
@@ -2934,6 +2993,10 @@ func (s *Server) handleImages(w http.ResponseWriter, r *http.Request) {
 			if writeResourceLimitError(w, r, err) {
 				return
 			}
+			if strings.Contains(strings.ToLower(err.Error()), "already exists") {
+				httpError(w, err.Error(), http.StatusConflict)
+				return
+			}
 			httpError(w, err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -3008,6 +3071,23 @@ func (s *Server) handleImageActions(w http.ResponseWriter, r *http.Request) {
 	case http.MethodDelete:
 		if !s.hasLocalRuntime() {
 			httpError(w, s.errLocalRuntimeUnavailable().Error(), http.StatusNotImplemented)
+			return
+		}
+		defaultRootfs := s.cfg.Images.DefaultRootfs
+		if s.vmMgr.GetStorageManager() != nil {
+			defaultRootfs = s.vmMgr.GetStorageManager().GetConfig().DefaultRootfs
+		}
+		if defaultRootfs == "" {
+			defaultRootfs = config.DefaultRootfsName
+		}
+		cleanBaseName := strings.TrimSuffix(defaultRootfs, ".ext4")
+		if strings.EqualFold(nameOrID, cleanBaseName) ||
+			strings.EqualFold(nameOrID, "ubuntu-24") ||
+			strings.EqualFold(nameOrID, "ubuntu-24.04") ||
+			strings.EqualFold(nameOrID, "ubuntu-2404") ||
+			strings.EqualFold(nameOrID, "ubuntu") ||
+			strings.EqualFold(nameOrID, "img-base-ubuntu-24") {
+			httpError(w, "built-in base image cannot be deleted", http.StatusConflict)
 			return
 		}
 		img, err := s.resolveAccessibleImage(ctx, r, nameOrID)
@@ -3114,6 +3194,10 @@ func (s *Server) handleTemplates(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Compute-Operation-ID", op.ID)
 		if err != nil {
 			if writeResourceLimitError(w, r, err) {
+				return
+			}
+			if strings.Contains(strings.ToLower(err.Error()), "already exists") {
+				httpError(w, err.Error(), http.StatusConflict)
 				return
 			}
 			httpError(w, err.Error(), http.StatusBadRequest)
@@ -3299,6 +3383,10 @@ func (s *Server) handleTemplateActions(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Compute-Operation-ID", op.ID)
 		if err != nil {
 			if writeResourceLimitError(w, r, err) {
+				return
+			}
+			if strings.Contains(strings.ToLower(err.Error()), "already exists") {
+				httpError(w, err.Error(), http.StatusConflict)
 				return
 			}
 			httpError(w, err.Error(), http.StatusBadRequest)
@@ -3955,15 +4043,20 @@ func (s *Server) handleKeys(w http.ResponseWriter, r *http.Request) {
 		_, _ = rand.Read(b)
 		keyID := fmt.Sprintf("ssh_%s", hex.EncodeToString(b))
 
-		// The first key an account saves becomes its default automatically so
-		// new sandboxes embed it without any extra configuration.
-		isDefault := req.IsDefault
-		if !isDefault {
-			existing, err := s.getStore().ListSSHKeys(r.Context(), ownerID)
-			if err != nil {
-				http.Error(w, fmt.Sprintf(`{"error":"failed to list keys: %v"}`, err), http.StatusInternalServerError)
+		// Enforce unique SSH key names per account and make the first key default.
+		existing, err := s.getStore().ListSSHKeys(r.Context(), ownerID)
+		if err != nil {
+			http.Error(w, fmt.Sprintf(`{"error":"failed to list keys: %v"}`, err), http.StatusInternalServerError)
+			return
+		}
+		for _, k := range existing {
+			if k != nil && strings.EqualFold(strings.TrimSpace(k.Name), req.Name) {
+				httpError(w, fmt.Sprintf("SSH key with name %q already exists", req.Name), http.StatusConflict)
 				return
 			}
+		}
+		isDefault := req.IsDefault
+		if !isDefault {
 			isDefault = len(existing) == 0
 		}
 
@@ -4007,7 +4100,14 @@ func (s *Server) handleKeys(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleKeyActions(w http.ResponseWriter, r *http.Request) {
-	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/v1/keys/"), "/")
+	rest := r.URL.Path
+	switch {
+	case strings.HasPrefix(rest, "/api/v1/ssh-keys/"):
+		rest = strings.TrimPrefix(rest, "/api/v1/ssh-keys/")
+	default:
+		rest = strings.TrimPrefix(rest, "/api/v1/keys/")
+	}
+	rest = strings.Trim(rest, "/")
 	parts := strings.Split(rest, "/")
 	idOrName := ""
 	if len(parts) > 0 {
@@ -4822,22 +4922,40 @@ func (s *Server) handleVMSSH(w http.ResponseWriter, r *http.Request, vmID string
 		if err := session.RequestPty(termType, rows, cols, modes); err != nil {
 			errMsg := fmt.Sprintf("\r\n\x1b[31;1m[Compute PTY Allocation Failed]\x1b[0m %v\r\n", err)
 			_ = safeWrite(websocket.MessageText, []byte(errMsg))
+			sendExit(255)
+			_ = wsConn.Close(websocket.StatusNormalClosure, "pty failed")
 			return
 		}
 	}
 
 	stdinPipe, err := session.StdinPipe()
 	if err != nil {
+		sendExit(255)
+		_ = wsConn.Close(websocket.StatusNormalClosure, "stdin pipe failed")
 		return
 	}
-	defer stdinPipe.Close()
+	var stdinMu sync.Mutex
+	var stdinClosed bool
+	closeStdin := func() {
+		stdinMu.Lock()
+		defer stdinMu.Unlock()
+		if !stdinClosed {
+			stdinClosed = true
+			_ = stdinPipe.Close()
+		}
+	}
+	defer closeStdin()
 
 	stdoutPipe, err := session.StdoutPipe()
 	if err != nil {
+		sendExit(255)
+		_ = wsConn.Close(websocket.StatusNormalClosure, "stdout pipe failed")
 		return
 	}
 	stderrPipe, err := session.StderrPipe()
 	if err != nil {
+		sendExit(255)
+		_ = wsConn.Close(websocket.StatusNormalClosure, "stderr pipe failed")
 		return
 	}
 
@@ -4849,6 +4967,8 @@ func (s *Server) handleVMSSH(w http.ResponseWriter, r *http.Request, vmID string
 	if err != nil {
 		errMsg := fmt.Sprintf("\r\n\x1b[31;1m[Compute Exec Failed]\x1b[0m %v\r\n", err)
 		_ = safeWrite(websocket.MessageText, []byte(errMsg))
+		sendExit(255)
+		_ = wsConn.Close(websocket.StatusNormalClosure, "exec failed")
 		return
 	}
 
@@ -4866,7 +4986,6 @@ func (s *Server) handleVMSSH(w http.ResponseWriter, r *http.Request, vmID string
 				}
 			}
 			if rErr != nil {
-				cancel()
 				return
 			}
 		}
@@ -4874,12 +4993,17 @@ func (s *Server) handleVMSSH(w http.ResponseWriter, r *http.Request, vmID string
 	go pipeOutput(stdoutPipe)
 	go pipeOutput(stderrPipe)
 
-	// Inbound loop: WebSocket -> SSH stdin / resize
+	var sessionDone atomic.Bool
+
+	// Inbound loop: WebSocket -> SSH stdin / resize / eof
 	go func() {
-		defer cancel()
 		for {
 			msgType, data, rErr := wsConn.Read(ctx)
 			if rErr != nil {
+				closeStdin()
+				if !sessionDone.Load() {
+					_ = session.Close()
+				}
 				return
 			}
 			if msgType == websocket.MessageText && len(data) > 0 && data[0] == '{' {
@@ -4888,20 +5012,35 @@ func (s *Server) handleVMSSH(w http.ResponseWriter, r *http.Request, vmID string
 					Cols int    `json:"cols"`
 					Rows int    `json:"rows"`
 				}
-				if jErr := json.Unmarshal(data, &ctrl); jErr == nil && ctrl.Type == "resize" {
-					if usePTY && ctrl.Cols > 0 && ctrl.Rows > 0 {
-						_ = session.WindowChange(ctrl.Rows, ctrl.Cols)
+				if jErr := json.Unmarshal(data, &ctrl); jErr == nil {
+					switch ctrl.Type {
+					case "resize":
+						if usePTY && ctrl.Cols > 0 && ctrl.Rows > 0 {
+							_ = session.WindowChange(ctrl.Rows, ctrl.Cols)
+						}
+						continue
+					case "eof":
+						closeStdin()
+						continue
 					}
-					continue
 				}
 			}
-			if _, wErr := stdinPipe.Write(data); wErr != nil {
+			stdinMu.Lock()
+			if stdinClosed {
+				stdinMu.Unlock()
+				return
+			}
+			_, wErr := stdinPipe.Write(data)
+			stdinMu.Unlock()
+			if wErr != nil {
 				return
 			}
 		}
 	}()
 
 	waitErr := session.Wait()
+	sessionDone.Store(true)
+	closeStdin()
 	// Flush all buffered stdout/stderr before signalling exit so the client
 	// never loses the tail of a short command.
 	outWG.Wait()
@@ -4917,7 +5056,12 @@ func (s *Server) handleVMSSH(w http.ResponseWriter, r *http.Request, vmID string
 		"type": "exit",
 		"code": exitCode,
 	})
-	_ = safeWrite(websocket.MessageText, exitMsg)
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer closeCancel()
+	writeMu.Lock()
+	_ = wsConn.Write(closeCtx, websocket.MessageText, exitMsg)
+	writeMu.Unlock()
+	cancel()
 	_ = wsConn.Close(websocket.StatusNormalClosure, fmt.Sprintf("exit %d", exitCode))
 }
 

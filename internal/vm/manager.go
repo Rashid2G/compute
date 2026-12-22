@@ -857,7 +857,7 @@ type CreateRequest struct {
 	Name             string         `json:"name"`
 	OwnerID          string         `json:"owner_id,omitempty"`
 	Tier             string         `json:"tier,omitempty"`      // "1vcpu", "2vcpu", "4vcpu" (or "micro", "small", "medium")
-	VCPUs            int            `json:"vcpus"`               // 1, 2, or 4
+	VCPUs            int            `json:"vcpus,omitempty"`     // 1, 2, or 4
 	MemoryMB         int            `json:"memory_mb,omitempty"` // Optional: default 2048, 4096, 8192
 	DiskMB           int            `json:"disk_mb,omitempty"`   // 51200 (50GB) or 102400 (100GB)
 	DiskGB           int            `json:"disk_gb,omitempty"`   // Optional convenience override in GB
@@ -1619,7 +1619,7 @@ func (m *Manager) CreateVM(ctx context.Context, req CreateRequest) (*db.VM, erro
 				req.MemoryMB = 8192
 			}
 		default:
-			return nil, fmt.Errorf("disk space issue: invalid tier '%s': supported tiers are '1vcpu', '2vcpu', or '4vcpu'", req.Tier)
+			return nil, fmt.Errorf("invalid tier '%s': supported tiers are '1vcpu', '2vcpu', or '4vcpu'", req.Tier)
 		}
 	}
 
@@ -1647,7 +1647,7 @@ func (m *Manager) CreateVM(ctx context.Context, req CreateRequest) (*db.VM, erro
 	var normErr error
 	vcpus, memoryMB, diskMB, normErr = config.ValidateAndNormalizeSpecs(vcpus, memoryMB, diskMB)
 	if normErr != nil {
-		return nil, fmt.Errorf("disk space issue: %w", normErr)
+		return nil, normErr
 	}
 
 	imageName := req.Image
@@ -2168,7 +2168,10 @@ func (m *Manager) RunVM(ctx context.Context, vmID string) error {
 
 	vm, err := m.getVMUnsafe(ctx, vmID)
 	if err != nil || vm == nil {
-		return fmt.Errorf("vm %s not found: %w", vmID, err)
+		if err != nil {
+			return fmt.Errorf("vm %s not found: %w", vmID, err)
+		}
+		return fmt.Errorf("vm %s not found", vmID)
 	}
 
 	vm.DesiredRunning = true
@@ -3201,7 +3204,10 @@ func (m *Manager) resumeVMCore(ctx context.Context, vmID string) (*db.VM, bool, 
 
 	vm, err := m.getVMUnsafe(ctx, vmID)
 	if err != nil || vm == nil {
-		return nil, false, "", 0, fmt.Errorf("vm %s not found: %w", vmID, err)
+		if err != nil {
+			return nil, false, "", 0, fmt.Errorf("vm %s not found: %w", vmID, err)
+		}
+		return nil, false, "", 0, fmt.Errorf("vm %s not found", vmID)
 	}
 
 	if vm.SnapshotPath == "" || vm.MemFilePath == "" {
@@ -3564,7 +3570,10 @@ func (m *Manager) stopVMUnlocked(ctx context.Context, vmID string, skipReconcile
 	m.CancelVMExecs(vmID)
 	vm, err := m.getVMUnsafe(ctx, vmID)
 	if err != nil || vm == nil {
-		return fmt.Errorf("vm %s not found: %w", vmID, err)
+		if err != nil {
+			return fmt.Errorf("vm %s not found: %w", vmID, err)
+		}
+		return fmt.Errorf("vm %s not found", vmID)
 	}
 	m.CancelVMExecs(vm.ID, vm.InternalID, vm.Name)
 
@@ -4334,7 +4343,10 @@ func (m *Manager) UpdateVMConfig(ctx context.Context, vmID string, req UpdateVMC
 
 	vm, err := m.getVMUnsafe(ctx, vmID)
 	if err != nil || vm == nil {
-		return nil, fmt.Errorf("vm %s not found: %w", vmID, err)
+		if err != nil {
+			return nil, fmt.Errorf("vm %s not found: %w", vmID, err)
+		}
+		return nil, fmt.Errorf("vm %s not found", vmID)
 	}
 
 	var nextNetworkIsolation string

@@ -13,6 +13,7 @@
 #
 # Options:
 #   --native        Also clean native state under /var/lib/compute and ~/.compute
+#   --dry-run       Show what would be removed without deleting anything
 #   -h, --help      Show this help message
 #   -y, --yes       Non-interactive mode (proceed without confirmation)
 #   -f, --force     Force execution without warnings
@@ -45,6 +46,10 @@ fi
 safe_rm() {
     for target in "$@"; do
         [ -e "${target}" ] || [ -L "${target}" ] || continue
+        if [ "${DRY_RUN}" -eq 1 ]; then
+            echo "  [dry-run] would remove: ${target}"
+            continue
+        fi
         if rm -rf "${target}" 2>/dev/null; then
             :
         elif [ -n "${SUDO}" ]; then
@@ -54,12 +59,13 @@ safe_rm() {
 }
 
 show_help() {
-    sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 TARGET=""
 FORCE=0
 CLEAN_NATIVE=0
+DRY_RUN=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -77,6 +83,10 @@ while [ $# -gt 0 ]; do
             ;;
         --native)
             CLEAN_NATIVE=1
+            shift
+            ;;
+        --dry-run)
+            DRY_RUN=1
             shift
             ;;
         -y|--yes|-f|--force)
@@ -102,10 +112,10 @@ fi
 
 clean_binaries_and_build() {
     echo "==> Cleaning binaries and build artifacts..."
-    rm -rf bin/ dist/ coverage.out coverage*.out benchmark-results.json benchmark-*.json
-    rm -f compute computed compute-worker compute-bench
-    rm -f *.test
-    rm -rf web/dist web/tsconfig.tsbuildinfo *.tsbuildinfo
+    safe_rm bin/ dist/ coverage.out coverage*.out benchmark-results.json benchmark-*.json
+    safe_rm compute computed compute-worker compute-bench compute-agent
+    safe_rm ./*.test
+    safe_rm web/dist web/tsconfig.tsbuildinfo ./*.tsbuildinfo
     echo "  [OK] Binaries, test coverage, and build output removed."
 }
 
@@ -195,8 +205,8 @@ clean_network() {
 clean_runtime_state() {
     echo "==> Cleaning runtime VM state, databases, disks, sockets, and logs..."
     safe_rm vms/ snapshots/ disks/ srv-jailer/
-    safe_rm *.sock *.pid *.tmp *.log
-    safe_rm *.db *.db-shm *.db-wal
+    safe_rm ./compute*.sock ./compute*.pid ./computed*.log ./compute-worker*.log
+    safe_rm ./state.db ./state.db-shm ./state.db-wal ./compute.db ./compute.db-shm ./compute.db-wal ./audit.db ./audit.db-shm ./audit.db-wal
 
     if [ -d "${DATA_DIR}" ]; then
         safe_rm "${DATA_DIR}/vms"
@@ -243,6 +253,18 @@ clean_runtime_state() {
 echo "==================================================================="
 echo "  Compute Project Cleanup: [${TARGET}]"
 echo "==================================================================="
+
+if [ "${TARGET}" != "clean" ] && [ "${FORCE}" -eq 0 ] && [ "${DRY_RUN}" -eq 0 ] && [ -t 0 ]; then
+    printf "This will stop Compute processes and remove runtime state (%s). Continue? [y/N] " "${TARGET}"
+    read -r reply
+    case "${reply}" in
+        y|Y|yes|YES) ;;
+        *)
+            echo "Aborted."
+            exit 0
+            ;;
+    esac
+fi
 
 case "${TARGET}" in
     clean)

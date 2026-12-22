@@ -946,6 +946,10 @@ fi
 if [ -n "${GENERATED_ADMIN_PASSWORD}" ]; then
     echo "  Admin Login:   admin / ${GENERATED_ADMIN_PASSWORD}"
     echo "                 (saved to ${ENV_FILE} with mode 0600)"
+elif [ -n "${COMPUTE_ADMIN_PASSWORD:-}" ]; then
+    echo "  Admin Login:   admin / (configured via COMPUTE_ADMIN_PASSWORD)"
+elif [ -f "${ENV_FILE}" ] && grep -qE '^COMPUTE_ADMIN_PASSWORD=.+' "${ENV_FILE}" 2>/dev/null; then
+    echo "  Admin Login:   admin / (configured in ${ENV_FILE})"
 elif [ "${EXPOSE_NETWORK}" -eq 0 ]; then
     echo "  Admin Login:   admin / admin (local-only default)"
 fi

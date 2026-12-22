@@ -258,6 +258,37 @@ func (s *Server) validateCreateItem(ctx context.Context, r *http.Request, ownerI
 	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(req.Name)), "job-") {
 		return &httpStatusError{code: http.StatusBadRequest, err: errors.New("name prefix 'job-' is reserved for ephemeral CI jobs")}
 	}
+	if req.VCPUs < 0 {
+		return &httpStatusError{code: http.StatusBadRequest, err: fmt.Errorf("invalid vcpus '%d': must be greater than 0", req.VCPUs)}
+	}
+	if req.MemoryMB < 0 {
+		return &httpStatusError{code: http.StatusBadRequest, err: fmt.Errorf("invalid memory_mb '%d': must be greater than 0", req.MemoryMB)}
+	}
+	if req.DiskMB < 0 || req.DiskGB < 0 {
+		return &httpStatusError{code: http.StatusBadRequest, err: errors.New("invalid disk size: must be greater than 0")}
+	}
+	if tier := strings.ToLower(strings.TrimSpace(req.Tier)); tier != "" {
+		switch tier {
+		case "1vcpu", "1", "micro", "dev", "2vcpu", "2", "small", "standard", "4vcpu", "4", "medium", "compute", "default":
+		default:
+			return &httpStatusError{code: http.StatusBadRequest, err: fmt.Errorf("invalid tier '%s': supported tiers are '1vcpu', '2vcpu', or '4vcpu'", req.Tier)}
+		}
+	}
+	rtKindPre, rtErrPre := cruntime.NormalizeKind(req.Runtime)
+	if rtErrPre != nil {
+		return &httpStatusError{code: http.StatusBadRequest, err: rtErrPre}
+	}
+	{
+		checkVCPUs := req.VCPUs
+		checkMem := req.MemoryMB
+		checkDisk := req.DiskMB
+		if checkDisk <= 0 && req.DiskGB > 0 {
+			checkDisk = req.DiskGB * 1024
+		}
+		if _, _, _, specErr := config.ValidateAndNormalizeSpecsForRuntime(string(rtKindPre), checkVCPUs, checkMem, checkDisk); specErr != nil {
+			return &httpStatusError{code: http.StatusBadRequest, err: specErr}
+		}
+	}
 	if isAdmin {
 		if strings.TrimSpace(req.OwnerID) == "" {
 			req.OwnerID = ownerID
@@ -304,6 +335,9 @@ func (s *Server) validateCreateItem(ctx context.Context, r *http.Request, ownerI
 			return &httpStatusError{code: http.StatusNotFound, err: errors.New("template not found")}
 		}
 		req.Template = templateIdentifier(tpl)
+		if strings.TrimSpace(req.WorkerID) == "" && s.hasLocalRuntime() {
+			req.WorkerID = "nod_host_local"
+		}
 	}
 	rtKind, rtErr := cruntime.NormalizeKind(req.Runtime)
 	if rtErr != nil {
@@ -321,8 +355,14 @@ func (s *Server) validateCreateItem(ctx context.Context, r *http.Request, ownerI
 		if req.Image != "" {
 			if img, err := s.resolveAccessibleImage(ctx, r, req.Image); err == nil && img != nil {
 				req.Image = imageIdentifier(img)
+				if strings.TrimSpace(req.WorkerID) == "" && s.hasLocalRuntime() {
+					req.WorkerID = "nod_host_local"
+				}
 			} else if tpl, tplErr := s.resolveAccessibleTemplate(ctx, r, req.Image); tplErr == nil && tpl != nil {
 				req.Image = templateIdentifier(tpl)
+				if strings.TrimSpace(req.WorkerID) == "" && s.hasLocalRuntime() {
+					req.WorkerID = "nod_host_local"
+				}
 			} else {
 				normalizedImg, imgErr := config.ValidateImageForRuntime(string(rtKind), req.Image)
 				if imgErr != nil {
@@ -340,6 +380,9 @@ func (s *Server) validateCreateItem(ctx context.Context, r *http.Request, ownerI
 		}
 		if img != nil {
 			req.Image = imageIdentifier(img)
+			if strings.TrimSpace(req.WorkerID) == "" && s.hasLocalRuntime() {
+				req.WorkerID = "nod_host_local"
+			}
 		} else {
 			tpl, tplErr := s.resolveAccessibleTemplate(ctx, r, req.Image)
 			if tplErr != nil {
@@ -347,6 +390,9 @@ func (s *Server) validateCreateItem(ctx context.Context, r *http.Request, ownerI
 			}
 			if tpl != nil {
 				req.Image = templateIdentifier(tpl)
+				if strings.TrimSpace(req.WorkerID) == "" && s.hasLocalRuntime() {
+					req.WorkerID = "nod_host_local"
+				}
 			} else if !s.isPlatformBaseImage(req.Image) {
 				if globalImg, _ := s.getImageRecord(ctx, req.Image); globalImg != nil {
 					return &httpStatusError{code: http.StatusNotFound, err: errors.New("image not found")}

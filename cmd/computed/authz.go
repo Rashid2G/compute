@@ -769,17 +769,20 @@ func (s *Server) authContextForAccessKey(user *storeDB.User, key *db.AccessAPIKe
 		return nil
 	}
 
-	scopes := []string{"*"}
+	scopes := []string{"read:*"}
 	if strings.TrimSpace(key.Scope) != "" {
 		scopes = strings.FieldsFunc(key.Scope, func(r rune) bool { return r == ',' || r == ' ' })
 		if len(scopes) == 0 {
-			scopes = []string{"*"}
+			scopes = []string{"read:*"}
 		}
 	}
 
+	keyRole := strings.ToLower(strings.TrimSpace(key.Role))
+	isViewerKey := keyRole == "viewer" || keyRole == "readonly" || keyRole == "read-only"
+
 	// A scoped key MUST NOT inherit isAdmin = true simply because its creator was an admin!
 	// Only set isAdmin = true if key.Role == "admin" OR if key.Scopes explicitly contains "admin" / "*" / "all".
-	// If key.Role != "admin" and scopes are restricted (e.g. read:vms, write:vms, etc.), set isAdmin = false.
+	// Viewer/read-only keys can NEVER be elevated to admin.
 	hasAdminScope := false
 	for _, sc := range scopes {
 		scl := strings.ToLower(strings.TrimSpace(sc))
@@ -790,7 +793,7 @@ func (s *Server) authContextForAccessKey(user *storeDB.User, key *db.AccessAPIKe
 	}
 
 	isAdmin := false
-	if user.Role == "admin" && (key.Role == "admin" || hasAdminScope) {
+	if !isViewerKey && user.Role == "admin" && (keyRole == "admin" || hasAdminScope) {
 		isAdmin = true
 	}
 
@@ -798,6 +801,9 @@ func (s *Server) authContextForAccessKey(user *storeDB.User, key *db.AccessAPIKe
 	clonedUser := *user
 	if isAdmin {
 		effectiveRole = "admin"
+	} else if isViewerKey {
+		effectiveRole = "viewer"
+		clonedUser.Role = "viewer"
 	} else {
 		clonedUser.Role = "user"
 	}

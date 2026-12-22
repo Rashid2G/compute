@@ -79,6 +79,9 @@ func loadDefaultAPIKey() string {
 	if key := strings.TrimSpace(os.Getenv("COMPUTE_API_KEY")); key != "" {
 		return key
 	}
+	if key := strings.TrimSpace(os.Getenv("COMPUTE_TOKEN")); key != "" {
+		return key
+	}
 	for _, cfgFile := range ResolveCLIConfigReadPaths() {
 		if key := readAPIKeyFromFile(cfgFile); key != "" {
 			return key
@@ -97,10 +100,10 @@ func NewDaemonClient(endpoint string) *DaemonClient {
 // NewDaemonClientWithAuth constructs a DaemonClient targeting endpoint using
 // the explicitly provided apiKey (without consulting env vars or disk config).
 func NewDaemonClientWithAuth(endpoint, apiKey string) *DaemonClient {
-	baseURL, transport := normalizeDaemonEndpoint(endpoint)
+	baseURL, transport := normalizeDaemonEndpoint(strings.TrimSpace(endpoint))
 	return &DaemonClient{
 		baseURL:      baseURL,
-		apiKey:       apiKey,
+		apiKey:       strings.TrimSpace(apiKey),
 		httpClient:   &http.Client{Transport: transport, Timeout: 120 * time.Second},
 		streamClient: &http.Client{Transport: transport},
 	}
@@ -150,6 +153,12 @@ func (c *DaemonClient) doRequest(ctx context.Context, method, path string, body 
 }
 
 func (c *DaemonClient) doRequestWithClient(ctx context.Context, httpClient *http.Client, method, path string, body interface{}, result interface{}) error {
+	if strings.ContainsAny(c.apiKey, "\r\n") {
+		return fmt.Errorf("invalid COMPUTE_API_KEY: contains newline characters; expected a single-line API token")
+	}
+	if strings.ContainsAny(c.baseURL, "\r\n") {
+		return fmt.Errorf("invalid COMPUTE_DAEMON: contains newline characters")
+	}
 	if httpClient == nil {
 		httpClient = c.httpClient
 	}
@@ -1255,8 +1264,12 @@ func (c *DaemonClient) DialSSHWebSocket(ctx context.Context, vmID string, query 
 		header.Set("Authorization", "Bearer "+c.apiKey)
 		header.Set("X-API-Key", c.apiKey)
 	}
+	httpClient := c.streamClient
+	if httpClient == nil {
+		httpClient = c.httpClient
+	}
 	opts := &websocket.DialOptions{
-		HTTPClient: c.httpClient,
+		HTTPClient: httpClient,
 		HTTPHeader: header,
 	}
 	conn, _, err := websocket.Dial(ctx, wsURL, opts)

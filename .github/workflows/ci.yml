@@ -40,6 +40,11 @@ jobs:
       - name: Go vet
         run: go vet ./...
 
+      - name: Check TypeScript API typegen drift
+        run: |
+          go run ./cmd/compute-typegen -in pkg/api -out web/src/lib/types.generated.ts
+          git diff --exit-code web/src/lib/types.generated.ts
+
       - name: Go test
         run: go test -count=1 ./...
 
@@ -97,3 +102,33 @@ jobs:
 
       - name: Run shellcheck
         run: shellcheck -S error scripts/*.sh
+
+  sdks:
+    name: Python & TypeScript SDKs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Validate Python SDK
+        run: |
+          python3 -m py_compile sdk/python/compute/__init__.py sdk/python/compute/sandbox.py sdk/python/compute/exceptions.py
+          python3 -m pip install setuptools
+          python3 -m pip install --no-deps --no-build-isolation ./sdk/python
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build TypeScript SDK
+        working-directory: sdk/typescript
+        run: |
+          npm install --no-audit --no-fund
+          npm run build

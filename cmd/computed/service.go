@@ -707,6 +707,16 @@ func executeServiceInstall(opts serviceInstallOptions) (*serviceInstallResult, e
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", envPath, err)
 	}
+	if !opts.ListenExplicit && !opts.Expose {
+		if envListen := strings.TrimSpace(envKV["COMPUTE_LISTEN"]); envListen != "" {
+			effectiveListen = envListen
+		}
+	}
+	if !opts.PublicURLExplicit && !opts.Expose {
+		if envPub := strings.TrimSpace(envKV["COMPUTE_PUBLIC_URL"]); envPub != "" {
+			effectivePublicURL = envPub
+		}
+	}
 	envUpdates := make(map[string]string)
 	var generatedPW string
 

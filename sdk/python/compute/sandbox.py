@@ -117,10 +117,11 @@ class Sandbox:
     Compute Sandbox representing an isolated Firecracker microVM.
     """
 
-    def __init__(self, sandbox_id: str, host: str, api_key: Optional[str] = None):
+    def __init__(self, sandbox_id: str, host: str, api_key: Optional[str] = None, timeout: Optional[int] = None):
         self.id = sandbox_id
         self._host = host.rstrip("/")
         self._api_key = api_key
+        self._timeout = timeout
         self.commands = Commands(self)
         self.files = Filesystem(self)
         self.process = ProcessManager(self)
@@ -145,11 +146,11 @@ class Sandbox:
         startup_script: Optional[str] = None,
     ) -> "Sandbox":
         """Provision and launch a new isolated compute sandbox in milliseconds."""
-        resolved_host = host or os.getenv("COMPUTE_HOST") or os.getenv("COMPUTE_DAEMON") or "http://127.0.0.1:18080"
+        resolved_host = (host or os.getenv("COMPUTE_HOST") or os.getenv("COMPUTE_DAEMON") or "http://127.0.0.1:18080").strip().rstrip("/")
         if not resolved_host.startswith("http://") and not resolved_host.startswith("https://"):
             resolved_host = "http://" + resolved_host
 
-        resolved_key = api_key or os.getenv("COMPUTE_API_KEY")
+        resolved_key = (api_key or os.getenv("COMPUTE_API_KEY") or "").strip() or None
 
         payload = {}
         if template:
@@ -180,9 +181,14 @@ class Sandbox:
         headers = {"Content-Type": "application/json"}
         if resolved_key:
             headers["Authorization"] = f"Bearer {resolved_key}"
+            headers["X-API-Key"] = resolved_key
+
+        req_kwargs: Dict[str, Any] = {}
+        if timeout is not None:
+            req_kwargs["timeout"] = timeout
 
         # 1. Create sandbox
-        resp = requests.post(f"{resolved_host}/api/v1/sandboxes", json=payload, headers=headers)
+        resp = requests.post(f"{resolved_host}/api/v1/sandboxes", json=payload, headers=headers, **req_kwargs)
         if resp.status_code == 401:
             raise AuthenticationError("Authentication failed: invalid or missing API key.")
         if resp.status_code >= 400:
@@ -191,21 +197,29 @@ class Sandbox:
         data = resp.json()
         sb_id = data.get("id")
 
-        # 2. Boot sandbox
-        run_resp = requests.post(f"{resolved_host}/api/v1/sandboxes/{sb_id}/run", headers=headers)
-        if run_resp.status_code >= 400:
-            raise ComputeError(f"Failed to boot sandbox {sb_id}: {run_resp.text}")
+        # 2. Boot sandbox; clean up the created sandbox on failure to avoid leaks.
+        try:
+            run_resp = requests.post(f"{resolved_host}/api/v1/sandboxes/{sb_id}/run", headers=headers, **req_kwargs)
+            if run_resp.status_code >= 400:
+                raise ComputeError(f"Failed to boot sandbox {sb_id}: {run_resp.text}")
+        except Exception:
+            if sb_id:
+                try:
+                    requests.delete(f"{resolved_host}/api/v1/sandboxes/{sb_id}", headers=headers, timeout=15)
+                except Exception:
+                    pass
+            raise
 
-        return cls(sandbox_id=sb_id, host=resolved_host, api_key=resolved_key)
+        return cls(sandbox_id=sb_id, host=resolved_host, api_key=resolved_key, timeout=timeout)
 
     @classmethod
-    def connect(cls, sandbox_id: str, host: Optional[str] = None, api_key: Optional[str] = None) -> "Sandbox":
+    def connect(cls, sandbox_id: str, host: Optional[str] = None, api_key: Optional[str] = None, timeout: Optional[int] = None) -> "Sandbox":
         """Connect to an existing running sandbox by ID."""
-        resolved_host = host or os.getenv("COMPUTE_HOST") or os.getenv("COMPUTE_DAEMON") or "http://127.0.0.1:18080"
+        resolved_host = (host or os.getenv("COMPUTE_HOST") or os.getenv("COMPUTE_DAEMON") or "http://127.0.0.1:18080").strip().rstrip("/")
         if not resolved_host.startswith("http://") and not resolved_host.startswith("https://"):
             resolved_host = "http://" + resolved_host
-        resolved_key = api_key or os.getenv("COMPUTE_API_KEY")
-        return cls(sandbox_id=sandbox_id, host=resolved_host, api_key=resolved_key)
+        resolved_key = (api_key or os.getenv("COMPUTE_API_KEY") or "").strip() or None
+        return cls(sandbox_id=sandbox_id, host=resolved_host, api_key=resolved_key, timeout=timeout)
 
     def expose_port(self, port: int, public: bool = True, subdomain: str = "") -> Dict[str, Any]:
         """Publish a guest port and return its serve URL.
@@ -247,12 +261,17 @@ class Sandbox:
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"
             headers["X-API-Key"] = self._api_key
+        if "timeout" not in kwargs and self._timeout is not None:
+            kwargs["timeout"] = self._timeout
 
         resp = requests.request(method, url, headers=headers, **kwargs)
         if resp.status_code == 401:
             raise AuthenticationError("Unauthorized: please provide a valid API key.")
         if resp.status_code == 404:
-            raise SandboxNotFoundError(f"Sandbox {self.id} not found.")
+            is_sandbox_root = path.rstrip("/") == f"/api/v1/sandboxes/{self.id}"
+            if is_sandbox_root or "sandbox not found" in resp.text.lower() or "vm not found" in resp.text.lower():
+                raise SandboxNotFoundError(f"Sandbox {self.id} not found.")
+            raise ComputeError(f"Compute API error (404): {resp.text}")
         if resp.status_code >= 400:
             raise ComputeError(f"Compute API error ({resp.status_code}): {resp.text}")
         return resp

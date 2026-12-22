@@ -26,12 +26,12 @@ const scpExecTimeoutSeconds = 600
 // handleSandboxScpCommand implements `compute scp <src>... <dst>` with
 // scp-style local<->sandbox file transfers.
 func handleSandboxScpCommand(_ context.Context, client *DaemonClient, args []string) {
-	if printHelpIfRequested("scp", args) || len(args) == 0 {
+	if printHelpIfRequested("scp", args) {
+		return
+	}
+	if len(args) == 0 {
 		printScpUsage()
-		if len(args) == 0 || (len(args) > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help")) {
-			return
-		}
-		os.Exit(1)
+		return
 	}
 
 	srcs, dst, recursive, err := parseScpArgs(args)

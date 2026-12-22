@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -25,7 +26,7 @@ func splitPortArgs(args []string) (flags, positional []string) {
 			positional = append(positional, args[i+1:]...)
 			break
 		}
-		if !strings.HasPrefix(arg, "-") || arg == "-" {
+		if !strings.HasPrefix(arg, "-") || arg == "-" || (len(arg) > 1 && arg[1] >= '0' && arg[1] <= '9') {
 			positional = append(positional, arg)
 			continue
 		}
@@ -99,12 +100,12 @@ func visibilityLabel(pf *db.PortForward) string {
 
 func handleExposeCommand(ctx context.Context, client *DaemonClient, args []string) {
 	fs := flag.NewFlagSet("expose", flag.ContinueOnError)
-	fs.SetOutput(os.Stderr)
+	fs.SetOutput(io.Discard)
 	private := fs.Bool("private", false, "Require tenant authentication (default: public)")
 	public := fs.Bool("public", true, "Publish without authentication (default)")
 	asJSON := fs.Bool("json", false, "Print the port-forward record as JSON")
 	subdomain := fs.String("subdomain", "", "Serve under <name>.compute.dev when DNS is configured")
-	fs.Usage = printExposeUsage
+	fs.Usage = func() {}
 
 	for _, arg := range args {
 		if arg == "-h" || arg == "--help" {
@@ -114,15 +115,15 @@ func handleExposeCommand(ctx context.Context, client *DaemonClient, args []strin
 	}
 	flagArgs, positional := splitPortArgs(args)
 	if err := fs.Parse(flagArgs); err != nil {
-		printCommandError("invalid expose flags.", "Usage: compute expose [flags] <name|id> <guest-port>", "expose")
+		printCommandError("invalid expose flags.", "", "expose")
 	}
 	if len(positional) < 2 {
-		printCommandError("missing sandbox name/ID or guest port.", "Usage: compute expose [flags] <name|id> <guest-port>", "expose")
+		printCommandError("missing sandbox name/ID or guest port.", "", "expose")
 	}
 
 	guestPort, err := strconv.Atoi(positional[1])
 	if err != nil || guestPort <= 0 || guestPort > 65535 {
-		printCommandError("invalid guest port (expected 1-65535).", "Usage: compute expose [flags] <name|id> <guest-port>", "expose")
+		printCommandError("invalid guest port (expected 1-65535).", "", "expose")
 	}
 
 	v, err := resolveSandboxReference(ctx, client, positional[0])
@@ -157,9 +158,9 @@ func handleExposeCommand(ctx context.Context, client *DaemonClient, args []strin
 
 func handlePortsCommand(ctx context.Context, client *DaemonClient, args []string) {
 	fs := flag.NewFlagSet("ports", flag.ContinueOnError)
-	fs.SetOutput(os.Stderr)
+	fs.SetOutput(io.Discard)
 	asJSON := fs.Bool("json", false, "Print the port-forward records as JSON")
-	fs.Usage = printPortsUsage
+	fs.Usage = func() {}
 
 	for _, arg := range args {
 		if arg == "-h" || arg == "--help" {
@@ -169,10 +170,10 @@ func handlePortsCommand(ctx context.Context, client *DaemonClient, args []string
 	}
 	flagArgs, positional := splitPortArgs(args)
 	if err := fs.Parse(flagArgs); err != nil {
-		printCommandError("invalid ports flags.", "Usage: compute ports <name|id>", "ports")
+		printCommandError("invalid ports flags.", "", "ports")
 	}
 	if len(positional) < 1 {
-		printCommandError("missing sandbox name or ID.", "Usage: compute ports <name|id>", "ports")
+		printCommandError("missing sandbox name or ID.", "", "ports")
 	}
 	v, err := resolveSandboxReference(ctx, client, positional[0])
 	if err != nil {
@@ -217,11 +218,11 @@ func handleUnexposeCommand(ctx context.Context, client *DaemonClient, args []str
 		}
 	}
 	if len(args) < 2 {
-		printCommandError("missing sandbox name/ID or guest port.", "Usage: compute unexpose <name|id> <guest-port>", "unexpose")
+		printCommandError("missing sandbox name/ID or guest port.", "", "unexpose")
 	}
 	guestPort, err := strconv.Atoi(args[1])
 	if err != nil || guestPort <= 0 || guestPort > 65535 {
-		printCommandError("invalid guest port (expected 1-65535).", "Usage: compute unexpose <name|id> <guest-port>", "unexpose")
+		printCommandError("invalid guest port (expected 1-65535).", "", "unexpose")
 	}
 	v, err := resolveSandboxReference(ctx, client, args[0])
 	if err != nil {

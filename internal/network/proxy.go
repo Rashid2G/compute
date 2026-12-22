@@ -43,6 +43,13 @@ type OwnerPortChecker interface {
 	IsPortPublicForOwner(ctx context.Context, ownerID, idOrName string, port int) bool
 }
 
+// PortExposureLookup is an optional extension of TargetResolver that resolves
+// the persisted port-forward exposure ID for a sandbox port so tokens minted by
+// POST /api/v1/sandboxes/:id/serve-token verify on path-based /preview/ routes.
+type PortExposureLookup interface {
+	ExposureIDForPort(ctx context.Context, ownerID, vmID, vmName string, port int) string
+}
+
 // AuthValidator validates whether an incoming HTTP request is authorized to access the given owner.
 type AuthValidator func(r *http.Request, ownerID string) bool
 
@@ -73,6 +80,7 @@ type ProxyOptions struct {
 // Exposure describes one published guest port and its access rules.
 type Exposure struct {
 	ID        string
+	AltID     string
 	OwnerID   string
 	Slug      string
 	GuestPort int
@@ -485,8 +493,13 @@ func (p *IngressProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		isPublic = p.resolver.IsPortPublic(ctx, targetInfo.ID, match.Port) ||
 			p.resolver.IsPortPublic(ctx, targetInfo.Name, match.Port)
 	}
+	altID := ""
+	if lookup, ok := p.resolver.(PortExposureLookup); ok {
+		altID = lookup.ExposureIDForPort(ctx, targetInfo.OwnerID, targetInfo.ID, targetInfo.Name, match.Port)
+	}
 	exp := &Exposure{
 		ID:        fmt.Sprintf("preview:%s:%d", targetInfo.ID, match.Port),
+		AltID:     altID,
 		OwnerID:   targetInfo.OwnerID,
 		GuestPort: match.Port,
 		Public:    isPublic,
@@ -555,7 +568,7 @@ func (p *IngressProxy) authorizePrivateServe(w http.ResponseWriter, r *http.Requ
 		return true
 	}
 	if token := serveTokenFromRequest(r); token != "" && len(p.serveTokenKey) > 0 {
-		if id, owner, err := VerifyServeToken(p.serveTokenKey, token); err == nil && id == exp.ID && (owner == "" || owner == target.OwnerID) {
+		if id, owner, err := VerifyServeToken(p.serveTokenKey, token); err == nil && (id == exp.ID || (exp.AltID != "" && id == exp.AltID)) && (owner == "" || owner == target.OwnerID) {
 			if r.URL.Query().Get(ServeTokenQueryParam) != "" {
 				p.setServeCookie(w, r, token)
 				redirectServeClean(w, r)

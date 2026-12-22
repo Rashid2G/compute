@@ -217,6 +217,29 @@ func handleSandboxCommandWithDefaults(ctx context.Context, client *DaemonClient,
 		if strings.TrimSpace(*name) == "" && createCmd.NArg() == 1 {
 			*name = strings.TrimSpace(createCmd.Arg(0))
 		}
+		var explicitVCPUs, explicitMem, explicitDisk bool
+		createCmd.Visit(func(f *flag.Flag) {
+			switch f.Name {
+			case "vcpus":
+				explicitVCPUs = true
+			case "memory":
+				explicitMem = true
+			case "disk":
+				explicitDisk = true
+			}
+		})
+		if explicitVCPUs && *vcpus <= 0 {
+			fmt.Fprintf(os.Stderr, "Error: invalid --vcpus %d: must be greater than 0\n", *vcpus)
+			os.Exit(1)
+		}
+		if explicitMem && *mem <= 0 {
+			fmt.Fprintf(os.Stderr, "Error: invalid --memory %d: must be greater than 0\n", *mem)
+			os.Exit(1)
+		}
+		if explicitDisk && *disk <= 0 {
+			fmt.Fprintf(os.Stderr, "Error: invalid --disk %d: must be greater than 0\n", *disk)
+			os.Exit(1)
+		}
 		wantJSON := shouldJSON(*asJSON)
 
 		resolvedRuntime, err := resolveCreateRuntime(*runtimeFlag, *microvmFlag, *fullVMFlag, *containerFlag, defaultRuntime)
@@ -635,11 +658,14 @@ func handleSandboxCommandWithDefaults(ctx context.Context, client *DaemonClient,
 		delFS := flag.NewFlagSet(helpKey+" delete", flag.ContinueOnError)
 		delFS.SetOutput(os.Stderr)
 		asJSON := delFS.Bool("json", false, "Output result as JSON")
+		forceDelete := delFS.Bool("force", false, "Force deletion (stop/unprotect if needed)")
+		delFS.BoolVar(forceDelete, "f", false, "Shorthand for --force")
 		if err := delFS.Parse(reorderFlagsFirst(subArgs, nil)); err != nil {
 			os.Exit(1)
 		}
+		_ = *forceDelete
 		if delFS.NArg() < 1 {
-			printCommandError("missing required argument for 'sandbox delete'.", "Usage: compute sandbox delete <name|id|pattern>... [--json]", "sandbox")
+			printCommandError("missing required argument for 'sandbox delete'.", "Usage: compute sandbox delete <name|id|pattern>... [--force] [--json]", "sandbox")
 		}
 		targets, err := resolveSandboxTargets(ctx, client, delFS.Args())
 		if err != nil {
@@ -1083,6 +1109,8 @@ func connectSandboxConsole(ctx context.Context, client *DaemonClient, v *db.VM) 
 		_, _ = os.Stdout.Write(data)
 	}
 
+	wsCancel()
+	_ = wsConn.CloseNow()
 	if oldState != nil {
 		_ = term.Restore(int(os.Stdin.Fd()), oldState)
 		oldState = nil
@@ -1233,7 +1261,7 @@ func handleSandboxSSH(ctx context.Context, client *DaemonClient, args []string) 
 			}
 		}
 
-		wsCtx, wsCancel := context.WithCancel(context.Background())
+		wsCtx, wsCancel := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 		defer wsCancel()
 
 		wsConn, err := client.DialSSHWebSocket(wsCtx, canonicalID, query)
@@ -1241,21 +1269,15 @@ func handleSandboxSSH(ctx context.Context, client *DaemonClient, args []string) 
 			fmt.Fprintf(os.Stderr, "Error connecting to sandbox SSH via daemon: %v\n", err)
 			os.Exit(1)
 		}
-		defer wsConn.Close(websocket.StatusNormalClosure, "client exit")
+		defer wsConn.CloseNow()
 
-		sigCh := make(chan os.Signal, 1)
-		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 		go func() {
-			<-sigCh
-			_ = wsConn.Close(websocket.StatusNormalClosure, "interrupted")
-			os.Exit(130)
+			<-wsCtx.Done()
+			_ = wsConn.CloseNow()
 		}()
-
-		done := make(chan struct{})
 
 		// Stdin -> WebSocket
 		go func() {
-			defer close(done)
 			buf := make([]byte, 32768)
 			for {
 				n, rErr := os.Stdin.Read(buf)
@@ -1284,8 +1306,11 @@ func handleSandboxSSH(ctx context.Context, client *DaemonClient, args []string) 
 			}
 		}
 
+		interrupted := wsCtx.Err() != nil && ctx.Err() == nil
 		wsCancel()
-		<-done
+		if interrupted {
+			os.Exit(130)
+		}
 		return
 	}
 
@@ -1333,7 +1358,9 @@ func handleSandboxSSH(ctx context.Context, client *DaemonClient, args []string) 
 		query.Set("force_ssh", "true")
 	}
 
-	wsCtx, wsCancel := context.WithCancel(context.Background())
+	sigCtx, sigStop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	defer sigStop()
+	wsCtx, wsCancel := context.WithCancel(sigCtx)
 	defer wsCancel()
 
 	wsConn, err := client.DialSSHWebSocket(wsCtx, canonicalID, query)
@@ -1341,7 +1368,7 @@ func handleSandboxSSH(ctx context.Context, client *DaemonClient, args []string) 
 		fmt.Fprintf(os.Stderr, "Error connecting to sandbox SSH via daemon: %v\n", err)
 		os.Exit(1)
 	}
-	defer wsConn.Close(websocket.StatusNormalClosure, "client exit")
+	defer wsConn.CloseNow()
 
 	var oldState *term.State
 	if isTerminal && usePTY {
@@ -1351,15 +1378,18 @@ func handleSandboxSSH(ctx context.Context, client *DaemonClient, args []string) 
 		}
 	}
 
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	sshDone := make(chan struct{})
+	defer close(sshDone)
 	go func() {
-		<-sigCh
-		if oldState != nil {
-			_ = term.Restore(int(os.Stdin.Fd()), oldState)
+		select {
+		case <-sigCtx.Done():
+			if oldState != nil {
+				_ = term.Restore(int(os.Stdin.Fd()), oldState)
+			}
+			_ = wsConn.CloseNow()
+			os.Exit(130)
+		case <-sshDone:
 		}
-		_ = wsConn.Close(websocket.StatusNormalClosure, "interrupted")
-		os.Exit(130)
 	}()
 
 	if isTerminal && usePTY {
@@ -1389,6 +1419,9 @@ func handleSandboxSSH(ctx context.Context, client *DaemonClient, args []string) 
 				}
 			}
 			if rErr != nil {
+				if !usePTY {
+					_ = wsConn.Write(wsCtx, websocket.MessageText, []byte(`{"type":"eof"}`))
+				}
 				return
 			}
 		}
@@ -1412,12 +1445,14 @@ func handleSandboxSSH(ctx context.Context, client *DaemonClient, args []string) 
 			if jErr := json.Unmarshal(data, &ctrl); jErr == nil && ctrl.Type == "exit" {
 				exitCode = ctrl.Code
 				gotExit = true
-				continue
+				break
 			}
 		}
 		_, _ = os.Stdout.Write(data)
 	}
 
+	wsCancel()
+	_ = wsConn.CloseNow()
 	if oldState != nil {
 		_ = term.Restore(int(os.Stdin.Fd()), oldState)
 		oldState = nil

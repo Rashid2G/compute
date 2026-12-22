@@ -406,7 +406,7 @@ func probeQEMURuntime(kvmOK bool, kvmErr error, p runtimeProbe) api.RuntimeCapab
 	cap := api.RuntimeCapability{
 		Kind:               "qemu",
 		RequiresKVM:        true,
-		SupportsSuspend:    true,
+		SupportsSuspend:    false,
 		SupportsDiskExport: true,
 		SupportsConsole:    true,
 		SupportsBridgeNet:  true,

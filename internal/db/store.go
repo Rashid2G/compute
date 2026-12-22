@@ -1841,7 +1841,11 @@ func (s *Store) UpdateJobState(ctx context.Context, id, state, resultJSON string
 		_, err := s.db.ExecContext(ctx, `UPDATE jobs SET state = ?, started_at = coalesce(started_at, ?), updated_at = ? WHERE id = ?`, state, now, now, id)
 		return err
 	}
-	if state == "succeeded" || state == "failed" || state == "canceled" || state == "lost" {
+	if state == "canceled" {
+		_, err := s.db.ExecContext(ctx, `UPDATE jobs SET state = ?, result_json = ?, failure_phase = '', finished_at = coalesce(finished_at, ?), updated_at = ? WHERE id = ?`, state, resultJSON, now, now, id)
+		return err
+	}
+	if state == "succeeded" || state == "failed" || state == "lost" {
 		_, err := s.db.ExecContext(ctx, `UPDATE jobs SET state = ?, result_json = ?, finished_at = coalesce(finished_at, ?), updated_at = ? WHERE id = ?`, state, resultJSON, now, now, id)
 		return err
 	}

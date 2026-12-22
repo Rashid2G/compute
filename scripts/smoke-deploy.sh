@@ -4,7 +4,19 @@
 # metadata isolation, and clean teardown (~15-30s).
 set -euo pipefail
 
-COMPUTE_BIN="${COMPUTE_BIN:-compute}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+if [ -z "${COMPUTE_BIN:-}" ]; then
+  if command -v compute >/dev/null 2>&1; then
+    COMPUTE_BIN="compute"
+  elif [ -x "${ROOT_DIR}/bin/compute" ]; then
+    COMPUTE_BIN="${ROOT_DIR}/bin/compute"
+  else
+    echo "ERROR: compute CLI not found in PATH or ${ROOT_DIR}/bin/compute" >&2
+    exit 1
+  fi
+fi
 DAEMON_URL="${COMPUTE_DAEMON:-http://127.0.0.1:18080}"
 SMOKE_IMAGE="${SMOKE_IMAGE:-ubuntu-24}"
 SMOKE_DISK_MB="${SMOKE_DISK_MB:-4096}"
@@ -17,6 +29,20 @@ case "$DAEMON_URL" in
   unix://*) BASE_URL="" ;;
   *) BASE_URL="http://${DAEMON_URL%/}" ;;
 esac
+
+# Authenticate when COMPUTE_API_KEY is not already set and COMPUTE_ADMIN_PASSWORD is available.
+if [ -z "${COMPUTE_API_KEY:-}" ] && [ -n "${COMPUTE_ADMIN_PASSWORD:-}" ] && [ -n "$BASE_URL" ]; then
+  ADMIN_USER="${COMPUTE_ADMIN_USERNAME:-admin}"
+  LOGIN_RESP="$(curl -fsS -X POST "${BASE_URL}/api/v1/auth/login" \
+    -H "Content-Type: application/json" \
+    -d "{\"username\":\"${ADMIN_USER}\",\"password\":\"${COMPUTE_ADMIN_PASSWORD}\"}" 2>/dev/null || true)"
+  if [ -n "$LOGIN_RESP" ]; then
+    TOKEN="$(printf '%s' "$LOGIN_RESP" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')"
+    if [ -n "$TOKEN" ]; then
+      export COMPUTE_API_KEY="$TOKEN"
+    fi
+  fi
+fi
 
 BOX="smoke-deploy-$(date +%s)-$$"
 CREATED=0

@@ -28,6 +28,7 @@ type ciRepoRequest struct {
 	GitHubToken    string `json:"github_token"`
 	WebhookSecret  string `json:"webhook_secret"`
 	DefaultCommand string `json:"default_command"`
+	Command        string `json:"command"`
 	VCPUs          int    `json:"vcpus"`
 	MemoryMB       int    `json:"memory_mb"`
 	TimeoutSec     int    `json:"timeout_sec"`
@@ -189,10 +190,7 @@ func (s *Server) handleCIRepos(w http.ResponseWriter, r *http.Request) {
 		if branch == "" {
 			branch = "main"
 		}
-		cmd := strings.TrimSpace(req.DefaultCommand)
-		if cmd == "" {
-			cmd = "echo 'CI job completed'"
-		}
+		cmd := firstNonEmpty(strings.TrimSpace(req.DefaultCommand), strings.TrimSpace(req.Command), "echo 'CI job completed'")
 
 		conn := &db.GitHubConnection{
 			ID:             "gh_" + strings.ReplaceAll(uuid.NewString()[:8], "-", ""),

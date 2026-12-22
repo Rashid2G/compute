@@ -575,8 +575,27 @@ func runWorkerCommand(args []string) {
 		client.ReinitRuntime = initRuntime
 		client.RuntimeReady = func() (bool, string) {
 			runtimeMu.Lock()
-			defer runtimeMu.Unlock()
-			return runtimeReady, runtimeErrMsg
+			ready, errMsg := runtimeReady, runtimeErrMsg
+			vmMgr := client.VMManager
+			runtimeMu.Unlock()
+			if !ready {
+				return false, errMsg
+			}
+			if vmMgr != nil {
+				if storMgr := vmMgr.GetStorageManager(); storMgr != nil {
+					if rootfs := storMgr.GetBaseRootfsPath(); rootfs != "" {
+						if _, err := os.Stat(rootfs); err != nil {
+							return false, fmt.Sprintf("base rootfs image missing at %s", rootfs)
+						}
+					}
+					if kernel := storMgr.GetBaseKernelPath(); kernel != "" {
+						if _, err := os.Stat(kernel); err != nil {
+							return false, fmt.Sprintf("base kernel image missing at %s", kernel)
+						}
+					}
+				}
+			}
+			return true, ""
 		}
 	}
 

@@ -32,9 +32,10 @@ type FileReadResponse struct {
 
 // FileWriteRequest represents the payload for writing a file.
 type FileWriteRequest struct {
-	Path    string `json:"path"`
-	Content string `json:"content"`
-	Format  string `json:"format,omitempty"` // "text" or "base64"
+	Path          string `json:"path"`
+	Content       string `json:"content"`
+	ContentBase64 string `json:"content_base64,omitempty"`
+	Format        string `json:"format,omitempty"` // "text" or "base64"
 }
 
 // ProcessInfo represents a running process inside the sandbox.
@@ -96,7 +97,9 @@ func (s *Server) handleVMFiles(w http.ResponseWriter, r *http.Request, vmID stri
 	// Write file: POST /api/v1/sandboxes/:id/files or POST /api/v1/sandboxes/:id/files/write
 	case (r.Method == http.MethodPost && (subAction == "" || subAction == "write")):
 		var req FileWriteRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		dec := json.NewDecoder(r.Body)
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil {
 			httpError(w, "invalid request body: "+err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -106,7 +109,14 @@ func (s *Server) handleVMFiles(w http.ResponseWriter, r *http.Request, vmID stri
 		}
 
 		var data []byte
-		if strings.ToLower(req.Format) == "base64" {
+		if req.ContentBase64 != "" {
+			decoded, err := base64.StdEncoding.DecodeString(req.ContentBase64)
+			if err != nil {
+				httpError(w, "invalid content_base64: "+err.Error(), http.StatusBadRequest)
+				return
+			}
+			data = decoded
+		} else if strings.ToLower(req.Format) == "base64" {
 			decoded, err := base64.StdEncoding.DecodeString(req.Content)
 			if err != nil {
 				httpError(w, "invalid base64 content: "+err.Error(), http.StatusBadRequest)

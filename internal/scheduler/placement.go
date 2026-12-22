@@ -41,6 +41,9 @@ type parsedNodeCapabilities struct {
 	HasFirecracker  bool
 	Virtualization  bool
 	HasVirt         bool
+	RuntimeReady    bool
+	HasRuntimeReady bool
+	RuntimeError    string
 }
 
 func effectiveRequireProtocolVersion(req SandboxPlacementRequest) int {
@@ -79,6 +82,8 @@ func parseNodeCapabilities(n *db.WorkerNode) parsedNodeCapabilities {
 		WireGuard       *bool                            `json:"wireguard"`
 		Firecracker     *bool                            `json:"firecracker"`
 		Virtualization  *bool                            `json:"virtualization"`
+		RuntimeReady    *bool                            `json:"runtime_ready"`
+		RuntimeError    string                           `json:"runtime_error"`
 	}
 	if err := json.Unmarshal([]byte(n.CapabilitiesJSON), &raw); err != nil {
 		return caps
@@ -121,6 +126,11 @@ func parseNodeCapabilities(n *db.WorkerNode) parsedNodeCapabilities {
 		caps.HasVirt = true
 		caps.Virtualization = *raw.Virtualization
 	}
+	if raw.RuntimeReady != nil {
+		caps.HasRuntimeReady = true
+		caps.RuntimeReady = *raw.RuntimeReady
+	}
+	caps.RuntimeError = strings.TrimSpace(raw.RuntimeError)
 	return caps
 }
 
@@ -143,6 +153,12 @@ func nodeSupportsRuntime(caps parsedNodeCapabilities, rt string) bool {
 
 func checkNodeRuntimeCompatibility(n *db.WorkerNode, req SandboxPlacementRequest, caps parsedNodeCapabilities) error {
 	rt := normalizeRequestedRuntime(req.Runtime)
+	if caps.HasRuntimeReady && !caps.RuntimeReady && rt == defaultSandboxRuntime {
+		if caps.RuntimeError != "" {
+			return fmt.Errorf("worker %q runtime is not ready: %s", n.ID, caps.RuntimeError)
+		}
+		return fmt.Errorf("worker %q runtime is not ready", n.ID)
+	}
 	minProto := effectiveRequireProtocolVersion(req)
 	if minProto > 0 && caps.ProtocolVersion < minProto {
 		if netID := strings.TrimSpace(req.NetworkID); netID != "" && req.RequireProtocolVersion < 2 {
@@ -312,6 +328,21 @@ func SelectNodeForSandbox(
 			return nil, fmt.Errorf("no workers available in pool %q", reqPool)
 		}
 		candidates = filtered
+	} else {
+		// Respect pool boundaries: default-pool requests must not spill into
+		// dedicated custom pools.
+		filtered := make([]*db.WorkerNode, 0, len(candidates))
+		for _, n := range candidates {
+			p := strings.TrimSpace(n.PoolID)
+			if p == "" || p == "default" || p == "pool_default" {
+				filtered = append(filtered, n)
+			}
+		}
+		if len(filtered) > 0 {
+			candidates = filtered
+		} else {
+			return nil, fmt.Errorf("no workers available in default pool")
+		}
 	}
 
 	readyNodes := make([]*db.WorkerNode, 0, len(candidates))

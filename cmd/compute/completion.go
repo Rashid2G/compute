@@ -533,6 +533,11 @@ complete -c compute -n "__fish_seen_subcommand_from completion autocomplete" -a 
 `
 
 func handleCompletionCommand(args []string) {
+	if len(args) > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
+		fmt.Println("Usage: compute completion [bash|zsh|fish|install]")
+		fmt.Println("\nGenerate or install shell completion scripts for the Compute CLI.")
+		return
+	}
 	if len(args) == 0 {
 		printCommandError("missing shell argument for completion.", "Usage: compute completion [bash|zsh|fish|install]", "completion")
 	}

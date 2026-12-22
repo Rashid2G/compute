@@ -25,6 +25,7 @@ services:
       context: .
       dockerfile: Dockerfile.master
     restart: unless-stopped
+    user: "${COMPUTE_UID:-1000}:${COMPUTE_GID:-1000}"
     stop_grace_period: 20s
     logging: *default-logging
     cap_drop:
