@@ -106,3 +106,39 @@ func TestCreateVM_DefaultDiskSizeAndExplicitOverride(t *testing.T) {
 		t.Fatalf("expected explicit 2048 MB, got %d MB", explicitMB.DiskMB)
 	}
 }
+
+func TestCreateVM_TwoDefaultVMsFitOn36GBWorker(t *testing.T) {
+	m, _, _, _ := testManager(t)
+	m.SetResourceLimits(config.ResourceLimits{
+		MaxTotalVCPUs:    8,
+		MaxTotalMemoryMB: 16384,
+		MaxTotalDiskMB:   36560, // ~36 GB allocated worker disk from live GCP testing
+	})
+	ctx := context.Background()
+
+	vm1, err := m.CreateVM(ctx, CreateRequest{
+		Name:     "fc-e2e-1",
+		OwnerID:  "usr_alice",
+		VCPUs:    1,
+		MemoryMB: 512,
+	})
+	if err != nil {
+		t.Fatalf("first default VM create failed: %v", err)
+	}
+	if vm1.DiskMB != config.DiskSize10GB {
+		t.Fatalf("expected first VM DiskMB %d (10 GB), got %d", config.DiskSize10GB, vm1.DiskMB)
+	}
+
+	vm2, err := m.CreateVM(ctx, CreateRequest{
+		Name:     "fc-e2e-2",
+		OwnerID:  "usr_alice",
+		VCPUs:    1,
+		MemoryMB: 512,
+	})
+	if err != nil {
+		t.Fatalf("second default VM create failed on 36560 MB worker: %v", err)
+	}
+	if vm2.DiskMB != config.DiskSize10GB {
+		t.Fatalf("expected second VM DiskMB %d (10 GB), got %d", config.DiskSize10GB, vm2.DiskMB)
+	}
+}
