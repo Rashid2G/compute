@@ -122,7 +122,7 @@ func NewManager(cfg Config, store *db.Store, netMgr *network.Manager, storMgr *s
 		cfg.Defaults.MemoryMB = 2048
 	}
 	if cfg.Defaults.DiskSizeMB <= 0 {
-		cfg.Defaults.DiskSizeMB = config.DiskSize50GB
+		cfg.Defaults.DiskSizeMB = config.DefaultDiskSizeMB
 	}
 	if cfg.Defaults.Image == "" {
 		if storMgr != nil && storMgr.GetConfig().DefaultRootfs != "" {
@@ -1639,7 +1639,7 @@ func (m *Manager) CreateVM(ctx context.Context, req CreateRequest) (*db.VM, erro
 	if diskMB <= 0 {
 		diskMB = m.defaults.DiskSizeMB
 		if diskMB <= 0 {
-			diskMB = config.DiskSize50GB
+			diskMB = config.DefaultDiskSizeMB
 		}
 	}
 
@@ -2083,6 +2083,13 @@ func (m *Manager) CloneVM(ctx context.Context, srcVMID string, req CreateRequest
 		srcVM, _ = m.getVMUnsafe(ctx, srcVMID)
 	}
 	if srcVM != nil {
+		// Best-effort filesystem flush inside a running guest so dirty page-cache
+		// writes hit the backing rootfs file before CloneVMDisk runs.
+		if srcVM.Status == db.StatusRunning {
+			syncCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			_, _ = m.ExecVM(syncCtx, srcVM.ID, ExecRequest{Command: "sync", Timeout: 2})
+			cancel()
+		}
 		if req.Tier == "" && req.VCPUs <= 0 && srcVM.VCPUs > 0 {
 			req.VCPUs = srcVM.VCPUs
 		}
@@ -5060,7 +5067,7 @@ func (m *Manager) CreateTemplate(ctx context.Context, req CreateTemplateRequest)
 	if stat, err := os.Stat(tplDiskPath); err == nil && stat.Size() >= 1024*1024 {
 		diskMB = int(stat.Size() / (1024 * 1024))
 	} else if diskMB <= 0 {
-		diskMB = config.DiskSize50GB
+		diskMB = config.DefaultDiskSizeMB
 	}
 
 	tpl := &db.Template{

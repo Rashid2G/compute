@@ -22,8 +22,8 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.Defaults.VCPUs != 1 || cfg.Defaults.MemoryMB != 2048 {
 		t.Fatalf("unexpected defaults: %+v", cfg.Defaults)
 	}
-	if cfg.Defaults.DiskSizeMB != DiskSize50GB {
-		t.Fatalf("expected %d disk, got %d", DiskSize50GB, cfg.Defaults.DiskSizeMB)
+	if cfg.Defaults.DiskSizeMB != DefaultDiskSizeMB {
+		t.Fatalf("expected %d disk, got %d", DefaultDiskSizeMB, cfg.Defaults.DiskSizeMB)
 	}
 	if cfg.Defaults.Image != "ubuntu-24" {
 		t.Fatalf("expected image ubuntu-24, got %s", cfg.Defaults.Image)
@@ -62,12 +62,12 @@ func TestTiersAndValidation(t *testing.T) {
 
 	// Valid tiers: 1, 2, 4, 8, 16
 	v, m, d, err := ValidateAndNormalizeSpecs(1, 0, 0)
-	if err != nil || v != 1 || m != 2048 || d != DiskSize50GB {
+	if err != nil || v != 1 || m != 2048 || d != DefaultDiskSizeMB {
 		t.Fatalf("tier 1 normalization failed: v=%d m=%d d=%d err=%v", v, m, d, err)
 	}
 
 	v, m, d, err = ValidateAndNormalizeSpecs(2, 0, 0)
-	if err != nil || v != 2 || m != 4096 || d != DiskSize50GB {
+	if err != nil || v != 2 || m != 4096 || d != DefaultDiskSizeMB {
 		t.Fatalf("tier 2 normalization failed: v=%d m=%d d=%d err=%v", v, m, d, err)
 	}
 
@@ -77,13 +77,19 @@ func TestTiersAndValidation(t *testing.T) {
 	}
 
 	v, m, d, err = ValidateAndNormalizeSpecs(8, 0, 0)
-	if err != nil || v != 8 || m != 16384 || d != DiskSize50GB {
+	if err != nil || v != 8 || m != 16384 || d != DefaultDiskSizeMB {
 		t.Fatalf("tier 8 normalization failed: v=%d m=%d d=%d err=%v", v, m, d, err)
 	}
 
 	v, m, d, err = ValidateAndNormalizeSpecs(16, 0, 0)
-	if err != nil || v != 16 || m != 32768 || d != DiskSize50GB {
+	if err != nil || v != 16 || m != 32768 || d != DefaultDiskSizeMB {
 		t.Fatalf("tier 16 normalization failed: v=%d m=%d d=%d err=%v", v, m, d, err)
+	}
+
+	// Explicit 50GB and 100GB remain backwards-compatible
+	v, m, d, err = ValidateAndNormalizeSpecs(1, 0, 50)
+	if err != nil || v != 1 || m != 2048 || d != DiskSize50GB {
+		t.Fatalf("50GB normalization failed: v=%d m=%d d=%d err=%v", v, m, d, err)
 	}
 
 	// 100GB via 100
@@ -115,10 +121,10 @@ func TestTiersAndValidation(t *testing.T) {
 	}
 
 	// Invalid disk size (< 512 MB or negative)
-	_, _, _, err = ValidateAndNormalizeSpecs(1, 0, -10)
-	// negative defaults to DiskSize50GB
-	if err != nil {
-		t.Fatalf("expected negative disk to default, got err: %v", err)
+	_, _, d, err = ValidateAndNormalizeSpecs(1, 0, -10)
+	// negative defaults to DefaultDiskSizeMB
+	if err != nil || d != DefaultDiskSizeMB {
+		t.Fatalf("expected negative disk to default to %d, got %d (err: %v)", DefaultDiskSizeMB, d, err)
 	}
 
 	// ValidateImage
@@ -433,7 +439,7 @@ func TestValidateAndNormalizeSpecsForRuntime(t *testing.T) {
 	t.Run("firecracker preserves legacy behavior", func(t *testing.T) {
 		for _, rt := range []string{"", "firecracker", "microvm", "Firecracker"} {
 			v, m, d, err := ValidateAndNormalizeSpecsForRuntime(rt, 0, 0, 0)
-			if err != nil || v != 1 || m != 2048 || d != DiskSize50GB {
+			if err != nil || v != 1 || m != 2048 || d != DefaultDiskSizeMB {
 				t.Fatalf("rt=%q defaults mismatch: v=%d m=%d d=%d err=%v", rt, v, m, d, err)
 			}
 			v, m, d, err = ValidateAndNormalizeSpecsForRuntime(rt, 4, 0, 20)

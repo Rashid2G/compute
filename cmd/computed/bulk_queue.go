@@ -284,6 +284,16 @@ func (s *Server) validateCreateItem(ctx context.Context, r *http.Request, ownerI
 			return &httpStatusError{code: http.StatusNotFound, err: errors.New("clone source not found")}
 		}
 		req.CloneFrom = vmIdentifier(src)
+		srcWorkerID := strings.TrimSpace(src.WorkerID)
+		if srcWorkerID == "" {
+			srcWorkerID = "nod_host_local"
+		}
+		if reqWorkerID := strings.TrimSpace(req.WorkerID); reqWorkerID != "" && reqWorkerID != srcWorkerID {
+			return &httpStatusError{
+				code: http.StatusBadRequest,
+				err:  fmt.Errorf("cannot clone sandbox %q onto worker %q: source sandbox is on worker %q (cross-node cloning without migration is not supported)", req.CloneFrom, reqWorkerID, srcWorkerID),
+			}
+		}
 		if req.WorkerID == "" && src.WorkerID != "" {
 			req.WorkerID = src.WorkerID
 		}

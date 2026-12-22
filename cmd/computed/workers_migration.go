@@ -163,6 +163,22 @@ func (s *Server) dispatchRemoteVMCreate(ctx context.Context, req vm.CreateReques
 		poolID = "default"
 	}
 
+	var cloneSourceTargetID string
+	if req.CloneFrom != "" {
+		src, srcErr := s.getVMRecord(ctx, req.CloneFrom)
+		if srcErr != nil || src == nil {
+			return nil, fmt.Errorf("clone source VM %q not found", req.CloneFrom)
+		}
+		srcNodeID := strings.TrimSpace(src.WorkerID)
+		if srcNodeID == "" {
+			srcNodeID = "nod_host_local"
+		}
+		if srcNodeID != targetNode.ID {
+			return nil, fmt.Errorf("cannot clone sandbox %q onto worker %q: source sandbox is on worker %q (cross-node cloning without migration is not supported)", req.CloneFrom, targetNode.ID, srcNodeID)
+		}
+		cloneSourceTargetID = s.remoteVMTargetID(src)
+	}
+
 	rpcReq := api.WorkerVMCreateRequest{
 		Name:              req.Name,
 		OwnerID:           req.OwnerID,
@@ -175,6 +191,7 @@ func (s *Server) dispatchRemoteVMCreate(ctx context.Context, req vm.CreateReques
 		AutoStart:         false, // Started explicitly by control plane after saving record.
 		Image:             req.Image,
 		Template:          req.Template,
+		CloneFrom:         cloneSourceTargetID,
 		Runtime:           req.Runtime,
 		RuntimeConfig:     req.RuntimeConfig,
 		NetworkID:         req.NetworkID,
@@ -200,8 +217,18 @@ func (s *Server) dispatchRemoteVMCreate(ctx context.Context, req vm.CreateReques
 	}
 
 	var remoteVM db.VM
-	if err := s.workers.CallRPC(ctx, targetNode.ID, "vm.create", rpcReq, &remoteVM); err != nil {
-		return nil, err
+	if cloneSourceTargetID != "" {
+		cloneReq := api.WorkerVMCloneRequest{
+			SourceVMID: cloneSourceTargetID,
+			Create:     rpcReq,
+		}
+		if err := s.workers.CallRPC(ctx, targetNode.ID, "vm.clone", cloneReq, &remoteVM); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := s.workers.CallRPC(ctx, targetNode.ID, "vm.create", rpcReq, &remoteVM); err != nil {
+			return nil, err
+		}
 	}
 	remoteVM.WorkerID = targetNode.ID
 	remoteVM.PoolID = poolID

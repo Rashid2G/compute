@@ -594,6 +594,7 @@ func vmCreateRequestFromWorkerPayload(payload api.WorkerVMCreateRequest) vm.Crea
 		AutoStart:         payload.AutoStart,
 		Image:             payload.Image,
 		Template:          payload.Template,
+		CloneFrom:         payload.CloneFrom,
 		Runtime:           payload.Runtime,
 		RuntimeConfig:     payload.RuntimeConfig,
 		NetworkID:         payload.NetworkID,

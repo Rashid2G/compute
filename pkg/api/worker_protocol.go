@@ -242,6 +242,7 @@ type WorkerVMCreateRequest struct {
 	AutoStart         bool           `json:"auto_start,omitempty"`
 	Image             string         `json:"image,omitempty"`
 	Template          string         `json:"template,omitempty"`
+	CloneFrom         string         `json:"clone_from,omitempty"`
 	IPAddress         string         `json:"ip_address,omitempty"`
 	MACAddress        string         `json:"mac_address,omitempty"`
 	PublicIP          *bool          `json:"public_ip,omitempty"`
