@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Rashid2G/compute/internal/db"
+	cruntime "github.com/Rashid2G/compute/internal/runtime"
 	"github.com/Rashid2G/compute/internal/vm"
 	"github.com/Rashid2G/compute/pkg/api"
 	"github.com/google/uuid"
@@ -361,6 +362,29 @@ func (c *Client) dispatchRPC(ctx context.Context, req api.WorkerRPCRequest) (int
 			return nil, fmt.Errorf("invalid vm.create payload: %w", err)
 		}
 		createReq := vmCreateRequestFromWorkerPayload(payload)
+		rtKind, rtErr := cruntime.NormalizeKind(payload.Runtime)
+		if rtErr != nil {
+			return nil, rtErr
+		}
+		if isDriverManagedRuntimeKind(rtKind) {
+			svc := c.getSandboxService()
+			if svc == nil {
+				return nil, fmt.Errorf("worker sandbox service is not initialized for runtime %q", rtKind)
+			}
+			created, err := c.createDriverSandbox(ctx, mgr, svc, createReq, rtKind)
+			if err != nil {
+				return nil, err
+			}
+			if payload.AutoStart {
+				started, runErr := c.startDriverSandbox(ctx, mgr, svc, created)
+				if runErr != nil {
+					_ = c.deleteDriverSandbox(context.Background(), mgr, svc, created)
+					return nil, runErr
+				}
+				created = started
+			}
+			return created, nil
+		}
 		created, err := mgr.CreateVM(ctx, createReq)
 		if err != nil {
 			return nil, err
@@ -426,6 +450,9 @@ func (c *Client) dispatchRPC(ctx context.Context, req api.WorkerRPCRequest) (int
 		if err := json.Unmarshal(req.Payload, &payload); err != nil {
 			return nil, fmt.Errorf("invalid vm.start payload: %w", err)
 		}
+		if v, gerr := mgr.GetVM(ctx, payload.VMID); gerr == nil && isDriverManagedVM(v) {
+			return c.startDriverSandbox(ctx, mgr, c.getSandboxService(), v)
+		}
 		if len(payload.AuthorizedSSHKeys) > 0 {
 			if err := mgr.SyncOfflineSSHKeysIfExt4(ctx, payload.VMID, payload.AuthorizedSSHKeys); err != nil {
 				log.Printf("[worker] warning: pre-start SSH key sync for %s: %v", payload.VMID, err)
@@ -441,6 +468,9 @@ func (c *Client) dispatchRPC(ctx context.Context, req api.WorkerRPCRequest) (int
 		if err := json.Unmarshal(req.Payload, &payload); err != nil {
 			return nil, fmt.Errorf("invalid vm.stop payload: %w", err)
 		}
+		if v, gerr := mgr.GetVM(ctx, payload.VMID); gerr == nil && isDriverManagedVM(v) {
+			return c.stopDriverSandbox(ctx, mgr, c.getSandboxService(), v)
+		}
 		if err := mgr.StopVM(ctx, payload.VMID); err != nil {
 			return nil, err
 		}
@@ -450,6 +480,12 @@ func (c *Client) dispatchRPC(ctx context.Context, req api.WorkerRPCRequest) (int
 		var payload api.WorkerVMIDRequest
 		if err := json.Unmarshal(req.Payload, &payload); err != nil {
 			return nil, fmt.Errorf("invalid vm.delete payload: %w", err)
+		}
+		if v, gerr := mgr.GetVM(ctx, payload.VMID); gerr == nil && isDriverManagedVM(v) {
+			if err := c.deleteDriverSandbox(ctx, mgr, c.getSandboxService(), v); err != nil {
+				return nil, err
+			}
+			return map[string]interface{}{"deleted": true, "vm_id": payload.VMID}, nil
 		}
 		if payload.Force {
 			if err := mgr.ForceDeleteVM(ctx, payload.VMID); err != nil {
@@ -467,6 +503,9 @@ func (c *Client) dispatchRPC(ctx context.Context, req api.WorkerRPCRequest) (int
 		if err := json.Unmarshal(req.Payload, &payload); err != nil {
 			return nil, fmt.Errorf("invalid vm.save_state payload: %w", err)
 		}
+		if v, gerr := mgr.GetVM(ctx, payload.VMID); gerr == nil && isDriverManagedVM(v) {
+			return nil, fmt.Errorf("%w: save-state/suspend is not supported for %s sandboxes", cruntime.ErrUnsupported, v.Runtime)
+		}
 		if err := mgr.SaveState(ctx, payload.VMID); err != nil {
 			return nil, err
 		}
@@ -476,6 +515,9 @@ func (c *Client) dispatchRPC(ctx context.Context, req api.WorkerRPCRequest) (int
 		var payload api.WorkerVMIDRequest
 		if err := json.Unmarshal(req.Payload, &payload); err != nil {
 			return nil, fmt.Errorf("invalid vm.resume payload: %w", err)
+		}
+		if v, gerr := mgr.GetVM(ctx, payload.VMID); gerr == nil && isDriverManagedVM(v) {
+			return nil, fmt.Errorf("%w: resume is not supported for %s sandboxes", cruntime.ErrUnsupported, v.Runtime)
 		}
 		if err := mgr.ResumeVM(ctx, payload.VMID); err != nil {
 			return nil, err
@@ -506,12 +548,19 @@ func (c *Client) dispatchRPC(ctx context.Context, req api.WorkerRPCRequest) (int
 			User:    payload.User,
 			Timeout: payload.TimeoutSeconds,
 		}
+		var stdin io.Reader
 		if payload.StdinBase64 != "" {
 			raw, err := base64.StdEncoding.DecodeString(payload.StdinBase64)
 			if err != nil {
 				return nil, fmt.Errorf("invalid stdin_base64: %w", err)
 			}
-			return mgr.ExecVMInput(ctx, payload.VMID, execReq, bytes.NewReader(raw))
+			stdin = bytes.NewReader(raw)
+		}
+		if v, gerr := mgr.GetVM(ctx, payload.VMID); gerr == nil && isDriverManagedVM(v) {
+			return c.execDriverSandbox(ctx, mgr, c.getSandboxService(), v, execReq, stdin)
+		}
+		if stdin != nil {
+			return mgr.ExecVMInput(ctx, payload.VMID, execReq, stdin)
 		}
 		return mgr.ExecVM(ctx, payload.VMID, execReq)
 
@@ -534,6 +583,9 @@ func (c *Client) dispatchRPC(ctx context.Context, req api.WorkerRPCRequest) (int
 		if err := json.Unmarshal(req.Payload, &payload); err != nil {
 			return nil, fmt.Errorf("invalid vm.ssh_sync payload: %w", err)
 		}
+		if v, gerr := mgr.GetVM(ctx, payload.VMID); gerr == nil && isDriverManagedVM(v) {
+			return map[string]interface{}{"status": "skipped", "vm_id": payload.VMID}, nil
+		}
 		if err := mgr.SyncExplicitSSHKeysForVM(ctx, payload.VMID, payload.PublicKeys); err != nil {
 			return nil, err
 		}
@@ -543,6 +595,9 @@ func (c *Client) dispatchRPC(ctx context.Context, req api.WorkerRPCRequest) (int
 		var payload api.WorkerVMIDRequest
 		if err := json.Unmarshal(req.Payload, &payload); err != nil {
 			return nil, fmt.Errorf("invalid vm.ensure_sshd payload: %w", err)
+		}
+		if v, gerr := mgr.GetVM(ctx, payload.VMID); gerr == nil && isDriverManagedVM(v) {
+			return map[string]interface{}{"status": "skipped", "vm_id": payload.VMID}, nil
 		}
 		if err := mgr.EnsureGuestSSHD(ctx, payload.VMID); err != nil {
 			return nil, err
@@ -647,7 +702,7 @@ func (c *Client) handleVMFilesRPC(ctx context.Context, mgr *vm.Manager, payload 
 			data = []byte(payload.Content)
 		}
 		writeCmd := fmt.Sprintf("sh -c 'mkdir -p \"$(dirname \"$1\")\" && cat > \"$1\"' _ %q", payload.Path)
-		res, err := mgr.ExecVMInput(ctx, payload.VMID, vm.ExecRequest{Command: writeCmd, Timeout: 30}, bytes.NewReader(data))
+		res, err := c.execVMOrDriver(ctx, mgr, v, vm.ExecRequest{Command: writeCmd, Timeout: 30}, bytes.NewReader(data))
 		if err != nil {
 			return nil, err
 		}
@@ -660,7 +715,7 @@ func (c *Client) handleVMFilesRPC(ctx context.Context, mgr *vm.Manager, payload 
 		if payload.Path == "" {
 			return nil, fmt.Errorf("missing path")
 		}
-		res, err := mgr.ExecVM(ctx, payload.VMID, vm.ExecRequest{Command: fmt.Sprintf("mkdir -p %q", payload.Path), Timeout: 10})
+		res, err := c.execVMOrDriver(ctx, mgr, v, vm.ExecRequest{Command: fmt.Sprintf("mkdir -p %q", payload.Path), Timeout: 10}, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -673,7 +728,7 @@ func (c *Client) handleVMFilesRPC(ctx context.Context, mgr *vm.Manager, payload 
 		if payload.Path == "" {
 			return nil, fmt.Errorf("missing path")
 		}
-		res, err := mgr.ExecVM(ctx, payload.VMID, vm.ExecRequest{Command: fmt.Sprintf("rm -rf %q", payload.Path), Timeout: 15})
+		res, err := c.execVMOrDriver(ctx, mgr, v, vm.ExecRequest{Command: fmt.Sprintf("rm -rf %q", payload.Path), Timeout: 15}, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -688,14 +743,14 @@ func (c *Client) handleVMFilesRPC(ctx context.Context, mgr *vm.Manager, payload 
 			path = "/workspace"
 		}
 		pyCmd := fmt.Sprintf(`python3 -c "import os, sys, json; p = sys.argv[1]; res = []; [res.append({'name': e, 'path': os.path.join(p, e), 'is_dir': os.path.isdir(os.path.join(p, e)), 'size': os.path.getsize(os.path.join(p, e)) if not os.path.islink(os.path.join(p, e)) and os.path.exists(os.path.join(p, e)) else 0}) for e in sorted(os.listdir(p))]; print(json.dumps(res))" %q`, path)
-		res, err := mgr.ExecVM(ctx, payload.VMID, vm.ExecRequest{Command: pyCmd, Timeout: 15})
+		res, err := c.execVMOrDriver(ctx, mgr, v, vm.ExecRequest{Command: pyCmd, Timeout: 15}, nil)
 		if err == nil && res.ExitCode == 0 {
 			var entries []map[string]interface{}
 			if jsonErr := json.Unmarshal([]byte(strings.TrimSpace(res.Stdout)), &entries); jsonErr == nil {
 				return map[string]interface{}{"path": path, "entries": entries}, nil
 			}
 		}
-		fbRes, fbErr := mgr.ExecVM(ctx, payload.VMID, vm.ExecRequest{Command: fmt.Sprintf("ls -1p %q", path), Timeout: 10})
+		fbRes, fbErr := c.execVMOrDriver(ctx, mgr, v, vm.ExecRequest{Command: fmt.Sprintf("ls -1p %q", path), Timeout: 10}, nil)
 		if fbErr != nil || fbRes.ExitCode != 0 {
 			errMsg := ""
 			if res != nil {
@@ -724,7 +779,7 @@ func (c *Client) handleVMFilesRPC(ctx context.Context, mgr *vm.Manager, payload 
 		if payload.Path == "" {
 			return nil, fmt.Errorf("missing path")
 		}
-		res, err := mgr.ExecVM(ctx, payload.VMID, vm.ExecRequest{Command: fmt.Sprintf("base64 %q", payload.Path), Timeout: 20})
+		res, err := c.execVMOrDriver(ctx, mgr, v, vm.ExecRequest{Command: fmt.Sprintf("base64 %q", payload.Path), Timeout: 20}, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -768,10 +823,10 @@ func (c *Client) handleVMProcessesRPC(ctx context.Context, mgr *vm.Manager, payl
 
 	switch strings.ToLower(strings.TrimSpace(payload.Action)) {
 	case "", "list":
-		res, err := mgr.ExecVM(ctx, payload.VMID, vm.ExecRequest{
+		res, err := c.execVMOrDriver(ctx, mgr, v, vm.ExecRequest{
 			Command: "ps -eo pid,ppid,user,%cpu,%mem,stat,comm,args --no-headers",
 			Timeout: 10,
-		})
+		}, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -814,10 +869,10 @@ func (c *Client) handleVMProcessesRPC(ctx context.Context, mgr *vm.Manager, payl
 		if sigErr != nil {
 			return nil, sigErr
 		}
-		res, err := mgr.ExecVM(ctx, payload.VMID, vm.ExecRequest{
+		res, err := c.execVMOrDriver(ctx, mgr, v, vm.ExecRequest{
 			Command: fmt.Sprintf("kill -s %s %d", sig, payload.PID),
 			Timeout: 10,
-		})
+		}, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -839,7 +894,7 @@ func (c *Client) handleVMProcessesRPC(ctx context.Context, mgr *vm.Manager, payl
 			cdPrefix = fmt.Sprintf("cd %q && ", payload.Cwd)
 		}
 		bgCmd := fmt.Sprintf("sh -c '%s%s nohup sh -c %q >/tmp/proc.log 2>&1 </dev/null & echo $!'", cdPrefix, envPrefix, payload.Command)
-		res, err := mgr.ExecVM(ctx, payload.VMID, vm.ExecRequest{Command: bgCmd, Timeout: 10})
+		res, err := c.execVMOrDriver(ctx, mgr, v, vm.ExecRequest{Command: bgCmd, Timeout: 10}, nil)
 		if err != nil {
 			return nil, err
 		}

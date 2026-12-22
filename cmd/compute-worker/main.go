@@ -22,6 +22,11 @@ import (
 	"github.com/Rashid2G/compute/internal/doctor"
 	"github.com/Rashid2G/compute/internal/image"
 	"github.com/Rashid2G/compute/internal/network"
+	cruntime "github.com/Rashid2G/compute/internal/runtime"
+	fcruntime "github.com/Rashid2G/compute/internal/runtime/firecracker"
+	podmanruntime "github.com/Rashid2G/compute/internal/runtime/podman"
+	qemuruntime "github.com/Rashid2G/compute/internal/runtime/qemu"
+	"github.com/Rashid2G/compute/internal/sandbox"
 	"github.com/Rashid2G/compute/internal/storage"
 	"github.com/Rashid2G/compute/internal/vm"
 	"github.com/Rashid2G/compute/internal/worker"
@@ -546,6 +551,7 @@ func runWorkerCommand(args []string) {
 		}
 		client.Supervisor = supervisor
 		client.VMManager = supervisor.VMManager()
+		client.SandboxService = supervisor.SandboxService()
 		runtimeCleanup = cleanup
 		runtimeReady = true
 		runtimeErrMsg = ""
@@ -1010,7 +1016,43 @@ func newMicroVMSupervisor(ctx context.Context, c worker.Config) (*worker.MicroVM
 	if bootTimeout <= 0 {
 		bootTimeout = 90 * time.Second
 	}
-	return worker.NewMicroVMSupervisor(vmMgr, bootTimeout), cleanup, nil
+
+	fcDrv := fcruntime.NewDriver(fcruntime.Config{
+		FirecrackerBin: c.FirecrackerBin,
+		JailerBin:      c.JailerBinary,
+		ChrootBaseDir:  c.JailerBaseDir,
+		UseJailer:      c.JailerEnabled,
+		WorkDir:        c.VMsDir,
+	})
+	qemuDrv := qemuruntime.NewDriver(qemuruntime.Config{
+		WorkDir:         c.VMsDir,
+		AgentBinaryPath: findWorkerComputeAgentBinary(c.HomeDir),
+	})
+	podmanDrv := podmanruntime.New(podmanruntime.Config{
+		WorkDir: c.VMsDir,
+	})
+	sandboxSvc := sandbox.NewService(cruntime.NewRegistry(fcDrv, qemuDrv, podmanDrv))
+
+	sup := worker.NewMicroVMSupervisor(vmMgr, bootTimeout)
+	sup.SetSandboxService(sandboxSvc)
+	return sup, cleanup, nil
+}
+
+func findWorkerComputeAgentBinary(homeDir string) string {
+	var candidates []string
+	if strings.TrimSpace(homeDir) != "" {
+		candidates = append(candidates, filepath.Join(strings.TrimSpace(homeDir), "bin", "compute-agent"))
+	}
+	candidates = append(candidates, "/usr/local/bin/compute-agent", "/usr/bin/compute-agent")
+	if exe, err := os.Executable(); err == nil {
+		candidates = append([]string{filepath.Join(filepath.Dir(exe), "compute-agent")}, candidates...)
+	}
+	for _, p := range candidates {
+		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+			return p
+		}
+	}
+	return ""
 }
 
 // workerCgroupParent returns the configured cgroup v2 parent directory or derives
