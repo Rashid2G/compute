@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 
 	"github.com/pressly/goose/v3"
@@ -20,7 +21,67 @@ import (
 	"github.com/Rashid2G/compute/internal/store/migrations"
 )
 
-var memDBCounter uint64
+var (
+	memDBCounter uint64
+	gooseMu      sync.Mutex
+
+	testTemplateOnce  sync.Once
+	testTemplateBytes []byte
+	testTemplateErr   error
+)
+
+func runGooseMigrations(db *sql.DB) error {
+	gooseMu.Lock()
+	defer gooseMu.Unlock()
+	goose.SetBaseFS(migrations.FS)
+	if err := goose.SetDialect("sqlite3"); err != nil {
+		return fmt.Errorf("failed to set goose dialect: %w", err)
+	}
+	if err := goose.Up(db, "."); err != nil {
+		return fmt.Errorf("failed to run migrations: %w", err)
+	}
+	return nil
+}
+
+// loadTestMigratedTemplate runs all embedded goose migrations once per test
+// process into a temporary SQLite file and caches the resulting bytes. Copying
+// a pre-migrated file avoids re-running all SQL migrations hundreds of times
+// under `go test -race` on pure-Go modernc.org/sqlite.
+func loadTestMigratedTemplate() ([]byte, error) {
+	testTemplateOnce.Do(func() {
+		tmp, err := os.CreateTemp("", "compute-store-template-*.db")
+		if err != nil {
+			testTemplateErr = err
+			return
+		}
+		tmpPath := tmp.Name()
+		_ = tmp.Close()
+		defer func() {
+			_ = os.Remove(tmpPath)
+			_ = os.Remove(tmpPath + "-wal")
+			_ = os.Remove(tmpPath + "-shm")
+		}()
+
+		dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=journal_mode(DELETE)&_pragma=synchronous(OFF)", tmpPath)
+		db, err := sql.Open("sqlite", dsn)
+		if err != nil {
+			testTemplateErr = err
+			return
+		}
+		db.SetMaxOpenConns(1)
+		if err := runGooseMigrations(db); err != nil {
+			_ = db.Close()
+			testTemplateErr = err
+			return
+		}
+		if err := db.Close(); err != nil {
+			testTemplateErr = err
+			return
+		}
+		testTemplateBytes, testTemplateErr = os.ReadFile(tmpPath)
+	})
+	return testTemplateBytes, testTemplateErr
+}
 
 func isMemoryDB(dbPath string) bool {
 	return dbPath == ":memory:" || strings.Contains(dbPath, "mode=memory") || strings.Contains(dbPath, ":memory:")
@@ -51,6 +112,7 @@ func Open(dbPath string, opts ...OpenOptions) (*Store, error) {
 
 	isMem := isMemoryDB(dbPath)
 	var resolvedMemoryURI string
+	seededFromTemplate := false
 
 	if !isMem {
 		dir := filepath.Dir(dbPath)
@@ -58,6 +120,16 @@ func Open(dbPath string, opts ...OpenOptions) (*Store, error) {
 			return nil, fmt.Errorf("failed to create directory for database: %w", err)
 		}
 		_ = os.Chmod(dir, 0700)
+
+		if testing.Testing() && !opt.SkipMigrations {
+			if st, statErr := os.Stat(dbPath); os.IsNotExist(statErr) || (statErr == nil && st.Size() == 0) {
+				if tmpl, tmplErr := loadTestMigratedTemplate(); tmplErr == nil && len(tmpl) > 0 {
+					if writeErr := os.WriteFile(dbPath, tmpl, 0600); writeErr == nil {
+						seededFromTemplate = true
+					}
+				}
+			}
+		}
 
 		// Ensure secure file permissions (0600)
 		if f, err := os.OpenFile(dbPath, os.O_CREATE|os.O_RDWR, 0600); err == nil {
@@ -128,15 +200,10 @@ func Open(dbPath string, opts ...OpenOptions) (*Store, error) {
 	}
 
 	// Run migrations on writer before opening reader pool
-	if !opt.SkipMigrations {
-		goose.SetBaseFS(migrations.FS)
-		if err := goose.SetDialect("sqlite3"); err != nil {
+	if !opt.SkipMigrations && !seededFromTemplate {
+		if err := runGooseMigrations(writerDB); err != nil {
 			_ = writerDB.Close()
-			return nil, fmt.Errorf("failed to set goose dialect: %w", err)
-		}
-		if err := goose.Up(writerDB, "."); err != nil {
-			_ = writerDB.Close()
-			return nil, fmt.Errorf("failed to run migrations: %w", err)
+			return nil, err
 		}
 	}
 
