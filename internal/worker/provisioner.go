@@ -96,16 +96,28 @@ func defaultHostProvisioner() *HostProvisioner {
 			if strings.TrimSpace(mode) == "" {
 				mode = image.ModeAuto
 			}
+			_, qemuErr := exec.LookPath("qemu-system-x86_64")
+			if qemuErr != nil {
+				_, qemuErr = exec.LookPath("qemu-system-aarch64")
+			}
+			includeCloudImg := qemuErr == nil && !strings.EqualFold(strings.TrimSpace(os.Getenv("COMPUTE_SKIP_CLOUDIMG")), "true") && strings.TrimSpace(os.Getenv("COMPUTE_SKIP_CLOUDIMG")) != "1"
+			if strings.EqualFold(strings.TrimSpace(os.Getenv("COMPUTE_INCLUDE_CLOUDIMG")), "true") || strings.TrimSpace(os.Getenv("COMPUTE_INCLUDE_CLOUDIMG")) == "1" {
+				includeCloudImg = true
+			}
 			_, err := image.Bootstrap(ctx, image.BootstrapOptions{
-				Mode:         mode,
-				ManifestURL:  os.Getenv("COMPUTE_IMAGE_MANIFEST_URL"),
-				ImagesDir:    cfg.ImagesDir,
-				KernelName:   cfg.DefaultKernel,
-				RootfsName:   cfg.DefaultRootfs,
-				SSHKeyPath:   cfg.SSHKeyPath,
-				KernelSrc:    os.Getenv("COMPUTE_KERNEL_SRC"),
-				KernelURL:    os.Getenv("COMPUTE_KERNEL_URL"),
-				KernelSHA256: os.Getenv("COMPUTE_KERNEL_SHA256"),
+				Mode:            mode,
+				ManifestURL:     os.Getenv("COMPUTE_IMAGE_MANIFEST_URL"),
+				ImagesDir:       cfg.ImagesDir,
+				KernelName:      cfg.DefaultKernel,
+				RootfsName:      cfg.DefaultRootfs,
+				SSHKeyPath:      cfg.SSHKeyPath,
+				KernelSrc:       os.Getenv("COMPUTE_KERNEL_SRC"),
+				KernelURL:       os.Getenv("COMPUTE_KERNEL_URL"),
+				KernelSHA256:    os.Getenv("COMPUTE_KERNEL_SHA256"),
+				IncludeCloudImg: includeCloudImg,
+				CloudImgSrc:     strings.TrimSpace(os.Getenv("COMPUTE_CLOUDIMG_SRC")),
+				CloudImgURL:     strings.TrimSpace(os.Getenv("COMPUTE_CLOUDIMG_URL")),
+				CloudImgSHA256:  strings.TrimSpace(os.Getenv("COMPUTE_CLOUDIMG_SHA256")),
 				Logf: func(format string, args ...any) {
 					if logf != nil {
 						logf(fmt.Sprintf(format, args...))
@@ -339,11 +351,11 @@ func (p *HostProvisioner) provisionComponent(
 		if p.arch() == "arm64" {
 			qemuBin = "qemu-system-aarch64"
 		}
-		if p.hasBinary(qemuBin) {
+		if p.hasBinary(qemuBin) && p.hasBinary("qemu-img") {
 			return api.WorkerProvisionComponentResult{
 				Component: comp,
 				Status:    "already_installed",
-				Message:   qemuBin + " already present",
+				Message:   qemuBin + " and qemu-img already present",
 			}, nil
 		}
 		var pkgs []string

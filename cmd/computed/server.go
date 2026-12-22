@@ -289,6 +289,14 @@ func NewServerWithDeps(st *db.Store, vmMgr *vm.Manager, cfg config.GlobalConfig)
 			}); err == nil {
 				localCapsJSON = string(rawCaps)
 			}
+			localRuntimesJSON := "{}"
+			if b, err := json.Marshal(localRuntimes); err == nil {
+				localRuntimesJSON = string(b)
+			}
+			localFeaturesJSON := "[]"
+			if b, err := json.Marshal(worker.DefaultWorkerFeatures); err == nil {
+				localFeaturesJSON = string(b)
+			}
 			localNode := &db.WorkerNode{
 				ID:               "nod_host_local",
 				Name:             hostname,
@@ -308,6 +316,9 @@ func NewServerWithDeps(st *db.Store, vmMgr *vm.Manager, cfg config.GlobalConfig)
 				PhysicalDiskMB:   physDiskMB,
 				LabelsJSON:       `{"kvm":"true","nvme":"true","role":"primary"}`,
 				CapabilitiesJSON: localCapsJSON,
+				RuntimesJSON:     localRuntimesJSON,
+				ProtocolVersion:  worker.ProtocolVersion,
+				FeaturesJSON:     localFeaturesJSON,
 				AgentVersion:     version.Version,
 				FCVersion:        fcVersion,
 				LastHeartbeat:    &now,
@@ -1775,6 +1786,22 @@ func (s *Server) runPostBootScripts(ctx context.Context, v *db.VM, startupScript
 					scriptStderr = remoteRes.Stderr
 					tracker.emit([]byte(scriptStdout + scriptStderr))
 				}
+			} else if isDriverManagedVM(&vmCopy) {
+				res, err := s.execLocalDriverSandbox(bgCtx, &vmCopy, vm.ExecRequest{
+					Command: execCmd,
+					User:    "root",
+					Timeout: 0,
+				}, nil)
+				if err != nil {
+					exitCode = 1
+					scriptStderr = err.Error()
+					tracker.emit([]byte(fmt.Sprintf("\r\n\x1b[31;1m[Compute Error]\x1b[0m %v\r\n", err)))
+				} else if res != nil {
+					exitCode = res.ExitCode
+					scriptStdout = res.Stdout
+					scriptStderr = res.Stderr
+					tracker.emit([]byte(scriptStdout + scriptStderr))
+				}
 			} else {
 				err := s.vmMgr.ExecVMStream(bgCtx, vmCopy.ID, vm.ExecRequest{
 					Command: execCmd,
@@ -1869,6 +1896,22 @@ func (s *Server) runPostBootScripts(ctx context.Context, v *db.VM, startupScript
 					exitCode = remoteRes.ExitCode
 					buildStdout = remoteRes.Stdout
 					buildStderr = remoteRes.Stderr
+					tracker.emit([]byte(buildStdout + buildStderr))
+				}
+			} else if isDriverManagedVM(&vmCopy) {
+				res, err := s.execLocalDriverSandbox(bgCtx, &vmCopy, vm.ExecRequest{
+					Command: buildCommand,
+					User:    execUser,
+					Timeout: 0,
+				}, nil)
+				if err != nil {
+					exitCode = 1
+					buildStderr = err.Error()
+					tracker.emit([]byte(fmt.Sprintf("\r\n\x1b[31;1m[Compute Error]\x1b[0m %v\r\n", err)))
+				} else if res != nil {
+					exitCode = res.ExitCode
+					buildStdout = res.Stdout
+					buildStderr = res.Stderr
 					tracker.emit([]byte(buildStdout + buildStderr))
 				}
 			} else {

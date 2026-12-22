@@ -461,3 +461,41 @@ func TestPodmanDriverDynamicAvailabilityWithoutRestart(t *testing.T) {
 		t.Fatalf("unexpected podman version: %q", capsAfter[cruntime.KindPodman].Version)
 	}
 }
+
+func TestResolveWorkerQEMUImagePath_ISOValidationAndHint(t *testing.T) {
+	dir := t.TempDir()
+	isoFile := filepath.Join(dir, "boot.iso")
+	if err := os.WriteFile(isoFile, []byte("iso"), 0o600); err != nil {
+		t.Fatalf("write iso: %v", err)
+	}
+
+	client := &Client{Config: Config{ImagesDir: dir}}
+	mgr := &vm.Manager{}
+
+	// Missing ISO must fail instead of returning empty disk path.
+	if _, err := client.resolveWorkerQEMUImagePath(context.Background(), mgr, vm.CreateRequest{
+		RuntimeConfig: map[string]interface{}{"iso_path": filepath.Join(dir, "missing.iso")},
+	}, "ubuntu-24.04-cloudimg"); err == nil || !strings.Contains(err.Error(), "not accessible") {
+		t.Fatalf("expected not accessible error for missing iso_path, got %v", err)
+	}
+
+	// Directory passed as ISO must fail.
+	if _, err := client.resolveWorkerQEMUImagePath(context.Background(), mgr, vm.CreateRequest{
+		RuntimeConfig: map[string]interface{}{"iso_path": dir},
+	}, "ubuntu-24.04-cloudimg"); err == nil || !strings.Contains(err.Error(), "is a directory") {
+		t.Fatalf("expected directory error for iso_path, got %v", err)
+	}
+
+	// Valid existing ISO succeeds with empty rootfs path (ISO-only boot).
+	if p, err := client.resolveWorkerQEMUImagePath(context.Background(), mgr, vm.CreateRequest{
+		RuntimeConfig: map[string]interface{}{"iso_path": isoFile},
+	}, "ubuntu-24.04-cloudimg"); err != nil || p != "" {
+		t.Fatalf("expected empty path and nil error for valid iso_path, got path=%q err=%v", p, err)
+	}
+
+	// Missing cloud image error includes download hint and iso_path alternative.
+	_, err := client.resolveWorkerQEMUImagePath(context.Background(), mgr, vm.CreateRequest{}, "ubuntu-24.04-cloudimg")
+	if err == nil || !strings.Contains(err.Error(), "curl -fSL") || !strings.Contains(err.Error(), "iso_path") {
+		t.Fatalf("expected actionable download hint for missing qemu image, got %v", err)
+	}
+}

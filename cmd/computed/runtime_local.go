@@ -300,6 +300,20 @@ func (s *Server) resolveQEMUImagePath(ctx context.Context, req vm.CreateRequest,
 
 	// ISO-only boot is valid for QEMU when runtime_config.iso_path is supplied.
 	if isoPath, ok := req.RuntimeConfig["iso_path"].(string); ok && strings.TrimSpace(isoPath) != "" {
+		iso := filepath.Clean(strings.TrimSpace(isoPath))
+		fi, err := os.Stat(iso)
+		if err != nil {
+			return "", &httpStatusError{
+				code: http.StatusBadRequest,
+				err:  fmt.Errorf("qemu iso_path %q not accessible: %w", iso, err),
+			}
+		}
+		if fi.IsDir() {
+			return "", &httpStatusError{
+				code: http.StatusBadRequest,
+				err:  fmt.Errorf("qemu iso_path %q is a directory, expected an ISO file", iso),
+			}
+		}
 		return "", nil
 	}
 
