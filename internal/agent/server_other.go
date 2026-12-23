@@ -17,6 +17,15 @@ func setPTYSize(fd int, rows, cols uint16) error {
 	return errNonLinux
 }
 
+func getPTYSize(fd int) (rows, cols uint16, err error) {
+	return 0, 0, errNonLinux
+}
+
+// ResizePTY updates the window size of a PTY master file descriptor.
+func ResizePTY(f *os.File, rows, cols uint16) error {
+	return errNonLinux
+}
+
 func setClock(unixNano int64) error {
 	return errNonLinux
 }

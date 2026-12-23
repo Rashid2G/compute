@@ -53,6 +53,22 @@ func setPTYSize(fd int, rows, cols uint16) error {
 	return unix.IoctlSetWinsize(fd, unix.TIOCSWINSZ, ws)
 }
 
+func getPTYSize(fd int) (rows, cols uint16, err error) {
+	ws, err := unix.IoctlGetWinsize(fd, unix.TIOCGWINSZ)
+	if err != nil {
+		return 0, 0, err
+	}
+	return ws.Row, ws.Col, nil
+}
+
+// ResizePTY updates the window size of a PTY master file descriptor.
+func ResizePTY(f *os.File, rows, cols uint16) error {
+	if f == nil {
+		return fmt.Errorf("nil pty file")
+	}
+	return setPTYSize(int(f.Fd()), rows, cols)
+}
+
 func setClock(unixNano int64) error {
 	sec := unixNano / 1e9
 	nsec := unixNano % 1e9

@@ -37,6 +37,7 @@ const (
 	FrameStderr = "stderr"
 	FrameResize = "resize"
 	FrameSignal = "signal"
+	FrameEOF    = "eof"
 	FrameExit   = "exit"
 	FrameError  = "error"
 )
@@ -59,6 +60,8 @@ type Request struct {
 	WorkDir    string            `json:"workdir,omitempty"`
 	Env        map[string]string `json:"env,omitempty"`
 	Stdin      string            `json:"stdin,omitempty"`
+	StdinBytes []byte            `json:"stdin_bytes,omitempty"`
+	Binary     bool              `json:"binary,omitempty"`
 	TimeoutSec int               `json:"timeout_sec,omitempty"`
 
 	// Streaming & PTY
@@ -94,10 +97,12 @@ type Response struct {
 	Version string `json:"version,omitempty"`
 
 	// Exec results
-	Stdout     string `json:"stdout,omitempty"`
-	Stderr     string `json:"stderr,omitempty"`
-	ExitCode   int    `json:"exit_code"`
-	DurationMS int64  `json:"duration_ms,omitempty"`
+	Stdout      string `json:"stdout,omitempty"`
+	Stderr      string `json:"stderr,omitempty"`
+	StdoutBytes []byte `json:"stdout_bytes,omitempty"`
+	StderrBytes []byte `json:"stderr_bytes,omitempty"`
+	ExitCode    int    `json:"exit_code"`
+	DurationMS  int64  `json:"duration_ms,omitempty"`
 
 	// File results
 	Size     int64      `json:"size,omitempty"`

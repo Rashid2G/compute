@@ -258,6 +258,11 @@ func (s *StreamSession) SendStdin(data string) error {
 	return s.sendFrame(StreamFrame{Type: FrameStdin, Data: data})
 }
 
+// SendEOF signals stdin EOF to the running streaming process.
+func (s *StreamSession) SendEOF() error {
+	return s.sendFrame(StreamFrame{Type: FrameEOF})
+}
+
 // SendResize updates the terminal dimensions of an active PTY session.
 func (s *StreamSession) SendResize(rows, cols uint16) error {
 	return s.sendFrame(StreamFrame{Type: FrameResize, Rows: rows, Cols: cols})
@@ -295,6 +300,120 @@ func (s *StreamSession) ReadFrame() (StreamFrame, error) {
 	var frame StreamFrame
 	err = json.Unmarshal(line, &frame)
 	return frame, err
+}
+
+// BinaryStreamSession provides interactive, zero-overhead binary-safe streaming
+// over an exec_stream connection using length-prefixed binary frames.
+type BinaryStreamSession struct {
+	conn    net.Conn
+	reader  *bufio.Reader
+	writeMu sync.Mutex
+}
+
+// StartBinaryStreamSession opens a binary-safe exec_stream session.
+func (c *Client) StartBinaryStreamSession(ctx context.Context, req Request) (*BinaryStreamSession, error) {
+	req.Action = ActionExecStream
+	req.Binary = true
+	conn, err := c.Dial(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	}
+
+	reqBytes, err := json.Marshal(req)
+	if err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("failed to encode binary stream request: %w", err)
+	}
+	reqBytes = append(reqBytes, '\n')
+	if _, err := conn.Write(reqBytes); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("failed to send binary stream request: %w", err)
+	}
+
+	return &BinaryStreamSession{
+		conn:   conn,
+		reader: bufio.NewReader(conn),
+	}, nil
+}
+
+// ExecBinaryStream runs a streaming command using raw binary frames until exit or EOF.
+func (c *Client) ExecBinaryStream(ctx context.Context, req Request, onFrame func(BinStreamFrame) error) (*Response, error) {
+	sess, err := c.StartBinaryStreamSession(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	defer sess.Close()
+
+	var finalRes Response
+	finalRes.Status = StatusOK
+	for {
+		frame, readErr := sess.ReadFrame()
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			return nil, readErr
+		}
+		if onFrame != nil {
+			if cbErr := onFrame(frame); cbErr != nil {
+				return nil, cbErr
+			}
+		}
+		if frame.Type == BinFrameError {
+			finalRes.Error = string(frame.Data)
+		}
+		if frame.Type == BinFrameExit {
+			if code, decErr := DecodeExitPayload(frame.Data); decErr == nil {
+				finalRes.ExitCode = code
+			}
+			break
+		}
+	}
+	return &finalRes, nil
+}
+
+// SendStdin sends raw binary bytes to the running process's stdin.
+func (s *BinaryStreamSession) SendStdin(data []byte) error {
+	return s.sendFrame(BinFrameStdin, data)
+}
+
+// SendEOF signals stdin EOF to the running process.
+func (s *BinaryStreamSession) SendEOF() error {
+	return s.sendFrame(BinFrameEOF, nil)
+}
+
+// SendResize updates the terminal dimensions of an active PTY session.
+func (s *BinaryStreamSession) SendResize(rows, cols uint16) error {
+	return s.sendFrame(BinFrameResize, EncodeResizePayload(rows, cols))
+}
+
+// SendSignal sends an OS signal name (e.g. "SIGINT", "SIGTERM") to the process.
+func (s *BinaryStreamSession) SendSignal(signal string) error {
+	return s.sendFrame(BinFrameSignal, []byte(signal))
+}
+
+// ReadFrame reads the next length-prefixed binary frame from the session.
+func (s *BinaryStreamSession) ReadFrame() (BinStreamFrame, error) {
+	typ, data, err := ReadBinFrame(s.reader)
+	if err != nil {
+		return BinStreamFrame{}, err
+	}
+	return BinStreamFrame{Type: typ, Data: data}, nil
+}
+
+// Close terminates the binary stream session.
+func (s *BinaryStreamSession) Close() error {
+	return s.conn.Close()
+}
+
+func (s *BinaryStreamSession) sendFrame(typ byte, payload []byte) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return WriteBinFrame(s.conn, typ, payload)
 }
 
 // ReadFile reads the content of a file inside the guest microVM.

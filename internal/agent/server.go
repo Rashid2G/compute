@@ -141,7 +141,13 @@ func (s *Server) handleExec(req Request) Response {
 		}
 	}
 
-	if req.Stdin != "" {
+	if err := applyUserCredential(cmd, req); err != nil {
+		return Response{Status: StatusError, Error: err.Error()}
+	}
+
+	if len(req.StdinBytes) > 0 {
+		cmd.Stdin = bytes.NewReader(req.StdinBytes)
+	} else if req.Stdin != "" {
 		cmd.Stdin = strings.NewReader(req.Stdin)
 	}
 
@@ -165,16 +171,27 @@ func (s *Server) handleExec(req Request) Response {
 		}
 	}
 
-	return Response{
+	res := Response{
 		Status:     StatusOK,
-		Stdout:     stdoutBuf.String(),
-		Stderr:     stderrBuf.String(),
 		ExitCode:   exitCode,
 		DurationMS: duration,
 	}
+	if req.Binary {
+		res.StdoutBytes = stdoutBuf.Bytes()
+		res.StderrBytes = stderrBuf.Bytes()
+	} else {
+		res.Stdout = stdoutBuf.String()
+		res.Stderr = stderrBuf.String()
+	}
+	return res
 }
 
 func (s *Server) handleExecStream(conn net.Conn, reader *bufio.Reader, req Request) {
+	if req.Binary {
+		s.handleBinaryExecStream(conn, reader, req)
+		return
+	}
+
 	cmdArgs := req.Cmd
 	if len(cmdArgs) == 0 && req.Command != "" {
 		cmdArgs = []string{"sh", "-c", req.Command}
@@ -213,16 +230,23 @@ func (s *Server) handleExecStream(conn net.Conn, reader *bufio.Reader, req Reque
 		}
 	}
 
+	if err := applyUserCredential(cmd, req); err != nil {
+		sendFrame(StreamFrame{Type: FrameError, Error: err.Error()})
+		sendFrame(StreamFrame{Type: FrameExit, ExitCode: 1})
+		return
+	}
+
 	if req.PTY {
 		master, slave, err := openPTY(req.Rows, req.Cols)
 		if err == nil {
 			cmd.Stdin = slave
 			cmd.Stdout = slave
 			cmd.Stderr = slave
-			cmd.SysProcAttr = &syscall.SysProcAttr{
-				Setsid:  true,
-				Setctty: true,
+			if cmd.SysProcAttr == nil {
+				cmd.SysProcAttr = &syscall.SysProcAttr{}
 			}
+			cmd.SysProcAttr.Setsid = true
+			cmd.SysProcAttr.Setctty = true
 
 			if startErr := cmd.Start(); startErr != nil {
 				master.Close()
@@ -233,8 +257,10 @@ func (s *Server) handleExecStream(conn net.Conn, reader *bufio.Reader, req Reque
 			}
 			_ = slave.Close() // slave closed in parent
 
+			readDone := make(chan struct{})
 			// Read PTY output -> stream frames
 			go func() {
+				defer close(readDone)
 				buf := make([]byte, 8192)
 				for {
 					n, rErr := master.Read(buf)
@@ -258,7 +284,9 @@ func (s *Server) handleExecStream(conn net.Conn, reader *bufio.Reader, req Reque
 							case FrameStdin:
 								_, _ = master.Write([]byte(inFrame.Data))
 							case FrameResize:
-								_ = setPTYSize(int(master.Fd()), inFrame.Rows, inFrame.Cols)
+								if inFrame.Rows > 0 && inFrame.Cols > 0 {
+									_ = setPTYSize(int(master.Fd()), inFrame.Rows, inFrame.Cols)
+								}
 							case FrameSignal:
 								if cmd.Process != nil {
 									sig := parseSignal(inFrame.Signal)
@@ -274,7 +302,11 @@ func (s *Server) handleExecStream(conn net.Conn, reader *bufio.Reader, req Reque
 			}()
 
 			waitErr := cmd.Wait()
-			master.Close()
+			select {
+			case <-readDone:
+			case <-time.After(500 * time.Millisecond):
+			}
+			_ = master.Close()
 
 			exitCode := 0
 			if waitErr != nil {
@@ -356,6 +388,8 @@ func (s *Server) handleExecStream(conn net.Conn, reader *bufio.Reader, req Reque
 					switch inFrame.Type {
 					case FrameStdin:
 						_, _ = stdinPipe.Write([]byte(inFrame.Data))
+					case FrameEOF:
+						_ = stdinPipe.Close()
 					case FrameSignal:
 						if cmd.Process != nil {
 							sig := parseSignal(inFrame.Signal)
@@ -383,6 +417,220 @@ func (s *Server) handleExecStream(conn net.Conn, reader *bufio.Reader, req Reque
 		}
 	}
 	sendFrame(StreamFrame{Type: FrameExit, ExitCode: exitCode})
+}
+
+func (s *Server) handleBinaryExecStream(conn net.Conn, reader *bufio.Reader, req Request) {
+	var writeMu sync.Mutex
+	sendFrame := func(typ byte, payload []byte) {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		_ = WriteBinFrame(conn, typ, payload)
+	}
+
+	cmdArgs := req.Cmd
+	if len(cmdArgs) == 0 && req.Command != "" {
+		cmdArgs = []string{"sh", "-c", req.Command}
+	}
+	if len(cmdArgs) == 0 {
+		sendFrame(BinFrameError, []byte("empty command"))
+		sendFrame(BinFrameExit, EncodeExitPayload(1))
+		return
+	}
+
+	ctx := context.Background()
+	var cancel context.CancelFunc
+	if req.TimeoutSec > 0 {
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(req.TimeoutSec)*time.Second)
+		defer cancel()
+	}
+
+	cmd := exec.CommandContext(ctx, cmdArgs[0], cmdArgs[1:]...)
+	if req.WorkDir != "" {
+		cmd.Dir = req.WorkDir
+	}
+	if len(req.Env) > 0 {
+		cmd.Env = os.Environ()
+		for k, v := range req.Env {
+			cmd.Env = append(cmd.Env, fmt.Sprintf("%s=%s", k, v))
+		}
+	}
+
+	if err := applyUserCredential(cmd, req); err != nil {
+		sendFrame(BinFrameError, []byte(err.Error()))
+		sendFrame(BinFrameExit, EncodeExitPayload(1))
+		return
+	}
+
+	if req.PTY {
+		master, slave, err := openPTY(req.Rows, req.Cols)
+		if err == nil {
+			cmd.Stdin = slave
+			cmd.Stdout = slave
+			cmd.Stderr = slave
+			if cmd.SysProcAttr == nil {
+				cmd.SysProcAttr = &syscall.SysProcAttr{}
+			}
+			cmd.SysProcAttr.Setsid = true
+			cmd.SysProcAttr.Setctty = true
+
+			if startErr := cmd.Start(); startErr != nil {
+				master.Close()
+				slave.Close()
+				sendFrame(BinFrameError, []byte(startErr.Error()))
+				sendFrame(BinFrameExit, EncodeExitPayload(1))
+				return
+			}
+			_ = slave.Close()
+
+			readDone := make(chan struct{})
+			go func() {
+				defer close(readDone)
+				buf := make([]byte, 8192)
+				for {
+					n, rErr := master.Read(buf)
+					if n > 0 {
+						sendFrame(BinFrameStdout, buf[:n])
+					}
+					if rErr != nil {
+						break
+					}
+				}
+			}()
+
+			go func() {
+				for {
+					typ, payload, rErr := ReadBinFrame(reader)
+					if rErr != nil {
+						break
+					}
+					switch typ {
+					case BinFrameStdin:
+						if len(payload) > 0 {
+							_, _ = master.Write(payload)
+						}
+					case BinFrameResize:
+						if rows, cols, pErr := DecodeResizePayload(payload); pErr == nil && rows > 0 && cols > 0 {
+							_ = setPTYSize(int(master.Fd()), rows, cols)
+						}
+					case BinFrameSignal:
+						if cmd.Process != nil {
+							_ = cmd.Process.Signal(parseSignal(string(payload)))
+						}
+					}
+				}
+			}()
+
+			waitErr := cmd.Wait()
+			select {
+			case <-readDone:
+			case <-time.After(500 * time.Millisecond):
+			}
+			_ = master.Close()
+
+			exitCode := 0
+			if waitErr != nil {
+				if exitErr, ok := waitErr.(*exec.ExitError); ok {
+					exitCode = exitErr.ExitCode()
+				} else {
+					exitCode = 1
+				}
+			}
+			sendFrame(BinFrameExit, EncodeExitPayload(exitCode))
+			return
+		}
+		// Fallback to pipes if PTY creation fails.
+	}
+
+	stdinPipe, err := cmd.StdinPipe()
+	if err != nil {
+		sendFrame(BinFrameError, []byte(err.Error()))
+		sendFrame(BinFrameExit, EncodeExitPayload(1))
+		return
+	}
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		sendFrame(BinFrameError, []byte(err.Error()))
+		sendFrame(BinFrameExit, EncodeExitPayload(1))
+		return
+	}
+	stderrPipe, err := cmd.StderrPipe()
+	if err != nil {
+		sendFrame(BinFrameError, []byte(err.Error()))
+		sendFrame(BinFrameExit, EncodeExitPayload(1))
+		return
+	}
+
+	if err := cmd.Start(); err != nil {
+		sendFrame(BinFrameError, []byte(err.Error()))
+		sendFrame(BinFrameExit, EncodeExitPayload(1))
+		return
+	}
+
+	var streamWG sync.WaitGroup
+	streamWG.Add(2)
+
+	go func() {
+		defer streamWG.Done()
+		buf := make([]byte, 8192)
+		for {
+			n, rErr := stdoutPipe.Read(buf)
+			if n > 0 {
+				sendFrame(BinFrameStdout, buf[:n])
+			}
+			if rErr != nil {
+				break
+			}
+		}
+	}()
+
+	go func() {
+		defer streamWG.Done()
+		buf := make([]byte, 8192)
+		for {
+			n, rErr := stderrPipe.Read(buf)
+			if n > 0 {
+				sendFrame(BinFrameStderr, buf[:n])
+			}
+			if rErr != nil {
+				break
+			}
+		}
+	}()
+
+	go func() {
+		for {
+			typ, payload, rErr := ReadBinFrame(reader)
+			if rErr != nil {
+				_ = stdinPipe.Close()
+				break
+			}
+			switch typ {
+			case BinFrameStdin:
+				if len(payload) > 0 {
+					_, _ = stdinPipe.Write(payload)
+				}
+			case BinFrameEOF:
+				_ = stdinPipe.Close()
+			case BinFrameSignal:
+				if cmd.Process != nil {
+					_ = cmd.Process.Signal(parseSignal(string(payload)))
+				}
+			}
+		}
+	}()
+
+	streamWG.Wait()
+	waitErr := cmd.Wait()
+
+	exitCode := 0
+	if waitErr != nil {
+		if exitErr, ok := waitErr.(*exec.ExitError); ok {
+			exitCode = exitErr.ExitCode()
+		} else {
+			exitCode = 1
+		}
+	}
+	sendFrame(BinFrameExit, EncodeExitPayload(exitCode))
 }
 
 func parseSignal(sig string) syscall.Signal {
@@ -631,6 +879,10 @@ func (s *Server) handleProcStart(req Request) Response {
 	// Detach process into its own session
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Setpgid: true,
+	}
+
+	if err := applyUserCredential(cmd, req); err != nil {
+		return Response{Status: StatusError, Error: err.Error()}
 	}
 
 	logFile, err := os.OpenFile("/tmp/bg-proc.log", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
