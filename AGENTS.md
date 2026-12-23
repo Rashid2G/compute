@@ -81,15 +81,30 @@ Compute (`on-demand-vms`) is a Go-based platform for managing isolated microVM a
 - **Docker Compose (optional)**: `make up` (`docker compose up -d`) starts `computed`, which bootstraps base images (`vmlinux`, `ubuntu-24.04.ext4`, and internal SSH key) in the background (or pre-build with `./scripts/install.sh --docker`); optionally copy `.env.example` to `.env` to customize settings and run `./scripts/preflight.sh`. Verify `GET /api/v1/health` and `GET /api/v1/ready`.
 - **DNS/edge (optional)**: authoritative DNS responder on port 53 (UDP+TCP) and HTTP edge listener on port 80 when `COMPUTE_DNS_ENABLED=true` and `COMPUTE_DNS_BASE_DOMAIN` is set (`docker-compose.yml` also falls back to `COMPUTE_DOMAIN` from `.env`). Sandbox hostnames are `<sandbox>.<username>.<domain>`; `api`/`gui`/`www` and the zone apex route to the daemon (see `docs/dns-ssh.md`).
 
-## Agent delegation
+## Agent orchestration & verification policy
 
-Work independently unless the user or task explicitly requests delegation, or invokes the `leader-evaluator-refinement` workflow. When delegating, pass this file plus a bounded task, relevant paths, expected output, and shared-worktree coordination instructions. Do not claim a separate issue/thread was created unless the tool confirms it.
+All code changes follow a **Master-Orchestrator + Verification Gate** workflow scaled by risk to guarantee 100% completion with minimal token usage (see `.agents/skills/pr-verification-workflow/SKILL.md` for full checklists and templates):
+
+- **Risk tiers**:
+  - **Tier 0 (Trivial)**: Docs, typos, or single-file mechanical edits (< ~30 LOC, no UI/API/runtime behavior change). Handle directly, then run the relevant check and No-Leftovers Audit.
+  - **Tier 1 (Standard — default for features, bugfixes, UI, CLI/API)**: **Master + Worker Subagent(s)**. The Master plans, defines acceptance criteria, and dispatches Worker(s) to implement; the Worker returns a compact (`< 200` tokens) handoff and **never** self-certifies or opens the PR. The **Master independently runs the Verification Gate** (diff review, CI checks, UI screenshot capture + visual inspection, No-Leftovers Audit) and opens the PR.
+  - **Tier 2 (High-Risk)**: Networking, DB migrations, auth/RBAC, runtime/host cutover, or multi-subsystem refactors. Tier 1 + one fresh zero-context Reviewer on the final diff (and dirty-state upgrade tests where applicable). Reserve `leader-evaluator-refinement` only when explicitly requested.
+- **Think-first & capability-matched model routing**:
+  - **Front-load hard thinking in the Master**: The Master (using a strong reasoning model) owns root-cause diagnosis, architecture, invariants, and final verification before dispatching edits.
+  - **Match subagent model to cognitive load, not line count**: Inspect the models available in your current harness/environment and choose dynamically — never hard-code model names:
+    - *Mechanical lookup / codebase search* → lightest/fastest model available.
+    - *Well-specified implementation* (Master already mapped files, interfaces, and edge cases) → balanced, cost-efficient coding model.
+    - *Hard-problem implementation* (concurrency/races, networking/nftables, VM/runtime internals, subtle state bugs) → strongest available reasoning model (under-powering hard tasks causes retry loops that waste more tokens).
+- **Token hygiene**: Keep worker handoffs `< 200` tokens (no raw log dumps). Cap Worker fix loops at 2; Master fixes small (`< 15` LOC) findings directly. Delta re-verify failed checks first, then run one final clean pass.
+- **Zero-leftovers gate**: Never declare done from compilation or a worker's self-report. Before hand-off, Master must verify: clean `git status`/`git diff --check`, synced generated artifacts (`types.generated.ts`, `internal/gui/assets/`), all applicable CI checks green, visual screenshot inspection for `web/` changes (screenshots kept out of git), stopped test servers/processes, and a concise **Merge-Ready Report** distinguishing checks run from checks not run.
+- When delegating, pass this file plus a bounded task, relevant paths, acceptance criteria, and shared-worktree coordination instructions. Do not claim a separate issue/thread was created unless the tool confirms it.
 
 ## Skills and operational context
 
 - **Precedence**: Explicit user instructions > `AGENTS.md` > `.agents/skills/<name>/SKILL.md`. If a skill conflicts with `AGENTS.md`, follow `AGENTS.md`.
 - **Available skills** (load only when the task needs their deeper procedures, CLI references, or templates):
+  - `pr-verification-workflow` — Default Tier 1/2 Master-verifies-Worker playbook: model routing, compact worker briefs/handoffs, CI/visual screenshot verification gate, No-Leftovers Audit, and Merge-Ready Report.
   - `github-issues` — Issue templates, triage labels, resuming work, and PR/issue linking details.
   - `compute` — Operating the `compute` CLI & REST API for Firecracker sandboxes, distributed jobs, ingress routing, and dogfooding (do not load for routine codebase edits just because files mention `compute` or `sandbox`).
-  - `leader-evaluator-refinement` — Multi-agent Leader + dual zero-context adversarial Evaluator orchestration (when requested or invoked for high-stakes multi-agent review).
+  - `leader-evaluator-refinement` — Opt-in heavy multi-agent Leader + dual zero-context adversarial Evaluator orchestration (use only when explicitly requested for high-stakes reviews).
 - **Keeping context current**: When factual operational details change (e.g., host IPs, ports, paths, build flags), update both the relevant skill(s) and any matching facts in `AGENTS.md` in-place (facts only; no session logs or narrative). Never alter workflows, branching rules, verification gates, or security policies without explicit user approval.
