@@ -61,8 +61,8 @@ Give each Worker a tight, unambiguous brief:
 3. <Tests to add or update>
 
 ## Constraints
-- Run fast local tests for changed packages and regenerate synced artifacts if needed
-  (`web/src/lib/types.generated.ts` for `pkg/api`; `internal/gui/assets/` for `web/`).
+- Run fast local tests for changed packages **and relevant sibling regression tests** (not just the new test you added), and regenerate synced artifacts if needed
+  (`web/src/lib/types.generated.ts` for `pkg/api`; `internal/gui/assets/` for `web/`, preferring `make build-ui` when available).
 - Do NOT commit, push, open a PR, or claim final completion — the Master runs final verification.
 - Clean up any temporary files or background processes you start.
 
@@ -92,9 +92,9 @@ When the Worker finishes, the **Master** independently verifies everything. Neve
 - **Go changes**:
   - `gofmt -l ./cmd ./internal ./pkg` (must output nothing)
   - `make vet`
-  - `go test -race -count=1 <changed packages>` (and `make test` when cross-cutting)
+  - `go test -race -count=1 <changed packages>` (and `make test` when cross-cutting). If `-race` fails because `CGO_ENABLED=0` or `gcc` is missing, retry with `CGO_ENABLED=1 CC=cc go test -race ...` before falling back.
 - **Web (`web/`) changes**:
-  - `cd web && ([ -d node_modules ] || npm ci) && npm run typecheck && npm run build`
+  - `make build-ui` (prefers Bun, falls back to npm) or `cd web && ([ -d node_modules ] || npm ci) && npm run typecheck && npm run build`
   - `make test-web`
 - **Scripts / Compose changes**:
   - `shellcheck -S error scripts/*.sh`
@@ -104,10 +104,10 @@ When the Worker finishes, the **Master** independently verifies everything. Neve
 
 ### 3C. Visual & Runtime Verification (Master-Executed)
 - **UI (`web/`) changes**:
-  1. Render the affected UI (e.g., via Vite dev server, preview server, or built app).
-  2. Capture screenshot(s) of the affected view(s) and key states (default, interactive/changed state, empty/error state if applicable) into a temporary path outside the repo (e.g. `/tmp/verify-*.png` or the conversation artifact directory).
+  1. Render the affected UI against the built `internal/gui/assets/` (e.g., via `vite preview` or a lightweight mock HTTP server following `web/tests/auth-gate.test.mjs` when auth/API mocks are needed).
+  2. Capture screenshot(s) of the affected view(s) and key states (default, interactive/changed state, empty/error state if applicable) into a temporary path **outside the repo** (e.g. `/tmp/verify-<feature>.png` — using headless Chromium `--screenshot=...` for static/unauthenticated views or CDP `Page.captureScreenshot` for interactive flows).
   3. **Inspect every screenshot yourself** (using `read_file` on the PNG) — actively check for layout overlap, clipping, broken styling, contrast, unreadable text, or console errors.
-  4. Stop any temporary server/browser process you started and remove temporary files if not needed for the final report.
+  4. Stop any temporary server/browser process you started. Keep `/tmp/verify-*.png` outside git so it can be embedded in the Merge-Ready Report without dirtying `git status`.
   5. **Never commit screenshots to the repository.**
 - **Backend / CLI / Runtime changes**:
   - Run a real behavioral/integration test or live probe where the environment allows (e.g., compiled binary invocation, HTTP handler/end-to-end test, or `./scripts/smoke-deploy.sh` on a live KVM host).
