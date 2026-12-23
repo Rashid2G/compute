@@ -154,6 +154,7 @@ export function CreateVMDialog({
   const [newNetName, setNewNetName] = useState('');
   const [newNetCidr, setNewNetCidr] = useState('');
   const [creatingNet, setCreatingNet] = useState(false);
+  const [createNetError, setCreateNetError] = useState<string | null>(null);
   const [protectedVM, setProtectedVM] = useState(false);
   const [buildCommand, setBuildCommand] = useState('');
   const [startupScript, setStartupScript] = useState('');
@@ -288,11 +289,18 @@ export function CreateVMDialog({
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onOpenChange(false);
+      if (e.key === 'Escape') {
+        if (createNetOpen) {
+          setCreateNetOpen(false);
+          setCreateNetError(null);
+          return;
+        }
+        onOpenChange(false);
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onOpenChange]);
+  }, [open, createNetOpen, onOpenChange]);
 
   const selectedWorker = useMemo(
     () => workers.find((w) => w.id === selectedWorkerId) ?? null,
@@ -361,6 +369,7 @@ export function CreateVMDialog({
       setCreateNetOpen(false);
       setNewNetName('');
       setNewNetCidr('');
+      setCreateNetError(null);
       setDiskGbInput(String(DEFAULT_DISK_GB));
       setSelectedImage(defaultImageName);
       setFromSource('fresh');
@@ -440,11 +449,21 @@ export function CreateVMDialog({
   })();
 
   async function handleCreateNetwork() {
+    if (creatingNet) return;
     const trimmedName = newNetName.trim();
     if (!trimmedName) {
-      toast.error('Network name is required');
+      const msg = 'Network name is required';
+      setCreateNetError(msg);
+      toast.error(msg);
       return;
     }
+    if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(trimmedName)) {
+      const msg = 'Use lowercase letters, numbers, and hyphens (e.g. app-mesh)';
+      setCreateNetError(msg);
+      toast.error(msg);
+      return;
+    }
+    setCreateNetError(null);
     setCreatingNet(true);
     try {
       const created = await api.createNetwork({
@@ -456,13 +475,24 @@ export function CreateVMDialog({
       setSelectedNetworkId(created.id);
       setNewNetName('');
       setNewNetCidr('');
+      setCreateNetError(null);
       setCreateNetOpen(false);
       toast.success(`Created network ${created.name}`);
       onNetworkCreated?.();
     } catch (err) {
-      toast.error(`Failed to create network: ${errorMessage(err)}`);
+      const msg = errorMessage(err);
+      setCreateNetError(msg);
+      toast.error(`Failed to create network: ${msg}`);
     } finally {
       setCreatingNet(false);
+    }
+  }
+
+  function handleCreateNetworkKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      e.stopPropagation();
+      void handleCreateNetwork();
     }
   }
 
@@ -559,6 +589,7 @@ export function CreateVMDialog({
     setCreateNetOpen(false);
     setNewNetName('');
     setNewNetCidr('');
+    setCreateNetError(null);
     setProtectedVM(false);
     setDiskGbInput(String(DEFAULT_DISK_GB));
     setMemoryMbInput('512');
@@ -1204,7 +1235,10 @@ export function CreateVMDialog({
                   </div>
                   <button
                     type="button"
-                    onClick={() => setCreateNetOpen((v) => !v)}
+                    onClick={() => {
+                      setCreateNetOpen((v) => !v);
+                      setCreateNetError(null);
+                    }}
                     className="inline-flex h-9 shrink-0 items-center gap-1 border border-border bg-background px-2.5 text-[11px] font-medium text-foreground hover:border-primary transition-colors"
                   >
                     <Plus className="h-3 w-3" />
@@ -1218,24 +1252,49 @@ export function CreateVMDialog({
                       <input
                         type="text"
                         aria-label="New network name"
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        spellCheck={false}
                         value={newNetName}
-                        onChange={(e) => setNewNetName(e.target.value)}
+                        onChange={(e) => {
+                          setNewNetName(e.target.value);
+                          if (createNetError) setCreateNetError(null);
+                        }}
+                        onKeyDown={handleCreateNetworkKeyDown}
                         placeholder="app-mesh"
                         className="h-8 w-full border border-border bg-background px-2.5 font-mono text-[11.5px] text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none"
                       />
                       <input
                         type="text"
                         aria-label="New network CIDR"
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        spellCheck={false}
                         value={newNetCidr}
-                        onChange={(e) => setNewNetCidr(e.target.value)}
+                        onChange={(e) => {
+                          setNewNetCidr(e.target.value);
+                          if (createNetError) setCreateNetError(null);
+                        }}
+                        onKeyDown={handleCreateNetworkKeyDown}
                         placeholder="10.42.0.0/24 (optional)"
                         className="h-8 w-full border border-border bg-background px-2.5 font-mono text-[11.5px] text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none"
                       />
                     </div>
+                    <p className="text-[10px] text-muted-foreground leading-snug">
+                      Lowercase letters, numbers, and hyphens. Leave CIDR blank to auto-allocate a /24.
+                    </p>
+                    {createNetError && (
+                      <p role="alert" className="text-[11px] text-destructive leading-snug">
+                        {createNetError}
+                      </p>
+                    )}
                     <div className="flex justify-end gap-1.5">
                       <button
                         type="button"
-                        onClick={() => setCreateNetOpen(false)}
+                        onClick={() => {
+                          setCreateNetOpen(false);
+                          setCreateNetError(null);
+                        }}
                         className="h-7 border border-border px-2.5 text-[11px] text-muted-foreground hover:text-foreground"
                       >
                         Cancel
