@@ -8,7 +8,7 @@
 # password takes effect only after the restart.
 #
 # Usage:
-#   ./scripts/set-admin-password.sh [--mode auto|systemd|user|docker]
+#   ./scripts/set-admin-password.sh [--mode auto|systemd|user|docker|dev]
 #                                   [--env-file PATH]
 #   make admin-password
 #
@@ -17,6 +17,7 @@
 #             (default /etc/compute/compute.env); sudo is used when required
 #   user      user unit (~/.config/systemd/user/computed.service)
 #   docker    Docker Compose stack; env file ./.env
+#   dev       local `make dev` / `sudo make dev` run; env file ./.env
 #
 # Options:
 #   --env-file PATH   Override the env file to update
@@ -35,7 +36,7 @@ usage() {
 while [ $# -gt 0 ]; do
     case "$1" in
         --mode)
-            MODE="${2:?--mode requires a value: auto, systemd, user, or docker}"
+            MODE="${2:?--mode requires a value: auto, systemd, user, docker, or dev}"
             shift 2
             ;;
         --mode=*)
@@ -82,8 +83,10 @@ if [ "$MODE" = "auto" ]; then
     elif [ -f "$ROOT/docker-compose.yml" ] && command -v docker >/dev/null 2>&1 \
         && [ -n "$(docker compose -f "$ROOT/docker-compose.yml" ps -q computed 2>/dev/null || true)" ]; then
         MODE="docker"
+    elif pgrep -f '(^|/)bin/computed([[:space:]]|$)' >/dev/null 2>&1; then
+        MODE="dev"
     else
-        die "could not detect how computed is run; pass --mode systemd|user|docker"
+        die "could not detect how computed is run; pass --mode systemd|user|docker|dev"
     fi
 fi
 
@@ -112,8 +115,11 @@ case "$MODE" in
         [ -n "$ENV_FILE" ] || ENV_FILE="$ROOT/.env"
         command -v docker >/dev/null 2>&1 || die "docker is not installed or not in PATH"
         ;;
+    dev)
+        [ -n "$ENV_FILE" ] || ENV_FILE="$ROOT/.env"
+        ;;
     *)
-        die "invalid --mode '$MODE' (expected auto, systemd, user, or docker)"
+        die "invalid --mode '$MODE' (expected auto, systemd, user, docker, or dev)"
         ;;
 esac
 
@@ -185,6 +191,12 @@ echo "Updated COMPUTE_ADMIN_PASSWORD in $ENV_FILE"
 echo
 
 # --- Restart (with confirmation) -------------------------------------------
+if [ "$MODE" = "dev" ]; then
+    echo "The new password takes effect after restarting your 'make dev' / 'sudo make dev' process."
+    echo "Stop the running process (Ctrl+C) and start it again."
+    exit 0
+fi
+
 restart_cmd=()
 case "$MODE" in
     systemd) restart_cmd=(${SUDO:+"$SUDO"} systemctl restart computed.service) ;;
