@@ -111,7 +111,13 @@ compute node invite --wait
 compute node invite --tailscale --wait
 ```
 
-Paste the printed `curl ... /join/install.sh | sudo sh` one-liner on each target Linux machine.
+Paste the printed `curl -fsSL <control-plane>/join/install.sh | sudo COMPUTE_JOIN_TOKEN=<token> sh -s -- --control-plane <control-plane>` one-liner on each target Linux machine.
+
+Once the worker is connected, provision host runtimes and base images directly from the control plane:
+
+```bash
+compute node setup <node> --runtimes firecracker,qemu,podman --base-images --wait
+```
 
 > **Legacy / Deprecated**: `compute worker token create --name worker-01 --pool default` is kept only for backward compatibility with older scripts and prints manual Docker Compose / `compute-worker run` commands.
 

@@ -277,8 +277,12 @@ func TestLocalMultiRuntimeRouting_PodmanAndQEMU(t *testing.T) {
 	if execResp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 for podman exec, got %d", execResp.StatusCode)
 	}
-	if len(podmanDrv.execReqs) != 1 || podmanDrv.execReqs[0].User != "" {
-		t.Fatalf("expected podman exec to preserve empty default user, got %+v", podmanDrv.execReqs)
+	if len(podmanDrv.execReqs) == 0 {
+		t.Fatalf("expected podman exec request to be recorded")
+	}
+	lastExec := podmanDrv.execReqs[len(podmanDrv.execReqs)-1]
+	if lastExec.User != "" || !strings.Contains(strings.Join(lastExec.Command, " "), "whoami") {
+		t.Fatalf("expected podman whoami exec to preserve empty default user, got %+v", lastExec)
 	}
 
 	// 3. Process kill normalizes SIGTERM -> TERM and rejects invalid signals

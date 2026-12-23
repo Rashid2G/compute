@@ -229,8 +229,8 @@ func TestProbeRootfulWithXFSPQuota(t *testing.T) {
 	if !caps.Features["xfs_pquota"] || !caps.Features["disk_quota_hard"] {
 		t.Fatalf("expected xfs_pquota and disk_quota_hard true, got %+v", caps.Features)
 	}
-	if caps.SupportsSuspend {
-		t.Fatalf("expected SupportsSuspend false")
+	if !caps.SupportsSuspend {
+		t.Fatalf("expected SupportsSuspend true")
 	}
 }
 
@@ -407,9 +407,39 @@ func TestPrepareValidationAndPullPolicy(t *testing.T) {
 		}
 	})
 
-	t.Run("default base containerfile uses fully qualified ubuntu image", func(t *testing.T) {
+	t.Run("default base containerfile includes openssh-server, compute user, and version label", func(t *testing.T) {
 		if !strings.HasPrefix(defaultBaseContainerfile, "FROM docker.io/library/ubuntu:24.04\n") {
 			t.Fatalf("expected fully-qualified FROM docker.io/library/ubuntu:24.04, got:\n%s", defaultBaseContainerfile)
+		}
+		for _, want := range []string{"openssh-server", "ssh-keygen -A", "useradd -m -s /bin/bash compute", "usermod -p '*' compute", "NOPASSWD:ALL", `LABEL compute.base_image.version="3"`} {
+			if !strings.Contains(defaultBaseContainerfile, want) {
+				t.Fatalf("expected defaultBaseContainerfile to contain %q", want)
+			}
+		}
+	})
+
+	t.Run("stale default base image without current version label triggers rebuild", func(t *testing.T) {
+		runner := &fakeRunner{
+			runFn: func(_ context.Context, spec CommandSpec) (CommandResult, error) {
+				if len(spec.Args) >= 2 && spec.Args[0] == "image" && spec.Args[1] == "exists" {
+					return CommandResult{ExitCode: 0}, nil
+				}
+				if len(spec.Args) >= 2 && spec.Args[0] == "image" && spec.Args[1] == "inspect" {
+					return CommandResult{Stdout: []byte(`[{"Labels":{}}]`)}, nil
+				}
+				return CommandResult{}, nil
+			},
+		}
+		d := New(Config{Runner: runner, NetNS: &fakeNetNS{}})
+		if _, err := d.Prepare(context.Background(), runtime.SandboxSpec{
+			ID:    "sb-stale-base",
+			Kind:  runtime.KindPodman,
+			Image: DefaultBaseImageRef,
+		}); err != nil {
+			t.Fatalf("Prepare stale base image failed: %v", err)
+		}
+		if !runner.hasCommand("build", "-t", DefaultBaseImageRef) {
+			t.Fatalf("expected podman build for stale base image, calls=%+v", runner.calls)
 		}
 	})
 
@@ -621,7 +651,7 @@ func TestStartArgsKeepaliveAndStorageOptGating(t *testing.T) {
 			"--user 1000:1000",
 			"-e A=1 -e B=2",
 			"--mount type=bind,source=/host/data,target=/data,readonly",
-			"docker.io/library/ubuntu:24.04 sleep infinity",
+			"docker.io/library/ubuntu:24.04 /bin/sh -c " + defaultKeepaliveScript,
 		} {
 			if !strings.Contains(joined, want) {
 				t.Fatalf("expected run args to contain %q\ngot: %s", want, joined)
@@ -1008,13 +1038,42 @@ func TestExportTemplateAndSuspendResume(t *testing.T) {
 		}
 	})
 
-	t.Run("suspend and resume return ErrUnsupported", func(t *testing.T) {
-		d := New(Config{Runner: &fakeRunner{}, NetNS: &fakeNetNS{}})
-		if _, err := d.Suspend(context.Background(), &runtime.SandboxInstance{ID: "sb-1"}, runtime.SuspendDest{}); !errors.Is(err, runtime.ErrUnsupported) {
-			t.Fatalf("expected ErrUnsupported from Suspend, got %v", err)
+	t.Run("suspend and resume pause and unpause managed container", func(t *testing.T) {
+		paused := false
+		runner := &fakeRunner{
+			runFn: func(_ context.Context, spec CommandSpec) (CommandResult, error) {
+				switch spec.Args[0] {
+				case "inspect":
+					if paused {
+						return CommandResult{Stdout: managedInspectJSON("cid-1", "sb-1", "paused", false, true, 99)}, nil
+					}
+					return CommandResult{Stdout: managedInspectJSON("cid-1", "sb-1", "running", true, false, 99)}, nil
+				case "pause":
+					paused = true
+					return CommandResult{}, nil
+				case "unpause":
+					paused = false
+					return CommandResult{}, nil
+				}
+				return CommandResult{}, nil
+			},
 		}
-		if _, err := d.Resume(context.Background(), runtime.SandboxSpec{ID: "sb-1"}, runtime.SuspendDest{}, nil); !errors.Is(err, runtime.ErrUnsupported) {
-			t.Fatalf("expected ErrUnsupported from Resume, got %v", err)
+		d := New(Config{Runner: runner, NetNS: &fakeNetNS{}})
+		if _, err := d.Suspend(context.Background(), &runtime.SandboxInstance{ID: "sb-1"}, runtime.SuspendDest{}); err != nil {
+			t.Fatalf("Suspend failed: %v", err)
+		}
+		if !runner.hasCommand("pause", ContainerName("sb-1")) {
+			t.Fatalf("expected podman pause call, calls=%+v", runner.calls)
+		}
+		handle, err := d.Resume(context.Background(), runtime.SandboxSpec{ID: "sb-1"}, runtime.SuspendDest{}, nil)
+		if err != nil {
+			t.Fatalf("Resume failed: %v", err)
+		}
+		if !runner.hasCommand("unpause", ContainerName("sb-1")) {
+			t.Fatalf("expected podman unpause call, calls=%+v", runner.calls)
+		}
+		if handle.RuntimeID != "cid-1" || handle.PID != 99 {
+			t.Fatalf("unexpected resume handle: %+v", handle)
 		}
 	})
 }

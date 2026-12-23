@@ -238,7 +238,7 @@ Recommended zero-checkout way to add a worker node:
   1. On your control plane, generate an invite:
        compute node invite --wait
   2. Copy and run the printed join command on this worker host:
-       curl -fsSL <control-plane-url>/join/install.sh | sudo sh -s -- --token <token>
+       curl -fsSL <control-plane-url>/join/install.sh | sudo COMPUTE_JOIN_TOKEN=<token> sh -s -- --control-plane <control-plane-url>
 EOF
             exit 1
         fi
@@ -586,6 +586,16 @@ install_binaries_from_dir() {
         esac
         stage_worker_download "${cross_bin}" "$(basename "${cross_bin}")"
     done
+    if [ -f "${BIN_DIR}/compute-agent" ]; then
+        stage_worker_download "${BIN_DIR}/compute-agent" "compute-agent-linux-${ARCH}"
+    fi
+    for cross_bin in "${src_dir}"/compute-agent-linux-* "${src_dir}"/downloads/compute-agent-linux-*; do
+        [ -f "${cross_bin}" ] || continue
+        case "${cross_bin}" in
+            *.sha256) continue ;;
+        esac
+        stage_worker_download "${cross_bin}" "$(basename "${cross_bin}")"
+    done
 }
 
 if [ -n "${BINARY_DIR}" ]; then
@@ -653,6 +663,8 @@ echo ""
 echo "==> [3/5] Checking Firecracker runtime..."
 if [ "${SKIP_FIRECRACKER}" -eq 1 ]; then
     echo "  skipped (--skip-firecracker)"
+elif [ "${DAEMON_MODE}" = "master" ]; then
+    echo "  skipped (--mode master; Firecracker runs on worker nodes)"
 elif command -v firecracker >/dev/null 2>&1 || [ -x "${BIN_DIR}/firecracker" ]; then
     echo "  firecracker already installed: $(command -v firecracker 2>/dev/null || echo "${BIN_DIR}/firecracker")"
 else
@@ -991,8 +1003,13 @@ elif [ "${EXPOSE_NETWORK}" -eq 0 ]; then
     echo "  Admin Login:   admin / admin (local-only default)"
 fi
 echo ""
-echo "  Base images (kernel, Ubuntu 24.04 rootfs, SSH key) are installed"
-echo "  automatically by computed after startup."
+if [ "${DAEMON_MODE}" = "master" ]; then
+    echo "  Master mode active (no local microVMs or base images needed)."
+    echo "  Invite worker nodes with: compute node invite --wait"
+else
+    echo "  Base images (kernel, Ubuntu 24.04 rootfs, SSH key) are installed"
+    echo "  automatically by computed after startup."
+fi
 echo ""
 echo "  Check progress:  compute setup status --wait"
 echo "  Check readiness: compute doctor"

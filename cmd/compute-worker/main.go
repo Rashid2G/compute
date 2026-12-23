@@ -1059,8 +1059,9 @@ func newMicroVMSupervisor(ctx context.Context, c worker.Config) (*worker.MicroVM
 		WorkDir:        c.VMsDir,
 	})
 	qemuDrv := qemuruntime.NewDriver(qemuruntime.Config{
-		WorkDir:         c.VMsDir,
-		AgentBinaryPath: findWorkerComputeAgentBinary(c.HomeDir),
+		WorkDir:            c.VMsDir,
+		AgentBinaryPath:    findWorkerComputeAgentBinary(c.HomeDir),
+		ResolveAgentBinary: func() string { return findWorkerComputeAgentBinary(c.HomeDir) },
 	})
 	podmanDrv := podmanruntime.New(podmanruntime.Config{
 		WorkDir: c.VMsDir,

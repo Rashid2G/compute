@@ -190,7 +190,7 @@ func (d *Driver) Probe(ctx context.Context) runtime.Capabilities {
 	caps := runtime.Capabilities{
 		Kind:               runtime.KindPodman,
 		RequiresKVM:        false,
-		SupportsSuspend:    false,
+		SupportsSuspend:    true,
 		SupportsDiskExport: true,
 		SupportsConsole:    true,
 		SupportsBridgeNet:  false,
@@ -486,6 +486,12 @@ func (d *Driver) Prepare(ctx context.Context, spec runtime.SandboxSpec) (*runtim
 // binaries and common utilities when no custom image is specified.
 const DefaultBaseImageRef = "localhost/compute-base:ubuntu-24.04"
 
+const (
+	defaultBaseImageVersionLabel = "compute.base_image.version"
+	defaultBaseImageVersion      = "3"
+	defaultKeepaliveScript       = "if [ -x /usr/sbin/sshd ]; then mkdir -p /run/sshd && [ -f /etc/ssh/ssh_host_ed25519_key ] || ssh-keygen -A >/dev/null 2>&1; /usr/sbin/sshd >/dev/null 2>&1 || true; fi; exec sleep infinity"
+)
+
 const defaultBaseContainerfile = `FROM docker.io/library/ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -503,6 +509,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     dnsutils \
     net-tools \
     openssh-client \
+    openssh-server \
     tar \
     gzip \
     xz-utils \
@@ -511,7 +518,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     sudo \
     python3 \
     tzdata \
-  && rm -rf /var/lib/apt/lists/*
+  && rm -rf /var/lib/apt/lists/* \
+  && mkdir -p /run/sshd /etc/ssh/sshd_config.d \
+  && ssh-keygen -A \
+  && printf 'PubkeyAuthentication yes\nPermitRootLogin prohibit-password\nUsePAM no\n' > /etc/ssh/sshd_config.d/compute.conf \
+  && (id -u compute >/dev/null 2>&1 || useradd -m -s /bin/bash compute) \
+  && usermod -p '*' compute \
+  && echo 'compute ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/compute \
+  && chmod 0440 /etc/sudoers.d/compute \
+  && mkdir -p /home/compute/.ssh /root/.ssh \
+  && chown -R compute:compute /home/compute/.ssh \
+  && chmod 0700 /home/compute/.ssh /root/.ssh
+LABEL compute.base_image.version="3"
 `
 
 // isLocalOnlyImageRef reports whether imageRef uses Podman's local-only
@@ -593,7 +611,7 @@ func (d *Driver) ensureDefaultBaseImage(ctx context.Context, imageRef, pullPolic
 		if err != nil {
 			return err
 		}
-		if exists {
+		if exists && !d.defaultBaseImageNeedsRebuild(ctx, imageRef) {
 			return nil
 		}
 		unlock, err := d.lockBaseImage(ctx)
@@ -607,7 +625,7 @@ func (d *Driver) ensureDefaultBaseImage(ctx context.Context, imageRef, pullPolic
 		if err != nil {
 			return err
 		}
-		if exists {
+		if exists && !d.defaultBaseImageNeedsRebuild(ctx, imageRef) {
 			return nil
 		}
 		return d.buildDefaultBaseImage(ctx, imageRef)
@@ -645,6 +663,34 @@ func (d *Driver) buildDefaultBaseImage(ctx context.Context, imageRef string) err
 		return fmt.Errorf("build default base image %q: %s", imageRef, commandFailureDetail(res, err))
 	}
 	return nil
+}
+
+func (d *Driver) defaultBaseImageNeedsRebuild(ctx context.Context, imageRef string) bool {
+	res, err := d.cfg.Runner.Run(ctx, CommandSpec{
+		Name: d.cfg.PodmanBin,
+		Args: []string{"image", "inspect", "--format", "json", imageRef},
+	})
+	if err != nil || res.ExitCode != 0 {
+		return false
+	}
+	trimmed := bytes.TrimSpace(res.Stdout)
+	if len(trimmed) == 0 {
+		return false
+	}
+	var entries []struct {
+		Labels map[string]string `json:"Labels"`
+		Config struct {
+			Labels map[string]string `json:"Labels"`
+		} `json:"Config"`
+	}
+	if err := json.Unmarshal(trimmed, &entries); err != nil || len(entries) == 0 {
+		return false
+	}
+	ver := strings.TrimSpace(entries[0].Labels[defaultBaseImageVersionLabel])
+	if ver == "" {
+		ver = strings.TrimSpace(entries[0].Config.Labels[defaultBaseImageVersionLabel])
+	}
+	return ver != defaultBaseImageVersion
 }
 
 func (d *Driver) imageExists(ctx context.Context, imageRef string) (bool, error) {
@@ -846,12 +892,13 @@ func (d *Driver) Start(ctx context.Context, prep *runtime.PreparedSandbox, netCf
 	}
 
 	// Default keepalive: when neither cmd nor entrypoint is provided, clear the
-	// image entrypoint and run "sleep infinity" so interactive sandboxes stay up.
+	// image entrypoint, launch sshd if installed, and run "sleep infinity" so
+	// interactive and SSH sandboxes stay up.
 	hasCmd := len(rc.Cmd) > 0
 	hasEntrypoint := len(rc.Entrypoint) > 0
 	if !hasCmd && !hasEntrypoint {
 		args = append(args, "--entrypoint", "")
-		args = append(args, imageRef, "sleep", "infinity")
+		args = append(args, imageRef, "/bin/sh", "-c", defaultKeepaliveScript)
 	} else {
 		if hasEntrypoint {
 			if len(rc.Entrypoint) == 1 {
@@ -1323,14 +1370,74 @@ func (d *Driver) ExportTemplate(ctx context.Context, inst *runtime.SandboxInstan
 	}, nil
 }
 
-// Suspend is unsupported by the Podman driver.
-func (d *Driver) Suspend(_ context.Context, _ *runtime.SandboxInstance, _ runtime.SuspendDest) (runtime.SuspendResult, error) {
-	return runtime.SuspendResult{}, runtime.ErrUnsupported
+// Suspend freezes a running Compute-managed container via `podman pause`.
+func (d *Driver) Suspend(ctx context.Context, inst *runtime.SandboxInstance, _ runtime.SuspendDest) (runtime.SuspendResult, error) {
+	if err := ctx.Err(); err != nil {
+		return runtime.SuspendResult{}, err
+	}
+	ref, err := resolveContainerRef(inst)
+	if err != nil {
+		return runtime.SuspendResult{}, err
+	}
+	info, err := d.requireManaged(ctx, inst, ref)
+	if err != nil {
+		return runtime.SuspendResult{}, err
+	}
+	st := mapInspectState(info)
+	if st.Paused {
+		return runtime.SuspendResult{}, nil
+	}
+	if !st.Running {
+		return runtime.SuspendResult{}, fmt.Errorf("%w: cannot pause container %q in state %s", runtime.ErrInvalidSpec, ref, st.State())
+	}
+	res, runErr := d.cfg.Runner.Run(ctx, CommandSpec{
+		Name: d.cfg.PodmanBin,
+		Args: []string{"pause", ref},
+	})
+	if runErr != nil || res.ExitCode != 0 {
+		return runtime.SuspendResult{}, fmt.Errorf("pause container %q: %s", ref, commandFailureDetail(res, runErr))
+	}
+	return runtime.SuspendResult{}, nil
 }
 
-// Resume is unsupported by the Podman driver.
-func (d *Driver) Resume(_ context.Context, _ runtime.SandboxSpec, _ runtime.SuspendDest, _ *runtime.NetAttachment) (runtime.RuntimeHandle, error) {
-	return runtime.RuntimeHandle{}, runtime.ErrUnsupported
+// Resume unfreezes a paused Compute-managed container via `podman unpause`.
+func (d *Driver) Resume(ctx context.Context, spec runtime.SandboxSpec, _ runtime.SuspendDest, _ *runtime.NetAttachment) (runtime.RuntimeHandle, error) {
+	if err := ctx.Err(); err != nil {
+		return runtime.RuntimeHandle{}, err
+	}
+	if err := validateSandboxID(spec.ID); err != nil {
+		return runtime.RuntimeHandle{}, err
+	}
+	ref := ContainerName(spec.ID)
+	info, err := d.requireManaged(ctx, &runtime.SandboxInstance{ID: spec.ID, Kind: runtime.KindPodman}, ref)
+	if err != nil {
+		return runtime.RuntimeHandle{}, err
+	}
+	st := mapInspectState(info)
+	if !st.Paused && !st.Running {
+		return runtime.RuntimeHandle{}, fmt.Errorf("%w: cannot resume container %q from state %s", runtime.ErrInvalidSpec, ref, st.State())
+	}
+	if st.Paused {
+		res, runErr := d.cfg.Runner.Run(ctx, CommandSpec{
+			Name: d.cfg.PodmanBin,
+			Args: []string{"unpause", ref},
+		})
+		if runErr != nil || res.ExitCode != 0 {
+			return runtime.RuntimeHandle{}, fmt.Errorf("unpause container %q: %s", ref, commandFailureDetail(res, runErr))
+		}
+		if refreshed, iErr := d.inspectContainer(ctx, ref); iErr == nil {
+			info = refreshed
+		}
+	}
+	rtID := strings.TrimSpace(info.ID)
+	if rtID == "" {
+		rtID = ref
+	}
+	return runtime.RuntimeHandle{
+		RuntimeID:   rtID,
+		PID:         info.State.Pid,
+		ConsolePath: ref,
+	}, nil
 }
 
 func (d *Driver) requireManaged(ctx context.Context, inst *runtime.SandboxInstance, ref string) (podmanInspectEntry, error) {

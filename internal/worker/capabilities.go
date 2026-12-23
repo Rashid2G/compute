@@ -411,7 +411,7 @@ func probeQEMURuntime(kvmOK bool, kvmErr error, p runtimeProbe) api.RuntimeCapab
 	cap := api.RuntimeCapability{
 		Kind:               "qemu",
 		RequiresKVM:        true,
-		SupportsSuspend:    false,
+		SupportsSuspend:    true,
 		SupportsDiskExport: true,
 		SupportsConsole:    true,
 		SupportsBridgeNet:  true,
@@ -481,7 +481,7 @@ func probePodmanRuntime(p runtimeProbe) api.RuntimeCapability {
 		Kind:               "podman",
 		Available:          true,
 		RequiresKVM:        false,
-		SupportsSuspend:    false,
+		SupportsSuspend:    true,
 		SupportsDiskExport: false,
 		SupportsConsole:    true,
 	}

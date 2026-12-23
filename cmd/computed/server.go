@@ -495,8 +495,9 @@ func NewServerWithDeps(st *db.Store, vmMgr *vm.Manager, cfg config.GlobalConfig)
 			WorkDir:        cfg.Images.VMsDir,
 		})
 		qemuDrv := qemuruntime.NewDriver(qemuruntime.Config{
-			WorkDir:         cfg.Images.VMsDir,
-			AgentBinaryPath: findComputeAgentBinary(),
+			WorkDir:            cfg.Images.VMsDir,
+			AgentBinaryPath:    findComputeAgentBinary(),
+			ResolveAgentBinary: findComputeAgentBinary,
 		})
 		podmanDrv := podmanruntime.New(podmanruntime.Config{
 			WorkDir: cfg.Images.VMsDir,
@@ -1271,14 +1272,18 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.IsMasterOnly() && s.workers != nil {
 		readyWorkers := 0
 		connectedWorkers := 0
+		workersWithUnreadyRuntimes := 0
 		for _, wrk := range s.workers.List() {
 			if wrk == nil {
 				continue
 			}
 			connectedWorkers++
-			_, status, _, _, _ := wrk.SnapshotState()
+			_, status, _, caps, _ := wrk.SnapshotState()
 			if status == "ready" {
 				readyWorkers++
+				if workerHasNoReadyRuntimes(caps) {
+					workersWithUnreadyRuntimes++
+				}
 			}
 		}
 		if readyWorkers > 0 {
@@ -1288,6 +1293,15 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 				Severity: doctor.Info,
 				Detail:   fmt.Sprintf("%d ready worker node(s) connected (%d total)", readyWorkers, connectedWorkers),
 			})
+			if workersWithUnreadyRuntimes > 0 {
+				report.Checks = append(report.Checks, doctor.Check{
+					Name:        "worker_runtimes",
+					OK:          false,
+					Severity:    doctor.Warning,
+					Detail:      fmt.Sprintf("%d of %d ready worker node(s) have no available sandboxing runtimes yet", workersWithUnreadyRuntimes, readyWorkers),
+					Remediation: "Provision runtimes and base images on each worker: compute node setup <name> --runtimes firecracker,qemu,podman --base-images --wait",
+				})
+			}
 		} else {
 			report.Checks = append(report.Checks, doctor.Check{
 				Name:        "workers",
@@ -1303,6 +1317,34 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}
 	_ = json.NewEncoder(w).Encode(report)
+}
+
+func workerHasNoReadyRuntimes(caps map[string]interface{}) bool {
+	if len(caps) == 0 {
+		return false
+	}
+	if rtMap, ok := caps["runtimes"].(map[string]interface{}); ok && len(rtMap) > 0 {
+		for _, raw := range rtMap {
+			if m, ok := raw.(map[string]interface{}); ok {
+				if avail, ok := m["available"].(bool); ok && avail {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	if rtMap, ok := caps["runtimes"].(map[string]api.RuntimeCapability); ok && len(rtMap) > 0 {
+		for _, rc := range rtMap {
+			if rc.Available {
+				return false
+			}
+		}
+		return true
+	}
+	if rr, ok := caps["runtime_ready"].(bool); ok && !rr {
+		return true
+	}
+	return false
 }
 
 func (s *Server) handleVersion(w http.ResponseWriter, r *http.Request) {

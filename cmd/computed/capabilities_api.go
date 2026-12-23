@@ -51,7 +51,7 @@ func (s *Server) buildClusterCapabilities(ctx context.Context) api.ClusterCapabi
 			Kind:               "podman",
 			Available:          false,
 			RequiresKVM:        false,
-			SupportsSuspend:    false,
+			SupportsSuspend:    true,
 			SupportsDiskExport: true,
 			SupportsConsole:    true,
 			SupportsBridgeNet:  true,

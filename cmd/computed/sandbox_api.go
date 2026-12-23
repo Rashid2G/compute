@@ -448,16 +448,14 @@ func (s *Server) handleVMProcesses(w http.ResponseWriter, r *http.Request, vmID 
 
 		envPrefix := ""
 		for k, val := range req.Env {
-			envPrefix += fmt.Sprintf("%s=%q ", k, val)
+			envPrefix += fmt.Sprintf("%s=%s ", k, shellQuote(val))
 		}
 		cdPrefix := ""
 		if req.Cwd != "" {
-			cdPrefix = fmt.Sprintf("cd %q && ", req.Cwd)
+			cdPrefix = fmt.Sprintf("cd %s && ", shellQuote(req.Cwd))
 		}
 
-		shellCmd := fmt.Sprintf("%s%snohup %s > /tmp/bg-proc.log 2>&1 & echo $!", cdPrefix, envPrefix, req.Command)
-		escaped := strings.ReplaceAll(shellCmd, "'", `'\''`)
-		startCmd := fmt.Sprintf("sh -c '%s'", escaped)
+		startCmd := fmt.Sprintf("%s%snohup sh -c %s >/tmp/bg-proc.log 2>&1 </dev/null & echo $!", cdPrefix, envPrefix, shellQuote(req.Command))
 		res, err := s.execOnVM(ctx, v, vm.ExecRequest{
 			Command: startCmd,
 			Timeout: 10,

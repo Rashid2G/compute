@@ -867,7 +867,7 @@ type migrationUnsupportedRuntimeError struct {
 }
 
 func (e *migrationUnsupportedRuntimeError) Error() string {
-	return fmt.Sprintf("cross-node migration is not yet implemented for runtime %q (supported: firecracker)", e.runtime)
+	return fmt.Sprintf("cross-node migration is not yet implemented for runtime %q (supported: firecracker, qemu, podman)", e.runtime)
 }
 
 func checkVMMigrationRuntime(v *db.VM) error {
@@ -875,10 +875,20 @@ func checkVMMigrationRuntime(v *db.VM) error {
 		return nil
 	}
 	rt := strings.ToLower(strings.TrimSpace(v.Runtime))
-	if rt != "" && rt != "firecracker" {
+	switch rt {
+	case "", "firecracker", "qemu", "podman":
+		return nil
+	default:
 		return &migrationUnsupportedRuntimeError{runtime: rt}
 	}
-	return nil
+}
+
+func isDriverManagedMigrationRuntime(v *db.VM) bool {
+	if v == nil {
+		return false
+	}
+	rt := strings.ToLower(strings.TrimSpace(v.Runtime))
+	return rt == "qemu" || rt == "podman"
 }
 
 func isVMRunningForMigration(status db.VMStatus) bool {
@@ -1143,37 +1153,42 @@ func (s *Server) migrateSingleVMInternal(ctx context.Context, v *db.VM, req api.
 		phase1TotalSize int64
 		targetHashes    = make(map[int64]string)
 		targetLengths   = make(map[int64]int)
+		isDriverMig     = isDriverManagedMigrationRuntime(v)
 	)
 
-	// Phase 1 (running VMs only, zero downtime): pre-copy live disk image while guest stays up.
+	// Phase 1 (running VMs only):
+	// For Firecracker, pre-copy live disk image while guest stays up.
+	// For QEMU/Podman, stop/quiesce first so qcow2 flatten or podman commit captures consistent state.
 	if wasRunning {
-		initialMetaJSON, err := json.Marshal(v)
-		if err != nil {
-			return nil, err
-		}
-		liveMap, err := s.scanArtifactMap(ctx, sourceWorkerID, vmKey, true)
-		if err != nil {
-			return nil, fmt.Errorf("scan live source disk on %s: %w", sourceWorkerID, err)
-		}
-		targetBaseMap, _ := s.scanBaseImageMap(ctx, targetNode.ID, imageName)
-		seedBase := shouldSeedFromBaseImage(liveMap, targetBaseMap)
+		if !isDriverMig {
+			initialMetaJSON, err := json.Marshal(v)
+			if err != nil {
+				return nil, err
+			}
+			liveMap, err := s.scanArtifactMap(ctx, sourceWorkerID, vmKey, true)
+			if err != nil {
+				return nil, fmt.Errorf("scan live source disk on %s: %w", sourceWorkerID, err)
+			}
+			targetBaseMap, _ := s.scanBaseImageMap(ctx, targetNode.ID, imageName)
+			seedBase := shouldSeedFromBaseImage(liveMap, targetBaseMap)
 
-		if err := s.initTargetDisk(ctx, targetNode.ID, vmKey, liveMap.TotalSize, initialMetaJSON, seedBase); err != nil {
-			cleanupTargetOnErr(nil)
-			return nil, fmt.Errorf("prepare target disk on %s: %w", targetNode.ID, err)
-		}
-		initialized = true
-		phase1TotalSize = liveMap.TotalSize
-		if seedBase {
-			targetHashes, targetLengths = chunkMapState(targetBaseMap)
-		}
-		targetHashes, targetLengths, err = s.syncDiskPass(ctx, sourceWorkerID, targetNode.ID, vmKey, liveMap, targetHashes, targetLengths, seedBase)
-		if err != nil {
-			cleanupTargetOnErr(nil)
-			return nil, err
+			if err := s.initTargetDisk(ctx, targetNode.ID, vmKey, liveMap.TotalSize, initialMetaJSON, seedBase); err != nil {
+				cleanupTargetOnErr(nil)
+				return nil, fmt.Errorf("prepare target disk on %s: %w", targetNode.ID, err)
+			}
+			initialized = true
+			phase1TotalSize = liveMap.TotalSize
+			if seedBase {
+				targetHashes, targetLengths = chunkMapState(targetBaseMap)
+			}
+			targetHashes, targetLengths, err = s.syncDiskPass(ctx, sourceWorkerID, targetNode.ID, vmKey, liveMap, targetHashes, targetLengths, seedBase)
+			if err != nil {
+				cleanupTargetOnErr(nil)
+				return nil, err
+			}
 		}
 
-		// Gracefully quiesce the running source VM before final delta capture.
+		// Gracefully quiesce the running source VM before final capture.
 		if sourceWorkerID == "nod_host_local" {
 			if err := s.vmMgr.StopVM(ctx, vmIdentifier(v)); err != nil {
 				cleanupTargetOnErr(nil)
@@ -1227,8 +1242,12 @@ func (s *Server) migrateSingleVMInternal(ctx context.Context, v *db.VM, req api.
 
 	punchHoles := initialized
 	if !initialized {
-		targetBaseMap, _ := s.scanBaseImageMap(ctx, targetNode.ID, imageName)
-		seedBase := shouldSeedFromBaseImage(quiescentMap, targetBaseMap)
+		seedBase := false
+		var targetBaseMap *api.WorkerVMArtifactMapResponse
+		if !isDriverMig {
+			targetBaseMap, _ = s.scanBaseImageMap(ctx, targetNode.ID, imageName)
+			seedBase = shouldSeedFromBaseImage(quiescentMap, targetBaseMap)
+		}
 		if err := s.initTargetDisk(ctx, targetNode.ID, vmKey, quiescentMap.TotalSize, finalMetaJSON, seedBase); err != nil {
 			cleanupTargetOnErr(&prevVM)
 			rollbackSourceOnErr()
@@ -1729,6 +1748,9 @@ func (s *Server) applyTargetMigrationFields(v, targetVM *db.VM, targetNode *db.W
 		v.Status = targetVM.Status
 		v.PID = targetVM.PID
 		v.SocketPath = targetVM.SocketPath
+		if targetVM.RuntimeConfigJSON != "" {
+			v.RuntimeConfigJSON = targetVM.RuntimeConfigJSON
+		}
 	}
 	v.SnapshotPath = ""
 	v.MemFilePath = ""
