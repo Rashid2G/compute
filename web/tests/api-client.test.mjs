@@ -1,0 +1,118 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import test from 'node:test';
+
+const WEB_DIR = path.resolve(import.meta.dirname, '..');
+const API_TS = path.join(WEB_DIR, 'src', 'lib', 'api.ts');
+const TYPES_TS = path.join(WEB_DIR, 'src', 'lib', 'types.ts');
+const HOOK_TS = path.join(WEB_DIR, 'src', 'hooks', 'use-cluster.ts');
+const CONSOLE_TSX = path.join(WEB_DIR, 'src', 'components', 'sandbox-console-dialog.tsx');
+const NODES_TSX = path.join(WEB_DIR, 'src', 'pages', 'nodes.tsx');
+
+test('types.ts re-exports generated declarative types', async () => {
+  const src = await fs.readFile(TYPES_TS, 'utf8');
+  assert.match(src, /export \* from '\.\/types\.generated'/);
+  assert.match(src, /export interface ClusterOverview/);
+  assert.match(src, /export interface CreateSandboxRequest/);
+  assert.match(src, /export interface ConsoleResizeMessage/);
+});
+
+test('api.ts exposes all declarative /api/v1/ endpoints and compute_token storage', async () => {
+  const src = await fs.readFile(API_TS, 'utf8');
+
+  assert.match(src, /TOKEN_STORAGE_KEY\s*=\s*'compute_token'/);
+
+  const requiredMethods = [
+    'login(',
+    'me(',
+    'overview(',
+    'health(',
+    'ready(',
+    'version(',
+    'listNodes(',
+    'updateNode(',
+    'deleteNode(',
+    'createNodeToken(',
+    'listNodeTokens(',
+    'listSandboxes(',
+    'createSandbox(',
+    'getSandbox(',
+    'deleteSandbox(',
+    'startSandbox(',
+    'stopSandbox(',
+    'pauseSandbox(',
+    'resumeSandbox(',
+    'hibernateSandbox(',
+    'execSandbox(',
+    'listNetworks(',
+    'createNetwork(',
+    'deleteNetwork(',
+    'listNetworkEndpoints(',
+    'listVolumes(',
+    'createVolume(',
+    'resizeVolume(',
+    'deleteVolume(',
+    'createVolumeSnapshot(',
+    'listVolumeSnapshots(',
+    'attachVolume(',
+    'detachVolume(',
+    'listJobs(',
+    'createJob(',
+    'deleteJob(',
+    'listArtifacts(',
+    'createArtifact(',
+    'deleteArtifact(',
+    'listMigrations(',
+    'createMigration(',
+    'deleteMigration(',
+    'listIngressRoutes(',
+    'createIngressRoute(',
+    'deleteIngressRoute(',
+    'listPortForwards(',
+    'createPortForward(',
+    'deletePortForward(',
+    'listAPIKeys(',
+    'createAPIKey(',
+    'deleteAPIKey(',
+    'listAuditEvents(',
+  ];
+
+  for (const method of requiredMethods) {
+    assert.ok(src.includes(method), `api.ts missing method: ${method}`);
+  }
+
+  assert.ok(src.includes('/api/v1/watch'), 'api.ts must define /api/v1/watch WS helper');
+  assert.ok(
+    src.includes('/api/v1/sandboxes/${enc(sandboxId)}/console'),
+    'api.ts must define /api/v1/sandboxes/{id}/console WS helper',
+  );
+});
+
+test('use-cluster.ts subscribes to /api/v1/watch and syncs declarative collections', async () => {
+  const src = await fs.readFile(HOOK_TS, 'utf8');
+  assert.ok(src.includes('openWatchWebSocket'));
+  assert.ok(src.includes('api.overview()'));
+  assert.ok(src.includes('api.listNodes()'));
+  assert.ok(src.includes('api.listSandboxes()'));
+  assert.ok(src.includes('api.listNetworks()'));
+  assert.ok(src.includes('api.listVolumes()'));
+  assert.ok(src.includes('api.listJobs()'));
+  assert.ok(src.includes('api.listArtifacts()'));
+  assert.ok(src.includes('api.listMigrations()'));
+  assert.ok(src.includes('api.listIngressRoutes()'));
+  assert.ok(src.includes('api.listPortForwards()'));
+});
+
+test('console dialog sends PTY resize frames over WebSocket', async () => {
+  const src = await fs.readFile(CONSOLE_TSX, 'utf8');
+  assert.ok(src.includes('openConsoleWebSocket'));
+  assert.ok(src.includes('term.onResize'));
+  assert.ok(src.includes('JSON.stringify(msg)'));
+});
+
+test('nodes page renders compute-worker join command template', async () => {
+  const src = await fs.readFile(NODES_TSX, 'utf8');
+  assert.ok(src.includes('compute-worker --server'));
+  assert.ok(src.includes('--token'));
+});
