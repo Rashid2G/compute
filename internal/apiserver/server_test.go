@@ -1,0 +1,511 @@
+package apiserver
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"github.com/Rashid2G/compute/internal/scheduler"
+	"github.com/Rashid2G/compute/internal/store"
+	"github.com/Rashid2G/compute/internal/telemetry"
+	"github.com/Rashid2G/compute/pkg/api"
+	"github.com/Rashid2G/compute/pkg/model"
+)
+
+type testEnv struct {
+	st      *store.Store
+	sched   *scheduler.Scheduler
+	metrics *telemetry.ComputeMetrics
+	srv     *Server
+	ts      *httptest.Server
+	token   string
+}
+
+func newTestEnv(t *testing.T, rps float64, burst int) *testEnv {
+	t.Helper()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	ctx := context.Background()
+	if _, _, err := BootstrapAdmin(ctx, st, "admin", "secret-pass"); err != nil {
+		t.Fatalf("bootstrap admin: %v", err)
+	}
+	// Idempotent second call.
+	if _, _, err := BootstrapAdmin(ctx, st, "admin", "secret-pass"); err != nil {
+		t.Fatalf("bootstrap admin second call: %v", err)
+	}
+
+	metrics := telemetry.NewComputeMetrics(nil)
+	sched := scheduler.New(st, scheduler.Options{Metrics: metrics})
+	srv := New(Config{
+		Store:        st,
+		Scheduler:    sched,
+		Metrics:      metrics,
+		JWTSecret:    []byte("test-jwt-secret-key-for-unit-tests"),
+		TokenTTL:     time.Hour,
+		RateLimitRPS: rps,
+		RateLimitBst: burst,
+	})
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	env := &testEnv{
+		st:      st,
+		sched:   sched,
+		metrics: metrics,
+		srv:     srv,
+		ts:      ts,
+	}
+	env.token = env.login(t, "admin", "secret-pass")
+	return env
+}
+
+func (e *testEnv) login(t *testing.T, username, password string) string {
+	t.Helper()
+	resp := e.doJSON(t, http.MethodPost, "/api/v1/auth/login", "", api.LoginRequest{
+		Username: username,
+		Password: password,
+	})
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("login failed: status=%d body=%s", resp.StatusCode, string(b))
+	}
+	var lr api.LoginResponse
+	if err := json.NewDecoder(resp.Body).Decode(&lr); err != nil {
+		t.Fatalf("decode login response: %v", err)
+	}
+	if lr.Token == "" {
+		t.Fatal("empty jwt token")
+	}
+	if lr.User.PasswordHash != "" {
+		t.Fatal("password_hash leaked in login response")
+	}
+	return lr.Token
+}
+
+func (e *testEnv) doJSON(t *testing.T, method, path, token string, body any) *http.Response {
+	t.Helper()
+	var reader io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal body: %v", err)
+		}
+		reader = bytes.NewReader(b)
+	}
+	req, err := http.NewRequest(method, e.ts.URL+path, reader)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("do request %s %s: %v", method, path, err)
+	}
+	return resp
+}
+
+func decodeBody[T any](t *testing.T, resp *http.Response, wantStatus int) T {
+	t.Helper()
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	if resp.StatusCode != wantStatus {
+		t.Fatalf("unexpected status: got %d want %d body=%s", resp.StatusCode, wantStatus, string(raw))
+	}
+	var out T
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("unmarshal %T: %v body=%s", out, err, string(raw))
+	}
+	return out
+}
+
+func TestAuthJWTAPIKeyAndRBAC(t *testing.T) {
+	env := newTestEnv(t, 0, 0)
+
+	// Unauthenticated request rejected.
+	resp := env.doJSON(t, http.MethodGet, "/api/v1/sandboxes", "", nil)
+	decodeBody[api.APIError](t, resp, http.StatusUnauthorized)
+
+	// AuthMe succeeds with JWT.
+	me := decodeBody[model.User](t, env.doJSON(t, http.MethodGet, "/api/v1/auth/me", env.token, nil), http.StatusOK)
+	if me.Username != "admin" || me.PasswordHash != "" {
+		t.Fatalf("unexpected me user: %+v", me)
+	}
+
+	// Create API key and authenticate with cmp_ Bearer token.
+	keyResp := decodeBody[api.CreateAPIKeyResponse](t, env.doJSON(t, http.MethodPost, "/api/v1/api-keys", env.token, api.CreateAPIKeyRequest{
+		Name:   "ci-key",
+		Scopes: []string{"*"},
+	}), http.StatusCreated)
+	if !strings.HasPrefix(keyResp.Secret, APIKeyPrefix) {
+		t.Fatalf("expected api key prefix %q, got %q", APIKeyPrefix, keyResp.Secret)
+	}
+	if keyResp.APIKey.KeyHash != "" {
+		t.Fatal("key_hash leaked in api key response")
+	}
+
+	// API key works on /api/v1/auth/me.
+	me2 := decodeBody[model.User](t, env.doJSON(t, http.MethodGet, "/api/v1/auth/me", keyResp.Secret, nil), http.StatusOK)
+	if me2.ID != me.ID {
+		t.Fatalf("api key auth user mismatch: got %s want %s", me2.ID, me.ID)
+	}
+
+	// Create a second tenant + member user to verify RBAC & tenant isolation.
+	tnt := decodeBody[model.Tenant](t, env.doJSON(t, http.MethodPost, "/api/v1/tenants", env.token, api.CreateTenantRequest{
+		Name: "team-a",
+		Spec: model.TenantSpec{
+			MaxSandboxes: 1,
+			MaxVolumes:   1,
+			MaxNetworks:  1,
+			Quota: model.ResourceVector{
+				MilliVCPU: 2000,
+				MemoryMB:  2048,
+				DiskMB:    10240,
+			},
+		},
+	}), http.StatusCreated)
+
+	_ = decodeBody[model.User](t, env.doJSON(t, http.MethodPost, "/api/v1/users", env.token, api.CreateUserRequest{
+		Username: "alice",
+		Email:    "alice@example.com",
+		Password: "alice-password",
+		Role:     RoleMember,
+		TenantID: tnt.ID,
+	}), http.StatusCreated)
+
+	aliceToken := env.login(t, "alice", "alice-password")
+
+	// Non-admin cannot create tenants.
+	resp = env.doJSON(t, http.MethodPost, "/api/v1/tenants", aliceToken, api.CreateTenantRequest{Name: "forbidden"})
+	decodeBody[api.APIError](t, resp, http.StatusForbidden)
+
+	// Revoke API key and verify it no longer works.
+	decodeBody[api.ActionResponse](t, env.doJSON(t, http.MethodDelete, "/api/v1/api-keys/"+keyResp.APIKey.ID, env.token, nil), http.StatusOK)
+	resp = env.doJSON(t, http.MethodGet, "/api/v1/auth/me", keyResp.Secret, nil)
+	decodeBody[api.APIError](t, resp, http.StatusUnauthorized)
+}
+
+func TestQuotaAdmissionAndRateLimiting(t *testing.T) {
+	// Burst=2, RPS=0.1 so the 3rd request from the same tenant triggers 429 immediately.
+	env := newTestEnv(t, 0.1, 2)
+
+	// Give default tenant burst headroom via a fresh test env for quota testing.
+	qenv := newTestEnv(t, 0, 0)
+	tnt := decodeBody[model.Tenant](t, qenv.doJSON(t, http.MethodPost, "/api/v1/tenants", qenv.token, api.CreateTenantRequest{
+		Name: "quota-tnt",
+		Spec: model.TenantSpec{
+			MaxSandboxes: 1,
+			MaxVolumes:   1,
+			MaxNetworks:  1,
+			Quota: model.ResourceVector{
+				MilliVCPU: 1000,
+				MemoryMB:  1024,
+				DiskMB:    2048,
+			},
+		},
+	}), http.StatusCreated)
+
+	_ = decodeBody[model.User](t, qenv.doJSON(t, http.MethodPost, "/api/v1/users", qenv.token, api.CreateUserRequest{
+		Username: "bob",
+		Email:    "bob@example.com",
+		Password: "bob-password",
+		Role:     RoleMember,
+		TenantID: tnt.ID,
+	}), http.StatusCreated)
+	bobToken := qenv.login(t, "bob", "bob-password")
+
+	// First sandbox fits.
+	_ = decodeBody[model.Sandbox](t, qenv.doJSON(t, http.MethodPost, "/api/v1/sandboxes", bobToken, api.CreateSandboxRequest{
+		Name: "sbx-1",
+		Spec: model.SandboxSpec{
+			Runtime: model.RuntimeFirecracker,
+			Resources: model.ResourceRequirements{
+				Requests: model.ResourceVector{MilliVCPU: 500, MemoryMB: 512, DiskMB: 1024},
+			},
+		},
+	}), http.StatusCreated)
+
+	// Second sandbox rejected by MaxSandboxes quota (403).
+	resp := qenv.doJSON(t, http.MethodPost, "/api/v1/sandboxes", bobToken, api.CreateSandboxRequest{
+		Name: "sbx-2",
+		Spec: model.SandboxSpec{
+			Runtime: model.RuntimeFirecracker,
+			Resources: model.ResourceRequirements{
+				Requests: model.ResourceVector{MilliVCPU: 250, MemoryMB: 256, DiskMB: 512},
+			},
+		},
+	})
+	errBody := decodeBody[api.APIError](t, resp, http.StatusForbidden)
+	if errBody.Code != api.ErrCodeQuotaExceeded {
+		t.Fatalf("expected quota_exceeded, got %s", errBody.Code)
+	}
+
+	// Per-tenant APF: env allows 2 requests for default tenant, 3rd returns 429.
+	if resp := env.doJSON(t, http.MethodGet, "/api/v1/nodes", env.token, nil); resp.StatusCode != http.StatusOK {
+		t.Fatalf("req 1 expected 200, got %d", resp.StatusCode)
+	} else {
+		_ = resp.Body.Close()
+	}
+	if resp := env.doJSON(t, http.MethodGet, "/api/v1/nodes", env.token, nil); resp.StatusCode != http.StatusOK {
+		t.Fatalf("req 2 expected 200, got %d", resp.StatusCode)
+	} else {
+		_ = resp.Body.Close()
+	}
+	resp3 := env.doJSON(t, http.MethodGet, "/api/v1/nodes", env.token, nil)
+	err3 := decodeBody[api.APIError](t, resp3, http.StatusTooManyRequests)
+	if err3.Code != api.ErrCodeRateLimited {
+		t.Fatalf("expected rate_limited, got %s", err3.Code)
+	}
+
+	// Another tenant is NOT affected by default tenant's rate limit.
+	if !env.srv.Limiter().Allow("tnt_other") {
+		t.Fatal("other tenant should not be throttled")
+	}
+}
+
+func TestFullDomainCRUDAndZeroGetMutations(t *testing.T) {
+	env := newTestEnv(t, 0, 0)
+	ctx := context.Background()
+
+	// Seed a Ready node so ReserveStart works on sandbox start.
+	node := model.Node{
+		ObjectMeta: model.ObjectMeta{ID: store.NewNodeID(), Name: "node-1", TenantID: DefaultTenantID},
+		Spec:       model.NodeSpec{PoolID: "default"},
+		Status: model.NodeStatus{
+			Phase:       "Ready",
+			Capacity:    model.ResourceVector{MilliVCPU: 4000, MemoryMB: 8192, DiskMB: 100000},
+			Allocatable: model.ResourceVector{MilliVCPU: 4000, MemoryMB: 8192, DiskMB: 100000},
+		},
+	}
+	if err := env.st.Create(ctx, model.KindNode, &node); err != nil {
+		t.Fatalf("seed node: %v", err)
+	}
+
+	// Node GET / PATCH / NodeTokens CRUD.
+	_ = decodeBody[api.NodeList](t, env.doJSON(t, http.MethodGet, "/api/v1/nodes", env.token, nil), http.StatusOK)
+	_ = decodeBody[model.Node](t, env.doJSON(t, http.MethodPatch, "/api/v1/nodes/"+node.ID, env.token, api.UpdateNodeRequest{
+		Labels: map[string]string{"env": "lab"},
+	}), http.StatusOK)
+	nt := decodeBody[api.CreateNodeTokenResponse](t, env.doJSON(t, http.MethodPost, "/api/v1/node-tokens", env.token, api.CreateNodeTokenRequest{
+		Name:      "worker-tok",
+		SingleUse: true,
+	}), http.StatusCreated)
+	if !strings.HasPrefix(nt.Secret, NodeTokenPrefix) {
+		t.Fatalf("expected node token prefix, got %q", nt.Secret)
+	}
+	decodeBody[api.ActionResponse](t, env.doJSON(t, http.MethodDelete, "/api/v1/node-tokens/"+nt.Token.ID, env.token, nil), http.StatusOK)
+
+	// Sandbox CRUD + start (via ReserveStart) / stop / pause / resume / hibernate.
+	sbx := decodeBody[model.Sandbox](t, env.doJSON(t, http.MethodPost, "/api/v1/sandboxes", env.token, api.CreateSandboxRequest{
+		Name: "dev-box",
+		Spec: model.SandboxSpec{
+			DesiredState: model.DesiredStateStopped,
+			Runtime:      model.RuntimeFirecracker,
+			ImageRef:     "ubuntu-24.04",
+			Resources: model.ResourceRequirements{
+				Requests: model.ResourceVector{MilliVCPU: 1000, MemoryMB: 1024, DiskMB: 4096},
+			},
+		},
+	}), http.StatusCreated)
+	if !sbx.HasFinalizer(model.FinalizerSandboxCleanup) {
+		t.Fatal("sandbox missing cleanup finalizer")
+	}
+	// Bind sandbox to node-1 so StartSandbox calls scheduler.Ledger().ReserveStart.
+	if _, err := env.st.UpdateBinding(ctx, model.KindSandbox, sbx.ID, sbx.ResourceVersion, model.SandboxBinding{
+		NodeID: node.ID, BoundAt: time.Now().UTC(), Epoch: 1,
+	}); err != nil {
+		t.Fatalf("bind sandbox: %v", err)
+	}
+	decodeBody[api.ActionResponse](t, env.doJSON(t, http.MethodPost, "/api/v1/sandboxes/"+sbx.ID+"/start", env.token, nil), http.StatusOK)
+	decodeBody[api.ActionResponse](t, env.doJSON(t, http.MethodPost, "/api/v1/sandboxes/"+sbx.ID+"/pause", env.token, nil), http.StatusOK)
+	decodeBody[api.ActionResponse](t, env.doJSON(t, http.MethodPost, "/api/v1/sandboxes/"+sbx.ID+"/resume", env.token, nil), http.StatusOK)
+	decodeBody[api.ActionResponse](t, env.doJSON(t, http.MethodPost, "/api/v1/sandboxes/"+sbx.ID+"/hibernate", env.token, nil), http.StatusOK)
+	decodeBody[api.ActionResponse](t, env.doJSON(t, http.MethodPost, "/api/v1/sandboxes/"+sbx.ID+"/stop", env.token, nil), http.StatusOK)
+
+	// Networks CRUD + endpoints.
+	netObj := decodeBody[model.Network](t, env.doJSON(t, http.MethodPost, "/api/v1/networks", env.token, api.CreateNetworkRequest{
+		Name: "lan-1",
+		Spec: model.NetworkSpec{CIDR: "10.42.0.0/24", VNI: 100, Mode: model.NetworkModeIsolated},
+	}), http.StatusCreated)
+	_ = decodeBody[api.NetworkEndpointList](t, env.doJSON(t, http.MethodGet, "/api/v1/networks/"+netObj.ID+"/endpoints", env.token, nil), http.StatusOK)
+
+	// Volumes CRUD + resize + snapshot + attach + detach.
+	vol := decodeBody[model.Volume](t, env.doJSON(t, http.MethodPost, "/api/v1/volumes", env.token, api.CreateVolumeRequest{
+		Name: "data-1",
+		Spec: model.VolumeSpec{SizeMB: 1024},
+	}), http.StatusCreated)
+	vol = decodeBody[model.Volume](t, env.doJSON(t, http.MethodPatch, "/api/v1/volumes/"+vol.ID+"/resize", env.token, api.ResizeVolumeRequest{
+		SizeMB: 2048,
+	}), http.StatusOK)
+	if vol.Spec.SizeMB != 2048 {
+		t.Fatalf("expected resized volume 2048, got %d", vol.Spec.SizeMB)
+	}
+	_ = decodeBody[model.VolumeSnapshot](t, env.doJSON(t, http.MethodPost, "/api/v1/volumes/"+vol.ID+"/snapshots", env.token, api.CreateVolumeSnapshotRequest{
+		Name: "snap-1",
+	}), http.StatusCreated)
+	_ = decodeBody[api.VolumeSnapshotList](t, env.doJSON(t, http.MethodGet, "/api/v1/volumes/"+vol.ID+"/snapshots", env.token, nil), http.StatusOK)
+	_ = decodeBody[model.VolumeAttachment](t, env.doJSON(t, http.MethodPost, "/api/v1/volumes/"+vol.ID+"/attach", env.token, api.AttachVolumeRequest{
+		SandboxID: sbx.ID, MountPath: "/data",
+	}), http.StatusCreated)
+	decodeBody[api.ActionResponse](t, env.doJSON(t, http.MethodPost, "/api/v1/volumes/"+vol.ID+"/detach", env.token, map[string]string{"sandbox_id": sbx.ID}), http.StatusOK)
+
+	// Jobs, Artifacts, Migrations, Ingress, PortForwards CRUD.
+	job := decodeBody[model.Job](t, env.doJSON(t, http.MethodPost, "/api/v1/jobs", env.token, api.CreateJobRequest{
+		Name: "build-job",
+		Spec: model.JobSpec{Command: []string{"echo", "ok"}},
+	}), http.StatusCreated)
+	art := decodeBody[model.Artifact](t, env.doJSON(t, http.MethodPost, "/api/v1/artifacts", env.token, api.CreateArtifactRequest{
+		Name: "base-img",
+		Spec: model.ArtifactSpec{Digest: "deadbeef", Kind: model.ArtifactKindRootFSExt4},
+	}), http.StatusCreated)
+	mig := decodeBody[model.Migration](t, env.doJSON(t, http.MethodPost, "/api/v1/migrations", env.token, api.CreateMigrationRequest{
+		Spec: model.MigrationSpec{SandboxID: sbx.ID, Strategy: model.MigrationStrategyCold},
+	}), http.StatusCreated)
+	ing := decodeBody[model.IngressRoute](t, env.doJSON(t, http.MethodPost, "/api/v1/ingress", env.token, api.CreateIngressRouteRequest{
+		Name: "web",
+		Spec: model.IngressRouteSpec{SandboxID: sbx.ID, Hostname: "dev.local", TargetPort: 8080},
+	}), http.StatusCreated)
+	pf := decodeBody[model.PortForward](t, env.doJSON(t, http.MethodPost, "/api/v1/port-forwards", env.token, api.CreatePortForwardRequest{
+		Name: "ssh-pf",
+		Spec: model.PortForwardSpec{SandboxID: sbx.ID, ListenPort: 2222, TargetPort: 22},
+	}), http.StatusCreated)
+
+	// Verify ZERO DB mutations across all GET endpoints.
+	rvBefore, err := env.st.LatestResourceVersion(ctx)
+	if err != nil {
+		t.Fatalf("rv before: %v", err)
+	}
+	getPaths := []string{
+		"/api/v1/health",
+		"/api/v1/ready",
+		"/api/v1/version",
+		"/api/v1/capabilities",
+		"/api/v1/overview",
+		"/api/v1/auth/me",
+		"/api/v1/users",
+		"/api/v1/tenants",
+		"/api/v1/api-keys",
+		"/api/v1/audit",
+		"/api/v1/nodes",
+		"/api/v1/nodes/" + node.ID,
+		"/api/v1/node-tokens",
+		"/api/v1/sandboxes",
+		"/api/v1/sandboxes/" + sbx.ID,
+		"/api/v1/networks",
+		"/api/v1/networks/" + netObj.ID,
+		"/api/v1/networks/" + netObj.ID + "/endpoints",
+		"/api/v1/volumes",
+		"/api/v1/volumes/" + vol.ID,
+		"/api/v1/volumes/" + vol.ID + "/snapshots",
+		"/api/v1/jobs",
+		"/api/v1/jobs/" + job.ID,
+		"/api/v1/artifacts",
+		"/api/v1/artifacts/" + art.ID,
+		"/api/v1/migrations",
+		"/api/v1/migrations/" + mig.ID,
+		"/api/v1/ingress",
+		"/api/v1/port-forwards",
+	}
+	for _, p := range getPaths {
+		resp := env.doJSON(t, http.MethodGet, p, env.token, nil)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s returned %d", p, resp.StatusCode)
+		}
+		if resp.Header.Get("X-Request-ID") == "" {
+			t.Fatalf("GET %s missing X-Request-ID header", p)
+		}
+	}
+	rvAfter, err := env.st.LatestResourceVersion(ctx)
+	if err != nil {
+		t.Fatalf("rv after: %v", err)
+	}
+	if rvAfter != rvBefore {
+		t.Fatalf("GET endpoints mutated store resource_version: before=%d after=%d", rvBefore, rvAfter)
+	}
+
+	// Verify GET /metrics Prometheus output.
+	metricsResp := env.doJSON(t, http.MethodGet, "/metrics", "", nil)
+	defer metricsResp.Body.Close()
+	metricsBody, _ := io.ReadAll(metricsResp.Body)
+	if metricsResp.StatusCode != http.StatusOK {
+		t.Fatalf("/metrics status=%d", metricsResp.StatusCode)
+	}
+	ms := string(metricsBody)
+	if !strings.Contains(ms, "compute_http_requests_total") || !strings.Contains(ms, "compute_http_request_duration_seconds") {
+		t.Fatalf("metrics output missing expected HTTP metrics:\n%s", ms)
+	}
+
+	// Delete remaining resources cleanly.
+	for _, path := range []string{
+		"/api/v1/port-forwards/" + pf.ID,
+		"/api/v1/ingress/" + ing.ID,
+		"/api/v1/migrations/" + mig.ID,
+		"/api/v1/artifacts/" + art.ID,
+		"/api/v1/jobs/" + job.ID,
+		"/api/v1/volumes/" + vol.ID,
+		"/api/v1/networks/" + netObj.ID,
+		"/api/v1/sandboxes/" + sbx.ID,
+		"/api/v1/nodes/" + node.ID,
+	} {
+		decodeBody[api.ActionResponse](t, env.doJSON(t, http.MethodDelete, path, env.token, nil), http.StatusOK)
+	}
+}
+
+func TestWatchWebSocketStreamsLiveEvents(t *testing.T) {
+	env := newTestEnv(t, 0, 0)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	sinceRV, err := env.st.LatestResourceVersion(ctx)
+	if err != nil {
+		t.Fatalf("latest rv: %v", err)
+	}
+
+	wsURL := "ws" + strings.TrimPrefix(env.ts.URL, "http") + "/api/v1/watch?kind=Sandbox&since_rv=" + strconv.FormatInt(sinceRV, 10) + "&token=" + env.token
+
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial watch ws: %v", err)
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "")
+
+	// Trigger a live Sandbox creation after connecting.
+	sbx := decodeBody[model.Sandbox](t, env.doJSON(t, http.MethodPost, "/api/v1/sandboxes", env.token, api.CreateSandboxRequest{
+		Name: "watch-box",
+		Spec: model.SandboxSpec{Runtime: model.RuntimeFirecracker},
+	}), http.StatusCreated)
+
+	_, data, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatalf("read watch frame: %v", err)
+	}
+	var frame api.WatchFrame
+	if err := json.Unmarshal(data, &frame); err != nil {
+		t.Fatalf("unmarshal watch frame: %v", err)
+	}
+	if frame.Type != model.WatchEventAdded || frame.Kind != model.KindSandbox || frame.ObjectID != sbx.ID {
+		t.Fatalf("unexpected watch frame: %+v", frame)
+	}
+}
