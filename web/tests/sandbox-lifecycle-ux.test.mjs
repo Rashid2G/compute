@@ -208,6 +208,8 @@ function createMockServer() {
   const bulkCloneCalls = [];
   const launchCalls = [];
   const createCalls = [];
+  let networks = [];
+  const networkCreateCalls = [];
   const bulkCreateCalls = [];
   const bulkActionCalls = [];
   const migrateCalls = [];
@@ -392,6 +394,30 @@ function createMockServer() {
         const pf = { id: `pf-${portForwards.length + 1}`, ...body, status: 'active', created_at: new Date().toISOString() };
         portForwards = [...portForwards, pf];
         return json(201, pf);
+      }
+      if (p === '/api/v1/networks' && req.method === 'GET') return json(200, networks);
+      if (p === '/api/v1/networks' && req.method === 'POST') {
+        networkCreateCalls.push(body);
+        const name = String(body.name || '').trim();
+        if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(name)) {
+          return json(400, { error: `invalid network name "${name}": must match ^[a-z0-9][a-z0-9-]{0,62}$` });
+        }
+        const cidr = (body.cidr || '').trim() || `10.64.${networks.length}.0/24`;
+        const created = {
+          id: `net_${networks.length + 1}`,
+          owner_id: 'usr_admin',
+          name,
+          cidr,
+          gateway_ip: cidr.replace(/0\/\d+$/, '1'),
+          vni: 100 + networks.length,
+          egress_mode: body.egress_mode || 'nat',
+          dns_enabled: body.dns_enabled !== false,
+          allocations_count: 0,
+          created_at: Math.floor(Date.now() / 1000),
+          updated_at: Math.floor(Date.now() / 1000),
+        };
+        networks = [...networks, created];
+        return json(201, created);
       }
       if (p === '/api/v1/volumes' && req.method === 'GET') return json(200, volumes);
       if (p === '/api/v1/workers' && req.method === 'GET') return json(200, workers);
@@ -860,6 +886,7 @@ function createMockServer() {
     cloneCalls,
     launchCalls,
     createCalls,
+    networkCreateCalls,
     migrateCalls,
     workerUpdateCalls,
     workerMigrateCalls,
@@ -957,6 +984,7 @@ test('Compute branding, self-hosted lifecycle UX, Milestone 3 Sandboxes, Raw Ter
     cloneCalls,
     launchCalls,
     createCalls,
+    networkCreateCalls,
     migrateCalls,
     workerUpdateCalls,
     workerMigrateCalls,
@@ -1728,6 +1756,62 @@ test('Compute branding, self-hosted lifecycle UX, Milestone 3 Sandboxes, Raw Ter
       );
       await cdp.evalJS(`document.querySelector('[data-testid="sandbox-detail-panel"] button[aria-label="Close detail panel"]').click()`);
       await waitFor(cdp, `document.querySelector('[data-testid="sandbox-detail-panel"]') === null`, 2000, 'drawer closed');
+    });
+
+    await t.test('New sandbox inline Create Network validation, Escape, and Enter handling', async () => {
+      const beforeVMCreates = createCalls.length;
+      const beforeNetCreates = networkCreateCalls.length;
+
+      await cdp.send('Page.navigate', { url: `${baseUrl}#/sandboxes` });
+      await waitFor(cdp, `Array.from(document.querySelectorAll('button')).some(b => b.textContent.trim() === 'New')`, 4000, 'New button on sandboxes page');
+      await cdp.evalJS(`Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === 'New').click()`);
+      await waitFor(cdp, `!!document.querySelector('[role="dialog"]')`, 3000, 'new sandbox dialog opened');
+
+      await cdp.evalJS(`Array.from(document.querySelectorAll('[role="dialog"] button')).find(b => b.textContent.includes('Shared Subnet')).click()`);
+      await waitFor(cdp, `!!document.querySelector('select[aria-label="Shared network"]')`, 3000, 'shared network select visible');
+
+      await cdp.evalJS(`Array.from(document.querySelectorAll('[role="dialog"] button')).find(b => b.textContent.includes('Create Network')).click()`);
+      await waitFor(cdp, `!!document.querySelector('input[aria-label="New network name"]')`, 3000, 'inline create network opened');
+
+      // Invalid name displays inline error without hitting the API
+      await cdp.evalJS(`(() => {
+        const inp = document.querySelector('input[aria-label="New network name"]');
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setter.call(inp, 'My_Invalid_Net');
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`);
+      await cdp.evalJS(`Array.from(document.querySelectorAll('[role="dialog"] button')).find(b => b.textContent.trim() === 'Create').click()`);
+      await waitFor(cdp, `document.querySelector('[role="dialog"] [role="alert"]')?.textContent?.includes('lowercase')`, 3000, 'inline validation error');
+      assert.equal(networkCreateCalls.length, beforeNetCreates, 'invalid name must not call POST /api/v1/networks');
+
+      // Escape closes only the inline Create Network panel, keeping the dialog open
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+      await waitFor(cdp, `!document.querySelector('input[aria-label="New network name"]')`, 2000, 'inline panel closed by Escape');
+      assert.equal(await cdp.evalJS(`!!document.querySelector('[role="dialog"]')`), true, 'outer dialog must stay open after closing inline panel');
+
+      // Re-open, enter valid name, press Enter -> creates network without submitting VM form
+      await cdp.evalJS(`Array.from(document.querySelectorAll('[role="dialog"] button')).find(b => b.textContent.includes('Create Network')).click()`);
+      await waitFor(cdp, `!!document.querySelector('input[aria-label="New network name"]')`, 3000, 'inline create network re-opened');
+      await cdp.evalJS(`(() => {
+        const inp = document.querySelector('input[aria-label="New network name"]');
+        inp.focus();
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setter.call(inp, 'app-mesh');
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`);
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+
+      await waitFor(cdp, `document.querySelector('select[aria-label="Shared network"]')?.value === 'net_1'`, 3000, 'created network auto-selected');
+      assert.equal(networkCreateCalls.length, beforeNetCreates + 1, 'Enter must call POST /api/v1/networks');
+      assert.equal(networkCreateCalls[beforeNetCreates].name, 'app-mesh');
+      assert.equal(createCalls.length, beforeVMCreates, 'Enter in inline network input must not submit outer VM form');
+      assert.equal(await cdp.evalJS(`!!document.querySelector('[role="dialog"]')`), true, 'outer dialog must remain open after creating network');
+
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+      await waitFor(cdp, `!document.querySelector('[role="dialog"]')`, 2000, 'dialog closed on second Escape');
     });
   } finally {
     try { cdp.close(); } catch {}
