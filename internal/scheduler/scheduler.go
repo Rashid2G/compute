@@ -3,620 +3,628 @@ package scheduler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"sync"
 	"time"
 
-	"github.com/Rashid2G/compute/internal/db"
-	"github.com/Rashid2G/compute/pkg/api"
-	"github.com/google/uuid"
+	"github.com/Rashid2G/compute/internal/store"
+	"github.com/Rashid2G/compute/internal/telemetry"
+	"github.com/Rashid2G/compute/pkg/model"
 )
 
-// Store defines database operations required by the scheduler.
-type Store interface {
-	ListQueuedJobs(ctx context.Context) ([]*db.Job, error)
-	GetJob(ctx context.Context, id string) (*db.Job, error)
-	UpdateJobState(ctx context.Context, id, state, resultJSON string) error
-	SaveJobAttempt(ctx context.Context, a *db.JobAttempt) error
-	SaveWorkerLease(ctx context.Context, l *db.WorkerLease) error
-	AppendJobLog(ctx context.Context, l *db.JobLog) error
-	SaveWorkerNode(ctx context.Context, n *db.WorkerNode) error
-	UpdateWorkerNodeStatus(ctx context.Context, id, status string) error
-	GetWorkerNode(ctx context.Context, id string) (*db.WorkerNode, error)
+// Options configures the watch-driven Scheduler.
+type Options struct {
+	Strategy       ScoringStrategy
+	SystemReserved model.ResourceVector
+	Metrics        *telemetry.ComputeMetrics
+	Logger         *slog.Logger
+	// SyncInterval periodically reconciles Node.Status.Allocated and Prometheus gauges.
+	// Defaults to 30s when <= 0.
+	SyncInterval time.Duration
+	// FrameworkOptions overrides default framework plugins if non-nil.
+	FrameworkOptions *FrameworkOptions
 }
 
-// Requirements are the resources and placement constraints requested by a job.
-type Requirements struct {
-	Architecture string            `json:"architecture"`
-	VCPUs        int               `json:"vcpus"`
-	MemoryMB     int               `json:"memory_mb"`
-	DiskMB       int               `json:"disk_mb"`
-	PoolID       string            `json:"pool_id,omitempty"`
-	Labels       map[string]string `json:"labels,omitempty"`
-}
-
-// Matches reports whether a ready worker can satisfy a job's placement and resource requirements.
-func Matches(w *Worker, req Requirements) bool {
-	if w == nil {
-		return false
-	}
-	poolID, status, labels, caps, _ := w.SnapshotState()
-	if status != "ready" {
-		return false
-	}
-	if req.PoolID != "" && req.PoolID != poolID {
-		return false
-	}
-	if req.Architecture != "" && stringCapability(caps, "architecture") != req.Architecture {
-		return false
-	}
-	for k, v := range req.Labels {
-		if labels[k] != v {
-			return false
-		}
-	}
-	for key, required := range map[string]int{"vcpus": req.VCPUs, "memory_mb": req.MemoryMB, "disk_mb": req.DiskMB} {
-		available := integerCapability(caps, key)
-		used := integerCapability(caps, "used_"+key)
-		if required > 0 && available-used < required {
-			return false
-		}
-	}
-	return true
-}
-
-func stringCapability(m map[string]interface{}, key string) string {
-	if m == nil {
-		return ""
-	}
-	v, _ := m[key].(string)
-	return v
-}
-
-func integerCapability(m map[string]interface{}, key string) int {
-	if m == nil {
-		return 0
-	}
-	val := m[key]
-	if val == nil && key == "vcpus" {
-		val = m["cpus"]
-	}
-	switch v := val.(type) {
-	case int:
-		return v
-	case float64:
-		return int(v)
-	case json.Number:
-		n, _ := v.Int64()
-		return int(n)
-	}
-	return 0
-}
-
-// LocalExecutor runs jobs on the control-plane host when no worker is
-// connected. It is used as a fallback so jobs do not sit in the queue forever.
-type LocalExecutor interface {
-	TryStart(ctx context.Context, job *db.Job, spec api.JobSpec) bool
-	Cancel(jobID string)
-}
-
-// Scheduler handles queue management, capability matching, and job assignment dispatch.
+// Scheduler watches Sandbox, Volume, Migration, Node, and Tenant objects in Store,
+// enqueues unbound/pending workloads into a per-tenant DRRQueue, runs the pluggable
+// scheduling framework, and commits atomic bindings under OCC.
 type Scheduler struct {
-	registry *WorkerRegistry
-	store    Store
-	local    LocalExecutor
-	mu       sync.Mutex
-	stopCh   chan struct{}
+	store        *store.Store
+	ledger       *Ledger
+	queue        *DRRQueue
+	framework    *Framework
+	metrics      *telemetry.ComputeMetrics
+	logger       *slog.Logger
+	syncInterval time.Duration
 }
 
-// NewScheduler creates a new scheduler instance.
-func NewScheduler(registry *WorkerRegistry, store Store) *Scheduler {
+// New creates a new Scheduler backed by s.
+func New(s *store.Store, opts ...Options) *Scheduler {
+	var opt Options
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+	logger := opt.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	syncInterval := opt.SyncInterval
+	if syncInterval <= 0 {
+		syncInterval = 30 * time.Second
+	}
+
+	ledger := NewLedger(s, LedgerOptions{
+		SystemReserved: opt.SystemReserved,
+		Metrics:        opt.Metrics,
+		Logger:         logger,
+	})
+	queue := NewDRRQueue(opt.Metrics)
+
+	fwOpt := FrameworkOptions{
+		Strategy: opt.Strategy,
+		Metrics:  opt.Metrics,
+	}
+	if opt.FrameworkOptions != nil {
+		fwOpt = *opt.FrameworkOptions
+		if fwOpt.Metrics == nil {
+			fwOpt.Metrics = opt.Metrics
+		}
+		if fwOpt.Strategy == "" {
+			fwOpt.Strategy = opt.Strategy
+		}
+	}
+	fw := NewFramework(s, ledger, fwOpt)
+
 	return &Scheduler{
-		registry: registry,
-		store:    store,
-		stopCh:   make(chan struct{}),
+		store:        s,
+		ledger:       ledger,
+		queue:        queue,
+		framework:    fw,
+		metrics:      opt.Metrics,
+		logger:       logger,
+		syncInterval: syncInterval,
 	}
 }
 
-// Start begins the background scheduling ticker.
-func (s *Scheduler) Start(ctx context.Context) {
+// Ledger returns the authoritative capacity Ledger.
+func (s *Scheduler) Ledger() *Ledger { return s.ledger }
+
+// Queue returns the per-tenant DRR fair queue.
+func (s *Scheduler) Queue() *DRRQueue { return s.queue }
+
+// Framework returns the scheduling pipeline Framework.
+func (s *Scheduler) Framework() *Framework { return s.framework }
+
+// Run starts the watch loops and scheduling worker, blocking until ctx is canceled
+// and all goroutines exit cleanly.
+func (s *Scheduler) Run(ctx context.Context) error {
+	sinceRV, err := s.bootstrap(ctx)
+	if err != nil {
+		return fmt.Errorf("scheduler bootstrap: %w", err)
+	}
+
+	_ = s.ledger.SyncNodeAllocatedStatus(ctx)
+
+	watchKinds := []model.ObjectKind{
+		model.KindTenant,
+		model.KindNode,
+		model.KindSandbox,
+		model.KindVolume,
+		model.KindMigration,
+	}
+
+	var wg sync.WaitGroup
+
+	// Start watch loops for all relevant resource kinds.
+	for _, kind := range watchKinds {
+		ch, err := s.store.Watch(ctx, store.WatchFilter{Kind: kind}, sinceRV)
+		if err != nil {
+			s.queue.Close()
+			wg.Wait()
+			return fmt.Errorf("scheduler watch %s: %w", kind, err)
+		}
+		wg.Add(1)
+		go func(k model.ObjectKind, events <-chan model.WatchEvent) {
+			defer wg.Done()
+			s.runWatchLoop(ctx, k, events)
+		}(kind, ch)
+	}
+
+	// Periodic authoritative Allocated status & metrics sync.
+	wg.Add(1)
 	go func() {
-		ticker := time.NewTicker(1 * time.Second)
+		defer wg.Done()
+		ticker := time.NewTicker(s.syncInterval)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-s.stopCh:
-				return
 			case <-ticker.C:
-				_, _ = s.ScheduleNext(ctx)
+				if err := s.ledger.SyncNodeAllocatedStatus(ctx); err != nil && !errors.Is(err, context.Canceled) {
+					s.logger.Warn("periodic node allocated sync failed", slog.String("error", err.Error()))
+				}
 			}
 		}
 	}()
+
+	// Scheduling worker loop consuming from DRRQueue.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		s.runWorker(ctx)
+	}()
+
+	<-ctx.Done()
+	s.queue.Close()
+	wg.Wait()
+	return nil
 }
 
-// SetLocalExecutor installs a fallback executor used when no worker is connected.
-func (s *Scheduler) SetLocalExecutor(e LocalExecutor) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.local = e
-}
-
-// Stop stops background scheduling.
-func (s *Scheduler) Stop() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	select {
-	case <-s.stopCh:
-	default:
-		close(s.stopCh)
-	}
-}
-
-// ScheduleNext evaluates queued jobs and assigns them to compatible ready workers.
-func (s *Scheduler) ScheduleNext(ctx context.Context) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	jobs, err := s.store.ListQueuedJobs(ctx)
+func (s *Scheduler) bootstrap(ctx context.Context) (int64, error) {
+	tenants, rvT, err := store.ListTyped[model.Tenant](ctx, s.store, model.KindTenant, store.ListFilter{})
 	if err != nil {
 		return 0, err
 	}
-
-	policy := db.DefaultSchedulingPolicy()
-	if ps, ok := s.store.(interface {
-		GetSchedulingPolicy(ctx context.Context) (db.ClusterSchedulingPolicy, error)
-	}); ok {
-		if p, err := ps.GetSchedulingPolicy(ctx); err == nil {
-			policy = p
-		}
+	for i := range tenants {
+		s.queue.SetTenantWeight(tenants[i].ID, tenants[i].Spec.Weight)
 	}
 
-	dbNodesByID := make(map[string]*db.WorkerNode)
-	if ns, ok := s.store.(interface {
-		ListWorkerNodes(ctx context.Context) ([]*db.WorkerNode, error)
-	}); ok {
-		if nodes, err := ns.ListWorkerNodes(ctx); err == nil {
-			for _, n := range nodes {
-				if n != nil {
-					dbNodesByID[n.ID] = n
-				}
-			}
-		}
+	sandboxes, rvS, err := store.ListTyped[model.Sandbox](ctx, s.store, model.KindSandbox, store.ListFilter{})
+	if err != nil {
+		return 0, err
+	}
+	for i := range sandboxes {
+		s.maybeEnqueueSandbox(&sandboxes[i])
 	}
 
-	assigned := 0
-	workers := s.registry.List()
-	workerByID := make(map[string]*Worker, len(workers))
-	nodeViews := make(map[string]*db.WorkerNode, len(workers))
-	for _, w := range workers {
-		workerByID[w.ID] = w
-		dbNode := dbNodesByID[w.ID]
-		if dbNode == nil {
-			dbNode, _ = s.store.GetWorkerNode(ctx, w.ID)
-		}
-		nodeViews[w.ID] = buildWorkerNodeView(w, dbNode)
+	volumes, rvV, err := store.ListTyped[model.Volume](ctx, s.store, model.KindVolume, store.ListFilter{})
+	if err != nil {
+		return 0, err
+	}
+	for i := range volumes {
+		s.maybeEnqueueVolume(&volumes[i])
 	}
 
-	for _, job := range jobs {
-		var spec api.JobSpec
-		if err := json.Unmarshal([]byte(job.SpecJSON), &spec); err != nil {
-			continue
-		}
-
-		if (job.Type == "image-build" || job.Type == "image.build" || spec.TargetTemplate != "") && s.local != nil {
-			if s.local.TryStart(ctx, job, spec) {
-				assigned++
-				continue
-			}
-		}
-
-		req := Requirements{
-			Architecture: spec.Architecture,
-			VCPUs:        spec.VCPUs,
-			MemoryMB:     spec.MemoryMB,
-			DiskMB:       spec.DiskMB,
-			PoolID:       job.PoolID,
-		}
-		placeReq := SandboxPlacementRequest{
-			PoolID:   job.PoolID,
-			VCPUs:    spec.VCPUs,
-			MemoryMB: spec.MemoryMB,
-			DiskMB:   spec.DiskMB,
-		}
-
-		eligibleNodes := make([]*db.WorkerNode, 0, len(workers))
-		for _, w := range workers {
-			nv := nodeViews[w.ID]
-			if nv == nil || nv.Status != "ready" {
-				continue
-			}
-			if req.PoolID != "" && nv.PoolID != req.PoolID {
-				continue
-			}
-			_, _, labels, caps, _ := w.SnapshotState()
-			if req.Architecture != "" && stringCapability(caps, "architecture") != req.Architecture {
-				continue
-			}
-			labelsMatch := true
-			for k, v := range req.Labels {
-				if labels[k] != v {
-					labelsMatch = false
-					break
-				}
-			}
-			if !labelsMatch {
-				continue
-			}
-			if err := checkNodeFits(nv, placeReq, policy); err != nil {
-				continue
-			}
-			eligibleNodes = append(eligibleNodes, nv)
-		}
-
-		orderedNodes := orderNodesByStrategy(eligibleNodes, policy)
-		dispatched := false
-		for _, nv := range orderedNodes {
-			w := workerByID[nv.ID]
-			if w == nil {
-				continue
-			}
-			attemptID := fmt.Sprintf("att_%s", uuid.NewString()[:8])
-			leaseID := fmt.Sprintf("lea_%s", uuid.NewString()[:8])
-			now := time.Now().UTC()
-			expiresAt := now.Add(60 * time.Second)
-
-			attempt := &db.JobAttempt{
-				ID:        attemptID,
-				JobID:     job.ID,
-				WorkerID:  w.ID,
-				State:     "assigned",
-				CreatedAt: now,
-			}
-			if err := s.store.SaveJobAttempt(ctx, attempt); err != nil {
-				continue
-			}
-
-			lease := &db.WorkerLease{
-				ID:        leaseID,
-				JobID:     job.ID,
-				AttemptID: attemptID,
-				WorkerID:  w.ID,
-				ExpiresAt: expiresAt,
-				State:     "active",
-			}
-			if err := s.store.SaveWorkerLease(ctx, lease); err != nil {
-				continue
-			}
-
-			if err := s.store.UpdateJobState(ctx, job.ID, "assigned", ""); err != nil {
-				continue
-			}
-
-			execSpec := spec
-			if job.RepoID != "" {
-				if ghStore, ok := s.store.(interface {
-					GetGitHubConnection(ctx context.Context, id string) (*db.GitHubConnection, error)
-				}); ok {
-					if conn, err := ghStore.GetGitHubConnection(ctx, job.RepoID); err == nil && conn != nil && conn.GitHubToken != "" {
-						authorized := spec.AllowCrossOwner || conn.OwnerID == job.OwnerID || (conn.OwnerID == "default" && job.OwnerID == "default")
-						if !authorized {
-							for _, oid := range spec.AuthorizedOwnerIDs {
-								if oid != "" && oid == conn.OwnerID {
-									authorized = true
-									break
-								}
-							}
-						}
-						if authorized {
-							execSpec.Env = make(map[string]string, len(spec.Env)+1)
-							for k, v := range spec.Env {
-								execSpec.Env[k] = v
-							}
-							if execSpec.Env["GITHUB_TOKEN"] == "" {
-								execSpec.Env["GITHUB_TOKEN"] = conn.GitHubToken
-							}
-						}
-					}
-				}
-			}
-
-			msg := api.WorkerAssignment{
-				WorkerMessage: api.WorkerMessage{
-					Version:  1,
-					Type:     "worker.assignment",
-					ID:       uuid.NewString(),
-					WorkerID: w.ID,
-					JobID:    job.ID,
-				},
-				LeaseID:   leaseID,
-				AttemptID: attemptID,
-				OwnerID:   job.OwnerID,
-				Spec:      execSpec,
-			}
-			if err := s.registry.Send(ctx, w.ID, msg); err == nil {
-				if updater, ok := s.store.(interface {
-					UpdateJobExecution(ctx context.Context, id, vmID, workerID string) error
-				}); ok {
-					_ = updater.UpdateJobExecution(ctx, job.ID, "", w.ID)
-				}
-				// Update local capacity snapshot for subsequent jobs in this batch.
-				nv.UsedVCPUs += spec.VCPUs
-				nv.UsedMemMB += spec.MemoryMB
-				nv.UsedDiskMB += spec.DiskMB
-				nv.RunningVMs++
-				assigned++
-				dispatched = true
-				break
-			}
-			// Delivery failed; put the job back so another worker (or the
-			// local fallback) can pick it up instead of leaving it stuck.
-			_ = s.store.UpdateJobState(ctx, job.ID, "queued", "")
-		}
-
-		// Fall back to running the job on the control-plane host when no
-		// eligible worker could accept it (either no workers are connected,
-		// the job targets the default pool, or no ready workers exist in the
-		// requested pool) so CLI submissions make progress instead of sitting
-		// in the queue forever.
-		canFallbackLocal := len(workers) == 0 || job.PoolID == "default"
-		if !canFallbackLocal {
-			hasReadyWorkerInPool := false
-			for _, w := range workers {
-				nv := nodeViews[w.ID]
-				if nv != nil && nv.Status == "ready" && (req.PoolID == "" || nv.PoolID == req.PoolID) {
-					hasReadyWorkerInPool = true
-					break
-				}
-			}
-			if !hasReadyWorkerInPool {
-				hasUnconnectedReadyDBNode := false
-				for id, n := range dbNodesByID {
-					if _, connected := workerByID[id]; !connected && n.Status == "ready" && (req.PoolID == "" || n.PoolID == req.PoolID) {
-						hasUnconnectedReadyDBNode = true
-						break
-					}
-				}
-				if !hasUnconnectedReadyDBNode {
-					canFallbackLocal = true
-				}
-			} else {
-				canFallbackLocal = true
-			}
-		}
-		if !dispatched && s.local != nil && canFallbackLocal {
-			if s.local.TryStart(ctx, job, spec) {
-				assigned++
-			}
-		}
+	migrations, rvM, err := store.ListTyped[model.Migration](ctx, s.store, model.KindMigration, store.ListFilter{})
+	if err != nil {
+		return 0, err
+	}
+	for i := range migrations {
+		s.maybeEnqueueMigration(&migrations[i])
 	}
 
-	return assigned, nil
+	// Start watches from the minimum snapshot RV so no intermediate events are missed.
+	minRV := rvT
+	for _, rv := range []int64{rvS, rvV, rvM} {
+		if rv < minRV {
+			minRV = rv
+		}
+	}
+	return minRV, nil
 }
 
-func buildWorkerNodeView(w *Worker, dbNode *db.WorkerNode) *db.WorkerNode {
-	poolID, status, labels, caps, metrics := w.SnapshotState()
-	nv := &db.WorkerNode{
-		ID:     w.ID,
-		Name:   w.ID,
-		PoolID: poolID,
-		Status: status,
-	}
-	if dbNode != nil {
-		*nv = *dbNode
-	}
-	if status != "ready" {
-		nv.Status = status
-	} else if dbNode != nil && (dbNode.Status == "cordoned" || dbNode.Status == "draining" || dbNode.Status == "offline") {
-		nv.Status = dbNode.Status
-	} else if nv.Status == "" {
-		nv.Status = "ready"
-	}
-	if nv.PoolID == "" {
-		nv.PoolID = poolID
-	}
-	if len(labels) > 0 && nv.LabelsJSON == "" {
-		if b, err := json.Marshal(labels); err == nil {
-			nv.LabelsJSON = string(b)
+func (s *Scheduler) runWatchLoop(ctx context.Context, kind model.ObjectKind, ch <-chan model.WatchEvent) {
+	var lastRV int64
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ev, ok := <-ch:
+			if !ok {
+				// Re-establish watch if closed unexpectedly while context is still active.
+				if ctx.Err() != nil {
+					return
+				}
+				nextCh, err := s.store.Watch(ctx, store.WatchFilter{Kind: kind}, lastRV)
+				if err != nil {
+					return
+				}
+				ch = nextCh
+				continue
+			}
+			if ev.Type == store.WatchEventClosed {
+				continue
+			}
+			if ev.ResourceVersion > lastRV {
+				lastRV = ev.ResourceVersion
+			}
+			s.handleWatchEvent(ctx, ev)
 		}
 	}
-	if v := integerCapability(caps, "vcpus"); v > 0 && nv.PhysicalVCPUs == 0 {
-		nv.PhysicalVCPUs = v
-	}
-	if v := integerCapability(caps, "memory_mb"); v > 0 && nv.PhysicalMemMB == 0 {
-		nv.PhysicalMemMB = v
-	}
-	if v := integerCapability(caps, "disk_mb"); v > 0 && nv.PhysicalDiskMB == 0 {
-		nv.PhysicalDiskMB = v
-	}
-	if v := integerCapability(caps, "max_vcpus"); v > 0 && nv.AllocatedVCPUs == 0 {
-		nv.AllocatedVCPUs = v
-	}
-	if v := integerCapability(caps, "max_memory_mb"); v > 0 && nv.AllocatedMemMB == 0 {
-		nv.AllocatedMemMB = v
-	}
-	if v := integerCapability(caps, "max_disk_mb"); v > 0 && nv.AllocatedDiskMB == 0 {
-		nv.AllocatedDiskMB = v
-	}
-	if v, ok := metricInt(metrics, caps, "used_vcpus"); ok {
-		nv.UsedVCPUs = v
-	}
-	if v, ok := metricInt(metrics, caps, "used_mem_mb", "used_memory_mb"); ok {
-		nv.UsedMemMB = v
-	}
-	if v, ok := metricInt(metrics, caps, "used_disk_mb"); ok {
-		nv.UsedDiskMB = v
-	}
-	if v, ok := metricInt(metrics, caps, "running_vms"); ok {
-		nv.RunningVMs = v
-	}
-	if v, ok := metricInt(metrics, caps, "memory_available_mb"); ok {
-		nv.AvailableMemMB = v
-	}
-	if v, ok := metricInt(metrics, caps, "disk_available_mb"); ok {
-		nv.AvailableDiskMB = v
-	}
-	return nv
 }
 
-func metricInt(metrics, caps map[string]interface{}, keys ...string) (int, bool) {
-	for _, m := range []map[string]interface{}{metrics, caps} {
-		if m == nil {
-			continue
+func (s *Scheduler) handleWatchEvent(ctx context.Context, ev model.WatchEvent) {
+	switch ev.Kind {
+	case model.KindTenant:
+		if ev.Type == model.WatchEventDeleted {
+			s.queue.SetTenantWeight(ev.ObjectID, DefaultTenantWeight)
+			return
 		}
-		for _, k := range keys {
-			if _, exists := m[k]; exists {
-				return integerCapability(m, k), true
+		var t model.Tenant
+		if err := json.Unmarshal(ev.Object, &t); err == nil {
+			s.queue.SetTenantWeight(t.ID, t.Spec.Weight)
+		}
+
+	case model.KindNode:
+		_ = s.ledger.SyncNodeAllocatedStatus(ctx)
+		if ev.Type != model.WatchEventDeleted {
+			s.requeuePending(ctx)
+		}
+
+	case model.KindSandbox:
+		if ev.Type == model.WatchEventDeleted {
+			_ = s.ledger.SyncNodeAllocatedStatus(ctx)
+			s.requeuePending(ctx)
+			return
+		}
+		var sbx model.Sandbox
+		if err := json.Unmarshal(ev.Object, &sbx); err != nil {
+			return
+		}
+		if sbx.Binding == nil || sbx.Binding.NodeID == "" {
+			s.maybeEnqueueSandbox(&sbx)
+		} else {
+			_ = s.ledger.SyncNodeAllocatedStatus(ctx)
+			if sbx.Spec.DesiredState == model.DesiredStateStopped {
+				s.requeuePending(ctx)
+			}
+		}
+
+	case model.KindVolume:
+		if ev.Type == model.WatchEventDeleted {
+			_ = s.ledger.SyncNodeAllocatedStatus(ctx)
+			s.requeuePending(ctx)
+			return
+		}
+		var vol model.Volume
+		if err := json.Unmarshal(ev.Object, &vol); err != nil {
+			return
+		}
+		if vol.Binding == nil || vol.Binding.NodeID == "" {
+			s.maybeEnqueueVolume(&vol)
+		} else {
+			_ = s.ledger.SyncNodeAllocatedStatus(ctx)
+		}
+
+	case model.KindMigration:
+		if ev.Type == model.WatchEventDeleted {
+			_ = s.ledger.SyncNodeAllocatedStatus(ctx)
+			s.requeuePending(ctx)
+			return
+		}
+		var mig model.Migration
+		if err := json.Unmarshal(ev.Object, &mig); err != nil {
+			return
+		}
+		if mig.Status.TargetNodeID == "" && (mig.Status.Phase == "" || mig.Status.Phase == "Pending") {
+			s.maybeEnqueueMigration(&mig)
+		} else {
+			_ = s.ledger.SyncNodeAllocatedStatus(ctx)
+			if mig.Status.Phase == "Completed" || mig.Status.Phase == "Failed" {
+				s.requeuePending(ctx)
 			}
 		}
 	}
-	return 0, false
 }
 
-// HandleWorkerMessage processes inbound protocol messages from a connected worker.
-func (s *Scheduler) HandleWorkerMessage(ctx context.Context, w *Worker, envelope api.WorkerMessage, raw []byte) error {
-	switch envelope.Type {
-	case "worker.heartbeat":
-		var hb api.WorkerHeartbeat
-		_ = json.Unmarshal(raw, &hb)
-		now := time.Now().UTC()
-		var logLine bool
-		var logPoolID, logStatus string
-		var logAvailMem, logAvailDisk int
-		w.WithStatusLock(func() {
-			workerPoolID, _, _, _, _ := w.SnapshotState()
-			capJSON, _ := json.Marshal(hb.Capabilities)
-
-			node, err := s.store.GetWorkerNode(ctx, w.ID)
-			var prevStatus string
-			if err != nil || node == nil {
-				node = &db.WorkerNode{
-					ID:        w.ID,
-					Name:      w.ID,
-					PoolID:    workerPoolID,
-					Role:      "worker",
-					Status:    "ready",
-					CreatedAt: now,
-				}
-			} else {
-				prevStatus = node.Status
-			}
-			if node.PoolID == "" {
-				node.PoolID = workerPoolID
-			}
-			if node.Role == "" {
-				node.Role = "worker"
-			}
-			if node.Status != "cordoned" && node.Status != "draining" {
-				// Heartbeats must not let stale in-flight worker frames transition a node
-				// back into admin-controlled states ("draining" or "cordoned").
-				if hb.Status != "" && hb.Status != "draining" && hb.Status != "cordoned" {
-					node.Status = hb.Status
-				} else {
-					node.Status = "ready"
-				}
-			}
-			if node.Status != "" {
-				w.UpdateHeartbeatState(hb.Capabilities, hb.Metrics, node.Status)
-			} else {
-				w.UpdateHeartbeatState(hb.Capabilities, hb.Metrics, "")
-			}
-			if v := integerCapability(hb.Capabilities, "vcpus"); v > 0 {
-				node.PhysicalVCPUs = v
-				if node.TotalVCPUs == 0 {
-					node.TotalVCPUs = v
-				}
-			}
-			if v := integerCapability(hb.Capabilities, "memory_mb"); v > 0 {
-				node.PhysicalMemMB = v
-				if node.TotalMemMB == 0 {
-					node.TotalMemMB = v
-				}
-			}
-			if v := integerCapability(hb.Capabilities, "disk_mb"); v > 0 {
-				node.PhysicalDiskMB = v
-				if node.TotalDiskMB == 0 {
-					node.TotalDiskMB = v
-				}
-			}
-			if v, ok := metricInt(hb.Metrics, hb.Capabilities, "used_vcpus"); ok {
-				node.UsedVCPUs = v
-			}
-			if v, ok := metricInt(hb.Metrics, hb.Capabilities, "used_mem_mb", "used_memory_mb"); ok {
-				node.UsedMemMB = v
-			}
-			if v, ok := metricInt(hb.Metrics, hb.Capabilities, "used_disk_mb"); ok {
-				node.UsedDiskMB = v
-			}
-			if v, ok := metricInt(hb.Metrics, hb.Capabilities, "running_vms"); ok {
-				node.RunningVMs = v
-			}
-			if v, ok := metricInt(hb.Metrics, hb.Capabilities, "memory_available_mb"); ok && v > 0 {
-				node.AvailableMemMB = v
-			}
-			if v, ok := metricInt(hb.Metrics, hb.Capabilities, "disk_available_mb"); ok && v > 0 {
-				node.AvailableDiskMB = v
-			}
-			node.CapabilitiesJSON = string(capJSON)
-			node.LastHeartbeat = &now
-			node.UpdatedAt = now
-			_ = s.store.SaveWorkerNode(ctx, node)
-			firstHeartbeat := !w.heartbeatSeen.Swap(true)
-			statusChanged := prevStatus != "" && prevStatus != node.Status
-			if firstHeartbeat || statusChanged {
-				logLine = true
-				logPoolID = node.PoolID
-				logStatus = node.Status
-				logAvailMem = node.AvailableMemMB
-				logAvailDisk = node.AvailableDiskMB
-			}
-		})
-		if logLine {
-			log.Printf("[scheduler] worker heartbeat id=%s pool=%s status=%s avail_mem=%dMB avail_disk=%dMB",
-				w.ID, logPoolID, logStatus, logAvailMem, logAvailDisk)
-		}
-		_ = s.registry.Send(ctx, w.ID, api.WorkerHeartbeatAck{
-			WorkerMessage: api.WorkerMessage{
-				Version:  1,
-				Type:     "worker.heartbeat_ack",
-				ID:       uuid.NewString(),
-				WorkerID: w.ID,
-			},
-			ServerTime: time.Now().Unix(),
-		})
-
-	case "worker.assignment_ack":
-		_ = s.store.UpdateJobState(ctx, envelope.JobID, "running", "")
-
-	case "worker.assignment_reject":
-		_ = s.store.UpdateJobState(ctx, envelope.JobID, "queued", "")
-
-	case "worker.workload_event":
-		var evt api.WorkerWorkloadEvent
-		if err := json.Unmarshal(raw, &evt); err == nil {
-			if evt.Event == "job.succeeded" {
-				resJSON, _ := json.Marshal(evt.Data)
-				_ = s.store.UpdateJobState(ctx, envelope.JobID, "succeeded", string(resJSON))
-			} else if evt.Event == "job.failed" {
-				resJSON, _ := json.Marshal(evt.Data)
-				_ = s.store.UpdateJobState(ctx, envelope.JobID, "failed", string(resJSON))
-			}
-		}
-
-	case "worker.log_chunk":
-		var chunk api.WorkerLogChunk
-		if err := json.Unmarshal(raw, &chunk); err == nil {
-			_ = s.store.AppendJobLog(ctx, &db.JobLog{
-				JobID:     envelope.JobID,
-				AttemptID: chunk.AttemptID,
-				Stream:    chunk.Stream,
-				Seq:       chunk.Seq,
-				Data:      chunk.Data,
-				CreatedAt: time.Now().UTC(),
-			})
+func (s *Scheduler) requeuePending(ctx context.Context) {
+	if sandboxes, _, err := store.ListTyped[model.Sandbox](ctx, s.store, model.KindSandbox, store.ListFilter{}); err == nil {
+		for i := range sandboxes {
+			s.maybeEnqueueSandbox(&sandboxes[i])
 		}
 	}
-	return nil
+	if volumes, _, err := store.ListTyped[model.Volume](ctx, s.store, model.KindVolume, store.ListFilter{}); err == nil {
+		for i := range volumes {
+			s.maybeEnqueueVolume(&volumes[i])
+		}
+	}
+	if migrations, _, err := store.ListTyped[model.Migration](ctx, s.store, model.KindMigration, store.ListFilter{}); err == nil {
+		for i := range migrations {
+			s.maybeEnqueueMigration(&migrations[i])
+		}
+	}
+}
+
+func (s *Scheduler) maybeEnqueueSandbox(sbx *model.Sandbox) {
+	if sbx == nil || sbx.IsDeleting() || (sbx.Binding != nil && sbx.Binding.NodeID != "") {
+		return
+	}
+	cost := sbx.Spec.Resources.Requests.MilliVCPU
+	if cost <= 0 {
+		cost = DefaultItemCost
+	}
+	s.queue.Push(SchedulableItem{
+		Kind:       model.KindSandbox,
+		ID:         sbx.ID,
+		TenantID:   sbx.TenantID,
+		Cost:       cost,
+		EnqueuedAt: time.Now().UTC(),
+	})
+}
+
+func (s *Scheduler) maybeEnqueueVolume(vol *model.Volume) {
+	if vol == nil || vol.IsDeleting() || (vol.Binding != nil && vol.Binding.NodeID != "") {
+		return
+	}
+	cost := vol.Spec.SizeMB
+	if cost <= 0 {
+		cost = DefaultItemCost
+	}
+	s.queue.Push(SchedulableItem{
+		Kind:       model.KindVolume,
+		ID:         vol.ID,
+		TenantID:   vol.TenantID,
+		Cost:       cost,
+		EnqueuedAt: time.Now().UTC(),
+	})
+}
+
+func (s *Scheduler) maybeEnqueueMigration(mig *model.Migration) {
+	if mig == nil || mig.IsDeleting() || mig.Status.TargetNodeID != "" {
+		return
+	}
+	if mig.Status.Phase != "" && mig.Status.Phase != "Pending" {
+		return
+	}
+	s.queue.Push(SchedulableItem{
+		Kind:       model.KindMigration,
+		ID:         mig.ID,
+		TenantID:   mig.TenantID,
+		Cost:       DefaultItemCost,
+		EnqueuedAt: time.Now().UTC(),
+	})
+}
+
+func (s *Scheduler) runWorker(ctx context.Context) {
+	for {
+		item, err := s.queue.Pop(ctx)
+		if err != nil {
+			return
+		}
+		if err := s.ScheduleOne(ctx, item); err != nil && !errors.Is(err, context.Canceled) {
+			s.logger.Debug("schedule item failed",
+				slog.String("kind", string(item.Kind)),
+				slog.String("id", item.ID),
+				slog.String("tenant_id", item.TenantID),
+				slog.String("error", err.Error()),
+			)
+		}
+	}
+}
+
+// ScheduleOne runs a single scheduling attempt for item (PreFilter -> Filter -> Score -> Atomic Bind)
+// and updates the Scheduled condition to False/Unschedulable if no feasible node is found.
+func (s *Scheduler) ScheduleOne(ctx context.Context, item SchedulableItem) error {
+	switch item.Kind {
+	case model.KindSandbox:
+		return s.scheduleSandbox(ctx, item.ID)
+	case model.KindVolume:
+		return s.scheduleVolume(ctx, item.ID)
+	case model.KindMigration:
+		return s.scheduleMigration(ctx, item.ID)
+	default:
+		return fmt.Errorf("scheduler: unsupported kind %q", item.Kind)
+	}
+}
+
+func (s *Scheduler) scheduleSandbox(ctx context.Context, sandboxID string) error {
+	var sbx model.Sandbox
+	if err := s.store.Get(ctx, model.KindSandbox, sandboxID, &sbx); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	if sbx.IsDeleting() || (sbx.Binding != nil && sbx.Binding.NodeID != "") {
+		return nil
+	}
+
+	volIDs := make([]string, 0, len(sbx.Spec.Volumes))
+	for _, v := range sbx.Spec.Volumes {
+		if v.VolumeID != "" {
+			volIDs = append(volIDs, v.VolumeID)
+		}
+	}
+
+	req := &ScheduleRequest{
+		Kind:              model.KindSandbox,
+		ID:                sbx.ID,
+		TenantID:          sbx.TenantID,
+		Sandbox:           &sbx,
+		RequiredResources: SandboxRequiredForBind(&sbx),
+		Placement:         sbx.Spec.Placement,
+		Runtime:           sbx.Spec.Runtime,
+		ImageRef:          sbx.Spec.ImageRef,
+		VolumeIDs:         volIDs,
+	}
+
+	res, err := s.framework.Schedule(ctx, req)
+	if err != nil {
+		if errors.Is(err, ErrNoNodesAvailable) {
+			s.framework.recordBindMetric(model.KindSandbox, err)
+			return s.markSandboxUnschedulable(ctx, &sbx, err.Error())
+		}
+		return err
+	}
+
+	if err := s.framework.BindSandbox(ctx, sbx.ID, res.NodeID); err != nil {
+		if errors.Is(err, store.ErrConflict) || errors.Is(err, ErrInsufficientCapacity) {
+			s.maybeEnqueueSandbox(&sbx)
+		}
+		return err
+	}
+	return s.ledger.SyncNodeAllocatedStatus(ctx)
+}
+
+func (s *Scheduler) scheduleVolume(ctx context.Context, volumeID string) error {
+	var vol model.Volume
+	if err := s.store.Get(ctx, model.KindVolume, volumeID, &vol); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	if vol.IsDeleting() || (vol.Binding != nil && vol.Binding.NodeID != "") {
+		return nil
+	}
+
+	req := &ScheduleRequest{
+		Kind:              model.KindVolume,
+		ID:                vol.ID,
+		TenantID:          vol.TenantID,
+		Volume:            &vol,
+		RequiredResources: model.ResourceVector{DiskMB: vol.Spec.SizeMB},
+		Placement: model.PlacementSpec{
+			NodeID: vol.Spec.NodeAffinity,
+		},
+		ImageRef: vol.Spec.SourceArtifactID,
+	}
+
+	res, err := s.framework.Schedule(ctx, req)
+	if err != nil {
+		if errors.Is(err, ErrNoNodesAvailable) {
+			s.framework.recordBindMetric(model.KindVolume, err)
+			return s.markVolumeUnschedulable(ctx, &vol, err.Error())
+		}
+		return err
+	}
+
+	if err := s.framework.BindVolume(ctx, vol.ID, res.NodeID); err != nil {
+		if errors.Is(err, store.ErrConflict) || errors.Is(err, ErrInsufficientCapacity) {
+			s.maybeEnqueueVolume(&vol)
+		}
+		return err
+	}
+	return s.ledger.SyncNodeAllocatedStatus(ctx)
+}
+
+func (s *Scheduler) scheduleMigration(ctx context.Context, migrationID string) error {
+	var mig model.Migration
+	if err := s.store.Get(ctx, model.KindMigration, migrationID, &mig); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	if mig.IsDeleting() || mig.Status.TargetNodeID != "" {
+		return nil
+	}
+	if mig.Status.Phase != "" && mig.Status.Phase != "Pending" {
+		return nil
+	}
+
+	var sbx model.Sandbox
+	if err := s.store.Get(ctx, model.KindSandbox, mig.Spec.SandboxID, &sbx); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	if sbx.IsDeleting() || sbx.Binding == nil || sbx.Binding.NodeID == "" {
+		return nil
+	}
+
+	placement := sbx.Spec.Placement
+	if mig.Spec.TargetNodeID != "" {
+		placement.NodeID = mig.Spec.TargetNodeID
+	} else {
+		// Clear pinned source NodeID so migration can choose a different node.
+		placement.NodeID = ""
+	}
+	if mig.Spec.TargetPoolID != "" {
+		placement.PoolID = mig.Spec.TargetPoolID
+	}
+
+	req := &ScheduleRequest{
+		Kind:              model.KindMigration,
+		ID:                mig.ID,
+		TenantID:          mig.TenantID,
+		Sandbox:           &sbx,
+		Migration:         &mig,
+		RequiredResources: SandboxRequiredForBind(&sbx),
+		Placement:         placement,
+		Runtime:           sbx.Spec.Runtime,
+		ImageRef:          sbx.Spec.ImageRef,
+		ExcludeNodeID:     sbx.Binding.NodeID,
+	}
+
+	res, err := s.framework.Schedule(ctx, req)
+	if err != nil {
+		if errors.Is(err, ErrNoNodesAvailable) {
+			s.framework.recordBindMetric(model.KindMigration, err)
+			return s.markMigrationUnschedulable(ctx, &mig, err.Error())
+		}
+		return err
+	}
+
+	if err := s.framework.ReserveMigrationTarget(ctx, mig.ID, res.NodeID); err != nil {
+		if errors.Is(err, store.ErrConflict) || errors.Is(err, ErrInsufficientCapacity) {
+			s.maybeEnqueueMigration(&mig)
+		}
+		return err
+	}
+	return s.ledger.SyncNodeAllocatedStatus(ctx)
+}
+
+func (s *Scheduler) markSandboxUnschedulable(ctx context.Context, sbx *model.Sandbox, msg string) error {
+	status := sbx.Status
+	changed := model.SetCondition(&status.Conditions, model.Condition{
+		Type:               "Scheduled",
+		Status:             model.ConditionFalse,
+		Reason:             "Unschedulable",
+		Message:            msg,
+		ObservedGeneration: sbx.Generation,
+		LastTransitionTime: time.Now().UTC(),
+	})
+	if !changed {
+		return nil
+	}
+	_, err := s.store.UpdateStatus(ctx, model.KindSandbox, sbx.ID, sbx.ResourceVersion, status, status.Phase)
+	if errors.Is(err, store.ErrConflict) || errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	return err
+}
+
+func (s *Scheduler) markVolumeUnschedulable(ctx context.Context, vol *model.Volume, msg string) error {
+	status := vol.Status
+	changed := model.SetCondition(&status.Conditions, model.Condition{
+		Type:               "Scheduled",
+		Status:             model.ConditionFalse,
+		Reason:             "Unschedulable",
+		Message:            msg,
+		ObservedGeneration: vol.Generation,
+		LastTransitionTime: time.Now().UTC(),
+	})
+	if !changed {
+		return nil
+	}
+	_, err := s.store.UpdateStatus(ctx, model.KindVolume, vol.ID, vol.ResourceVersion, status, status.Phase)
+	if errors.Is(err, store.ErrConflict) || errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	return err
+}
+
+func (s *Scheduler) markMigrationUnschedulable(ctx context.Context, mig *model.Migration, msg string) error {
+	status := mig.Status
+	changed := model.SetCondition(&status.Conditions, model.Condition{
+		Type:               "Scheduled",
+		Status:             model.ConditionFalse,
+		Reason:             "Unschedulable",
+		Message:            msg,
+		ObservedGeneration: mig.Generation,
+		LastTransitionTime: time.Now().UTC(),
+	})
+	if !changed {
+		return nil
+	}
+	_, err := s.store.UpdateStatus(ctx, model.KindMigration, mig.ID, mig.ResourceVersion, status, status.Phase)
+	if errors.Is(err, store.ErrConflict) || errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	return err
 }
