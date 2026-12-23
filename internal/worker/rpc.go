@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -347,6 +348,11 @@ func (c *Client) dispatchRPC(ctx context.Context, req api.WorkerRPCRequest) (int
 
 	switch req.Method {
 	case "vm.list":
+		if svc := c.getSandboxService(); svc != nil {
+			if _, recErr := c.ReconcileDriverSandboxes(ctx, mgr, svc); recErr != nil {
+				log.Printf("[worker] vm.list driver reconcile warning: %v", recErr)
+			}
+		}
 		vms, err := mgr.ListVMs(ctx)
 		if err != nil {
 			return nil, err
@@ -466,7 +472,7 @@ func (c *Client) dispatchRPC(ctx context.Context, req api.WorkerRPCRequest) (int
 			return nil, fmt.Errorf("invalid vm.start payload: %w", err)
 		}
 		if v, gerr := mgr.GetVM(ctx, payload.VMID); gerr == nil && isDriverManagedVM(v) {
-			return c.startDriverSandbox(ctx, mgr, c.getSandboxService(), v)
+			return c.startDriverSandbox(ctx, mgr, c.getSandboxService(), v, payload.AuthorizedSSHKeys...)
 		}
 		if len(payload.AuthorizedSSHKeys) > 0 {
 			if err := mgr.SyncOfflineSSHKeysIfExt4(ctx, payload.VMID, payload.AuthorizedSSHKeys); err != nil {
@@ -599,7 +605,10 @@ func (c *Client) dispatchRPC(ctx context.Context, req api.WorkerRPCRequest) (int
 			return nil, fmt.Errorf("invalid vm.ssh_sync payload: %w", err)
 		}
 		if v, gerr := mgr.GetVM(ctx, payload.VMID); gerr == nil && isDriverManagedVM(v) {
-			return map[string]interface{}{"status": "skipped", "vm_id": payload.VMID}, nil
+			if err := c.syncDriverSSHKeys(ctx, mgr, c.getSandboxService(), v, payload.PublicKeys); err != nil {
+				return nil, err
+			}
+			return map[string]interface{}{"status": "synced", "vm_id": payload.VMID}, nil
 		}
 		if err := mgr.SyncExplicitSSHKeysForVM(ctx, payload.VMID, payload.PublicKeys); err != nil {
 			return nil, err
@@ -612,7 +621,10 @@ func (c *Client) dispatchRPC(ctx context.Context, req api.WorkerRPCRequest) (int
 			return nil, fmt.Errorf("invalid vm.ensure_sshd payload: %w", err)
 		}
 		if v, gerr := mgr.GetVM(ctx, payload.VMID); gerr == nil && isDriverManagedVM(v) {
-			return map[string]interface{}{"status": "skipped", "vm_id": payload.VMID}, nil
+			if err := c.ensureDriverSSHD(ctx, mgr, c.getSandboxService(), v); err != nil {
+				return nil, err
+			}
+			return map[string]interface{}{"status": "ensured", "vm_id": payload.VMID}, nil
 		}
 		if err := mgr.EnsureGuestSSHD(ctx, payload.VMID); err != nil {
 			return nil, err
@@ -623,6 +635,9 @@ func (c *Client) dispatchRPC(ctx context.Context, req api.WorkerRPCRequest) (int
 		var payload api.WorkerVMArtifactMapRequest
 		if err := json.Unmarshal(req.Payload, &payload); err != nil {
 			return nil, fmt.Errorf("invalid vm.artifact_map payload: %w", err)
+		}
+		if v, gerr := mgr.GetVM(ctx, payload.VMID); gerr == nil && isDriverManagedVM(v) {
+			return c.scanDriverMigrationArtifact(ctx, mgr, c.getSandboxService(), v, payload.ChunkSize, payload.IncludeHashes)
 		}
 		return mgr.ScanVMArtifactMap(ctx, payload.VMID, payload.Kind, payload.ChunkSize, payload.IncludeHashes)
 	case "vm.base_image_map":
@@ -637,12 +652,18 @@ func (c *Client) dispatchRPC(ctx context.Context, req api.WorkerRPCRequest) (int
 		if err := json.Unmarshal(req.Payload, &payload); err != nil {
 			return nil, fmt.Errorf("invalid vm.export_disk payload: %w", err)
 		}
+		if v, gerr := mgr.GetVM(ctx, payload.VMID); gerr == nil && isDriverManagedVM(v) {
+			return c.exportDriverMigrationChunk(ctx, mgr, v, payload.Offset, payload.Length)
+		}
 		return mgr.ExportVMArtifactChunk(ctx, payload.VMID, payload.Kind, payload.Offset, payload.Length)
 
 	case "vm.import_disk":
 		var payload api.WorkerVMImportDiskRequest
 		if err := json.Unmarshal(req.Payload, &payload); err != nil {
 			return nil, fmt.Errorf("invalid vm.import_disk payload: %w", err)
+		}
+		if drvKind, incoming, ok := c.detectIncomingDriverMigrationKind(ctx, mgr, payload); ok {
+			return c.importDriverMigrationChunk(ctx, mgr, drvKind, incoming, payload)
 		}
 		return mgr.ImportVMArtifactChunk(ctx, payload)
 
@@ -901,15 +922,7 @@ func (c *Client) handleVMProcessesRPC(ctx context.Context, mgr *vm.Manager, payl
 		if strings.TrimSpace(payload.Command) == "" {
 			return nil, fmt.Errorf("missing command")
 		}
-		envPrefix := ""
-		for k, val := range payload.Env {
-			envPrefix += fmt.Sprintf("%s=%q ", k, val)
-		}
-		cdPrefix := ""
-		if payload.Cwd != "" {
-			cdPrefix = fmt.Sprintf("cd %q && ", payload.Cwd)
-		}
-		bgCmd := fmt.Sprintf("sh -c '%s%s nohup sh -c %q >/tmp/proc.log 2>&1 </dev/null & echo $!'", cdPrefix, envPrefix, payload.Command)
+		bgCmd := buildDetachedProcessCommand(payload.Command, payload.Cwd, payload.Env)
 		res, err := c.execVMOrDriver(ctx, mgr, v, vm.ExecRequest{Command: bgCmd, Timeout: 10}, nil)
 		if err != nil {
 			return nil, err
@@ -1075,4 +1088,40 @@ func (c *Client) handleHostProvisionRPC(ctx context.Context, payload api.WorkerP
 	_ = c.sendHeartbeat(ctx)
 
 	return res, provErr
+}
+
+// posixShellQuote wraps s in POSIX single quotes, safely escaping any embedded
+// single quotes as '\” so arbitrary commands, spaces, quotes, and expansions
+// are passed verbatim to sh -c.
+func posixShellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// buildDetachedProcessCommand constructs a POSIX sh command that changes into
+// cwd (if set), applies env (sorted deterministically), starts command in the
+// background detached from stdio, and prints the background PID.
+func buildDetachedProcessCommand(command, cwd string, env map[string]string) string {
+	var b strings.Builder
+	if cwd != "" {
+		b.WriteString("cd ")
+		b.WriteString(posixShellQuote(cwd))
+		b.WriteString(" && ")
+	}
+	if len(env) > 0 {
+		keys := make([]string, 0, len(env))
+		for k := range env {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			b.WriteString(k)
+			b.WriteByte('=')
+			b.WriteString(posixShellQuote(env[k]))
+			b.WriteByte(' ')
+		}
+	}
+	b.WriteString("nohup sh -c ")
+	b.WriteString(posixShellQuote(command))
+	b.WriteString(" >/tmp/proc.log 2>&1 </dev/null & echo $!")
+	return b.String()
 }

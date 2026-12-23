@@ -707,11 +707,11 @@ func TestDetectRuntimes_AllPresentAndRootfulPodman(t *testing.T) {
 		t.Fatalf("unexpected firecracker runtime capability: %+v", fc)
 	}
 	qemu := rts["qemu"]
-	if !qemu.Available || qemu.Version != "8.2.2" || !qemu.RequiresKVM || qemu.SupportsSuspend || !qemu.SupportsDiskExport || !qemu.SupportsConsole || !qemu.SupportsBridgeNet || !qemu.Features["qemu_img"] {
+	if !qemu.Available || qemu.Version != "8.2.2" || !qemu.RequiresKVM || !qemu.SupportsSuspend || !qemu.SupportsDiskExport || !qemu.SupportsConsole || !qemu.SupportsBridgeNet || !qemu.Features["qemu_img"] {
 		t.Fatalf("unexpected qemu runtime capability: %+v", qemu)
 	}
 	pm := rts["podman"]
-	if !pm.Available || pm.Version != "4.9.3" || pm.RequiresKVM || pm.SupportsSuspend || pm.SupportsDiskExport || !pm.SupportsConsole || !pm.SupportsBridgeNet || pm.ReasonUnavailable != "" {
+	if !pm.Available || pm.Version != "4.9.3" || pm.RequiresKVM || !pm.SupportsSuspend || pm.SupportsDiskExport || !pm.SupportsConsole || !pm.SupportsBridgeNet || pm.ReasonUnavailable != "" {
 		t.Fatalf("unexpected podman runtime capability: %+v", pm)
 	}
 }

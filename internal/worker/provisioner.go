@@ -74,6 +74,7 @@ type HostProvisioner struct {
 	LookPath        func(file string) (string, error)
 	StatFile        func(name string) (os.FileInfo, error)
 	RunCmd          func(ctx context.Context, name string, args ...string) (string, error)
+	WriteFile       func(name string, data []byte, perm os.FileMode) error
 	BootstrapImages func(ctx context.Context, cfg Config, mode string, logf func(string)) error
 	ReadOSRelease   func() (string, error)
 	Arch            string
@@ -132,6 +133,12 @@ func defaultHostProvisioner() *HostProvisioner {
 				return "", err
 			}
 			return string(b), nil
+		},
+		WriteFile: func(name string, data []byte, perm os.FileMode) error {
+			if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+				return err
+			}
+			return os.WriteFile(name, data, perm)
 		},
 		Arch: runtime.GOARCH,
 	}
@@ -309,6 +316,11 @@ func (p *HostProvisioner) Provision(
 		recordLog(comp, "done", compRes.Status, donePct, fmt.Sprintf("[%s] %s: %s", comp, compRes.Status, compRes.Message))
 	}
 
+	// Persist net.ipv4.ip_forward=1 so sandbox bridge NAT survives worker reboots.
+	p.ensureSysctlIPForward(ctx, func(line string) {
+		recordLog(ComponentNetworkDeps, "sysctl", "running", 100, "[sysctl] "+line)
+	})
+
 	return res, firstErr
 }
 
@@ -352,6 +364,7 @@ func (p *HostProvisioner) provisionComponent(
 			qemuBin = "qemu-system-aarch64"
 		}
 		if p.hasBinary(qemuBin) && p.hasBinary("qemu-img") {
+			p.ensureComputeAgent(ctx, cfg, logf)
 			return api.WorkerProvisionComponentResult{
 				Component: comp,
 				Status:    "already_installed",
@@ -384,6 +397,7 @@ func (p *HostProvisioner) provisionComponent(
 				Message:   err.Error(),
 			}, err
 		}
+		p.ensureComputeAgent(ctx, cfg, logf)
 		return api.WorkerProvisionComponentResult{
 			Component: comp,
 			Status:    "installed",
@@ -542,4 +556,78 @@ func installBinaryFile(src, dst string) error {
 		return err
 	}
 	return os.Rename(tmpDst, dst)
+}
+
+const sysctlComputeConfPath = "/etc/sysctl.d/99-compute.conf"
+const sysctlComputeConfBody = "# Managed by Compute worker provisioning\nnet.ipv4.ip_forward = 1\n"
+
+// ensureSysctlIPForward persists net.ipv4.ip_forward=1 to /etc/sysctl.d/99-compute.conf
+// and applies it live so sandbox NAT networking survives worker reboots.
+func (p *HostProvisioner) ensureSysctlIPForward(ctx context.Context, logf func(string)) {
+	if p == nil || p.WriteFile == nil {
+		return
+	}
+	if err := p.WriteFile(sysctlComputeConfPath, []byte(sysctlComputeConfBody), 0o644); err != nil {
+		if logf != nil {
+			logf(fmt.Sprintf("warning: failed to persist %s: %v", sysctlComputeConfPath, err))
+		}
+		return
+	}
+	if logf != nil {
+		logf("persisted net.ipv4.ip_forward=1 to " + sysctlComputeConfPath)
+	}
+	if p.RunCmd != nil {
+		_, _ = p.RunCmd(ctx, "sysctl", "-w", "net.ipv4.ip_forward=1")
+	}
+}
+
+// ensureComputeAgent best-effort downloads compute-agent from the control plane
+// into <home>/bin/compute-agent when not already present on the worker, so QEMU
+// cloud-init seed ISOs automatically bundle the vsock guest agent.
+func (p *HostProvisioner) ensureComputeAgent(ctx context.Context, cfg Config, logf func(string)) {
+	if p == nil || p.RunCmd == nil {
+		return
+	}
+	targetBin := "/usr/local/bin/compute-agent"
+	if strings.TrimSpace(cfg.HomeDir) != "" {
+		targetBin = filepath.Join(strings.TrimSpace(cfg.HomeDir), "bin", "compute-agent")
+	}
+	if p.hasBinary(targetBin) || p.hasBinary("/usr/local/bin/compute-agent") || p.hasBinary("compute-agent") {
+		return
+	}
+	cpURL := strings.TrimRight(strings.TrimSpace(cfg.ControlPlaneURL), "/")
+	if cpURL == "" {
+		return
+	}
+	// Normalize ws:// / wss:// control-plane URLs to http:// / https://.
+	cpURL = strings.Replace(cpURL, "wss://", "https://", 1)
+	cpURL = strings.Replace(cpURL, "ws://", "http://", 1)
+	if idx := strings.Index(cpURL, "/api/"); idx > 0 {
+		cpURL = cpURL[:idx]
+	}
+	agentURL := fmt.Sprintf("%s/downloads/compute-agent-linux-%s", cpURL, p.arch())
+	tmpDir, err := os.MkdirTemp("", "compute-agent-dl-*")
+	if err != nil {
+		return
+	}
+	defer os.RemoveAll(tmpDir)
+	tmpBin := filepath.Join(tmpDir, "compute-agent")
+	if logf != nil {
+		logf("downloading compute-agent from " + agentURL)
+	}
+	if out, err := p.RunCmd(ctx, "curl", "-fsSL", "-o", tmpBin, agentURL); err != nil {
+		if logf != nil {
+			logf(fmt.Sprintf("warning: compute-agent download skipped: %v (%s)", err, trimLogSnippet(out)))
+		}
+		return
+	}
+	if err := installBinaryFile(tmpBin, targetBin); err != nil {
+		if logf != nil {
+			logf(fmt.Sprintf("warning: failed to install compute-agent to %s: %v", targetBin, err))
+		}
+		return
+	}
+	if logf != nil {
+		logf("installed compute-agent to " + targetBin)
+	}
 }

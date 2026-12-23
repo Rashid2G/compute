@@ -190,7 +190,7 @@ func buildUserDataYAML(cfg CloudInitConfig, hostname string, hasAgent bool) stri
 				port = 1024
 			}
 			// Offline provisioning: mount the CIDATA seed ISO and launch bundled compute-agent.
-			b.WriteString("  - [sh, -c, 'mkdir -p /mnt/cidata && (mountpoint -q /mnt/cidata || mount -o ro /dev/disk/by-label/CIDATA /mnt/cidata)']\n")
+			b.WriteString("  - [sh, -c, 'mkdir -p /mnt/cidata && (mountpoint -q /mnt/cidata || mount -o ro /dev/disk/by-label/CIDATA /mnt/cidata || mount -o ro LABEL=CIDATA /mnt/cidata)']\n")
 			b.WriteString("  - [sh, -c, 'install -m 0755 /mnt/cidata/compute-agent /usr/local/bin/compute-agent']\n")
 			fmt.Fprintf(&b, "  - [sh, -c, 'if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then printf \"[Unit]\\nDescription=Compute Guest Agent\\nAfter=local-fs.target\\n[Service]\\nExecStart=/usr/local/bin/compute-agent --port %d\\nRestart=always\\n[Install]\\nWantedBy=multi-user.target\\n\" >/etc/systemd/system/compute-agent.service && systemctl daemon-reload && systemctl enable --now compute-agent.service; else nohup /usr/local/bin/compute-agent --port %d >/var/log/compute-agent.log 2>&1 & fi']\n", port, port)
 		}

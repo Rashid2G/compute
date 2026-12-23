@@ -741,6 +741,10 @@ func (s *Server) startLocalDriverSandbox(ctx context.Context, v *db.VM) (*db.VM,
 		if managedBridge != "" {
 			netAttach = s.buildDriverNetAttachment(v, kind)
 			if kind == cruntime.KindQEMU && v.TAPDevice != "" {
+				curInst := s.buildDriverSandboxInstance(v, kind)
+				if curState, sErr := s.sandboxSvc.Status(ctx, curInst); sErr != nil || (!curState.Running && !curState.Paused) {
+					_ = netMgr.RemoveTAP(ctx, v.TAPDevice)
+				}
 				if err := netMgr.SetupTAPOnBridge(ctx, v.TAPDevice, managedBridge); err != nil {
 					return nil, fmt.Errorf("setup TAP %s on %s for QEMU sandbox: %w", v.TAPDevice, managedBridge, err)
 				}
@@ -748,6 +752,10 @@ func (s *Server) startLocalDriverSandbox(ctx context.Context, v *db.VM) (*db.VM,
 		} else if err := netMgr.EnsureNetwork(ctx); err == nil {
 			netAttach = s.buildDriverNetAttachment(v, kind)
 			if kind == cruntime.KindQEMU && v.TAPDevice != "" {
+				curInst := s.buildDriverSandboxInstance(v, kind)
+				if curState, sErr := s.sandboxSvc.Status(ctx, curInst); sErr != nil || (!curState.Running && !curState.Paused) {
+					_ = netMgr.RemoveTAP(ctx, v.TAPDevice)
+				}
 				if err := netMgr.SetupTAP(ctx, v.TAPDevice); err != nil {
 					return nil, fmt.Errorf("setup TAP %s for QEMU sandbox: %w", v.TAPDevice, err)
 				}
@@ -805,6 +813,46 @@ func (s *Server) startLocalDriverSandbox(ctx context.Context, v *db.VM) (*db.VM,
 	v.UpdatedAt = time.Now().UTC()
 	if err := s.saveVMRecord(ctx, v); err != nil {
 		return nil, err
+	}
+	if kind == cruntime.KindPodman {
+		keys := s.resolvedVMAuthorizedSSHKeys(ctx, v)
+		if len(keys) > 0 {
+			payload := strings.Join(keys, "\n") + "\n"
+			script := `set -e
+if ! id -u compute >/dev/null 2>&1; then
+  useradd -m -s /bin/bash compute 2>/dev/null || adduser -D -s /bin/sh compute 2>/dev/null || true
+fi
+usermod -p '*' compute 2>/dev/null || true
+if [ -d /etc/sudoers.d ] && id -u compute >/dev/null 2>&1; then
+  echo 'compute ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/compute
+  chmod 0440 /etc/sudoers.d/compute
+fi
+KEYS="$(cat)"
+if id -u compute >/dev/null 2>&1; then
+  HOME_DIR="$(getent passwd compute | cut -d: -f6)"
+  [ -n "$HOME_DIR" ] || HOME_DIR="/home/compute"
+  mkdir -p "$HOME_DIR/.ssh"
+  printf '%s\n' "$KEYS" > "$HOME_DIR/.ssh/authorized_keys"
+  chown -R compute:compute "$HOME_DIR/.ssh"
+  chmod 0700 "$HOME_DIR/.ssh"
+  chmod 0600 "$HOME_DIR/.ssh/authorized_keys"
+fi
+mkdir -p /root/.ssh
+printf '%s\n' "$KEYS" > /root/.ssh/authorized_keys
+chmod 0700 /root/.ssh
+chmod 0600 /root/.ssh/authorized_keys
+if [ -x /usr/sbin/sshd ]; then
+  mkdir -p /run/sshd /etc/ssh/sshd_config.d
+  [ -f /etc/ssh/ssh_host_ed25519_key ] || ssh-keygen -A >/dev/null 2>&1 || true
+  if [ ! -f /etc/ssh/sshd_config.d/compute.conf ]; then
+    printf 'PubkeyAuthentication yes\nPermitRootLogin prohibit-password\nUsePAM no\n' > /etc/ssh/sshd_config.d/compute.conf
+  fi
+  pgrep -x sshd >/dev/null 2>&1 || /usr/sbin/sshd
+fi`
+			syncCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			_, _ = s.execLocalDriverSandbox(syncCtx, v, vm.ExecRequest{Command: script, Timeout: 15}, strings.NewReader(payload))
+			cancel()
+		}
 	}
 	return v, nil
 }
@@ -1090,6 +1138,46 @@ func (s *Server) resumeLocalDriverSandbox(ctx context.Context, v *db.VM) (*db.VM
 	v.UpdatedAt = time.Now().UTC()
 	if err := s.saveVMRecord(ctx, v); err != nil {
 		return nil, err
+	}
+	if kind == cruntime.KindPodman {
+		keys := s.resolvedVMAuthorizedSSHKeys(ctx, v)
+		if len(keys) > 0 {
+			payload := strings.Join(keys, "\n") + "\n"
+			script := `set -e
+if ! id -u compute >/dev/null 2>&1; then
+  useradd -m -s /bin/bash compute 2>/dev/null || adduser -D -s /bin/sh compute 2>/dev/null || true
+fi
+usermod -p '*' compute 2>/dev/null || true
+if [ -d /etc/sudoers.d ] && id -u compute >/dev/null 2>&1; then
+  echo 'compute ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/compute
+  chmod 0440 /etc/sudoers.d/compute
+fi
+KEYS="$(cat)"
+if id -u compute >/dev/null 2>&1; then
+  HOME_DIR="$(getent passwd compute | cut -d: -f6)"
+  [ -n "$HOME_DIR" ] || HOME_DIR="/home/compute"
+  mkdir -p "$HOME_DIR/.ssh"
+  printf '%s\n' "$KEYS" > "$HOME_DIR/.ssh/authorized_keys"
+  chown -R compute:compute "$HOME_DIR/.ssh"
+  chmod 0700 "$HOME_DIR/.ssh"
+  chmod 0600 "$HOME_DIR/.ssh/authorized_keys"
+fi
+mkdir -p /root/.ssh
+printf '%s\n' "$KEYS" > /root/.ssh/authorized_keys
+chmod 0700 /root/.ssh
+chmod 0600 /root/.ssh/authorized_keys
+if [ -x /usr/sbin/sshd ]; then
+  mkdir -p /run/sshd /etc/ssh/sshd_config.d
+  [ -f /etc/ssh/ssh_host_ed25519_key ] || ssh-keygen -A >/dev/null 2>&1 || true
+  if [ ! -f /etc/ssh/sshd_config.d/compute.conf ]; then
+    printf 'PubkeyAuthentication yes\nPermitRootLogin prohibit-password\nUsePAM no\n' > /etc/ssh/sshd_config.d/compute.conf
+  fi
+  pgrep -x sshd >/dev/null 2>&1 || /usr/sbin/sshd
+fi`
+			syncCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			_, _ = s.execLocalDriverSandbox(syncCtx, v, vm.ExecRequest{Command: script, Timeout: 15}, strings.NewReader(payload))
+			cancel()
+		}
 	}
 	return v, nil
 }

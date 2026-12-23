@@ -126,6 +126,17 @@ func handleFileWrite(ctx context.Context, client *DaemonClient, args []string) {
 	if len(pos) < 2 {
 		printCommandError("missing required arguments for 'file write'.", "Usage: compute sandbox file write <sandbox> <remote-path> [--content <data> | --file <path> | -]", "file")
 	}
+	if len(pos) > 2 {
+		if len(pos) == 3 && pos[2] == "-" && !contentSet && !fileSet {
+			// Explicitly reading from stdin via positional '-'.
+		} else {
+			printCommandError(
+				fmt.Sprintf("unexpected positional argument %q for 'file write'.", pos[2]),
+				"Pass content with --content <data>, --file <path>, or '-' to read from stdin.\nUsage: compute sandbox file write <sandbox> <remote-path> [--content <data> | --file <path> | -]",
+				"file",
+			)
+		}
+	}
 
 	sandboxRef := pos[0]
 	remotePath := pos[1]

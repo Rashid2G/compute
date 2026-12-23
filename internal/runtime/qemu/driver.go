@@ -274,6 +274,7 @@ type Config struct {
 	QEMUImgBin         string
 	WorkDir            string
 	AgentBinaryPath    string
+	ResolveAgentBinary func() string
 	VsockPort          int
 	OVMFCodePaths      []string
 	OVMFVarsPaths      []string
@@ -478,12 +479,16 @@ func (d *Driver) Prepare(ctx context.Context, spec runtime.SandboxSpec) (*runtim
 	if hostname == "" {
 		hostname = spec.ID
 	}
+	agentPath := strings.TrimSpace(d.cfg.AgentBinaryPath)
+	if agentPath == "" && d.cfg.ResolveAgentBinary != nil {
+		agentPath = strings.TrimSpace(d.cfg.ResolveAgentBinary())
+	}
 	ciCfg := CloudInitConfig{
 		InstanceID:      spec.ID,
 		Hostname:        hostname,
 		SSHPublicKey:    spec.SSHPublicKey,
 		StartupScript:   spec.Metadata[metaStartupScript],
-		AgentBinaryPath: d.cfg.AgentBinaryPath,
+		AgentBinaryPath: agentPath,
 		AgentPort:       uint32(d.cfg.VsockPort),
 	}
 	if spec.Net != nil {

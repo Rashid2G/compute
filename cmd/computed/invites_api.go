@@ -1830,6 +1830,25 @@ mkdir -p "$(dirname "$SYMLINK_BIN")"
 ln -sfn "$INSTALL_BIN" "$SYMLINK_BIN"
 echo "Installed ${INSTALL_BIN} (sha256 ${ACTUAL_SHA}) into unified home ${WORKER_HOME}."
 
+# Best-effort install of compute-agent alongside compute-worker so QEMU guests
+# receive the vsock guest agent automatically via cloud-init seed ISO.
+AGENT_BIN_NAME="compute-agent-${OS}-${ARCH}"
+AGENT_TMP="${TMPDIR_JOIN}/${AGENT_BIN_NAME}"
+AGENT_MIRROR_URL="${CONTROL_PLANE}/downloads/${AGENT_BIN_NAME}"
+if download_file "$AGENT_MIRROR_URL" "$AGENT_TMP" 2>/dev/null; then
+  install -m 0755 "$AGENT_TMP" "${BIN_DIR}/compute-agent"
+  echo "Installed ${BIN_DIR}/compute-agent from control-plane mirror."
+else
+  AGENT_GH_TAG="${GH_TAG:-$(resolve_github_tag)}"
+  if [ -n "$AGENT_GH_TAG" ]; then
+    AGENT_GH_URL="https://github.com/${GITHUB_REPO}/releases/download/${AGENT_GH_TAG}/${AGENT_BIN_NAME}"
+    if download_github_file "$AGENT_GH_URL" "$AGENT_TMP" 2>/dev/null; then
+      install -m 0755 "$AGENT_TMP" "${BIN_DIR}/compute-agent"
+      echo "Installed ${BIN_DIR}/compute-agent from GitHub Releases (${AGENT_GH_TAG})."
+    fi
+  fi
+fi
+
 rollback_install() {
   if [ "$FRESH_HOME" -eq 1 ]; then
     if [ -n "$WORKER_HOME" ] && [ "$WORKER_HOME" != "/" ]; then
@@ -1936,7 +1955,7 @@ EOF
   sleep 1
   if systemctl is-active --quiet compute-worker.service; then
     echo "compute-worker is connected and running from ${WORKER_HOME}."
-    echo "Install host runtimes/dependencies anytime from the control plane UI or CLI: compute node setup <node> --runtimes firecracker,podman --base-images --wait"
+    echo "Install host runtimes/dependencies anytime from the control plane UI or CLI: compute node setup <node> --runtimes firecracker,qemu,podman --base-images --wait"
     echo "Roll back anytime with: sudo ${INSTALL_BIN} uninstall --yes"
   else
     echo "warning: compute-worker service failed to become active." >&2

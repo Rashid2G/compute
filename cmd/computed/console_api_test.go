@@ -119,9 +119,9 @@ func (p *fakePipeConsole) Close() error {
 	return nil
 }
 
-func TestMigrationNotImplementedForNonFirecrackerRuntimes(t *testing.T) {
+func TestMigrationNotImplementedForUnsupportedRuntimes(t *testing.T) {
 	s := &Server{}
-	for _, rt := range []string{"qemu", "podman", "QEMU"} {
+	for _, rt := range []string{"docker", "wasm", "CUSTOM"} {
 		t.Run(rt, func(t *testing.T) {
 			v := &db.VM{
 				ID:      "vm-" + strings.ToLower(rt),
@@ -137,7 +137,7 @@ func TestMigrationNotImplementedForNonFirecrackerRuntimes(t *testing.T) {
 			if rec.Code != http.StatusNotImplemented {
 				t.Fatalf("expected 501 Not Implemented for runtime %q, got %d: %s", rt, rec.Code, rec.Body.String())
 			}
-			want := `cross-node migration is not yet implemented for runtime "` + strings.ToLower(rt) + `" (supported: firecracker)`
+			want := `cross-node migration is not yet implemented for runtime "` + strings.ToLower(rt) + `" (supported: firecracker, qemu, podman)`
 			var errResp struct {
 				Error string `json:"error"`
 			}

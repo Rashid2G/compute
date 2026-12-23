@@ -74,6 +74,9 @@ func (c *Client) ReconcileDriverSandboxes(ctx context.Context, mgr *vm.Manager, 
 				v.Status = db.StatusStopped
 				v.PID = 0
 				changed = true
+				if ev.Kind == cruntime.KindQEMU && mgr.GetNetworkManager() != nil && v.TAPDevice != "" {
+					_ = mgr.GetNetworkManager().RemoveTAP(ctx, v.TAPDevice)
+				}
 			}
 		default:
 			// Preserve persisted status on unknown/transient states.

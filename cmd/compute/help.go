@@ -317,7 +317,7 @@ when no worker is connected (config: jobs.local_execution).`,
   1. Enroll & connect first (single unified directory /opt/compute-worker):
      compute node invite --wait
   2. Install dependencies cleanly over the control channel:
-     compute node setup <id|name> --runtimes firecracker,podman --base-images --wait
+     compute node setup <id|name> --runtimes firecracker,qemu,podman --base-images --wait
   3. Post-install host control & clean rollback:
      compute node ssh <id|name>
      compute node rollback <id|name>

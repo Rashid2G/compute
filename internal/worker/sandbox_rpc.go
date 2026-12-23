@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -19,8 +21,10 @@ import (
 	"github.com/Rashid2G/compute/internal/network"
 	cruntime "github.com/Rashid2G/compute/internal/runtime"
 	podmanruntime "github.com/Rashid2G/compute/internal/runtime/podman"
+	qemuruntime "github.com/Rashid2G/compute/internal/runtime/qemu"
 	"github.com/Rashid2G/compute/internal/sandbox"
 	"github.com/Rashid2G/compute/internal/vm"
+	"github.com/Rashid2G/compute/pkg/api"
 	"github.com/google/uuid"
 	"golang.org/x/crypto/ssh"
 )
@@ -28,14 +32,43 @@ import (
 const driverStateMetaKey = "_compute_runtime"
 
 type driverRuntimeState struct {
-	Image       string `json:"image,omitempty"`
-	Dir         string `json:"dir,omitempty"`
-	RuntimeID   string `json:"runtime_id,omitempty"`
-	ConsolePath string `json:"console_path,omitempty"`
-	SerialSock  string `json:"serial_sock,omitempty"`
-	ConfigPath  string `json:"config_path,omitempty"`
-	BaseRootfs  string `json:"base_rootfs,omitempty"`
-	VsockCID    uint32 `json:"vsock_cid,omitempty"`
+	Image             string   `json:"image,omitempty"`
+	Dir               string   `json:"dir,omitempty"`
+	RuntimeID         string   `json:"runtime_id,omitempty"`
+	ConsolePath       string   `json:"console_path,omitempty"`
+	SerialSock        string   `json:"serial_sock,omitempty"`
+	ConfigPath        string   `json:"config_path,omitempty"`
+	BaseRootfs        string   `json:"base_rootfs,omitempty"`
+	VsockCID          uint32   `json:"vsock_cid,omitempty"`
+	AuthorizedSSHKeys []string `json:"authorized_ssh_keys,omitempty"`
+}
+
+func collectDriverAuthorizedKeys(embedded string, extra []string, workerKeyPath string) []string {
+	seen := make(map[string]struct{})
+	out := make([]string, 0, len(extra)+2)
+	add := func(raw string) {
+		for _, line := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
+			k := strings.TrimSpace(line)
+			if k == "" {
+				continue
+			}
+			if _, ok := seen[k]; ok {
+				continue
+			}
+			seen[k] = struct{}{}
+			out = append(out, k)
+		}
+	}
+	add(embedded)
+	for _, k := range extra {
+		add(k)
+	}
+	if strings.TrimSpace(workerKeyPath) != "" {
+		if pubBytes, err := os.ReadFile(workerKeyPath + ".pub"); err == nil {
+			add(string(pubBytes))
+		}
+	}
+	return out
 }
 
 func isDriverManagedRuntimeKind(kind cruntime.Kind) bool {
@@ -501,21 +534,8 @@ func (c *Client) createDriverSandbox(ctx context.Context, mgr *vm.Manager, svc *
 		sandboxDir = filepath.Join(vmsDir, internalID)
 	}
 
-	sshPubKey := embeddedPubKey
-	if kind == cruntime.KindQEMU {
-		if keyPath := c.workerSSHKeyPath(mgr); keyPath != "" {
-			if pubBytes, err := os.ReadFile(keyPath + ".pub"); err == nil {
-				internalPub := strings.TrimSpace(string(pubBytes))
-				if internalPub != "" {
-					if sshPubKey == "" {
-						sshPubKey = internalPub
-					} else if !strings.Contains(sshPubKey, internalPub) {
-						sshPubKey = sshPubKey + "\n" + internalPub
-					}
-				}
-			}
-		}
-	}
+	allAuthKeys := collectDriverAuthorizedKeys(embeddedPubKey, req.AuthorizedSSHKeys, c.workerSSHKeyPath(mgr))
+	sshPubKey := strings.Join(allAuthKeys, "\n")
 
 	tmpVM := &db.VM{
 		ID:         externalID,
@@ -549,8 +569,9 @@ func (c *Client) createDriverSandbox(ctx context.Context, mgr *vm.Manager, svc *
 
 	var tapDev, socketPath, rootfsPath, diskPath string
 	drState := driverRuntimeState{
-		Image: normalizedImage,
-		Dir:   prep.Dir,
+		Image:             normalizedImage,
+		Dir:               prep.Dir,
+		AuthorizedSSHKeys: allAuthKeys,
 	}
 	switch kind {
 	case cruntime.KindPodman:
@@ -634,7 +655,7 @@ func (c *Client) createDriverSandbox(ctx context.Context, mgr *vm.Manager, svc *
 	return rec, nil
 }
 
-func (c *Client) startDriverSandbox(ctx context.Context, mgr *vm.Manager, svc *sandbox.Service, v *db.VM) (*db.VM, error) {
+func (c *Client) startDriverSandbox(ctx context.Context, mgr *vm.Manager, svc *sandbox.Service, v *db.VM, extraAuthKeys ...string) (*db.VM, error) {
 	if svc == nil {
 		return nil, fmt.Errorf("worker sandbox service not initialized")
 	}
@@ -685,6 +706,12 @@ func (c *Client) startDriverSandbox(ctx context.Context, mgr *vm.Manager, svc *s
 		if err := netMgr.EnsureNetwork(ctx); err == nil {
 			netAttach = c.buildDriverNetAttachment(v, kind, mgr)
 			if kind == cruntime.KindQEMU && v.TAPDevice != "" {
+				// Tear down any stale TAP left behind by a previously crashed/SIGKILL'd
+				// QEMU process so opening the TAP does not fail with EBUSY.
+				curInst := c.buildDriverSandboxInstance(v, kind, mgr)
+				if curState, sErr := svc.Status(ctx, curInst); sErr != nil || (!curState.Running && !curState.Paused) {
+					_ = netMgr.RemoveTAP(ctx, v.TAPDevice)
+				}
 				if err := netMgr.SetupTAP(ctx, v.TAPDevice); err != nil {
 					return nil, fmt.Errorf("setup TAP %s for QEMU sandbox: %w", v.TAPDevice, err)
 				}
@@ -739,6 +766,10 @@ func (c *Client) startDriverSandbox(ctx context.Context, mgr *vm.Manager, svc *s
 	if kind == cruntime.KindQEMU && st.ConsolePath != "" {
 		st.SerialSock = st.ConsolePath
 	}
+	mergedKeys := collectDriverAuthorizedKeys(v.SSHPublicKey, append(append([]string(nil), st.AuthorizedSSHKeys...), extraAuthKeys...), c.workerSSHKeyPath(mgr))
+	if len(mergedKeys) > 0 {
+		st.AuthorizedSSHKeys = mergedKeys
+	}
 	v.RuntimeConfigJSON = mergeRuntimeConfigJSON(userCfg, st)
 	v.UpdatedAt = time.Now().UTC()
 	if store := mgr.GetStore(); store != nil {
@@ -746,7 +777,88 @@ func (c *Client) startDriverSandbox(ctx context.Context, mgr *vm.Manager, svc *s
 			return nil, err
 		}
 	}
+	if kind == cruntime.KindPodman {
+		if len(mergedKeys) > 0 {
+			if syncErr := c.syncDriverSSHKeys(ctx, mgr, svc, v, mergedKeys); syncErr != nil {
+				log.Printf("[worker] warning: podman SSH key sync for %s: %v", v.Name, syncErr)
+			}
+		}
+		if sshdErr := c.ensureDriverSSHD(ctx, mgr, svc, v); sshdErr != nil {
+			log.Printf("[worker] warning: podman ensure sshd for %s: %v", v.Name, sshdErr)
+		}
+	}
 	return v, nil
+}
+
+func (c *Client) syncDriverSSHKeys(ctx context.Context, mgr *vm.Manager, svc *sandbox.Service, v *db.VM, publicKeys []string) error {
+	if svc == nil || v == nil {
+		return nil
+	}
+	keys := collectDriverAuthorizedKeys(v.SSHPublicKey, publicKeys, c.workerSSHKeyPath(mgr))
+	if len(keys) == 0 {
+		return nil
+	}
+	payload := strings.Join(keys, "\n") + "\n"
+	script := `set -e
+if ! id -u compute >/dev/null 2>&1; then
+  useradd -m -s /bin/bash compute 2>/dev/null || adduser -D -s /bin/sh compute 2>/dev/null || true
+fi
+usermod -p '*' compute 2>/dev/null || true
+if [ -d /etc/sudoers.d ] && id -u compute >/dev/null 2>&1; then
+  echo 'compute ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/compute
+  chmod 0440 /etc/sudoers.d/compute
+fi
+KEYS="$(cat)"
+if id -u compute >/dev/null 2>&1; then
+  HOME_DIR="$(getent passwd compute | cut -d: -f6)"
+  [ -n "$HOME_DIR" ] || HOME_DIR="/home/compute"
+  mkdir -p "$HOME_DIR/.ssh"
+  printf '%s\n' "$KEYS" > "$HOME_DIR/.ssh/authorized_keys"
+  chown -R compute:compute "$HOME_DIR/.ssh"
+  chmod 0700 "$HOME_DIR/.ssh"
+  chmod 0600 "$HOME_DIR/.ssh/authorized_keys"
+fi
+mkdir -p /root/.ssh
+printf '%s\n' "$KEYS" > /root/.ssh/authorized_keys
+chmod 0700 /root/.ssh
+chmod 0600 /root/.ssh/authorized_keys
+`
+	syncCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	res, err := c.execDriverSandbox(syncCtx, mgr, svc, v, vm.ExecRequest{Command: script, Timeout: 15}, strings.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	if res.ExitCode != 0 {
+		return fmt.Errorf("sync ssh keys exit %d: %s", res.ExitCode, strings.TrimSpace(res.Stderr))
+	}
+	return nil
+}
+
+func (c *Client) ensureDriverSSHD(ctx context.Context, mgr *vm.Manager, svc *sandbox.Service, v *db.VM) error {
+	if svc == nil || v == nil {
+		return nil
+	}
+	script := `if [ -x /usr/sbin/sshd ]; then
+  mkdir -p /run/sshd /etc/ssh/sshd_config.d
+  [ -f /etc/ssh/ssh_host_ed25519_key ] || ssh-keygen -A >/dev/null 2>&1 || true
+  if [ ! -f /etc/ssh/sshd_config.d/compute.conf ]; then
+    printf 'PubkeyAuthentication yes\nPermitRootLogin prohibit-password\nUsePAM no\n' > /etc/ssh/sshd_config.d/compute.conf
+  fi
+  if ! pgrep -x sshd >/dev/null 2>&1; then
+    /usr/sbin/sshd
+  fi
+fi`
+	sshdCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	res, err := c.execDriverSandbox(sshdCtx, mgr, svc, v, vm.ExecRequest{Command: script, Timeout: 15}, nil)
+	if err != nil {
+		return err
+	}
+	if res.ExitCode != 0 {
+		return fmt.Errorf("ensure sshd exit %d: %s", res.ExitCode, strings.TrimSpace(res.Stderr))
+	}
+	return nil
 }
 
 func (c *Client) stopDriverSandbox(ctx context.Context, mgr *vm.Manager, svc *sandbox.Service, v *db.VM) (*db.VM, error) {
@@ -1066,4 +1178,381 @@ func (c *Client) execVMOrDriver(ctx context.Context, mgr *vm.Manager, v *db.VM, 
 		return mgr.ExecVMInput(ctx, v.ID, req, stdin)
 	}
 	return mgr.ExecVM(ctx, v.ID, req)
+}
+
+func sanitizeMigrationTag(id string) string {
+	s := strings.ToLower(strings.TrimSpace(id))
+	var b strings.Builder
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	out := strings.Trim(b.String(), "-.")
+	if out == "" {
+		return "sandbox"
+	}
+	return out
+}
+
+func (c *Client) driverMigrationDir(mgr *vm.Manager, v *db.VM, vmKey string) (string, error) {
+	if v != nil {
+		_, st := splitRuntimeConfigJSON(v.RuntimeConfigJSON)
+		if strings.TrimSpace(st.Dir) != "" {
+			return st.Dir, nil
+		}
+		if strings.TrimSpace(v.DiskPath) != "" {
+			return filepath.Dir(v.DiskPath), nil
+		}
+	}
+	vmsDir := c.workerVMsDir(mgr)
+	if vmsDir == "" {
+		return "", fmt.Errorf("worker VMs directory not configured")
+	}
+	return filepath.Join(vmsDir, vmKey), nil
+}
+
+func (c *Client) driverMigrationArtifactPath(mgr *vm.Manager, v *db.VM, kind cruntime.Kind, vmKey string) (string, error) {
+	dir, err := c.driverMigrationDir(mgr, v, vmKey)
+	if err != nil {
+		return "", err
+	}
+	switch kind {
+	case cruntime.KindQEMU:
+		migPath := filepath.Join(dir, "migration.qcow2")
+		if fi, statErr := os.Stat(migPath); statErr == nil && !fi.IsDir() {
+			return migPath, nil
+		}
+		if v != nil && strings.TrimSpace(v.DiskPath) != "" {
+			return v.DiskPath, nil
+		}
+		return filepath.Join(dir, "disk.qcow2"), nil
+	case cruntime.KindPodman:
+		return filepath.Join(dir, "migration-container.tar"), nil
+	default:
+		return "", fmt.Errorf("unsupported driver migration runtime %q", kind)
+	}
+}
+
+func (c *Client) findComputeAgentForMigration() string {
+	var candidates []string
+	if strings.TrimSpace(c.Config.HomeDir) != "" {
+		candidates = append(candidates, filepath.Join(strings.TrimSpace(c.Config.HomeDir), "bin", "compute-agent"))
+	}
+	candidates = append(candidates, "/usr/local/bin/compute-agent", "/usr/bin/compute-agent")
+	if exe, err := os.Executable(); err == nil {
+		candidates = append([]string{filepath.Join(filepath.Dir(exe), "compute-agent")}, candidates...)
+	}
+	for _, p := range candidates {
+		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+			return p
+		}
+	}
+	return ""
+}
+
+// scanDriverMigrationArtifact prepares and scans the exportable migration artifact
+// for a stopped QEMU VM (flattened standalone qcow2) or Podman container (committed
+// docker-archive tarball).
+func (c *Client) scanDriverMigrationArtifact(ctx context.Context, mgr *vm.Manager, svc *sandbox.Service, v *db.VM, chunkSize int, includeHashes bool) (*api.WorkerVMArtifactMapResponse, error) {
+	if v == nil {
+		return nil, fmt.Errorf("sandbox not found")
+	}
+	kind, err := cruntime.NormalizeKind(v.Runtime)
+	if err != nil {
+		return nil, err
+	}
+	vmKey := workerVMIdentifier(v)
+	dir, err := c.driverMigrationDir(mgr, v, vmKey)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, fmt.Errorf("create migration dir %s: %w", dir, err)
+	}
+
+	switch kind {
+	case cruntime.KindQEMU:
+		srcDisk := strings.TrimSpace(v.DiskPath)
+		if srcDisk == "" {
+			srcDisk = strings.TrimSpace(v.RootfsPath)
+		}
+		if srcDisk == "" {
+			srcDisk = filepath.Join(dir, "disk.qcow2")
+		}
+		artifactPath := srcDisk
+		// Flatten qcow2 overlay into a self-contained qcow2 so the target worker
+		// does not depend on identical backing-file paths.
+		if qemuImg, lpErr := exec.LookPath("qemu-img"); lpErr == nil {
+			migPath := filepath.Join(dir, "migration.qcow2")
+			_ = os.Remove(migPath)
+			cmd := exec.CommandContext(ctx, qemuImg, "convert", "-O", "qcow2", srcDisk, migPath)
+			if out, convErr := cmd.CombinedOutput(); convErr == nil {
+				artifactPath = migPath
+			} else {
+				_ = os.Remove(migPath)
+				log.Printf("[worker] qemu-img convert fallback to raw disk for %s: %v (%s)", vmKey, convErr, strings.TrimSpace(string(out)))
+			}
+		}
+		return vm.ScanFileDataChunks(artifactPath, chunkSize, includeHashes)
+
+	case cruntime.KindPodman:
+		if svc == nil {
+			return nil, fmt.Errorf("worker sandbox service not initialized")
+		}
+		tarPath := filepath.Join(dir, "migration-container.tar")
+		_ = os.Remove(tarPath)
+		inst := c.buildDriverSandboxInstance(v, kind, mgr)
+		imgTag := fmt.Sprintf("localhost/compute-migrate/%s:latest", sanitizeMigrationTag(vmKey))
+		if _, err := svc.ExportTemplate(ctx, inst, cruntime.ExportDest{
+			OutputPath: tarPath,
+			Name:       imgTag,
+			Format:     "docker-archive",
+		}); err != nil {
+			return nil, fmt.Errorf("export podman container %s for migration: %w", vmKey, err)
+		}
+		return vm.ScanFileDataChunks(tarPath, chunkSize, includeHashes)
+
+	default:
+		return nil, fmt.Errorf("unsupported driver migration runtime %q", kind)
+	}
+}
+
+func (c *Client) exportDriverMigrationChunk(ctx context.Context, mgr *vm.Manager, v *db.VM, offset int64, length int) (*api.WorkerVMExportDiskResponse, error) {
+	kind, err := cruntime.NormalizeKind(v.Runtime)
+	if err != nil {
+		return nil, err
+	}
+	vmKey := workerVMIdentifier(v)
+	artifactPath, err := c.driverMigrationArtifactPath(mgr, v, kind, vmKey)
+	if err != nil {
+		return nil, err
+	}
+	return vm.ExportFileChunk(artifactPath, offset, length)
+}
+
+func (c *Client) detectIncomingDriverMigrationKind(ctx context.Context, mgr *vm.Manager, payload api.WorkerVMImportDiskRequest) (cruntime.Kind, *db.VM, bool) {
+	var incoming *db.VM
+	if len(payload.VM) > 0 {
+		var parsed db.VM
+		if err := json.Unmarshal(payload.VM, &parsed); err == nil {
+			incoming = &parsed
+			if kind, err := cruntime.NormalizeKind(parsed.Runtime); err == nil && isDriverManagedRuntimeKind(kind) {
+				return kind, incoming, true
+			}
+		}
+	}
+	if existing, err := mgr.GetVM(ctx, payload.VMID); err == nil && existing != nil && isDriverManagedVM(existing) {
+		if kind, err := cruntime.NormalizeKind(existing.Runtime); err == nil {
+			return kind, incoming, true
+		}
+	}
+	vmsDir := c.workerVMsDir(mgr)
+	if vmsDir != "" && strings.TrimSpace(payload.VMID) != "" {
+		dir := filepath.Join(vmsDir, payload.VMID)
+		if fi, err := os.Stat(filepath.Join(dir, "migration-container.tar")); err == nil && !fi.IsDir() {
+			return cruntime.KindPodman, incoming, true
+		}
+		if fi, err := os.Stat(filepath.Join(dir, "disk.qcow2")); err == nil && !fi.IsDir() {
+			return cruntime.KindQEMU, incoming, true
+		}
+	}
+	return "", incoming, false
+}
+
+func parsePodmanLoadedImage(output string) string {
+	for _, line := range strings.Split(output, "\n") {
+		line = strings.TrimSpace(line)
+		const prefix = "Loaded image:"
+		if strings.HasPrefix(line, prefix) {
+			return strings.TrimSpace(strings.TrimPrefix(line, prefix))
+		}
+	}
+	return ""
+}
+
+func (c *Client) importDriverMigrationChunk(ctx context.Context, mgr *vm.Manager, kind cruntime.Kind, incoming *db.VM, payload api.WorkerVMImportDiskRequest) (*db.VM, error) {
+	vmKey := strings.TrimSpace(payload.VMID)
+	if incoming != nil && strings.TrimSpace(incoming.InternalID) != "" {
+		vmKey = strings.TrimSpace(incoming.InternalID)
+	}
+	if vmKey == "" || strings.Contains(vmKey, "..") || strings.ContainsAny(vmKey, "/\\") {
+		return nil, fmt.Errorf("invalid vm_id %q", payload.VMID)
+	}
+	vmsDir := c.workerVMsDir(mgr)
+	if vmsDir == "" {
+		return nil, fmt.Errorf("worker VMs directory not configured")
+	}
+	dir := filepath.Join(vmsDir, vmKey)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, fmt.Errorf("create target sandbox dir %s: %w", dir, err)
+	}
+
+	var targetPath string
+	switch kind {
+	case cruntime.KindQEMU:
+		targetPath = filepath.Join(dir, "disk.qcow2")
+	case cruntime.KindPodman:
+		targetPath = filepath.Join(dir, "migration-container.tar")
+	default:
+		return nil, fmt.Errorf("unsupported driver migration runtime %q", kind)
+	}
+
+	truncate := payload.Init || (payload.Offset == 0 && !payload.NoTruncate)
+	resize := payload.Resize
+	if truncate || resize || payload.WriteZero || payload.Data != "" {
+		if err := vm.ImportFileChunkWithSHA256(
+			targetPath,
+			payload.Offset,
+			payload.TotalSize,
+			payload.Data,
+			payload.Gzipped,
+			truncate,
+			resize,
+			payload.WriteZero,
+			payload.RawLength,
+			payload.SHA256,
+		); err != nil {
+			return nil, err
+		}
+	}
+
+	if !payload.Finalize {
+		existing, _ := mgr.GetVM(ctx, vmKey)
+		return existing, nil
+	}
+
+	if incoming == nil {
+		return nil, fmt.Errorf("vm metadata is required when finalizing %s migration", kind)
+	}
+	st := mgr.GetStore()
+	if st == nil {
+		return nil, fmt.Errorf("worker store not available")
+	}
+
+	rec := *incoming
+	if rec.InternalID == "" {
+		rec.InternalID = vmKey
+	}
+	if rec.ID == "" {
+		rec.ID = rec.Name
+	}
+	if rec.ID == "" {
+		rec.ID = vmKey
+	}
+	rec.Runtime = string(kind)
+	rec.Status = db.StatusStopped
+	rec.DesiredRunning = false
+	rec.WorkerID = "nod_host_local"
+	rec.PID = 0
+	rec.SnapshotPath = ""
+	rec.MemFilePath = ""
+	rec.AutoHibernated = false
+	rec.HibernateReason = ""
+	rec.ClearPendingMigration()
+
+	// Allocate a fresh IP and MAC on this worker's subnet.
+	if netMgr := mgr.GetNetworkManager(); netMgr != nil {
+		usedIPs, err := st.GetAllocatedIPs(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("fetch used IPs: %w", err)
+		}
+		if gw := netMgr.GetGatewayIP(); gw != "" {
+			usedIPs[gw] = true
+		}
+		if bIP, _, err := net.ParseCIDR(netMgr.GetConfig().BridgeIP); err == nil {
+			usedIPs[bIP.String()] = true
+		}
+		ip, mac, err := netMgr.AllocateIP(usedIPs)
+		if err != nil {
+			return nil, fmt.Errorf("allocate IP on target worker: %w", err)
+		}
+		rec.IPAddress = ip
+		rec.MACAddress = mac
+		if rec.PublicIPEnabled {
+			rec.PublicIP = ip
+		} else {
+			rec.PublicIP = ""
+		}
+	}
+
+	userCfg, drState := splitRuntimeConfigJSON(rec.RuntimeConfigJSON)
+	allAuthKeys := collectDriverAuthorizedKeys(rec.SSHPublicKey, append(append([]string(nil), drState.AuthorizedSSHKeys...), payload.AuthorizedSSHKeys...), c.workerSSHKeyPath(mgr))
+	drState.Dir = dir
+	drState.AuthorizedSSHKeys = allAuthKeys
+
+	switch kind {
+	case cruntime.KindQEMU:
+		cleanID := strings.ReplaceAll(strings.TrimPrefix(vmKey, "ins_"), "-", "")
+		if len(cleanID) > 8 {
+			cleanID = cleanID[:8]
+		}
+		if cleanID == "" {
+			cleanID = strings.ReplaceAll(uuid.NewString(), "-", "")[:8]
+		}
+		rec.TAPDevice = fmt.Sprintf("cmptap-%s", cleanID)
+		rec.DiskPath = targetPath
+		rec.RootfsPath = targetPath
+		rec.SocketPath = filepath.Join(dir, "qmp.sock")
+		drState.SerialSock = filepath.Join(dir, "serial.sock")
+		drState.ConsolePath = drState.SerialSock
+		drState.VsockCID = 0
+
+		// Regenerate cidata.iso with a new instance-id so cloud-init applies
+		// the target worker's static IP, gateway, MAC, SSH keys, and compute-agent.
+		seedPath := filepath.Join(dir, "cidata.iso")
+		netAtt := c.buildDriverNetAttachment(&rec, kind, mgr)
+		ciCfg := qemuruntime.CloudInitConfig{
+			InstanceID:      fmt.Sprintf("%s-mig-%d", vmKey, time.Now().Unix()),
+			Hostname:        rec.Name,
+			SSHPublicKey:    strings.Join(allAuthKeys, "\n"),
+			StartupScript:   rec.StartupScript,
+			AgentBinaryPath: c.findComputeAgentForMigration(),
+		}
+		if netAtt != nil {
+			if netAtt.CIDR != "" {
+				ciCfg.StaticIP = netAtt.CIDR
+			} else {
+				ciCfg.StaticIP = netAtt.IP
+			}
+			ciCfg.Gateway = netAtt.Gateway
+			ciCfg.DNSServers = netAtt.DNSServers
+			ciCfg.MAC = netAtt.MAC
+		}
+		if err := qemuruntime.GenerateSeedISO(seedPath, ciCfg); err != nil {
+			return nil, fmt.Errorf("generate target cidata.iso: %w", err)
+		}
+		drState.ConfigPath = seedPath
+
+	case cruntime.KindPodman:
+		loadCmd := exec.CommandContext(ctx, "podman", "load", "-i", targetPath)
+		out, loadErr := loadCmd.CombinedOutput()
+		_ = os.Remove(targetPath)
+		if loadErr != nil {
+			return nil, fmt.Errorf("podman load migrated archive: %w (%s)", loadErr, strings.TrimSpace(string(out)))
+		}
+		loadedImg := parsePodmanLoadedImage(string(out))
+		if loadedImg == "" {
+			loadedImg = fmt.Sprintf("localhost/compute-migrate/%s:latest", sanitizeMigrationTag(vmKey))
+		}
+		rec.TAPDevice = podmanruntime.HostVethName(vmKey)
+		rec.RootfsPath = loadedImg
+		rec.DiskPath = ""
+		rec.SocketPath = ""
+		drState.Image = loadedImg
+		drState.RuntimeID = podmanruntime.ContainerName(vmKey)
+		drState.ConsolePath = drState.RuntimeID
+	}
+
+	rec.RuntimeConfigJSON = mergeRuntimeConfigJSON(userCfg, drState)
+	rec.UpdatedAt = time.Now().UTC()
+	if rec.CreatedAt.IsZero() {
+		rec.CreatedAt = rec.UpdatedAt
+	}
+	if err := st.SaveVM(ctx, &rec); err != nil {
+		return nil, err
+	}
+	return &rec, nil
 }

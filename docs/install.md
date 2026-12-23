@@ -323,7 +323,7 @@ Workers connect **outbound** via WebSocket RPC and multiplexed TCP tunnels to th
 2. **On the target Linux KVM host** (zero git checkout required), paste the printed one-liner:
 
    ```bash
-   curl -fsSL "https://<control-plane>/join/install.sh?token=..." | sudo sh
+   curl -fsSL "https://<control-plane>/join/install.sh" | sudo COMPUTE_JOIN_TOKEN="<token>" sh -s -- --control-plane "https://<control-plane>"
    ```
 
    **Optional Docker Compose alternative** (requires a local git checkout on the worker host):
