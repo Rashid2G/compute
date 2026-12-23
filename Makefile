@@ -51,7 +51,14 @@ build-ui: web-deps ## Build React/Vite Web UI into internal/gui/assets
 build-all: build-ui build ## Build Web UI assets and all Go binaries
 
 dev: build ## Build and run computed locally on 127.0.0.1:18080 (no host mutation)
-	COMPUTE_ADMIN_PASSWORD=$${COMPUTE_ADMIN_PASSWORD:-admin} ./bin/computed -listen 127.0.0.1:18080
+	@set -e; \
+	if [ -f .env ]; then \
+		echo "Loading environment from $(CURDIR)/.env"; \
+		set -a; . ./.env; set +a; \
+	else \
+		echo "No env file found at $(CURDIR)/.env; using environment / default admin password"; \
+	fi; \
+	COMPUTE_ADMIN_PASSWORD="$${COMPUTE_ADMIN_PASSWORD:-admin}" exec ./bin/computed -listen 127.0.0.1:18080
 
 dev-ui: web-deps ## Run Vite Web UI development server
 	@cd web && if command -v bun >/dev/null 2>&1; then bun run dev; else npm run dev; fi
