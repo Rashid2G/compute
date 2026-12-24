@@ -20,17 +20,27 @@ import (
 	"time"
 
 	"github.com/Rashid2G/compute/internal/agent"
+	"github.com/Rashid2G/compute/internal/bootstrap"
 	"github.com/Rashid2G/compute/internal/cri"
 	"github.com/Rashid2G/compute/internal/cri/isolation"
 	"github.com/Rashid2G/compute/pkg/model"
 )
 
 const (
-	defaultQEMUBinAmd64  = "qemu-system-x86_64"
-	defaultQEMUBinArm64  = "qemu-system-aarch64"
-	defaultSocketTimeout = 5 * time.Second
-	defaultStopTimeout   = 15 * time.Second
+	defaultQEMUBinAmd64      = "qemu-system-x86_64"
+	defaultQEMUBinArm64      = "qemu-system-aarch64"
+	defaultSocketTimeout     = 5 * time.Second
+	defaultStopTimeout       = 15 * time.Second
+	defaultAgentReadyTimeout = 10 * time.Second
 )
+
+// AgentClient abstracts the compute-agent AF_VSOCK client for testability.
+type AgentClient interface {
+	Ping(ctx context.Context) error
+	Exec(ctx context.Context, req agent.Request) (*agent.Response, error)
+	StartBinaryStreamSession(ctx context.Context, req agent.Request) (*agent.BinaryStreamSession, error)
+	Shutdown(ctx context.Context) error
+}
 
 // LaunchArgsOptions controls QEMU command-line generation for BuildArgs.
 type LaunchArgsOptions struct {
@@ -54,10 +64,12 @@ type Config struct {
 	AllowTCGFallback  bool
 	SocketWaitTimeout time.Duration
 	StopTimeout       time.Duration
+	AgentReadyTimeout time.Duration
+	DisableAgentWait  bool
 
 	// Optional hooks for unit testing.
 	QMPDialFn          func(ctx context.Context, sockPath string) (QMPConn, error)
-	AgentClientFactory func(cid, port uint32) *agent.Client
+	AgentClientFactory func(cid, port uint32) AgentClient
 	ConsoleDialFn      func(ctx context.Context, sockPath string) (io.ReadWriteCloser, error)
 	ProcessAlive       func(pid int) bool
 	LookPath           func(file string) (string, error)
@@ -93,13 +105,16 @@ func NewDriver(cfg Config) *Driver {
 	if cfg.StopTimeout <= 0 {
 		cfg.StopTimeout = defaultStopTimeout
 	}
+	if cfg.AgentReadyTimeout <= 0 {
+		cfg.AgentReadyTimeout = defaultAgentReadyTimeout
+	}
 	if cfg.QMPDialFn == nil {
 		cfg.QMPDialFn = func(ctx context.Context, sockPath string) (QMPConn, error) {
 			return DialQMP(ctx, sockPath)
 		}
 	}
 	if cfg.AgentClientFactory == nil {
-		cfg.AgentClientFactory = func(cid, port uint32) *agent.Client {
+		cfg.AgentClientFactory = func(cid, port uint32) AgentClient {
 			return agent.NewClientWithDialer(agent.KernelVsockDialer{
 				CID:  cid,
 				Port: port,
@@ -221,6 +236,31 @@ func BuildArgs(cfg cri.SandboxConfig, opts LaunchArgsOptions) []string {
 		)
 	}
 
+	if kernel := strings.TrimSpace(cfg.KernelPath); kernel != "" {
+		baseBootArgs := strings.TrimSpace(cfg.BootArgs)
+		if baseBootArgs == "" {
+			if arch == "arm64" || arch == "aarch64" {
+				baseBootArgs = "console=ttyAMA0 root=/dev/vda rw"
+			} else {
+				baseBootArgs = "console=ttyS0 root=/dev/vda rw"
+			}
+		}
+		hostname := strings.TrimSpace(cfg.Name)
+		if hostname == "" {
+			hostname = cfg.ID
+		}
+		appendArgs := bootstrap.BuildBootArgs(bootstrap.BootArgsOptions{
+			BaseArgs: baseBootArgs,
+			InitPath: "/sbin/init",
+			Hostname: hostname,
+			IP:       cfg.Network.IP,
+			CIDR:     cfg.Network.CIDR,
+			Gateway:  cfg.Network.Gateway,
+			DNS:      cfg.Network.DNS,
+		})
+		args = append(args, "-kernel", kernel, "-append", appendArgs)
+	}
+
 	if rootfs := strings.TrimSpace(cfg.RootfsPath); rootfs != "" {
 		format := "qcow2"
 		if strings.HasSuffix(strings.ToLower(rootfs), ".raw") || strings.HasSuffix(strings.ToLower(rootfs), ".ext4") || strings.HasSuffix(strings.ToLower(rootfs), ".img") {
@@ -275,12 +315,32 @@ func (d *Driver) Create(ctx context.Context, cfg cri.SandboxConfig) (*cri.Handle
 
 	stateDir := d.resolveStateDir(cfg.StateDir)
 	cfg.StateDir = stateDir
+	if strings.TrimSpace(cfg.KernelPath) == "" {
+		if cand := bootstrap.ResolveKernelPath(stateDir, ""); fileNonEmpty(cand) {
+			cfg.KernelPath = cand
+		}
+	}
+	if strings.TrimSpace(cfg.RootfsPath) == "" {
+		if cand := bootstrap.ResolveQemuImage(stateDir, ""); fileNonEmpty(cand) {
+			cfg.RootfsPath = cand
+		}
+	}
 	sbDir, err := cri.SandboxDir(stateDir, cfg.ID)
 	if err != nil {
 		return nil, err
 	}
 	if err := os.MkdirAll(sbDir, 0o750); err != nil {
 		return nil, fmt.Errorf("qemu: create sandbox dir: %w", err)
+	}
+
+	// Create a per-sandbox QCOW2 copy-on-write overlay when a backing image exists on disk.
+	overlayPath := filepath.Join(sbDir, "disk.qcow2")
+	if rootfs := strings.TrimSpace(cfg.RootfsPath); rootfs != "" &&
+		filepath.Clean(rootfs) != filepath.Clean(overlayPath) && fileNonEmpty(rootfs) {
+		if err := createQCOW2Overlay(ctx, rootfs, overlayPath); err != nil {
+			return nil, fmt.Errorf("qemu: create overlay disk for %s: %w", cfg.ID, err)
+		}
+		cfg.RootfsPath = overlayPath
 	}
 
 	cid := cfg.VsockCID
@@ -449,6 +509,9 @@ func (d *Driver) startWithIncoming(ctx context.Context, sandboxID, incomingURI s
 	}
 
 	cleanupOnErr = false
+	if incomingURI == "" && vsockErr == nil && handle.VsockCID >= 3 && !d.cfg.DisableAgentWait && d.cfg.AgentReadyTimeout > 0 {
+		_ = d.waitForAgent(ctx, handle.VsockCID, d.cfg.AgentReadyTimeout)
+	}
 	return nil
 }
 
@@ -651,8 +714,7 @@ func (d *Driver) Exec(ctx context.Context, sandboxID string, req cri.ExecSpec) (
 	}
 
 	start := time.Now()
-	client := d.cfg.AgentClientFactory(handle.VsockCID, d.cfg.VsockPort)
-	res, err := client.Exec(ctx, agent.Request{
+	res, err := d.execWithRetry(ctx, handle.VsockCID, agent.Request{
 		Cmd:        req.Cmd,
 		Command:    req.Command,
 		User:       req.User,
@@ -693,8 +755,7 @@ func (d *Driver) ExecStream(ctx context.Context, sandboxID string, req cri.ExecS
 		return fmt.Errorf("%w: qemu sandbox %s has no vsock CID", cri.ErrUnavailable, sandboxID)
 	}
 
-	client := d.cfg.AgentClientFactory(handle.VsockCID, d.cfg.VsockPort)
-	sess, err := client.StartBinaryStreamSession(ctx, agent.Request{
+	sess, err := d.execStreamWithRetry(ctx, handle.VsockCID, agent.Request{
 		Cmd:     req.Cmd,
 		Command: req.Command,
 		User:    req.User,
@@ -891,4 +952,112 @@ func defaultProcessAlive(pid int) bool {
 	}
 	err := syscall.Kill(pid, 0)
 	return err == nil || errors.Is(err, syscall.EPERM)
+}
+
+func (d *Driver) waitForAgent(ctx context.Context, cid uint32, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	client := d.cfg.AgentClientFactory(cid, d.cfg.VsockPort)
+	var lastErr error
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		pingCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		err := client.Ping(pingCtx)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if time.Now().After(deadline) {
+			return lastErr
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
+}
+
+func (d *Driver) execWithRetry(ctx context.Context, cid uint32, req agent.Request) (*agent.Response, error) {
+	client := d.cfg.AgentClientFactory(cid, d.cfg.VsockPort)
+	timeout := d.cfg.AgentReadyTimeout
+	if d.cfg.DisableAgentWait || timeout <= 0 {
+		return client.Exec(ctx, req)
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		res, err := client.Exec(ctx, req)
+		if err == nil || !errors.Is(err, agent.ErrVsockConnect) {
+			return res, err
+		}
+		if time.Now().After(deadline) {
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
+}
+
+func (d *Driver) execStreamWithRetry(ctx context.Context, cid uint32, req agent.Request) (*agent.BinaryStreamSession, error) {
+	client := d.cfg.AgentClientFactory(cid, d.cfg.VsockPort)
+	timeout := d.cfg.AgentReadyTimeout
+	if d.cfg.DisableAgentWait || timeout <= 0 {
+		return client.StartBinaryStreamSession(ctx, req)
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		sess, err := client.StartBinaryStreamSession(ctx, req)
+		if err == nil || !errors.Is(err, agent.ErrVsockConnect) {
+			return sess, err
+		}
+		if time.Now().After(deadline) {
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
+}
+
+func createQCOW2Overlay(ctx context.Context, basePath, overlayPath string) error {
+	absBase, err := filepath.Abs(basePath)
+	if err != nil {
+		return err
+	}
+	backingFmt := "qcow2"
+	lower := strings.ToLower(absBase)
+	if strings.HasSuffix(lower, ".raw") || strings.HasSuffix(lower, ".ext4") || strings.HasSuffix(lower, ".img") {
+		backingFmt = "raw"
+	}
+	qemuImgBin, err := exec.LookPath("qemu-img")
+	if err != nil {
+		return fmt.Errorf("qemu-img not found in PATH: %w", err)
+	}
+	cmd := exec.CommandContext(ctx, qemuImgBin, "create", "-f", "qcow2", "-b", absBase, "-F", backingFmt, overlayPath)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("qemu-img create failed: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func fileNonEmpty(path string) bool {
+	fi, err := os.Stat(path)
+	return err == nil && !fi.IsDir() && fi.Size() > 0
+}
+
+func fileReadable(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	fi, err := f.Stat()
+	_ = f.Close()
+	return err == nil && !fi.IsDir() && fi.Size() > 0
 }

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Rashid2G/compute/internal/agent"
+	"github.com/Rashid2G/compute/internal/bootstrap"
 	"github.com/Rashid2G/compute/internal/cri"
 	"github.com/Rashid2G/compute/internal/cri/isolation"
 	fcclient "github.com/Rashid2G/compute/internal/firecracker"
@@ -25,11 +26,12 @@ import (
 )
 
 const (
-	defaultFirecrackerBin = "firecracker"
-	defaultSocketTimeout  = 5 * time.Second
-	defaultStopTimeout    = 10 * time.Second
-	defaultBootArgs       = "console=ttyS0 reboot=k panic=1 pci=off"
-	defaultDriveBWMBs     = 200 // sensible default drive bandwidth cap when IOPS is configured
+	defaultFirecrackerBin    = "firecracker"
+	defaultSocketTimeout     = 5 * time.Second
+	defaultStopTimeout       = 10 * time.Second
+	defaultAgentReadyTimeout = 10 * time.Second
+	defaultBootArgs          = "console=ttyS0 reboot=k panic=1 pci=off"
+	defaultDriveBWMBs        = 200 // sensible default drive bandwidth cap when IOPS is configured
 )
 
 // APIClient abstracts the Firecracker HTTP-over-UDS client for testability.
@@ -65,6 +67,8 @@ type Config struct {
 	VsockPort         int
 	SocketWaitTimeout time.Duration
 	StopTimeout       time.Duration
+	AgentReadyTimeout time.Duration
+	DisableAgentWait  bool
 	EnableBalloon     bool
 	CPUVendor         string
 
@@ -102,6 +106,9 @@ func NewDriver(cfg Config) *Driver {
 	}
 	if cfg.StopTimeout <= 0 {
 		cfg.StopTimeout = defaultStopTimeout
+	}
+	if cfg.AgentReadyTimeout <= 0 {
+		cfg.AgentReadyTimeout = defaultAgentReadyTimeout
 	}
 	if cfg.APIClientFactory == nil {
 		cfg.APIClientFactory = func(socketPath string) APIClient {
@@ -180,17 +187,33 @@ func (d *Driver) Create(ctx context.Context, cfg cri.SandboxConfig) (*cri.Handle
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	stateDir := d.resolveStateDir(cfg.StateDir)
+	if strings.TrimSpace(cfg.KernelPath) == "" {
+		cfg.KernelPath = bootstrap.ResolveKernelPath(stateDir, "")
+	}
+	if strings.TrimSpace(cfg.RootfsPath) == "" {
+		cfg.RootfsPath = bootstrap.ResolveFirecrackerRootfs(stateDir, "")
+	}
 	if err := validateConfig(cfg); err != nil {
 		return nil, err
 	}
 
-	stateDir := d.resolveStateDir(cfg.StateDir)
 	sbDir, err := cri.SandboxDir(stateDir, cfg.ID)
 	if err != nil {
 		return nil, err
 	}
 	if err := os.MkdirAll(sbDir, 0o750); err != nil {
 		return nil, fmt.Errorf("firecracker: create sandbox dir %s: %w", sbDir, err)
+	}
+
+	// Create a per-sandbox writable rootfs copy so concurrent VMs never clobber the base image.
+	sandboxRootfs := filepath.Join(sbDir, "rootfs.ext4")
+	if fi, statErr := os.Stat(cfg.RootfsPath); statErr == nil && !fi.IsDir() &&
+		filepath.Clean(cfg.RootfsPath) != filepath.Clean(sandboxRootfs) {
+		if err := cloneFile(cfg.RootfsPath, sandboxRootfs); err != nil {
+			return nil, fmt.Errorf("firecracker: copy rootfs for sandbox %s: %w", cfg.ID, err)
+		}
+		cfg.RootfsPath = sandboxRootfs
 	}
 
 	cid := cfg.VsockCID
@@ -255,7 +278,8 @@ func (d *Driver) Start(ctx context.Context, sandboxID string) error {
 	_ = os.Remove(apiSock)
 	_ = os.Remove(vsockPath)
 
-	cmd, err := d.cfg.LaunchProcess(d.cfg.BinaryPath, apiSock, sandboxID, logPath)
+	fcInstanceID := strings.ReplaceAll(sandboxID, "_", "-")
+	cmd, err := d.cfg.LaunchProcess(d.cfg.BinaryPath, apiSock, fcInstanceID, logPath)
 	if err != nil {
 		return fmt.Errorf("firecracker: launch process: %w", err)
 	}
@@ -306,10 +330,23 @@ func (d *Driver) Start(ctx context.Context, sandboxID string) error {
 		return fmt.Errorf("firecracker: set machine config: %w", err)
 	}
 
-	bootArgs := strings.TrimSpace(cfg.BootArgs)
-	if bootArgs == "" {
-		bootArgs = defaultBootArgs
+	baseBootArgs := strings.TrimSpace(cfg.BootArgs)
+	if baseBootArgs == "" {
+		baseBootArgs = defaultBootArgs
 	}
+	hostname := strings.TrimSpace(cfg.Name)
+	if hostname == "" {
+		hostname = cfg.ID
+	}
+	bootArgs := bootstrap.BuildBootArgs(bootstrap.BootArgsOptions{
+		BaseArgs: baseBootArgs,
+		InitPath: "/sbin/init",
+		Hostname: hostname,
+		IP:       cfg.Network.IP,
+		CIDR:     cfg.Network.CIDR,
+		Gateway:  cfg.Network.Gateway,
+		DNS:      cfg.Network.DNS,
+	})
 	if err := client.SetBootSource(ctx, fcclient.BootSource{
 		KernelImagePath: cfg.KernelPath,
 		BootArgs:        bootArgs,
@@ -409,6 +446,9 @@ func (d *Driver) Start(ctx context.Context, sandboxID string) error {
 	}
 
 	cleanupOnErr = false
+	if !d.cfg.DisableAgentWait && d.cfg.AgentReadyTimeout > 0 {
+		_ = d.waitForAgent(ctx, vsockPath, d.cfg.AgentReadyTimeout)
+	}
 	return nil
 }
 
@@ -716,7 +756,7 @@ func (d *Driver) Exec(ctx context.Context, sandboxID string, req cri.ExecSpec) (
 		StdinBytes: req.Stdin,
 		TimeoutSec: int(req.Timeout.Seconds()),
 	}
-	res, err := d.cfg.AgentClientFactory(handle.VsockPath, d.cfg.VsockPort).Exec(ctx, agentReq)
+	res, err := d.execWithRetry(ctx, handle.VsockPath, agentReq)
 	if err != nil {
 		return nil, err
 	}
@@ -757,7 +797,7 @@ func (d *Driver) ExecStream(ctx context.Context, sandboxID string, req cri.ExecS
 		Rows:    req.Rows,
 		Cols:    req.Cols,
 	}
-	sess, err := d.cfg.AgentClientFactory(handle.VsockPath, d.cfg.VsockPort).StartBinaryStreamSession(ctx, agentReq)
+	sess, err := d.execStreamWithRetry(ctx, handle.VsockPath, agentReq)
 	if err != nil {
 		return err
 	}
@@ -960,4 +1000,114 @@ func defaultProcessAlive(pid int) bool {
 	}
 	err := syscall.Kill(pid, 0)
 	return err == nil || errors.Is(err, syscall.EPERM)
+}
+
+func (d *Driver) waitForAgent(ctx context.Context, vsockPath string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	client := d.cfg.AgentClientFactory(vsockPath, d.cfg.VsockPort)
+	var lastErr error
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		pingCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		err := client.Ping(pingCtx)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if time.Now().After(deadline) {
+			return lastErr
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
+}
+
+func (d *Driver) execWithRetry(ctx context.Context, vsockPath string, req agent.Request) (*agent.Response, error) {
+	client := d.cfg.AgentClientFactory(vsockPath, d.cfg.VsockPort)
+	timeout := d.cfg.AgentReadyTimeout
+	if d.cfg.DisableAgentWait || timeout <= 0 {
+		return client.Exec(ctx, req)
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		res, err := client.Exec(ctx, req)
+		if err == nil || (!errors.Is(err, agent.ErrVsockConnect) && !errors.Is(err, agent.ErrHandshake)) {
+			return res, err
+		}
+		if time.Now().After(deadline) {
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
+}
+
+func (d *Driver) execStreamWithRetry(ctx context.Context, vsockPath string, req agent.Request) (*agent.BinaryStreamSession, error) {
+	client := d.cfg.AgentClientFactory(vsockPath, d.cfg.VsockPort)
+	timeout := d.cfg.AgentReadyTimeout
+	if d.cfg.DisableAgentWait || timeout <= 0 {
+		return client.StartBinaryStreamSession(ctx, req)
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		sess, err := client.StartBinaryStreamSession(ctx, req)
+		if err == nil || (!errors.Is(err, agent.ErrVsockConnect) && !errors.Is(err, agent.ErrHandshake)) {
+			return sess, err
+		}
+		if time.Now().After(deadline) {
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
+}
+
+func cloneFile(src, dst string) error {
+	tmp := dst + ".tmp"
+	_ = os.Remove(tmp)
+	if cpBin, err := exec.LookPath("cp"); err == nil {
+		if err := exec.Command(cpBin, "--reflink=auto", "--sparse=auto", "-f", src, tmp).Run(); err == nil {
+			if err := os.Rename(tmp, dst); err == nil {
+				return nil
+			}
+		}
+		_ = os.Remove(tmp)
+	}
+
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := out.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
