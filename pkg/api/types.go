@@ -183,6 +183,41 @@ type CreateSandboxRequest struct {
 	Spec        model.SandboxSpec `json:"spec"`
 }
 
+// BulkItemError reports a per-item failure within a bulk operation.
+type BulkItemError struct {
+	ID    string `json:"id,omitempty"`
+	Name  string `json:"name,omitempty"`
+	Error string `json:"error"`
+}
+
+// BulkCreateSandboxesRequest creates multiple declarative Sandboxes named <name_prefix>-1 .. <name_prefix>-<count>.
+type BulkCreateSandboxesRequest struct {
+	NamePrefix  string            `json:"name_prefix"`
+	Count       int               `json:"count"`
+	Labels      map[string]string `json:"labels,omitempty"`
+	Annotations map[string]string `json:"annotations,omitempty"`
+	Spec        model.SandboxSpec `json:"spec"`
+}
+
+// BulkCreateSandboxesResponse returns created Sandboxes and any per-item errors.
+type BulkCreateSandboxesResponse struct {
+	Created []model.Sandbox `json:"created"`
+	Errors  []BulkItemError `json:"errors,omitempty"`
+}
+
+// BulkSandboxActionRequest applies a lifecycle action to multiple Sandboxes.
+type BulkSandboxActionRequest struct {
+	Action     string   `json:"action"`
+	SandboxIDs []string `json:"sandbox_ids"`
+}
+
+// BulkSandboxActionResponse returns the succeeded Sandbox IDs and any per-item errors.
+type BulkSandboxActionResponse struct {
+	Action    string          `json:"action"`
+	Succeeded []string        `json:"succeeded"`
+	Errors    []BulkItemError `json:"errors,omitempty"`
+}
+
 // UpdateSandboxRequest patches metadata or spec of an existing Sandbox.
 type UpdateSandboxRequest struct {
 	Name            *string            `json:"name,omitempty"`

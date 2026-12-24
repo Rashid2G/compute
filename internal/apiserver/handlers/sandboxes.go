@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -71,6 +72,196 @@ func (d *Deps) CreateSandbox(w http.ResponseWriter, r *http.Request) {
 	}
 	d.RecordAudit(r, "sandbox.create", model.KindSandbox, sbx.ID, "ok", map[string]any{"name": sbx.Name, "runtime": sbx.Spec.Runtime})
 	WriteJSON(w, http.StatusCreated, sbx)
+}
+
+// BulkCreateSandboxes handles POST /api/v1/sandboxes/bulk.
+func (d *Deps) BulkCreateSandboxes(w http.ResponseWriter, r *http.Request) {
+	p := d.PrincipalFrom(r)
+	var req api.BulkCreateSandboxesRequest
+	if !DecodeJSON(w, r, &req) {
+		return
+	}
+	prefix := strings.TrimSpace(req.NamePrefix)
+	if prefix == "" {
+		WriteJSON(w, http.StatusBadRequest, api.NewAPIError(api.ErrCodeBadRequest, "name_prefix is required", TraceID(r)))
+		return
+	}
+	if req.Count < 1 || req.Count > 50 {
+		WriteJSON(w, http.StatusBadRequest, api.NewAPIError(api.ErrCodeBadRequest, "count must be between 1 and 50", TraceID(r)))
+		return
+	}
+	if req.Spec.Runtime == "" {
+		req.Spec.Runtime = model.RuntimeFirecracker
+	}
+	if req.Spec.DesiredState == "" {
+		req.Spec.DesiredState = model.DesiredStateRunning
+	}
+
+	resp := api.BulkCreateSandboxesResponse{
+		Created: make([]model.Sandbox, 0, req.Count),
+	}
+	traceID := TraceID(r)
+	for i := 1; i <= req.Count; i++ {
+		name := fmt.Sprintf("%s-%d", prefix, i)
+		if d.Quotas != nil {
+			if err := d.Quotas.CheckSandboxQuota(r.Context(), p.TenantID, req.Spec.Resources.Requests, traceID); err != nil {
+				resp.Errors = append(resp.Errors, api.BulkItemError{Name: name, Error: err.Error()})
+				continue
+			}
+		}
+		sbx := model.Sandbox{
+			ObjectMeta: model.ObjectMeta{
+				ID:          store.NewSandboxID(),
+				Name:        name,
+				TenantID:    p.TenantID,
+				Labels:      req.Labels,
+				Annotations: req.Annotations,
+				Finalizers:  []string{model.FinalizerSandboxCleanup},
+			},
+			Spec: req.Spec,
+			Status: model.SandboxStatus{
+				Phase: "Pending",
+			},
+		}
+		if err := d.Store.Create(r.Context(), model.KindSandbox, &sbx); err != nil {
+			resp.Errors = append(resp.Errors, api.BulkItemError{Name: name, Error: err.Error()})
+			continue
+		}
+		resp.Created = append(resp.Created, sbx)
+	}
+
+	d.RecordAudit(r, "sandbox.bulk_create", model.KindSandbox, "", "ok", map[string]any{
+		"name_prefix": prefix,
+		"requested":   req.Count,
+		"created":     len(resp.Created),
+		"errors":      len(resp.Errors),
+		"runtime":     req.Spec.Runtime,
+	})
+	status := http.StatusCreated
+	if len(resp.Created) == 0 && len(resp.Errors) > 0 {
+		status = http.StatusOK
+	}
+	WriteJSON(w, status, resp)
+}
+
+// BulkSandboxAction handles POST /api/v1/sandboxes/bulk-action.
+func (d *Deps) BulkSandboxAction(w http.ResponseWriter, r *http.Request) {
+	p := d.PrincipalFrom(r)
+	if p == nil {
+		WriteJSON(w, http.StatusUnauthorized, api.NewAPIError(api.ErrCodeUnauthenticated, "authentication required", TraceID(r)))
+		return
+	}
+	var req api.BulkSandboxActionRequest
+	if !DecodeJSON(w, r, &req) {
+		return
+	}
+	action := strings.ToLower(strings.TrimSpace(req.Action))
+	switch action {
+	case "start", "stop", "pause", "resume", "hibernate", "delete":
+	default:
+		WriteJSON(w, http.StatusBadRequest, api.NewAPIError(api.ErrCodeBadRequest, "action must be one of start, stop, pause, resume, hibernate, delete", TraceID(r)))
+		return
+	}
+	if len(req.SandboxIDs) == 0 || len(req.SandboxIDs) > 100 {
+		WriteJSON(w, http.StatusBadRequest, api.NewAPIError(api.ErrCodeBadRequest, "sandbox_ids must contain between 1 and 100 IDs", TraceID(r)))
+		return
+	}
+
+	resp := api.BulkSandboxActionResponse{
+		Action:    action,
+		Succeeded: make([]string, 0, len(req.SandboxIDs)),
+	}
+	ctx := r.Context()
+	for _, rawID := range req.SandboxIDs {
+		id := strings.TrimSpace(rawID)
+		if id == "" {
+			resp.Errors = append(resp.Errors, api.BulkItemError{ID: rawID, Error: "sandbox id is empty"})
+			continue
+		}
+		var sbx model.Sandbox
+		if err := d.Store.Get(ctx, model.KindSandbox, id, &sbx); err != nil {
+			resp.Errors = append(resp.Errors, api.BulkItemError{ID: id, Error: err.Error()})
+			continue
+		}
+		if !p.IsAdmin() && (sbx.TenantID == "" || p.TenantID != sbx.TenantID) {
+			resp.Errors = append(resp.Errors, api.BulkItemError{ID: id, Name: sbx.Name, Error: "access denied for tenant"})
+			continue
+		}
+
+		var opErr error
+		switch action {
+		case "start", "resume":
+			if sbx.Binding != nil && sbx.Binding.NodeID != "" && d.Scheduler != nil {
+				opErr = d.Scheduler.Ledger().ReserveStart(ctx, id)
+			} else {
+				_, opErr = d.Store.UpdateSpec(ctx, model.KindSandbox, id, sbx.ResourceVersion, func(cur json.RawMessage) (any, error) {
+					var spec model.SandboxSpec
+					if err := json.Unmarshal(cur, &spec); err != nil {
+						return nil, err
+					}
+					spec.DesiredState = model.DesiredStateRunning
+					return spec, nil
+				})
+			}
+		case "stop":
+			_, opErr = d.Store.UpdateSpec(ctx, model.KindSandbox, id, sbx.ResourceVersion, func(cur json.RawMessage) (any, error) {
+				var spec model.SandboxSpec
+				if err := json.Unmarshal(cur, &spec); err != nil {
+					return nil, err
+				}
+				spec.DesiredState = model.DesiredStateStopped
+				return spec, nil
+			})
+		case "pause":
+			_, opErr = d.Store.UpdateSpec(ctx, model.KindSandbox, id, sbx.ResourceVersion, func(cur json.RawMessage) (any, error) {
+				var spec model.SandboxSpec
+				if err := json.Unmarshal(cur, &spec); err != nil {
+					return nil, err
+				}
+				spec.DesiredState = model.DesiredStateSuspended
+				return spec, nil
+			})
+		case "hibernate":
+			newRV, err := d.Store.UpdateMeta(ctx, model.KindSandbox, id, sbx.ResourceVersion, func(m *model.ObjectMeta) error {
+				if m.Annotations == nil {
+					m.Annotations = make(map[string]string)
+				}
+				m.Annotations["compute.io/suspend-mode"] = "hibernate"
+				return nil
+			})
+			if err != nil {
+				opErr = err
+			} else {
+				_, opErr = d.Store.UpdateSpec(ctx, model.KindSandbox, id, newRV, func(cur json.RawMessage) (any, error) {
+					var spec model.SandboxSpec
+					if err := json.Unmarshal(cur, &spec); err != nil {
+						return nil, err
+					}
+					spec.DesiredState = model.DesiredStateSuspended
+					return spec, nil
+				})
+			}
+		case "delete":
+			if sbx.Spec.Protected {
+				opErr = fmt.Errorf("sandbox is protected from deletion")
+			} else {
+				_, _, opErr = d.RequestDelete(ctx, model.KindSandbox, id, &sbx.ObjectMeta)
+			}
+		}
+
+		if opErr != nil {
+			resp.Errors = append(resp.Errors, api.BulkItemError{ID: id, Name: sbx.Name, Error: opErr.Error()})
+			continue
+		}
+		resp.Succeeded = append(resp.Succeeded, id)
+	}
+
+	d.RecordAudit(r, "sandbox.bulk_"+action, model.KindSandbox, "", "ok", map[string]any{
+		"requested": len(req.SandboxIDs),
+		"succeeded": len(resp.Succeeded),
+		"errors":    len(resp.Errors),
+	})
+	WriteJSON(w, http.StatusOK, resp)
 }
 
 // GetSandbox handles GET /api/v1/sandboxes/{id}.

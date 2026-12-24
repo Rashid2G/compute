@@ -151,6 +151,9 @@ func TestClientRESTMethods(t *testing.T) {
 	mux.HandleFunc("GET /api/v1/node-tokens", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, api.NodeTokenList{Total: 1, Items: []model.NodeToken{{ObjectMeta: model.ObjectMeta{ID: "nt1"}}}})
 	})
+	mux.HandleFunc("DELETE /api/v1/node-tokens/{id}", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, api.ActionResponse{OK: true, Action: "delete", ResourceID: r.PathValue("id")})
+	})
 
 	// Sandboxes
 	mux.HandleFunc("GET /api/v1/sandboxes", func(w http.ResponseWriter, r *http.Request) {
@@ -160,6 +163,23 @@ func TestClientRESTMethods(t *testing.T) {
 		var req api.CreateSandboxRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		writeJSON(w, 201, model.Sandbox{ObjectMeta: model.ObjectMeta{ID: "sbx-1", Name: req.Name}, Spec: req.Spec})
+	})
+	mux.HandleFunc("POST /api/v1/sandboxes/bulk", func(w http.ResponseWriter, r *http.Request) {
+		var req api.BulkCreateSandboxesRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		created := make([]model.Sandbox, 0, req.Count)
+		for i := 1; i <= req.Count; i++ {
+			created = append(created, model.Sandbox{
+				ObjectMeta: model.ObjectMeta{ID: "sbx-" + string(rune('0'+i)), Name: req.NamePrefix},
+				Spec:       req.Spec,
+			})
+		}
+		writeJSON(w, 201, api.BulkCreateSandboxesResponse{Created: created})
+	})
+	mux.HandleFunc("POST /api/v1/sandboxes/bulk-action", func(w http.ResponseWriter, r *http.Request) {
+		var req api.BulkSandboxActionRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		writeJSON(w, 200, api.BulkSandboxActionResponse{Action: req.Action, Succeeded: req.SandboxIDs})
 	})
 	mux.HandleFunc("GET /api/v1/sandboxes/{id}", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, model.Sandbox{ObjectMeta: model.ObjectMeta{ID: r.PathValue("id"), Name: "dev"}})
@@ -341,12 +361,21 @@ func TestClientRESTMethods(t *testing.T) {
 	if ntl, err := c.ListNodeTokens(ctx); err != nil || ntl.Total != 1 {
 		t.Fatalf("ListNodeTokens: %+v, err=%v", ntl, err)
 	}
+	if res, err := c.DeleteNodeToken(ctx, "nt1"); err != nil || !res.OK {
+		t.Fatalf("DeleteNodeToken: %+v, err=%v", res, err)
+	}
 
 	if sl, err := c.ListSandboxes(ctx); err != nil || sl.Total != 1 {
 		t.Fatalf("ListSandboxes: %+v, err=%v", sl, err)
 	}
 	if s, err := c.CreateSandbox(ctx, api.CreateSandboxRequest{Name: "dev"}); err != nil || s.Name != "dev" {
 		t.Fatalf("CreateSandbox: %+v, err=%v", s, err)
+	}
+	if bc, err := c.BulkCreateSandboxes(ctx, api.BulkCreateSandboxesRequest{NamePrefix: "dev", Count: 3}); err != nil || len(bc.Created) != 3 {
+		t.Fatalf("BulkCreateSandboxes: %+v, err=%v", bc, err)
+	}
+	if ba, err := c.BulkSandboxAction(ctx, api.BulkSandboxActionRequest{Action: "stop", SandboxIDs: []string{"sbx-1", "sbx-2"}}); err != nil || ba.Action != "stop" || len(ba.Succeeded) != 2 {
+		t.Fatalf("BulkSandboxAction: %+v, err=%v", ba, err)
 	}
 	if s, err := c.GetSandbox(ctx, "sbx-1"); err != nil || s.ID != "sbx-1" {
 		t.Fatalf("GetSandbox: %+v, err=%v", s, err)

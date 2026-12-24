@@ -341,6 +341,14 @@ func (c *Client) ListNodeTokens(ctx context.Context) (*api.NodeTokenList, error)
 	return &res, nil
 }
 
+func (c *Client) DeleteNodeToken(ctx context.Context, id string) (*api.ActionResponse, error) {
+	var res api.ActionResponse
+	if err := c.doJSON(ctx, http.MethodDelete, "/api/v1/node-tokens/"+url.PathEscape(id), nil, nil, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
 // --- Sandboxes ---
 
 func (c *Client) ListSandboxes(ctx context.Context) (*api.SandboxList, error) {
@@ -354,6 +362,22 @@ func (c *Client) ListSandboxes(ctx context.Context) (*api.SandboxList, error) {
 func (c *Client) CreateSandbox(ctx context.Context, req api.CreateSandboxRequest) (*model.Sandbox, error) {
 	var res model.Sandbox
 	if err := c.doJSON(ctx, http.MethodPost, "/api/v1/sandboxes", nil, req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *Client) BulkCreateSandboxes(ctx context.Context, req api.BulkCreateSandboxesRequest) (*api.BulkCreateSandboxesResponse, error) {
+	var res api.BulkCreateSandboxesResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/api/v1/sandboxes/bulk", nil, req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *Client) BulkSandboxAction(ctx context.Context, req api.BulkSandboxActionRequest) (*api.BulkSandboxActionResponse, error) {
+	var res api.BulkSandboxActionResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/api/v1/sandboxes/bulk-action", nil, req, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil

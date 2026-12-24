@@ -509,3 +509,105 @@ func TestWatchWebSocketStreamsLiveEvents(t *testing.T) {
 		t.Fatalf("unexpected watch frame: %+v", frame)
 	}
 }
+
+func TestBulkCreateAndBulkActionSandboxes(t *testing.T) {
+	env := newTestEnv(t, 0, 0)
+	ctx := context.Background()
+
+	// Seed a Ready node so ReserveStart works on bulk start/resume.
+	node := model.Node{
+		ObjectMeta: model.ObjectMeta{ID: store.NewNodeID(), Name: "bulk-node-1", TenantID: DefaultTenantID},
+		Spec:       model.NodeSpec{PoolID: "default"},
+		Status: model.NodeStatus{
+			Phase:       "Ready",
+			Capacity:    model.ResourceVector{MilliVCPU: 8000, MemoryMB: 16384, DiskMB: 200000},
+			Allocatable: model.ResourceVector{MilliVCPU: 8000, MemoryMB: 16384, DiskMB: 200000},
+		},
+	}
+	if err := env.st.Create(ctx, model.KindNode, &node); err != nil {
+		t.Fatalf("seed node: %v", err)
+	}
+
+	// Bulk create count=3.
+	bulkResp := decodeBody[api.BulkCreateSandboxesResponse](t, env.doJSON(t, http.MethodPost, "/api/v1/sandboxes/bulk", env.token, api.BulkCreateSandboxesRequest{
+		NamePrefix: "dev",
+		Count:      3,
+		Labels:     map[string]string{"batch": "test"},
+		Spec: model.SandboxSpec{
+			Runtime:  model.RuntimeFirecracker,
+			ImageRef: "ubuntu-24.04",
+			Resources: model.ResourceRequirements{
+				Requests: model.ResourceVector{MilliVCPU: 1000, MemoryMB: 1024, DiskMB: 4096},
+			},
+		},
+	}), http.StatusCreated)
+	if len(bulkResp.Created) != 3 {
+		t.Fatalf("expected 3 created sandboxes, got %d (errors=%+v)", len(bulkResp.Created), bulkResp.Errors)
+	}
+	if len(bulkResp.Errors) != 0 {
+		t.Fatalf("unexpected bulk create errors: %+v", bulkResp.Errors)
+	}
+	ids := make([]string, 0, len(bulkResp.Created))
+	for i, sbx := range bulkResp.Created {
+		wantName := "dev-" + strconv.Itoa(i+1)
+		if sbx.Name != wantName {
+			t.Fatalf("expected name %q, got %q", wantName, sbx.Name)
+		}
+		ids = append(ids, sbx.ID)
+	}
+
+	// Validation: count out of range rejected.
+	respBad := env.doJSON(t, http.MethodPost, "/api/v1/sandboxes/bulk", env.token, api.BulkCreateSandboxesRequest{
+		NamePrefix: "too-many",
+		Count:      51,
+		Spec:       model.SandboxSpec{Runtime: model.RuntimeFirecracker},
+	})
+	decodeBody[api.APIError](t, respBad, http.StatusBadRequest)
+
+	// Bulk stop all 3.
+	stopResp := decodeBody[api.BulkSandboxActionResponse](t, env.doJSON(t, http.MethodPost, "/api/v1/sandboxes/bulk-action", env.token, api.BulkSandboxActionRequest{
+		Action:     "stop",
+		SandboxIDs: ids,
+	}), http.StatusOK)
+	if stopResp.Action != "stop" || len(stopResp.Succeeded) != 3 || len(stopResp.Errors) != 0 {
+		t.Fatalf("unexpected bulk stop response: %+v", stopResp)
+	}
+	for _, id := range ids {
+		sbx := decodeBody[model.Sandbox](t, env.doJSON(t, http.MethodGet, "/api/v1/sandboxes/"+id, env.token, nil), http.StatusOK)
+		if sbx.Spec.DesiredState != model.DesiredStateStopped {
+			t.Fatalf("expected sandbox %s desired_state=Stopped, got %s", id, sbx.Spec.DesiredState)
+		}
+	}
+
+	// Bind first sandbox to node-1 to exercise ReserveStart path during bulk start.
+	sbx0 := decodeBody[model.Sandbox](t, env.doJSON(t, http.MethodGet, "/api/v1/sandboxes/"+ids[0], env.token, nil), http.StatusOK)
+	if _, err := env.st.UpdateBinding(ctx, model.KindSandbox, sbx0.ID, sbx0.ResourceVersion, model.SandboxBinding{
+		NodeID: node.ID, BoundAt: time.Now().UTC(), Epoch: 1,
+	}); err != nil {
+		t.Fatalf("bind sandbox: %v", err)
+	}
+
+	startResp := decodeBody[api.BulkSandboxActionResponse](t, env.doJSON(t, http.MethodPost, "/api/v1/sandboxes/bulk-action", env.token, api.BulkSandboxActionRequest{
+		Action:     "start",
+		SandboxIDs: ids,
+	}), http.StatusOK)
+	if startResp.Action != "start" || len(startResp.Succeeded) != 3 || len(startResp.Errors) != 0 {
+		t.Fatalf("unexpected bulk start response: %+v", startResp)
+	}
+
+	// Bulk delete all 3.
+	delResp := decodeBody[api.BulkSandboxActionResponse](t, env.doJSON(t, http.MethodPost, "/api/v1/sandboxes/bulk-action", env.token, api.BulkSandboxActionRequest{
+		Action:     "delete",
+		SandboxIDs: ids,
+	}), http.StatusOK)
+	if delResp.Action != "delete" || len(delResp.Succeeded) != 3 || len(delResp.Errors) != 0 {
+		t.Fatalf("unexpected bulk delete response: %+v", delResp)
+	}
+
+	// Validation: unknown action rejected.
+	respBadAction := env.doJSON(t, http.MethodPost, "/api/v1/sandboxes/bulk-action", env.token, api.BulkSandboxActionRequest{
+		Action:     "explode",
+		SandboxIDs: ids,
+	})
+	decodeBody[api.APIError](t, respBadAction, http.StatusBadRequest)
+}

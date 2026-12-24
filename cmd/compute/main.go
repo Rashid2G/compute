@@ -71,6 +71,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		err = a.cmdStatus(ctx, subArgs)
 	case "auth":
 		err = a.cmdAuth(ctx, subArgs)
+	case "cluster", "bootstrap":
+		err = a.cmdCluster(ctx, subArgs)
 	case "sandbox", "sbx", "vm":
 		err = a.cmdSandbox(ctx, subArgs)
 	case "node", "nodes":
@@ -225,6 +227,7 @@ Global Flags:
 
 Commands:
   auth        login | whoami | token
+  cluster     init | join | doctor | images | token | reset  (alias: bootstrap)
   sandbox     list | create | get | start | stop | pause | resume | hibernate | delete | exec | console | ssh | watch  (aliases: sbx, vm)
   node        list | get | cordon | uncordon | delete | token create | token list
   network     list | create | get | delete | endpoints  (alias: net)

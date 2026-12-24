@@ -87,7 +87,8 @@ func (a *app) cmdSandboxList(ctx context.Context, args []string) error {
 
 func (a *app) cmdSandboxCreate(ctx context.Context, args []string) error {
 	fs := a.newFlagSet("sandbox create")
-	name := fs.String("name", "", "Sandbox name")
+	name := fs.String("name", "", "Sandbox name (or name prefix when --count > 1)")
+	count := fs.Int("count", 1, "Number of sandboxes to create (uses bulk API when > 1)")
 	runtime := fs.String("runtime", string(model.RuntimeFirecracker), "Runtime (firecracker|qemu|podman)")
 	image := fs.String("image", "", "Image/artifact reference")
 	vcpu := fs.Int64("milli-vcpu", 1000, "Requested milli-vCPU (1000 = 1 vCPU)")
@@ -104,6 +105,9 @@ func (a *app) cmdSandboxCreate(ctx context.Context, args []string) error {
 	}
 	if strings.TrimSpace(*name) == "" {
 		return errUsage("--name is required")
+	}
+	if *count < 1 {
+		return errUsage("--count must be >= 1")
 	}
 	labelMap, err := parseKeyValuePairs(labels)
 	if err != nil {
@@ -131,6 +135,32 @@ func (a *app) cmdSandboxCreate(ctx context.Context, args []string) error {
 	c, err := a.ensureClient()
 	if err != nil {
 		return err
+	}
+	if *count > 1 {
+		resp, err := c.BulkCreateSandboxes(ctx, api.BulkCreateSandboxesRequest{
+			NamePrefix: strings.TrimSpace(*name),
+			Count:      *count,
+			Labels:     labelMap,
+			Spec:       spec,
+		})
+		if err != nil {
+			return err
+		}
+		if a.jsonOut {
+			return a.printJSON(resp)
+		}
+		tw := a.newTabWriter()
+		for _, sbx := range resp.Created {
+			fmt.Fprintf(tw, "%s\t%s\t%s\n", sbx.ID, sbx.Name, sbx.Status.Phase)
+		}
+		_ = tw.Flush()
+		if len(resp.Errors) > 0 {
+			for _, itemErr := range resp.Errors {
+				fmt.Fprintf(a.stderr, "error creating %s: %s\n", itemErr.Name, itemErr.Error)
+			}
+			return fmt.Errorf("%d of %d sandboxes failed to create", len(resp.Errors), *count)
+		}
+		return nil
 	}
 	sbx, err := c.CreateSandbox(ctx, api.CreateSandboxRequest{
 		Name:   strings.TrimSpace(*name),
@@ -184,18 +214,46 @@ func (a *app) cmdSandboxGet(ctx context.Context, args []string) error {
 }
 
 func (a *app) cmdSandboxAction(ctx context.Context, action string, args []string) error {
-	id, rest, err := requireArg(args, "sandbox-id")
-	if err != nil {
+	fs := a.newFlagSet("sandbox " + action)
+	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	fs := a.newFlagSet("sandbox " + action)
-	if err := fs.Parse(rest); err != nil {
-		return err
+	var ids []string
+	for _, raw := range fs.Args() {
+		if id := strings.TrimSpace(raw); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return errUsage("missing required argument: sandbox-id")
 	}
 	c, err := a.ensureClient()
 	if err != nil {
 		return err
 	}
+	if len(ids) > 1 {
+		resp, err := c.BulkSandboxAction(ctx, api.BulkSandboxActionRequest{
+			Action:     action,
+			SandboxIDs: ids,
+		})
+		if err != nil {
+			return err
+		}
+		if a.jsonOut {
+			return a.printJSON(resp)
+		}
+		for _, id := range resp.Succeeded {
+			fmt.Fprintf(a.stdout, "%s %s: ok=true\n", action, id)
+		}
+		if len(resp.Errors) > 0 {
+			for _, itemErr := range resp.Errors {
+				fmt.Fprintf(a.stderr, "%s %s: error=%s\n", action, itemErr.ID, itemErr.Error)
+			}
+			return fmt.Errorf("%d of %d sandboxes failed %s", len(resp.Errors), len(ids), action)
+		}
+		return nil
+	}
+	id := ids[0]
 	var res *api.ActionResponse
 	switch action {
 	case "start":

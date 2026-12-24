@@ -80,6 +80,24 @@ func newMockServer(t *testing.T) *httptest.Server {
 		out.Spec = req.Spec
 		writeJSON(w, 201, out)
 	})
+	mux.HandleFunc("POST /api/v1/sandboxes/bulk", func(w http.ResponseWriter, r *http.Request) {
+		var req api.BulkCreateSandboxesRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		created := make([]model.Sandbox, 0, req.Count)
+		for i := 1; i <= req.Count; i++ {
+			out := sbx
+			out.ID = "sbx-" + string(rune('0'+i))
+			out.Name = req.NamePrefix + "-" + string(rune('0'+i))
+			out.Spec = req.Spec
+			created = append(created, out)
+		}
+		writeJSON(w, 201, api.BulkCreateSandboxesResponse{Created: created})
+	})
+	mux.HandleFunc("POST /api/v1/sandboxes/bulk-action", func(w http.ResponseWriter, r *http.Request) {
+		var req api.BulkSandboxActionRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		writeJSON(w, 200, api.BulkSandboxActionResponse{Action: req.Action, Succeeded: req.SandboxIDs})
+	})
 	mux.HandleFunc("GET /api/v1/sandboxes/{id}", func(w http.ResponseWriter, r *http.Request) {
 		out := sbx
 		out.ID = r.PathValue("id")
@@ -147,6 +165,9 @@ func newMockServer(t *testing.T) *httptest.Server {
 	})
 	mux.HandleFunc("GET /api/v1/node-tokens", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, api.NodeTokenList{Total: 1, Items: []model.NodeToken{{ObjectMeta: model.ObjectMeta{ID: "nt-1", Name: "join"}, ExpiresAt: time.Now().Add(time.Hour)}}})
+	})
+	mux.HandleFunc("DELETE /api/v1/node-tokens/{id}", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, api.ActionResponse{OK: true, Action: "delete", ResourceID: r.PathValue("id")})
 	})
 
 	// Networks
@@ -411,5 +432,108 @@ func TestCLIUnknownCommandAndGlobalFlagPlacement(t *testing.T) {
 	code, out, stderr := runCLI(t, srv.URL, cfgPath, "--json", "sandbox", "list")
 	if code != 0 || !strings.Contains(out, `"total": 1`) {
 		t.Fatalf("leading --json failed (%d): out=%q err=%q", code, out, stderr)
+	}
+}
+
+func TestCLISandboxBulkCreateAndAction(t *testing.T) {
+	srv := newMockServer(t)
+	defer srv.Close()
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+
+	code, out, stderr := runCLI(t, srv.URL, cfgPath, "sandbox", "create", "--name", "dev", "--count", "3", "--runtime", "podman", "--json")
+	if code != 0 {
+		t.Fatalf("bulk create failed (%d): out=%q err=%q", code, out, stderr)
+	}
+	var bc api.BulkCreateSandboxesResponse
+	if err := json.Unmarshal([]byte(out), &bc); err != nil {
+		t.Fatalf("decode bulk create output: %v (%s)", err, out)
+	}
+	if len(bc.Created) != 3 || bc.Created[0].Name != "dev-1" || bc.Created[2].Name != "dev-3" {
+		t.Fatalf("unexpected bulk create response: %+v", bc)
+	}
+
+	for _, action := range []string{"start", "stop", "pause", "resume", "hibernate", "delete"} {
+		code, out, stderr := runCLI(t, srv.URL, cfgPath, "sandbox", action, "sbx-1", "sbx-2", "--json")
+		if code != 0 {
+			t.Fatalf("bulk %s failed (%d): out=%q err=%q", action, code, out, stderr)
+		}
+		var ba api.BulkSandboxActionResponse
+		if err := json.Unmarshal([]byte(out), &ba); err != nil {
+			t.Fatalf("decode bulk %s output: %v (%s)", action, err, out)
+		}
+		if ba.Action != action || len(ba.Succeeded) != 2 {
+			t.Fatalf("unexpected bulk %s response: %+v", action, ba)
+		}
+	}
+}
+
+func TestCLIClusterSubcommandsAndHelpers(t *testing.T) {
+	// URL normalization
+	cases := map[string]string{
+		"http://10.0.0.1:8080":                  "ws://10.0.0.1:8080/api/v1/nodelink",
+		"https://cp.example.com/":               "wss://cp.example.com/api/v1/nodelink",
+		"ws://127.0.0.1:8080/api/v1/nodelink":   "ws://127.0.0.1:8080/api/v1/nodelink",
+		"wss://cp.example.com/api/v1/nodelink/": "wss://cp.example.com/api/v1/nodelink",
+		"10.0.0.2:8080":                         "ws://10.0.0.2:8080/api/v1/nodelink",
+	}
+	for in, want := range cases {
+		got, err := normalizeNodelinkURL(in)
+		if err != nil || got != want {
+			t.Fatalf("normalizeNodelinkURL(%q) = %q, err=%v; want %q", in, got, err, want)
+		}
+	}
+	if _, err := normalizeNodelinkURL("ftp://example.com"); err == nil {
+		t.Fatal("expected error for unsupported scheme")
+	}
+
+	// OS / WSL2 detection helpers
+	id, name, ver := parseOSRelease("ID=ubuntu\nPRETTY_NAME=\"Ubuntu 24.04 LTS\"\nVERSION_ID=\"24.04\"\n")
+	if id != "ubuntu" || name != "Ubuntu 24.04 LTS" || ver != "24.04" {
+		t.Fatalf("unexpected parseOSRelease: id=%q name=%q ver=%q", id, name, ver)
+	}
+	if !isWSL2("Linux version 5.15.153.1-microsoft-standard-WSL2") {
+		t.Fatal("expected WSL2 detection to return true")
+	}
+	if isWSL2("Linux version 6.8.0-45-generic (buildd@ubuntu)") {
+		t.Fatal("expected WSL2 detection to return false")
+	}
+
+	srv := newMockServer(t)
+	defer srv.Close()
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+
+	// cluster doctor --json (also via bootstrap alias)
+	for _, root := range []string{"cluster", "bootstrap"} {
+		code, out, stderr := runCLI(t, srv.URL, cfgPath, root, "doctor", "--data-dir", t.TempDir(), "--json")
+		if code != 0 {
+			t.Fatalf("%s doctor failed (%d): out=%q err=%q", root, code, out, stderr)
+		}
+		var doc clusterDoctorReport
+		if err := json.Unmarshal([]byte(out), &doc); err != nil {
+			t.Fatalf("decode %s doctor JSON: %v (%s)", root, err, out)
+		}
+		if len(doc.Report.Checks) == 0 {
+			t.Fatalf("expected doctor checks in %s doctor output", root)
+		}
+	}
+
+	// cluster token create | list | delete
+	code, out, stderr := runCLI(t, srv.URL, cfgPath, "cluster", "token", "create", "--name", "w1")
+	if code != 0 || !strings.Contains(out, "compute cluster join "+srv.URL+" --token join-secret") {
+		t.Fatalf("cluster token create failed (%d): out=%q err=%q", code, out, stderr)
+	}
+	code, out, stderr = runCLI(t, srv.URL, cfgPath, "cluster", "token", "list", "--json")
+	if code != 0 || !strings.Contains(out, `"id": "nt-1"`) {
+		t.Fatalf("cluster token list failed (%d): out=%q err=%q", code, out, stderr)
+	}
+	code, out, stderr = runCLI(t, srv.URL, cfgPath, "cluster", "token", "delete", "nt-1", "--json")
+	if code != 0 || !strings.Contains(out, `"ok": true`) {
+		t.Fatalf("cluster token delete failed (%d): out=%q err=%q", code, out, stderr)
+	}
+
+	// cluster usage error
+	code, _, stderr = runCLI(t, srv.URL, cfgPath, "cluster")
+	if code != 1 || !strings.Contains(stderr, "usage: compute cluster") {
+		t.Fatalf("expected cluster usage error, got %d stderr=%q", code, stderr)
 	}
 }

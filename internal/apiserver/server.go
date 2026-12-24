@@ -194,6 +194,8 @@ func (s *Server) buildHandler() http.Handler {
 	// --- Sandboxes ---
 	mux.Handle("GET /api/v1/sandboxes", protect(d.ListSandboxes))
 	mux.Handle("POST /api/v1/sandboxes", protect(d.CreateSandbox))
+	mux.Handle("POST /api/v1/sandboxes/bulk", protect(d.BulkCreateSandboxes))
+	mux.Handle("POST /api/v1/sandboxes/bulk-action", protect(d.BulkSandboxAction))
 	mux.Handle("GET /api/v1/sandboxes/{id}", protect(d.GetSandbox))
 	mux.Handle("PATCH /api/v1/sandboxes/{id}", protect(d.UpdateSandbox))
 	mux.Handle("DELETE /api/v1/sandboxes/{id}", protect(d.DeleteSandbox))
