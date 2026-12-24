@@ -299,11 +299,11 @@ func (s *Scheduler) handleWatchEvent(ctx context.Context, ev model.WatchEvent) {
 		if err := json.Unmarshal(ev.Object, &mig); err != nil {
 			return
 		}
-		if mig.Status.TargetNodeID == "" && (mig.Status.Phase == "" || mig.Status.Phase == "Pending") {
+		if mig.Status.TargetClaimID == "" && (mig.Status.Phase == "" || mig.Status.Phase == "Pending" || mig.Status.Phase == "Reserving") {
 			s.maybeEnqueueMigration(&mig)
 		} else {
 			_ = s.ledger.SyncNodeAllocatedStatus(ctx)
-			if mig.Status.Phase == "Completed" || mig.Status.Phase == "Failed" {
+			if mig.Status.Phase == "Completed" || mig.Status.Phase == "Succeeded" || mig.Status.Phase == "Failed" {
 				s.requeuePending(ctx)
 			}
 		}
@@ -363,10 +363,10 @@ func (s *Scheduler) maybeEnqueueVolume(vol *model.Volume) {
 }
 
 func (s *Scheduler) maybeEnqueueMigration(mig *model.Migration) {
-	if mig == nil || mig.IsDeleting() || mig.Status.TargetNodeID != "" {
+	if mig == nil || mig.IsDeleting() || mig.Status.TargetClaimID != "" {
 		return
 	}
-	if mig.Status.Phase != "" && mig.Status.Phase != "Pending" {
+	if mig.Status.Phase != "" && mig.Status.Phase != "Pending" && mig.Status.Phase != "Reserving" {
 		return
 	}
 	s.queue.Push(SchedulableItem{
@@ -509,10 +509,10 @@ func (s *Scheduler) scheduleMigration(ctx context.Context, migrationID string) e
 		}
 		return err
 	}
-	if mig.IsDeleting() || mig.Status.TargetNodeID != "" {
+	if mig.IsDeleting() || mig.Status.TargetClaimID != "" {
 		return nil
 	}
-	if mig.Status.Phase != "" && mig.Status.Phase != "Pending" {
+	if mig.Status.Phase != "" && mig.Status.Phase != "Pending" && mig.Status.Phase != "Reserving" {
 		return nil
 	}
 

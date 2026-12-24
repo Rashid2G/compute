@@ -496,7 +496,7 @@ func (f *Framework) ReserveMigrationTarget(ctx context.Context, migrationID, tar
 		if mig.IsDeleting() {
 			return fmt.Errorf("%w: migration %s", ErrResourceDeleting, migrationID)
 		}
-		if mig.Status.TargetNodeID != "" && IsActiveMigrationPhase(mig.Status.Phase) {
+		if mig.Status.TargetClaimID != "" && IsActiveMigrationPhase(mig.Status.Phase) {
 			return nil
 		}
 

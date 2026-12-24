@@ -182,6 +182,8 @@ func buildAgent(cfg config.NodeConfig, logger *slog.Logger, metrics *telemetry.C
 	var cniMgr *cni.Manager
 	if !cfg.NoCNI && os.Geteuid() == 0 {
 		m, err := cni.NewManager(cni.ManagerConfig{
+			StateDir:     cfg.StateDir,
+			NodeID:       nodeID,
 			DisableDNS:   cfg.NoDNS,
 			DNSUpstreams: cfg.DNSUpstreams,
 		})

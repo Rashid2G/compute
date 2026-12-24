@@ -76,6 +76,10 @@ func (a *Agent) resolveSandboxRuntime(ctx context.Context, sandboxID string) (cr
 	return nil, fmt.Errorf("%w: sandbox %s", cri.ErrNotFound, sandboxID)
 }
 
+const (
+	maxExecFrameChunkSize = 64 * 1024 // 64 KiB
+)
+
 func (a *Agent) handleExecStream(ctx context.Context, hdr nodelink.StreamHeader, stream net.Conn) {
 	defer stream.Close()
 
@@ -94,9 +98,48 @@ func (a *Agent) handleExecStream(ctx context.Context, hdr nodelink.StreamHeader,
 		Rows:    hdr.Rows,
 		Cols:    hdr.Cols,
 	}
-	if err := rt.ExecStream(ctx, hdr.SandboxID, spec, stream); err != nil && !errors.Is(err, io.EOF) {
-		_ = nodelink.WriteErrorFrame(stream, err.Error())
+
+	if !hdr.TTY {
+		var stdinBuf bytes.Buffer
+		for {
+			typ, payload, err := nodelink.ReadFrame(stream)
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				_ = nodelink.WriteErrorFrame(stream, fmt.Sprintf("read exec stdin frame: %v", err))
+				return
+			}
+			if typ == nodelink.FrameStdin {
+				if len(payload) == 0 {
+					break
+				}
+				_, _ = stdinBuf.Write(payload)
+			}
+		}
+		spec.Stdin = stdinBuf.Bytes()
+
+		res, err := rt.Exec(ctx, hdr.SandboxID, spec)
+		if err != nil {
+			_ = nodelink.WriteErrorFrame(stream, err.Error())
+			return
+		}
+		if err := writeChunkedFrames(stream, nodelink.FrameStdout, res.Stdout); err != nil {
+			return
+		}
+		if err := writeChunkedFrames(stream, nodelink.FrameStderr, res.Stderr); err != nil {
+			return
+		}
+		_ = nodelink.WriteExitFrame(stream, int32(res.ExitCode))
+		return
 	}
+
+	pipe := newNodelinkFramePipe(stream, nil)
+	if err := rt.ExecStream(ctx, hdr.SandboxID, spec, pipe); err != nil && !errors.Is(err, io.EOF) {
+		_ = pipe.writeError(err.Error())
+		return
+	}
+	_ = pipe.Close()
 }
 
 func (a *Agent) handleConsoleStream(ctx context.Context, hdr nodelink.StreamHeader, stream net.Conn) {
@@ -115,9 +158,120 @@ func (a *Agent) handleConsoleStream(ctx context.Context, hdr nodelink.StreamHead
 	if cols == 0 {
 		cols = 80
 	}
-	if err := rt.Console(ctx, hdr.SandboxID, rows, cols, stream); err != nil && !errors.Is(err, io.EOF) {
-		_ = nodelink.WriteErrorFrame(stream, err.Error())
+	pipe := newNodelinkFramePipe(stream, nil)
+	if err := rt.Console(ctx, hdr.SandboxID, rows, cols, pipe); err != nil && !errors.Is(err, io.EOF) {
+		_ = pipe.writeError(err.Error())
+		return
 	}
+	_ = pipe.Close()
+}
+
+func writeChunkedFrames(w io.Writer, typ nodelink.FrameType, data []byte) error {
+	for len(data) > 0 {
+		n := len(data)
+		if n > maxExecFrameChunkSize {
+			n = maxExecFrameChunkSize
+		}
+		if err := nodelink.WriteFrame(w, typ, data[:n]); err != nil {
+			return err
+		}
+		data = data[n:]
+	}
+	return nil
+}
+
+// nodelinkFramePipe adapts a nodelink binary framed net.Conn into a raw
+// io.ReadWriteCloser for TTY ExecStream and Console runtime sessions.
+type nodelinkFramePipe struct {
+	conn     net.Conn
+	onResize func(rows, cols uint16)
+
+	readMu  sync.Mutex
+	readBuf []byte
+
+	writeMu sync.Mutex
+	done    bool
+}
+
+func newNodelinkFramePipe(conn net.Conn, onResize func(rows, cols uint16)) *nodelinkFramePipe {
+	return &nodelinkFramePipe{
+		conn:     conn,
+		onResize: onResize,
+	}
+}
+
+func (p *nodelinkFramePipe) Read(dst []byte) (int, error) {
+	p.readMu.Lock()
+	defer p.readMu.Unlock()
+
+	if len(p.readBuf) > 0 {
+		n := copy(dst, p.readBuf)
+		p.readBuf = p.readBuf[n:]
+		return n, nil
+	}
+
+	for {
+		typ, payload, err := nodelink.ReadFrame(p.conn)
+		if err != nil {
+			return 0, err
+		}
+		switch typ {
+		case nodelink.FrameStdin:
+			if len(payload) == 0 {
+				return 0, io.EOF
+			}
+			n := copy(dst, payload)
+			if n < len(payload) {
+				p.readBuf = append(p.readBuf[:0], payload[n:]...)
+			}
+			return n, nil
+		case nodelink.FrameResize:
+			if p.onResize != nil {
+				if rows, cols, decErr := nodelink.DecodeResizePayload(payload); decErr == nil {
+					p.onResize(rows, cols)
+				}
+			}
+		case nodelink.FrameExit, nodelink.FrameError:
+			return 0, io.EOF
+		}
+	}
+}
+
+func (p *nodelinkFramePipe) Write(src []byte) (int, error) {
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+
+	if len(src) == 0 {
+		return 0, nil
+	}
+	if err := writeChunkedFrames(p.conn, nodelink.FrameStdout, src); err != nil {
+		return 0, err
+	}
+	return len(src), nil
+}
+
+func (p *nodelinkFramePipe) writeExit(code int32) error {
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	if p.done {
+		return nil
+	}
+	p.done = true
+	return nodelink.WriteExitFrame(p.conn, code)
+}
+
+func (p *nodelinkFramePipe) writeError(msg string) error {
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	if p.done {
+		return nil
+	}
+	p.done = true
+	return nodelink.WriteErrorFrame(p.conn, msg)
+}
+
+func (p *nodelinkFramePipe) Close() error {
+	return p.writeExit(0)
 }
 
 func (a *Agent) handleTunnelStream(ctx context.Context, hdr nodelink.StreamHeader, stream net.Conn) {
@@ -216,6 +370,11 @@ func (a *Agent) handleDiskTransferStream(ctx context.Context, hdr nodelink.Strea
 
 	case DiskTransferModePull:
 		srcPath := filepath.Join(sbxDir, "rootfs.ext4")
+		if _, statErr := os.Stat(srcPath); errors.Is(statErr, os.ErrNotExist) {
+			// OCI-backed container sandboxes (e.g. Podman) have no rootfs.ext4;
+			// return 0-byte clean EOF so container migrations succeed seamlessly.
+			return
+		}
 		if err := sendSparseDisk(ctx, stream, srcPath); err != nil {
 			a.Logger.Warn("nodeagent disk transfer send failed",
 				slog.String("sandbox_id", hdr.SandboxID),
@@ -417,6 +576,11 @@ func writeDiskTransferAck(w io.Writer, status byte, msg string) error {
 		return writeFull(w, []byte(msg))
 	}
 	return nil
+}
+
+// ReadDiskTransferAck reads the receiver's disk transfer ACK frame.
+func ReadDiskTransferAck(r io.Reader) error {
+	return readDiskTransferAck(r)
 }
 
 func readDiskTransferAck(r io.Reader) error {

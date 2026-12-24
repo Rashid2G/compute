@@ -31,10 +31,11 @@ import (
 type reconcileKind string
 
 const (
-	keySandbox  reconcileKind = "sandbox"
-	keyNetwork  reconcileKind = "network"
-	keyVolume   reconcileKind = "volume"
-	keyArtifact reconcileKind = "artifact"
+	keySandbox        reconcileKind = "sandbox"
+	keyNetwork        reconcileKind = "network"
+	keyVolume         reconcileKind = "volume"
+	keyVolumeSnapshot reconcileKind = "volume_snapshot"
+	keyArtifact       reconcileKind = "artifact"
 )
 
 type reconcileKey struct {
@@ -58,17 +59,18 @@ type Agent struct {
 	client   *nodelink.Client
 	queue    *store.WorkQueue[reconcileKey]
 
-	cacheMu      sync.RWMutex
-	sandboxes    map[string]model.Sandbox
-	networks     map[string]model.Network
-	endpoints    map[string]model.NetworkEndpoint
-	volumes      map[string]model.Volume
-	attachments  map[string]model.VolumeAttachment
-	portForwards map[string]model.PortForward
-	artifacts    map[string]model.Artifact
-	nodes        map[string]model.Node
-	selfNode     model.Node
-	lastRV       int64
+	cacheMu         sync.RWMutex
+	sandboxes       map[string]model.Sandbox
+	networks        map[string]model.Network
+	endpoints       map[string]model.NetworkEndpoint
+	volumes         map[string]model.Volume
+	volumeSnapshots map[string]model.VolumeSnapshot
+	attachments     map[string]model.VolumeAttachment
+	portForwards    map[string]model.PortForward
+	artifacts       map[string]model.Artifact
+	nodes           map[string]model.Node
+	selfNode        model.Node
+	lastRV          int64
 
 	// Node-local runtime bookkeeping.
 	localMu           sync.Mutex
@@ -105,6 +107,7 @@ func (a *Agent) ensureInit() {
 		a.networks = make(map[string]model.Network)
 		a.endpoints = make(map[string]model.NetworkEndpoint)
 		a.volumes = make(map[string]model.Volume)
+		a.volumeSnapshots = make(map[string]model.VolumeSnapshot)
 		a.attachments = make(map[string]model.VolumeAttachment)
 		a.portForwards = make(map[string]model.PortForward)
 		a.artifacts = make(map[string]model.Artifact)
@@ -260,6 +263,11 @@ func (a *Agent) buildNodeRegistration(ctx context.Context) model.Node {
 		labels[k] = v
 	}
 
+	wgPubKey := a.Config.WireGuardPubKey
+	if wgPubKey == "" && a.CNI != nil {
+		wgPubKey = a.CNI.WireGuardPublicKey()
+	}
+
 	return model.Node{
 		ObjectMeta: model.ObjectMeta{
 			ID:     a.Config.NodeID,
@@ -276,7 +284,7 @@ func (a *Agent) buildNodeRegistration(ctx context.Context) model.Node {
 			Allocatable:       allocVec,
 			ActualUsage:       usageVec,
 			Runtimes:          caps,
-			WireGuardPubKey:   a.Config.WireGuardPubKey,
+			WireGuardPubKey:   wgPubKey,
 			WireGuardEndpoint: a.Config.WireGuardEndpoint,
 			Arch:              runtime.GOARCH,
 			OS:                runtime.GOOS,
@@ -299,6 +307,7 @@ func (a *Agent) syncSnapshot(ctx context.Context) error {
 	a.networks = make(map[string]model.Network)
 	a.endpoints = make(map[string]model.NetworkEndpoint)
 	a.volumes = make(map[string]model.Volume)
+	a.volumeSnapshots = make(map[string]model.VolumeSnapshot)
 	a.attachments = make(map[string]model.VolumeAttachment)
 	a.portForwards = make(map[string]model.PortForward)
 	a.artifacts = make(map[string]model.Artifact)
@@ -337,6 +346,12 @@ func (a *Agent) syncSnapshot(ctx context.Context) error {
 				if json.Unmarshal(raw, &obj) == nil && obj.ID != "" {
 					a.volumes[obj.ID] = obj
 					enqueue = append(enqueue, reconcileKey{kind: keyVolume, id: obj.ID})
+				}
+			case model.KindVolumeSnapshot:
+				var obj model.VolumeSnapshot
+				if json.Unmarshal(raw, &obj) == nil && obj.ID != "" {
+					a.volumeSnapshots[obj.ID] = obj
+					enqueue = append(enqueue, reconcileKey{kind: keyVolumeSnapshot, id: obj.ID})
 				}
 			case model.KindVolumeAttachment:
 				var obj model.VolumeAttachment
@@ -530,6 +545,17 @@ func (a *Agent) applyWatchEvent(ev model.WatchEvent) {
 			}
 		}
 
+	case model.KindVolumeSnapshot:
+		if ev.Type == model.WatchEventDeleted {
+			delete(a.volumeSnapshots, ev.ObjectID)
+		} else {
+			var obj model.VolumeSnapshot
+			if json.Unmarshal(ev.Object, &obj) == nil && obj.ID != "" {
+				a.volumeSnapshots[obj.ID] = obj
+				enqueue = append(enqueue, reconcileKey{kind: keyVolumeSnapshot, id: obj.ID})
+			}
+		}
+
 	case model.KindVolumeAttachment:
 		if ev.Type == model.WatchEventDeleted {
 			if prev, ok := a.attachments[ev.ObjectID]; ok && prev.Spec.SandboxID != "" {
@@ -631,6 +657,12 @@ func (a *Agent) reportActualUsage(ctx context.Context) {
 	nextStatus.Capacity = capVec
 	nextStatus.Allocatable = allocVec
 	nextStatus.ActualUsage = usageVec
+	if nextStatus.WireGuardPubKey == "" && a.CNI != nil {
+		nextStatus.WireGuardPubKey = a.CNI.WireGuardPublicKey()
+	}
+	if nextStatus.WireGuardEndpoint == "" && a.Config.WireGuardEndpoint != "" {
+		nextStatus.WireGuardEndpoint = a.Config.WireGuardEndpoint
+	}
 	// Explicitly preserve nextStatus.Allocated untouched from self.Status.Allocated.
 
 	newRV, err := a.client.ReportStatus(ctx, model.KindNode, a.Config.NodeID, self.ResourceVersion, nextStatus, nextStatus.Phase)

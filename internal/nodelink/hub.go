@@ -749,6 +749,15 @@ func (h *Hub) authorizeNodeMutation(ctx context.Context, nodeID string, kind mod
 			return fmt.Errorf("%w: volume attachment %s is not on node %s", ErrUnauthorized, id, nodeID)
 		}
 		return nil
+	case model.KindVolumeSnapshot:
+		var snap model.VolumeSnapshot
+		if err := h.store.Get(ctx, model.KindVolumeSnapshot, id, &snap); err != nil {
+			return err
+		}
+		if snap.Spec.NodeID != "" && snap.Spec.NodeID != nodeID {
+			return fmt.Errorf("%w: volume snapshot %s is not on node %s", ErrUnauthorized, id, nodeID)
+		}
+		return nil
 	case model.KindPortForward:
 		var pf model.PortForward
 		if err := h.store.Get(ctx, model.KindPortForward, id, &pf); err != nil {
@@ -988,11 +997,10 @@ func (t *trackedConn) Close() error {
 
 func isNodeScopedKind(kind model.ObjectKind) bool {
 	switch kind {
-	case model.KindNode,
-		model.KindSandbox,
-		model.KindNetworkEndpoint,
+	case model.KindSandbox,
 		model.KindVolume,
 		model.KindVolumeAttachment,
+		model.KindVolumeSnapshot,
 		model.KindPortForward:
 		return true
 	default:

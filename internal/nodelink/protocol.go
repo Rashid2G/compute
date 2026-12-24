@@ -361,6 +361,7 @@ func DefaultNodeWatchKinds() []model.ObjectKind {
 		model.KindNetworkEndpoint,
 		model.KindVolume,
 		model.KindVolumeAttachment,
+		model.KindVolumeSnapshot,
 		model.KindPortForward,
 		model.KindArtifact,
 	}

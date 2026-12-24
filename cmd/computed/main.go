@@ -215,18 +215,63 @@ func run(ctx context.Context, cfg config.ControlPlaneConfig, onReady func(addr s
 	ctrlMgr := controller.NewManager(st, metrics, logger, controller.ManagerOptions{
 		Migration: migration.Options{
 			TransferFunc: func(ctx context.Context, mig *model.Migration, sbx *model.Sandbox) (int64, error) {
-				stream, err := hub.OpenDiskTransfer(ctx, sbx.Binding.NodeID, nodelink.StreamHeader{
+				targetNodeID := mig.Status.TargetNodeID
+				if targetNodeID == "" {
+					targetNodeID = mig.Spec.TargetNodeID
+				}
+				srcStream, err := hub.OpenDiskTransfer(ctx, sbx.Binding.NodeID, nodelink.StreamHeader{
 					Type:        nodelink.StreamDiskTransfer,
 					SandboxID:   sbx.ID,
 					MigrationID: mig.ID,
-					TargetIP:    mig.Spec.TargetNodeID,
+					TargetIP:    targetNodeID,
 				})
 				if err != nil {
 					return 0, err
 				}
-				defer func() { _ = stream.Close() }()
-				n, err := io.Copy(io.Discard, stream)
-				return n, err
+				defer func() { _ = srcStream.Close() }()
+
+				if _, err := srcStream.Write([]byte{nodeagent.DiskTransferModePull}); err != nil {
+					return 0, fmt.Errorf("request disk pull from %s: %w", sbx.Binding.NodeID, err)
+				}
+
+				// Peek initial bytes: 0-byte clean EOF indicates an OCI/container sandbox with no rootfs.ext4.
+				firstBuf := make([]byte, 32*1024)
+				nFirst, readErr := srcStream.Read(firstBuf)
+				if nFirst == 0 && errors.Is(readErr, io.EOF) {
+					return 0, nil
+				}
+				if readErr != nil && !errors.Is(readErr, io.EOF) {
+					return 0, fmt.Errorf("read disk stream from %s: %w", sbx.Binding.NodeID, readErr)
+				}
+
+				dstStream, err := hub.OpenDiskTransfer(ctx, targetNodeID, nodelink.StreamHeader{
+					Type:        nodelink.StreamDiskTransfer,
+					SandboxID:   sbx.ID,
+					MigrationID: mig.ID,
+				})
+				if err != nil {
+					return 0, fmt.Errorf("open disk push stream to %s: %w", targetNodeID, err)
+				}
+				defer func() { _ = dstStream.Close() }()
+
+				if _, err := dstStream.Write([]byte{nodeagent.DiskTransferModePush}); err != nil {
+					return 0, fmt.Errorf("write disk push mode to %s: %w", targetNodeID, err)
+				}
+				if _, err := dstStream.Write(firstBuf[:nFirst]); err != nil {
+					return 0, fmt.Errorf("relay disk preamble to %s: %w", targetNodeID, err)
+				}
+				total := int64(nFirst)
+				if !errors.Is(readErr, io.EOF) {
+					copied, err := io.Copy(dstStream, srcStream)
+					total += copied
+					if err != nil {
+						return total, fmt.Errorf("relay disk stream to %s: %w", targetNodeID, err)
+					}
+				}
+				if err := nodeagent.ReadDiskTransferAck(dstStream); err != nil {
+					return total, fmt.Errorf("target %s disk transfer ack: %w", targetNodeID, err)
+				}
+				return total, nil
 			},
 		},
 	})
@@ -425,6 +470,8 @@ func buildEmbeddedNodeAgent(cfg config.ControlPlaneConfig, nodeID string, conn n
 	privileged := os.Geteuid() == 0 && !cfg.NoHostNet && !cfg.Node.NoCNI
 	if privileged {
 		m, err := cni.NewManager(cni.ManagerConfig{
+			StateDir:     stateDir,
+			NodeID:       nodeID,
 			DisableDNS:   cfg.Node.NoDNS,
 			DNSUpstreams: cfg.Node.DNSUpstreams,
 		})

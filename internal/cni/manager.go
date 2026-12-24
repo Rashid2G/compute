@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -38,15 +40,20 @@ type DesiredState struct {
 
 // ManagerConfig configures a CNI Manager.
 type ManagerConfig struct {
-	Netlink      NetlinkClient
-	Firewall     Firewall
-	WireGuard    *WireGuardManager
-	BridgeDNS    *BridgeDNSManager
-	DisableDNS   bool
-	FlushOnClose bool
-	DNSUpstreams []string
-	DNSPort      int
-	DNSEphemeral bool
+	StateDir            string
+	NodeID              string
+	Netlink             NetlinkClient
+	Firewall            Firewall
+	WireGuard           *WireGuardManager
+	WireGuardBackend    WireGuardBackend
+	WireGuardListenPort int
+	DisableWireGuard    bool
+	BridgeDNS           *BridgeDNSManager
+	DisableDNS          bool
+	FlushOnClose        bool
+	DNSUpstreams        []string
+	DNSPort             int
+	DNSEphemeral        bool
 }
 
 // Manager coordinates netlink bridges/TAPs/veths, atomic nftables policy,
@@ -78,6 +85,26 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 			return nil, err
 		}
 	}
+	wgMgr := cfg.WireGuard
+	if wgMgr == nil && !cfg.DisableWireGuard && (runtime.GOOS == "linux" || cfg.WireGuardBackend != nil) &&
+		(strings.TrimSpace(cfg.StateDir) != "" || strings.TrimSpace(cfg.NodeID) != "") {
+		var keyPath string
+		if strings.TrimSpace(cfg.StateDir) != "" {
+			keyPath = filepath.Join(strings.TrimSpace(cfg.StateDir), "wireguard.key")
+		}
+		privKey, _, err := LoadOrGenerateWireGuardKey(keyPath)
+		if err != nil {
+			return nil, err
+		}
+		wgMgr, err = NewWireGuardManager(WireGuardConfig{
+			AddressCIDR: WireGuardMeshIP(cfg.NodeID),
+			ListenPort:  cfg.WireGuardListenPort,
+			PrivateKey:  privKey,
+		}, cfg.WireGuardBackend)
+		if err != nil {
+			return nil, err
+		}
+	}
 	dnsMgr := cfg.BridgeDNS
 	if dnsMgr == nil && !cfg.DisableDNS {
 		dnsMgr = NewBridgeDNSManager(cfg.DNSPort, cfg.DNSEphemeral, cfg.DNSUpstreams)
@@ -85,7 +112,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	return &Manager{
 		netlink:        nl,
 		firewall:       fw,
-		wireguard:      cfg.WireGuard,
+		wireguard:      wgMgr,
 		bridgeDNS:      dnsMgr,
 		disableDNS:     cfg.DisableDNS,
 		flushOnClose:   cfg.FlushOnClose,
@@ -227,14 +254,12 @@ func (m *Manager) Reconcile(ctx context.Context, desired DesiredState) error {
 		}
 	}
 
-	// 3. Reconcile WireGuard mesh if configured.
+	// 3. Reconcile WireGuard mesh if configured (bring up wg-compute even with 0 peers).
 	wgIface := WireGuardInterfaceName
 	if m.wireguard != nil {
 		wgIface = m.wireguard.InterfaceName()
-		if len(desired.WireGuardPeers) > 0 {
-			if err := m.wireguard.EnsureInterface(); err != nil {
-				return err
-			}
+		if err := m.wireguard.EnsureInterface(); err != nil {
+			return err
 		}
 		if err := m.wireguard.ReconcilePeers(desired.WireGuardPeers); err != nil {
 			return err
@@ -286,6 +311,24 @@ func (m *Manager) HostInterface(sandboxID string) (string, bool) {
 	defer m.mu.Unlock()
 	name, ok := m.managedIfaces[sandboxID]
 	return name, ok
+}
+
+// WireGuardPublicKey returns this node's base64-encoded WireGuard public key,
+// or an empty string if WireGuard is not configured.
+func (m *Manager) WireGuardPublicKey() string {
+	if m == nil || m.wireguard == nil {
+		return ""
+	}
+	return m.wireguard.PublicKey()
+}
+
+// WireGuardMeshCIDR returns this node's configured WireGuard mesh CIDR,
+// or an empty string if WireGuard is not configured.
+func (m *Manager) WireGuardMeshCIDR() string {
+	if m == nil || m.wireguard == nil {
+		return ""
+	}
+	return m.wireguard.AddressCIDR()
 }
 
 // Close stops all BridgeDNS responders, closes WireGuard route state, and

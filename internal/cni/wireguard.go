@@ -2,10 +2,13 @@ package cni
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -125,6 +128,52 @@ func ValidateWireGuardKey(key string) error {
 	return nil
 }
 
+// WireGuardMeshIP derives a deterministic mesh interface address in 10.244.0.0/16
+// (10.244.<h1%250+1>.<h2%250+1>/16) from nodeID.
+func WireGuardMeshIP(nodeID string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(nodeID)))
+	return fmt.Sprintf("10.244.%d.%d/16", int(sum[0])%250+1, int(sum[1])%250+1)
+}
+
+// WireGuardMeshHostCIDR returns the peer AllowedIPs /32 CIDR corresponding to
+// WireGuardMeshIP(nodeID).
+func WireGuardMeshHostCIDR(nodeID string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(nodeID)))
+	return fmt.Sprintf("10.244.%d.%d/32", int(sum[0])%250+1, int(sum[1])%250+1)
+}
+
+// LoadOrGenerateWireGuardKey loads a persisted Curve25519 WireGuard private key
+// from path, or generates and atomically persists a new one with 0600 permissions.
+func LoadOrGenerateWireGuardKey(path string) (privateKey, publicKey string, err error) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return GenerateWireGuardKeyPair()
+	}
+	if raw, readErr := os.ReadFile(path); readErr == nil {
+		priv := strings.TrimSpace(string(raw))
+		if pub, pubErr := WireGuardPublicKey(priv); pubErr == nil {
+			return priv, pub, nil
+		}
+	}
+
+	priv, pub, err := GenerateWireGuardKeyPair()
+	if err != nil {
+		return "", "", err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		return "", "", fmt.Errorf("cni: create wireguard key dir: %w", err)
+	}
+	tmpPath := path + ".tmp"
+	if err := os.WriteFile(tmpPath, []byte(priv+"\n"), 0o600); err != nil {
+		return "", "", fmt.Errorf("cni: write wireguard key: %w", err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", "", fmt.Errorf("cni: persist wireguard key: %w", err)
+	}
+	return priv, pub, nil
+}
+
 // WireGuardManager manages the wg-compute mesh interface, peer reconciliation
 // with endpoint roaming, and kernel routes for remote node overlay subnets.
 type WireGuardManager struct {
@@ -173,6 +222,11 @@ func (m *WireGuardManager) PublicKey() string {
 // InterfaceName returns the managed WireGuard interface name.
 func (m *WireGuardManager) InterfaceName() string {
 	return m.cfg.InterfaceName
+}
+
+// AddressCIDR returns the configured mesh interface CIDR (e.g. 10.244.x.y/16).
+func (m *WireGuardManager) AddressCIDR() string {
+	return m.cfg.AddressCIDR
 }
 
 // EnsureInterface ensures wg-compute exists with the configured address, MTU,

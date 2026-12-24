@@ -37,6 +37,8 @@ func (a *Agent) reconcileKey(ctx context.Context, key reconcileKey) error {
 		return a.reconcileNetwork(ctx)
 	case keyVolume:
 		return a.reconcileVolume(ctx, key.id)
+	case keyVolumeSnapshot:
+		return a.reconcileVolumeSnapshot(ctx, key.id)
 	case keyArtifact:
 		return a.reconcileArtifact(ctx, key.id)
 	default:
@@ -262,6 +264,13 @@ func (a *Agent) convergeSandboxRunning(ctx context.Context, sbx model.Sandbox, r
 			_ = a.reportSandboxStatus(ctx, sbx, status)
 			return netErr
 		}
+		_, status.Endpoints = a.buildSandboxNetworkAttachment(sbx.ID)
+		model.SetCondition(&status.Conditions, model.Condition{
+			Type:               condNetworkReady,
+			Status:             model.ConditionTrue,
+			Reason:             "Configured",
+			ObservedGeneration: gen,
+		})
 	}
 
 	model.SetCondition(&status.Conditions, model.Condition{
@@ -629,10 +638,9 @@ func (a *Agent) reconcileNetwork(ctx context.Context) error {
 		if strings.TrimSpace(node.Status.WireGuardPubKey) == "" {
 			continue
 		}
-		allowed := remoteAllowedByNode[node.ID]
-		if len(allowed) == 0 && strings.TrimSpace(node.Status.WireGuardEndpoint) == "" {
-			continue
-		}
+		allowed := make([]string, 0, 1+len(remoteAllowedByNode[node.ID]))
+		allowed = append(allowed, cni.WireGuardMeshHostCIDR(node.ID))
+		allowed = append(allowed, remoteAllowedByNode[node.ID]...)
 		wgPeers = append(wgPeers, cni.WireGuardPeer{
 			NodeID:     node.ID,
 			PublicKey:  node.Status.WireGuardPubKey,
@@ -641,6 +649,19 @@ func (a *Agent) reconcileNetwork(ctx context.Context) error {
 		})
 	}
 	a.cacheMu.RUnlock()
+
+	// Resolve live container netns PIDs for local Podman endpoints outside cacheMu.
+	if a.CRI != nil {
+		if podmanRT, ok := a.CRI.Get(model.RuntimePodman); ok {
+			for i := range localEndpoints {
+				if localEndpoints[i].Runtime == model.RuntimePodman {
+					if st, err := podmanRT.Status(ctx, localEndpoints[i].SandboxID); err == nil && st.PID > 0 {
+						localEndpoints[i].NetnsPID = st.PID
+					}
+				}
+			}
+		}
+	}
 
 	desired := cni.DesiredState{
 		NodeID:          a.Config.NodeID,
@@ -765,6 +786,80 @@ func (a *Agent) ensureVolumeLocal(ctx context.Context, vol model.Volume) (string
 		}
 	}
 	return drv.Create(ctx, vol.ID, vol.Spec.SizeMB)
+}
+
+func (a *Agent) reconcileVolumeSnapshot(ctx context.Context, snapID string) error {
+	if a.Volumes == nil {
+		return nil
+	}
+
+	a.cacheMu.RLock()
+	snap, ok := a.volumeSnapshots[snapID]
+	var vol model.Volume
+	var hasVol bool
+	if ok && snap.Spec.VolumeID != "" {
+		vol, hasVol = a.volumes[snap.Spec.VolumeID]
+	}
+	a.cacheMu.RUnlock()
+
+	if !ok || snap.IsDeleting() {
+		return nil
+	}
+	if snap.Spec.NodeID != a.Config.NodeID {
+		return nil
+	}
+	if snap.Status.Phase == "Ready" {
+		return nil
+	}
+
+	var drv csi.VolumeDriver
+	var err error
+	if hasVol {
+		drv, err = a.volumeDriverFor(vol)
+	} else {
+		drv, err = a.Volumes.DriverForClass("")
+	}
+	if err != nil {
+		return fmt.Errorf("resolve volume driver for snapshot %s: %w", snap.ID, err)
+	}
+
+	meta, err := drv.Snapshot(ctx, snap.Spec.VolumeID, snap.ID)
+	if err != nil {
+		return fmt.Errorf("snapshot volume %s (%s): %w", snap.Spec.VolumeID, snap.ID, err)
+	}
+
+	sizeMB := (meta.SizeBytes + (1024*1024 - 1)) / (1024 * 1024)
+	if meta.SizeBytes > 0 && sizeMB == 0 {
+		sizeMB = 1
+	}
+
+	next := snap.Status
+	next.Phase = "Ready"
+	next.SizeMB = sizeMB
+	next.Digest = meta.Digest
+	model.SetCondition(&next.Conditions, model.Condition{
+		Type:               condStorageReady,
+		Status:             model.ConditionTrue,
+		Reason:             "Ready",
+		ObservedGeneration: snap.Generation,
+	})
+
+	newRV, err := a.client.ReportStatus(ctx, model.KindVolumeSnapshot, snap.ID, snap.ResourceVersion, next, next.Phase)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		return fmt.Errorf("report volume snapshot %s status: %w", snap.ID, err)
+	}
+
+	a.cacheMu.Lock()
+	if cur, exists := a.volumeSnapshots[snap.ID]; exists && cur.ResourceVersion == snap.ResourceVersion {
+		cur.ResourceVersion = newRV
+		cur.Status = next
+		a.volumeSnapshots[snap.ID] = cur
+	}
+	a.cacheMu.Unlock()
+	return nil
 }
 
 func (a *Agent) reconcileArtifact(_ context.Context, _ string) error {

@@ -744,3 +744,56 @@ func TestManagerReconcileAndClose(t *testing.T) {
 		t.Fatalf("expected FlushTable on Close, flushed=%d", fw.flushed)
 	}
 }
+
+func TestManagerAutoWireGuardKeyPersistenceAndZeroPeers(t *testing.T) {
+	stateDir := t.TempDir()
+	nl := newFakeNetlink()
+	fw := &fakeFirewall{}
+	wgBackend := &fakeWGBackend{}
+
+	mgr1, err := NewManager(ManagerConfig{
+		StateDir:         stateDir,
+		NodeID:           "nod_alpha",
+		Netlink:          nl,
+		Firewall:         fw,
+		WireGuardBackend: wgBackend,
+		DisableDNS:       true,
+	})
+	if err != nil {
+		t.Fatalf("NewManager(1): %v", err)
+	}
+	pub1 := mgr1.WireGuardPublicKey()
+	if pub1 == "" {
+		t.Fatal("expected auto-generated WireGuardPublicKey")
+	}
+	if got, want := mgr1.WireGuardMeshCIDR(), WireGuardMeshIP("nod_alpha"); got != want {
+		t.Fatalf("WireGuardMeshCIDR = %q, want %q", got, want)
+	}
+	if !strings.HasPrefix(mgr1.WireGuardMeshCIDR(), "10.244.") || !strings.HasSuffix(mgr1.WireGuardMeshCIDR(), "/16") {
+		t.Fatalf("unexpected mesh CIDR format: %q", mgr1.WireGuardMeshCIDR())
+	}
+
+	// Reconcile with 0 peers must still bring up wg-compute.
+	if err := mgr1.Reconcile(context.Background(), DesiredState{NodeID: "nod_alpha"}); err != nil {
+		t.Fatalf("Reconcile(0 peers): %v", err)
+	}
+	if wgBackend.ensured != 1 {
+		t.Fatalf("expected EnsureDevice called with 0 peers, got %d", wgBackend.ensured)
+	}
+
+	// Second manager with the same StateDir must reload the persisted keypair.
+	mgr2, err := NewManager(ManagerConfig{
+		StateDir:         stateDir,
+		NodeID:           "nod_alpha",
+		Netlink:          newFakeNetlink(),
+		Firewall:         &fakeFirewall{},
+		WireGuardBackend: &fakeWGBackend{},
+		DisableDNS:       true,
+	})
+	if err != nil {
+		t.Fatalf("NewManager(2): %v", err)
+	}
+	if mgr2.WireGuardPublicKey() != pub1 {
+		t.Fatalf("persisted WireGuardPublicKey mismatch: got %q want %q", mgr2.WireGuardPublicKey(), pub1)
+	}
+}

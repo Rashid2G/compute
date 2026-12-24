@@ -76,6 +76,13 @@ func (defaultNetlinkClient) EnsureBridge(vni uint32, gatewayCIDR string, mtu int
 		return "", fmt.Errorf("cni: bring bridge %s up: %w", brName, err)
 	}
 
+	// Enable proxy_arp on the bridge so sandboxes in a shared subnet can reach
+	// remote peers across the WireGuard overlay via host /32 routes.
+	proxyARPPath := filepath.Join("/proc/sys/net/ipv4/conf", brName, "proxy_arp")
+	if _, statErr := os.Stat(proxyARPPath); statErr == nil {
+		_ = os.WriteFile(proxyARPPath, []byte("1\n"), 0o644)
+	}
+
 	return brName, nil
 }
 
@@ -178,6 +185,23 @@ func (c defaultNetlinkClient) EnsureVethPair(sandboxID, bridgeName string, netns
 		mtu = DefaultBridgeMTU
 	}
 
+	targetNS, err := netns.GetFromPid(netnsPID)
+	if err != nil {
+		return "", fmt.Errorf("cni: open netns for pid %d: %w", netnsPID, err)
+	}
+	defer targetNS.Close()
+
+	// Idempotency fast-path: if hostVeth already exists, is attached to bridge and UP,
+	// and the container netns already has eth0 UP with the expected IP, leave it intact.
+	if existing, lookupErr := netlink.LinkByName(hostVeth); lookupErr == nil {
+		if existing.Attrs() != nil &&
+			existing.Attrs().MasterIndex == bridge.Attrs().Index &&
+			existing.Attrs().Flags&net.FlagUp != 0 &&
+			containerHasConfiguredEth0(targetNS, addr) {
+			return hostVeth, nil
+		}
+	}
+
 	// Remove any stale host-side veth with the same name so recreation is clean.
 	_ = c.DeleteInterface(hostVeth)
 
@@ -218,12 +242,6 @@ func (c defaultNetlinkClient) EnsureVethPair(sandboxID, bridgeName string, netns
 		return "", fmt.Errorf("cni: lookup peer veth %s: %w", tmpPeer, err)
 	}
 
-	targetNS, err := netns.GetFromPid(netnsPID)
-	if err != nil {
-		return "", fmt.Errorf("cni: open netns for pid %d: %w", netnsPID, err)
-	}
-	defer targetNS.Close()
-
 	if err := netlink.LinkSetNsFd(peerLink, int(targetNS)); err != nil {
 		return "", fmt.Errorf("cni: move peer %s into pid %d netns: %w", tmpPeer, netnsPID, err)
 	}
@@ -234,6 +252,48 @@ func (c defaultNetlinkClient) EnsureVethPair(sandboxID, bridgeName string, netns
 
 	cleanup = false
 	return hostVeth, nil
+}
+
+func containerHasConfiguredEth0(targetNS netns.NsHandle, wantAddr *netlink.Addr) bool {
+	okCh := make(chan bool, 1)
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+
+		origNS, err := netns.Get()
+		if err != nil {
+			okCh <- false
+			return
+		}
+		defer func() {
+			_ = netns.Set(origNS)
+			_ = origNS.Close()
+		}()
+
+		if err := netns.Set(targetNS); err != nil {
+			okCh <- false
+			return
+		}
+
+		eth0, err := netlink.LinkByName("eth0")
+		if err != nil || eth0.Attrs() == nil || eth0.Attrs().Flags&net.FlagUp == 0 {
+			okCh <- false
+			return
+		}
+		addrs, err := netlink.AddrList(eth0, netlink.FAMILY_V4)
+		if err != nil {
+			okCh <- false
+			return
+		}
+		for _, a := range addrs {
+			if a.IP != nil && wantAddr.IP != nil && a.IP.Equal(wantAddr.IP) {
+				okCh <- true
+				return
+			}
+		}
+		okCh <- false
+	}()
+	return <-okCh
 }
 
 func configureContainerNetns(targetNS netns.NsHandle, tmpPeer string, addr *netlink.Addr, gwIP net.IP, hwAddr net.HardwareAddr, mtu int) error {
@@ -255,6 +315,11 @@ func configureContainerNetns(targetNS netns.NsHandle, tmpPeer string, addr *netl
 		if err := netns.Set(targetNS); err != nil {
 			errCh <- fmt.Errorf("cni: enter container netns: %w", err)
 			return
+		}
+
+		// Clean any stale eth0 inside container netns before renaming tmpPeer.
+		if oldEth0, oldErr := netlink.LinkByName("eth0"); oldErr == nil {
+			_ = netlink.LinkDel(oldEth0)
 		}
 
 		peer, err := netlink.LinkByName(tmpPeer)
