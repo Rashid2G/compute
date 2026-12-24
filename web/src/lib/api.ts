@@ -6,6 +6,10 @@ import type {
   ArtifactList,
   AttachVolumeRequest,
   AuditEventList,
+  BulkCreateSandboxesRequest,
+  BulkCreateSandboxesResponse,
+  BulkSandboxActionRequest,
+  BulkSandboxActionResponse,
   ClusterOverview,
   CreateAPIKeyRequest,
   CreateAPIKeyResponse,
@@ -329,6 +333,22 @@ export const api = {
   },
   createSandbox(payload: CreateSandboxRequest): Promise<Sandbox> {
     return request<Sandbox>('/api/v1/sandboxes', {
+      method: 'POST',
+      body: jsonBody(payload),
+    });
+  },
+  bulkCreateSandboxes(
+    payload: BulkCreateSandboxesRequest,
+  ): Promise<BulkCreateSandboxesResponse> {
+    return request<BulkCreateSandboxesResponse>('/api/v1/sandboxes/bulk', {
+      method: 'POST',
+      body: jsonBody(payload),
+    });
+  },
+  bulkSandboxAction(
+    payload: BulkSandboxActionRequest,
+  ): Promise<BulkSandboxActionResponse> {
+    return request<BulkSandboxActionResponse>('/api/v1/sandboxes/bulk-action', {
       method: 'POST',
       body: jsonBody(payload),
     });

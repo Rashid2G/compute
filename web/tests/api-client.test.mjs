@@ -8,6 +8,8 @@ const API_TS = path.join(WEB_DIR, 'src', 'lib', 'api.ts');
 const TYPES_TS = path.join(WEB_DIR, 'src', 'lib', 'types.ts');
 const HOOK_TS = path.join(WEB_DIR, 'src', 'hooks', 'use-cluster.ts');
 const CONSOLE_TSX = path.join(WEB_DIR, 'src', 'components', 'sandbox-console-dialog.tsx');
+const DETAIL_DRAWER_TSX = path.join(WEB_DIR, 'src', 'components', 'sandbox-detail-drawer.tsx');
+const SANDBOXES_TSX = path.join(WEB_DIR, 'src', 'pages', 'sandboxes.tsx');
 const NODES_TSX = path.join(WEB_DIR, 'src', 'pages', 'nodes.tsx');
 
 test('types.ts re-exports generated declarative types', async () => {
@@ -37,6 +39,8 @@ test('api.ts exposes all declarative /api/v1/ endpoints and compute_token storag
     'listNodeTokens(',
     'listSandboxes(',
     'createSandbox(',
+    'bulkCreateSandboxes(',
+    'bulkSandboxAction(',
     'getSandbox(',
     'deleteSandbox(',
     'startSandbox(',
@@ -111,8 +115,43 @@ test('console dialog sends PTY resize frames over WebSocket', async () => {
   assert.ok(src.includes('JSON.stringify(msg)'));
 });
 
-test('nodes page renders compute-worker join command template', async () => {
+test('nodes page renders kubeadm compute cluster join and compute-worker commands', async () => {
   const src = await fs.readFile(NODES_TSX, 'utf8');
+  assert.ok(src.includes('compute cluster join'));
   assert.ok(src.includes('compute-worker --server'));
   assert.ok(src.includes('--token'));
+});
+
+test('sandboxes page supports bulk create, bulk actions, runtime cards, and detail drawer', async () => {
+  const src = await fs.readFile(SANDBOXES_TSX, 'utf8');
+  assert.ok(src.includes('api.bulkCreateSandboxes('));
+  assert.ok(src.includes('api.bulkSandboxAction('));
+  assert.ok(src.includes('Select all sandboxes'));
+  assert.ok(src.includes('Bulk sandbox actions'));
+  assert.ok(src.includes('Start All'));
+  assert.ok(src.includes('Stop All'));
+  assert.ok(src.includes('Pause All'));
+  assert.ok(src.includes('Resume All'));
+  assert.ok(src.includes('Delete All'));
+  assert.ok(src.includes('Firecracker MicroVM'));
+  assert.ok(src.includes('QEMU Full VM'));
+  assert.ok(src.includes('Podman Container'));
+  assert.ok(src.includes('docker.io/library/alpine:3.20'));
+  assert.ok(src.includes('SandboxDetailDrawer'));
+});
+
+test('sandbox detail drawer renders conditions timeline and quick exec runner', async () => {
+  const src = await fs.readFile(DETAIL_DRAWER_TSX, 'utf8');
+  for (const cond of [
+    'Scheduled',
+    'ArtifactReady',
+    'StorageReady',
+    'NetworkReady',
+    'RuntimeReady',
+    'GuestAgentReady',
+  ]) {
+    assert.ok(src.includes(cond), `detail drawer missing condition: ${cond}`);
+  }
+  assert.ok(src.includes('api.execSandbox('));
+  assert.ok(src.includes('Open Interactive Terminal'));
 });

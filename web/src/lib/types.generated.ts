@@ -852,6 +852,41 @@ export interface CreateSandboxRequest {
   spec: SandboxSpec;
 }
 
+// BulkItemError reports a per-item failure within a bulk operation.
+export interface BulkItemError {
+  id?: string;
+  name?: string;
+  error: string;
+}
+
+// BulkCreateSandboxesRequest creates multiple declarative Sandboxes named <name_prefix>-1 .. <name_prefix>-<count>.
+export interface BulkCreateSandboxesRequest {
+  name_prefix: string;
+  count: number;
+  labels?: Record<string, string>;
+  annotations?: Record<string, string>;
+  spec: SandboxSpec;
+}
+
+// BulkCreateSandboxesResponse returns created Sandboxes and any per-item errors.
+export interface BulkCreateSandboxesResponse {
+  created: Sandbox[];
+  errors?: BulkItemError[];
+}
+
+// BulkSandboxActionRequest applies a lifecycle action to multiple Sandboxes.
+export interface BulkSandboxActionRequest {
+  action: string;
+  sandbox_ids: string[];
+}
+
+// BulkSandboxActionResponse returns the succeeded Sandbox IDs and any per-item errors.
+export interface BulkSandboxActionResponse {
+  action: string;
+  succeeded: string[];
+  errors?: BulkItemError[];
+}
+
 // UpdateSandboxRequest patches metadata or spec of an existing Sandbox.
 export interface UpdateSandboxRequest {
   name?: string | null;

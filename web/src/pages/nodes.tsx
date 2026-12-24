@@ -324,6 +324,9 @@ function GenerateJoinTokenDialog({
 
   const serverOrigin =
     typeof window !== 'undefined' ? window.location.origin : 'https://localhost:8080';
+  const kubeadmJoinCommand = result
+    ? `compute cluster join ${serverOrigin} --token ${result.secret}`
+    : '';
   const joinCommand = result
     ? `compute-worker --server ${serverOrigin} --token ${result.secret}`
     : '';
@@ -367,7 +370,14 @@ function GenerateJoinTokenDialog({
         {result ? (
           <div className="space-y-3">
             <div className="space-y-1.5">
-              <Label>Join command</Label>
+              <Label>Quick join (kubeadm-style)</Label>
+              <div className="flex items-start gap-2 rounded-md border border-primary/30 bg-primary/5 p-3">
+                <code className="flex-1 break-all font-mono text-xs">{kubeadmJoinCommand}</code>
+                <CopyButton value={kubeadmJoinCommand} />
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              <Label>Standalone worker</Label>
               <div className="flex items-start gap-2 rounded-md border border-border bg-muted/50 p-3">
                 <code className="flex-1 break-all font-mono text-xs">{joinCommand}</code>
                 <CopyButton value={joinCommand} />

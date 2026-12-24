@@ -1,6 +1,8 @@
 import { useMemo, useState, type FormEvent } from 'react';
 import {
+  Box,
   Cpu,
+  Flame,
   HardDrive,
   Layers,
   Loader2,
@@ -11,9 +13,11 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Server,
   Square,
   Terminal,
   Trash2,
+  X,
 } from 'lucide-react';
 import { toast } from 'sonner';
 
@@ -29,6 +33,7 @@ import {
 } from '@/components/ui/alert-dialog';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
+import { Checkbox } from '@/components/ui/checkbox';
 import {
   Dialog,
   DialogContent,
@@ -57,6 +62,7 @@ import {
 } from '@/components/ui/table';
 import { EmptyState } from '@/components/empty-state';
 import { SandboxConsoleDialog } from '@/components/sandbox-console-dialog';
+import { SandboxDetailDrawer } from '@/components/sandbox-detail-drawer';
 import { StatCard } from '@/components/stat-card';
 import { RuntimeBadge, StatusBadge } from '@/components/status-badge';
 import { api, errorMessage } from '@/lib/api';
@@ -68,6 +74,49 @@ import type {
   Sandbox,
   Volume,
 } from '@/lib/types';
+
+type BulkActionKind = 'start' | 'stop' | 'pause' | 'resume' | 'delete';
+
+const RUNTIME_PRESETS: Record<
+  RuntimeKind,
+  {
+    title: string;
+    subtitle: string;
+    icon: typeof Flame;
+    image_ref: string;
+    vcpus: string;
+    memoryMB: string;
+    diskMB: string;
+  }
+> = {
+  firecracker: {
+    title: 'Firecracker MicroVM',
+    subtitle: 'Fast KVM microVM',
+    icon: Flame,
+    image_ref: 'ubuntu-24.04',
+    vcpus: '2',
+    memoryMB: '1024',
+    diskMB: '8192',
+  },
+  qemu: {
+    title: 'QEMU Full VM',
+    subtitle: 'Full virtualization',
+    icon: Server,
+    image_ref: 'ubuntu-24.04',
+    vcpus: '2',
+    memoryMB: '2048',
+    diskMB: '10240',
+  },
+  podman: {
+    title: 'Podman Container',
+    subtitle: 'Lightweight OCI',
+    icon: Box,
+    image_ref: 'docker.io/library/alpine:3.20',
+    vcpus: '1',
+    memoryMB: '512',
+    diskMB: '2048',
+  },
+};
 
 export function SandboxesPage({
   overview,
@@ -90,8 +139,12 @@ export function SandboxesPage({
   const [runtimeFilter, setRuntimeFilter] = useState<string>('all');
   const [createOpen, setCreateOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<Sandbox | null>(null);
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
   const [consoleTarget, setConsoleTarget] = useState<Sandbox | null>(null);
+  const [detailId, setDetailId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -109,6 +162,42 @@ export function SandboxesPage({
       );
     });
   }, [sandboxes, search, runtimeFilter]);
+
+  const detailSandbox = useMemo(
+    () => (detailId ? sandboxes.find((s) => s.id === detailId) ?? null : null),
+    [detailId, sandboxes],
+  );
+
+  const visibleSelectedCount = useMemo(
+    () => filtered.filter((s) => selectedIds.has(s.id)).length,
+    [filtered, selectedIds],
+  );
+
+  const allVisibleSelected =
+    filtered.length > 0 && visibleSelectedCount === filtered.length;
+  const someVisibleSelected =
+    visibleSelectedCount > 0 && visibleSelectedCount < filtered.length;
+
+  function toggleSelectAll(checked: boolean) {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (checked) {
+        for (const s of filtered) next.add(s.id);
+      } else {
+        for (const s of filtered) next.delete(s.id);
+      }
+      return next;
+    });
+  }
+
+  function toggleSelectOne(id: string, checked: boolean) {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (checked) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  }
 
   async function runAction(
     sbx: Sandbox,
@@ -128,6 +217,41 @@ export function SandboxesPage({
       });
     } finally {
       setBusyId(null);
+    }
+  }
+
+  async function runBulkAction(action: BulkActionKind) {
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0) return;
+    setBulkBusy(true);
+    const label = action.charAt(0).toUpperCase() + action.slice(1);
+    const toastId = toast.loading(`${label} ${ids.length} sandboxes…`);
+    try {
+      const res = await api.bulkSandboxAction({
+        action,
+        sandbox_ids: ids,
+      });
+      const okCount = res.succeeded?.length ?? 0;
+      const errCount = res.errors?.length ?? 0;
+      if (errCount > 0) {
+        toast.warning(`${label}: ${okCount} succeeded, ${errCount} failed`, {
+          id: toastId,
+          description: res.errors?.map((e) => `${e.name || e.id}: ${e.error}`).join('; '),
+        });
+      } else {
+        toast.success(`${label}: ${okCount} sandbox${okCount === 1 ? '' : 'es'} requested`, {
+          id: toastId,
+        });
+      }
+      setSelectedIds(new Set());
+      await onRefresh(true);
+    } catch (err) {
+      toast.error(`Bulk ${action} failed`, {
+        id: toastId,
+        description: errorMessage(err),
+      });
+    } finally {
+      setBulkBusy(false);
     }
   }
 
@@ -207,6 +331,86 @@ export function SandboxesPage({
         />
       </div>
 
+      {selectedIds.size > 0 ? (
+        <div
+          role="toolbar"
+          aria-label="Bulk sandbox actions"
+          className="sticky top-2 z-20 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/30 bg-card/95 px-4 py-2.5 shadow-md backdrop-blur"
+        >
+          <span className="text-xs font-medium">
+            {selectedIds.size} selected
+          </span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-7 text-xs"
+              disabled={bulkBusy}
+              onClick={() => void runBulkAction('start')}
+            >
+              <Play className="mr-1 h-3 w-3" />
+              Start All
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-7 text-xs"
+              disabled={bulkBusy}
+              onClick={() => void runBulkAction('stop')}
+            >
+              <Square className="mr-1 h-3 w-3" />
+              Stop All
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-7 text-xs"
+              disabled={bulkBusy}
+              onClick={() => void runBulkAction('pause')}
+            >
+              <Pause className="mr-1 h-3 w-3" />
+              Pause All
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-7 text-xs"
+              disabled={bulkBusy}
+              onClick={() => void runBulkAction('resume')}
+            >
+              <Play className="mr-1 h-3 w-3" />
+              Resume All
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-7 text-xs text-destructive hover:text-destructive"
+              disabled={bulkBusy}
+              onClick={() => setBulkDeleteOpen(true)}
+            >
+              <Trash2 className="mr-1 h-3 w-3" />
+              Delete All
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-7 text-xs"
+              disabled={bulkBusy}
+              onClick={() => setSelectedIds(new Set())}
+            >
+              <X className="mr-1 h-3 w-3" />
+              Clear selection
+            </Button>
+          </div>
+        </div>
+      ) : null}
+
       <Card className="overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border p-4">
           <div className="relative flex-1 min-w-[200px] max-w-sm">
@@ -260,6 +464,19 @@ export function SandboxesPage({
           <Table>
             <TableHeader>
               <TableRow>
+                <TableHead className="w-10">
+                  <Checkbox
+                    aria-label="Select all sandboxes"
+                    checked={
+                      allVisibleSelected
+                        ? true
+                        : someVisibleSelected
+                          ? 'indeterminate'
+                          : false
+                    }
+                    onCheckedChange={(checked) => toggleSelectAll(checked === true)}
+                  />
+                </TableHead>
                 <TableHead>Name</TableHead>
                 <TableHead>Runtime</TableHead>
                 <TableHead>Phase</TableHead>
@@ -274,11 +491,29 @@ export function SandboxesPage({
               {filtered.map((sbx) => {
                 const phase = (sbx.status.phase || '').toLowerCase();
                 const isRunning = phase === 'running';
-                const isSuspended = phase === 'suspended' || phase === 'paused' || phase === 'hibernated';
+                const isSuspended =
+                  phase === 'suspended' ||
+                  phase === 'paused' ||
+                  phase === 'hibernated';
                 const isBusy = busyId === sbx.id;
+                const isSelected = selectedIds.has(sbx.id);
 
                 return (
-                  <TableRow key={sbx.id}>
+                  <TableRow
+                    key={sbx.id}
+                    className="cursor-pointer"
+                    data-state={isSelected ? 'selected' : undefined}
+                    onClick={() => setDetailId(sbx.id)}
+                  >
+                    <TableCell onClick={(e) => e.stopPropagation()}>
+                      <Checkbox
+                        aria-label={`Select ${sbx.name}`}
+                        checked={isSelected}
+                        onCheckedChange={(checked) =>
+                          toggleSelectOne(sbx.id, checked === true)
+                        }
+                      />
+                    </TableCell>
                     <TableCell>
                       <div className="font-medium text-sm">{sbx.name}</div>
                       <div className="font-mono text-[11px] text-muted-foreground">
@@ -303,7 +538,7 @@ export function SandboxesPage({
                     <TableCell className="font-mono text-xs tabular">
                       {sbx.status.endpoints?.overlay_ip || '—'}
                     </TableCell>
-                    <TableCell>
+                    <TableCell onClick={(e) => e.stopPropagation()}>
                       <div className="flex items-center justify-end gap-1">
                         {isRunning ? (
                           <>
@@ -328,7 +563,9 @@ export function SandboxesPage({
                               title="Pause sandbox"
                               aria-label={`Pause ${sbx.name}`}
                               onClick={() =>
-                                void runAction(sbx, 'Pause', () => api.pauseSandbox(sbx.id))
+                                void runAction(sbx, 'Pause', () =>
+                                  api.pauseSandbox(sbx.id),
+                                )
                               }
                             >
                               <Pause className="h-3.5 w-3.5" />
@@ -358,7 +595,9 @@ export function SandboxesPage({
                               title="Stop sandbox"
                               aria-label={`Stop ${sbx.name}`}
                               onClick={() =>
-                                void runAction(sbx, 'Stop', () => api.stopSandbox(sbx.id))
+                                void runAction(sbx, 'Stop', () =>
+                                  api.stopSandbox(sbx.id),
+                                )
                               }
                             >
                               <Square className="h-3.5 w-3.5" />
@@ -374,7 +613,9 @@ export function SandboxesPage({
                             title="Resume sandbox"
                             aria-label={`Resume ${sbx.name}`}
                             onClick={() =>
-                              void runAction(sbx, 'Resume', () => api.resumeSandbox(sbx.id))
+                              void runAction(sbx, 'Resume', () =>
+                                api.resumeSandbox(sbx.id),
+                              )
                             }
                           >
                             <Play className="h-3.5 w-3.5" />
@@ -389,7 +630,9 @@ export function SandboxesPage({
                             title="Start sandbox"
                             aria-label={`Start ${sbx.name}`}
                             onClick={() =>
-                              void runAction(sbx, 'Start', () => api.startSandbox(sbx.id))
+                              void runAction(sbx, 'Start', () =>
+                                api.startSandbox(sbx.id),
+                              )
                             }
                           >
                             <Play className="h-3.5 w-3.5" />
@@ -416,6 +659,18 @@ export function SandboxesPage({
           </Table>
         )}
       </Card>
+
+      <SandboxDetailDrawer
+        sandbox={detailSandbox}
+        open={detailSandbox !== null}
+        busy={detailSandbox !== null && busyId === detailSandbox.id}
+        onOpenChange={(open) => {
+          if (!open) setDetailId(null);
+        }}
+        onOpenConsole={(sbx) => setConsoleTarget(sbx)}
+        onAction={(sbx, label, fn) => void runAction(sbx, label, fn)}
+        onDelete={(sbx) => setDeleteTarget(sbx)}
+      />
 
       <CreateSandboxDialog
         open={createOpen}
@@ -454,10 +709,34 @@ export function SandboxesPage({
                 if (!deleteTarget) return;
                 const target = deleteTarget;
                 setDeleteTarget(null);
+                if (detailId === target.id) setDetailId(null);
                 void runAction(target, 'Delete', () => api.deleteSandbox(target.id));
               }}
             >
               Delete
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog open={bulkDeleteOpen} onOpenChange={setBulkDeleteOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete {selectedIds.size} sandboxes?</AlertDialogTitle>
+            <AlertDialogDescription>
+              This will permanently request deletion for all {selectedIds.size} selected sandboxes.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+              onClick={() => {
+                setBulkDeleteOpen(false);
+                void runBulkAction('delete');
+              }}
+            >
+              Delete All
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
@@ -480,47 +759,79 @@ function CreateSandboxDialog({
   onCreated: () => void;
 }) {
   const [name, setName] = useState('');
+  const [count, setCount] = useState('1');
   const [runtime, setRuntime] = useState<RuntimeKind>('firecracker');
-  const [imageRef, setImageRef] = useState('ubuntu:24.04');
-  const [vcpus, setVcpus] = useState('2');
-  const [memoryMB, setMemoryMB] = useState('1024');
-  const [diskMB, setDiskMB] = useState('8192');
+  const [imageRef, setImageRef] = useState(RUNTIME_PRESETS.firecracker.image_ref);
+  const [vcpus, setVcpus] = useState(RUNTIME_PRESETS.firecracker.vcpus);
+  const [memoryMB, setMemoryMB] = useState(RUNTIME_PRESETS.firecracker.memoryMB);
+  const [diskMB, setDiskMB] = useState(RUNTIME_PRESETS.firecracker.diskMB);
   const [networkId, setNetworkId] = useState<string>('none');
   const [volumeId, setVolumeId] = useState<string>('none');
   const [mountPath, setMountPath] = useState('/data');
   const [submitting, setSubmitting] = useState(false);
 
+  const parsedCount = Math.min(50, Math.max(1, Math.round(Number(count) || 1)));
+  const previewPrefix = name.trim() || 'dev';
+
+  function selectRuntime(next: RuntimeKind) {
+    setRuntime(next);
+    const preset = RUNTIME_PRESETS[next];
+    setImageRef(preset.image_ref);
+    setVcpus(preset.vcpus);
+    setMemoryMB(preset.memoryMB);
+    setDiskMB(preset.diskMB);
+  }
+
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     if (!name.trim()) {
-      toast.error('Sandbox name is required');
+      toast.error(parsedCount > 1 ? 'Name prefix is required' : 'Sandbox name is required');
       return;
     }
     const milliVcpu = Math.max(250, Math.round(Number(vcpus) * 1000) || 1000);
     const mem = Math.max(128, Math.round(Number(memoryMB)) || 512);
     const disk = Math.max(512, Math.round(Number(diskMB)) || 4096);
+    const spec = {
+      desired_state: 'Running' as const,
+      runtime,
+      image_ref: imageRef.trim() || RUNTIME_PRESETS[runtime].image_ref,
+      resources: {
+        requests: { milli_vcpu: milliVcpu, memory_mb: mem, disk_mb: disk },
+        limits: { milli_vcpu: milliVcpu, memory_mb: mem, disk_mb: disk },
+      },
+      networks: networkId !== 'none' ? [{ network_id: networkId }] : undefined,
+      volumes:
+        volumeId !== 'none'
+          ? [{ volume_id: volumeId, mount_path: mountPath.trim() || '/data' }]
+          : undefined,
+    };
 
     setSubmitting(true);
     try {
-      await api.createSandbox({
-        name: name.trim(),
-        spec: {
-          desired_state: 'Running',
-          runtime,
-          image_ref: imageRef.trim() || 'ubuntu:24.04',
-          resources: {
-            requests: { milli_vcpu: milliVcpu, memory_mb: mem, disk_mb: disk },
-            limits: { milli_vcpu: milliVcpu, memory_mb: mem, disk_mb: disk },
-          },
-          networks: networkId !== 'none' ? [{ network_id: networkId }] : undefined,
-          volumes:
-            volumeId !== 'none'
-              ? [{ volume_id: volumeId, mount_path: mountPath.trim() || '/data' }]
-              : undefined,
-        },
-      });
-      toast.success(`Sandbox ${name.trim()} created`);
+      if (parsedCount > 1) {
+        const res = await api.bulkCreateSandboxes({
+          name_prefix: name.trim(),
+          count: parsedCount,
+          spec,
+        });
+        const createdCount = res.created?.length ?? 0;
+        const errCount = res.errors?.length ?? 0;
+        if (errCount > 0) {
+          toast.warning(`Created ${createdCount} sandboxes (${errCount} failed)`, {
+            description: res.errors?.map((e) => `${e.name || e.id}: ${e.error}`).join('; '),
+          });
+        } else {
+          toast.success(`Created ${createdCount} sandboxes (${name.trim()}-1 … ${name.trim()}-${parsedCount})`);
+        }
+      } else {
+        await api.createSandbox({
+          name: name.trim(),
+          spec,
+        });
+        toast.success(`Sandbox ${name.trim()} created`);
+      }
       setName('');
+      setCount('1');
       onOpenChange(false);
       onCreated();
     } catch (err) {
@@ -536,44 +847,80 @@ function CreateSandboxDialog({
         <DialogHeader>
           <DialogTitle>Create Sandbox</DialogTitle>
           <DialogDescription>
-            Declare a new isolated workload. The scheduler binds it to a compatible node automatically.
+            Declare one or more isolated workloads. The scheduler binds them to compatible nodes automatically.
           </DialogDescription>
         </DialogHeader>
         <form onSubmit={handleSubmit} className="space-y-4">
-          <div className="grid grid-cols-2 gap-3">
-            <div className="space-y-1.5">
-              <Label htmlFor="sbx-name">Name</Label>
+          {/* Runtime selector cards */}
+          <div className="space-y-1.5">
+            <Label>Runtime</Label>
+            <div className="grid grid-cols-3 gap-2">
+              {(Object.keys(RUNTIME_PRESETS) as RuntimeKind[]).map((key) => {
+                const preset = RUNTIME_PRESETS[key];
+                const Icon = preset.icon;
+                const active = runtime === key;
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => selectRuntime(key)}
+                    aria-pressed={active}
+                    className={`flex flex-col items-start gap-1 rounded-md border p-2.5 text-left transition-colors ${
+                      active
+                        ? 'border-primary bg-primary/10 text-foreground'
+                        : 'border-border bg-background hover:bg-muted/50 text-muted-foreground'
+                    }`}
+                  >
+                    <Icon className={`h-4 w-4 ${active ? 'text-primary' : ''}`} />
+                    <span className="text-[11px] font-semibold leading-tight text-foreground">
+                      {preset.title}
+                    </span>
+                    <span className="text-[10px] leading-tight text-muted-foreground">
+                      {preset.subtitle}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-3 gap-3">
+            <div className="col-span-2 space-y-1.5">
+              <Label htmlFor="sbx-name">
+                {parsedCount > 1 ? 'Name Prefix' : 'Name'}
+              </Label>
               <Input
                 id="sbx-name"
-                placeholder="dev-box-01"
+                placeholder={parsedCount > 1 ? 'dev' : 'dev-box-01'}
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 required
               />
             </div>
             <div className="space-y-1.5">
-              <Label htmlFor="sbx-runtime">Runtime</Label>
-              <Select
-                value={runtime}
-                onValueChange={(v) => setRuntime(v as RuntimeKind)}
-              >
-                <SelectTrigger id="sbx-runtime">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="firecracker">Firecracker</SelectItem>
-                  <SelectItem value="qemu">QEMU</SelectItem>
-                  <SelectItem value="podman">Podman</SelectItem>
-                </SelectContent>
-              </Select>
+              <Label htmlFor="sbx-count">Count</Label>
+              <Input
+                id="sbx-count"
+                type="number"
+                min="1"
+                max="50"
+                value={count}
+                onChange={(e) => setCount(e.target.value)}
+              />
             </div>
           </div>
+
+          {parsedCount > 1 ? (
+            <p className="text-xs text-muted-foreground font-mono">
+              Will create {previewPrefix}-1 … {previewPrefix}-{parsedCount} ({parsedCount} sandboxes)
+            </p>
+          ) : null}
 
           <div className="space-y-1.5">
             <Label htmlFor="sbx-image">Image Ref</Label>
             <Input
               id="sbx-image"
-              placeholder="ubuntu:24.04"
+              placeholder={RUNTIME_PRESETS[runtime].image_ref}
               value={imageRef}
               onChange={(e) => setImageRef(e.target.value)}
             />
@@ -672,7 +1019,7 @@ function CreateSandboxDialog({
             </Button>
             <Button type="submit" disabled={submitting}>
               {submitting && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}
-              Create
+              {parsedCount > 1 ? `Create ${parsedCount}` : 'Create'}
             </Button>
           </DialogFooter>
         </form>
