@@ -143,3 +143,9 @@ func TestAllInOneStartupAndPipeRegistration(t *testing.T) {
 		t.Fatal("timed out waiting for computed graceful shutdown")
 	}
 }
+
+func TestParseFlagsRejectsUnknownSubcommand(t *testing.T) {
+	if _, err := parseFlags([]string{"service", "--help"}); err == nil {
+		t.Fatal("expected parseFlags to reject unknown subcommand \"service\"")
+	}
+}

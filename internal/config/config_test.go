@@ -97,3 +97,13 @@ func TestNormalizeMode(t *testing.T) {
 		t.Fatal("expected error for invalid mode")
 	}
 }
+
+func TestRepoDaemonJSONValidates(t *testing.T) {
+	cfg, err := LoadControlPlaneConfig(filepath.Join("..", "..", "config", "daemon.json"))
+	if err != nil {
+		t.Fatalf("LoadControlPlaneConfig(config/daemon.json): %v", err)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate(config/daemon.json): %v", err)
+	}
+}

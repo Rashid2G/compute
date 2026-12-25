@@ -116,6 +116,9 @@ func parseFlags(args []string) (config.ControlPlaneConfig, error) {
 	if err := fs.Parse(args); err != nil {
 		return config.ControlPlaneConfig{}, err
 	}
+	if fs.NArg() > 0 {
+		return config.ControlPlaneConfig{}, fmt.Errorf("unexpected argument %q (known subcommands: version, doctor)", fs.Arg(0))
+	}
 
 	cfg, err := config.LoadControlPlaneConfig(*configPath)
 	if err != nil {
