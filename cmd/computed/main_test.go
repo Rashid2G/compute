@@ -1,118 +1,151 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Rashid2G/compute/internal/config"
+	"github.com/Rashid2G/compute/pkg/model"
 )
 
-func TestIsLoopbackListen(t *testing.T) {
-	cases := []struct {
-		addr string
-		want bool
-	}{
-		{addr: "127.0.0.1:18080", want: true},
-		{addr: "127.0.1.1:18080", want: true},
-		{addr: "[::1]:18080", want: true},
-		{addr: "localhost:18080", want: true},
-		{addr: "unix:///run/compute.sock", want: true},
-		{addr: "0.0.0.0:18080", want: false},
-		{addr: ":18080", want: false},
-		{addr: "[::]:18080", want: false},
-		{addr: "192.168.1.50:18080", want: false},
-		{addr: "", want: false},
+func TestAllInOneStartupAndPipeRegistration(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.DefaultControlPlaneConfig()
+	cfg.Mode = config.ModeAllInOne
+	cfg.ListenAddr = "127.0.0.1:0"
+	cfg.DataDir = tmp
+	cfg.DBPath = filepath.Join(tmp, "compute.db")
+	cfg.ArtifactsDir = filepath.Join(tmp, "artifacts")
+	cfg.Node.StateDir = filepath.Join(tmp, "node")
+	cfg.Node.PodmanStorageDir = filepath.Join(tmp, "node", "podman")
+	cfg.Node.NodeName = "test-local"
+	cfg.AdminPassword = "test-admin-password"
+	cfg.JWTSecret = "test-jwt-secret-key"
+	cfg.NoHostNet = true
+	cfg.LogLevel = "error"
+	cfg.NormalizeDerived()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	addrCh := make(chan string, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- run(ctx, cfg, func(addr string) {
+			addrCh <- addr
+		})
+	}()
+
+	var baseURL string
+	select {
+	case addr := <-addrCh:
+		baseURL = "http://" + addr
+	case err := <-errCh:
+		t.Fatalf("computed exited early: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for computed listener")
 	}
-	for _, tc := range cases {
-		if got := isLoopbackListen(tc.addr); got != tc.want {
-			t.Errorf("isLoopbackListen(%q) = %v, want %v", tc.addr, got, tc.want)
+
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	// /api/v1/health
+	resp, err := client.Get(baseURL + "/api/v1/health")
+	if err != nil {
+		t.Fatalf("GET /api/v1/health: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/health status = %d, want 200", resp.StatusCode)
+	}
+
+	// /api/v1/ready
+	resp, err = client.Get(baseURL + "/api/v1/ready")
+	if err != nil {
+		t.Fatalf("GET /api/v1/ready: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/ready status = %d, want 200", resp.StatusCode)
+	}
+
+	// /metrics
+	resp, err = client.Get(baseURL + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics: %v", err)
+	}
+	metricsBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(metricsBody) == 0 {
+		t.Fatalf("GET /metrics status=%d len=%d", resp.StatusCode, len(metricsBody))
+	}
+
+	// Login and verify the embedded nodeagent auto-registered over PipeTransport.
+	loginResp, err := client.Post(
+		baseURL+"/api/v1/auth/login",
+		"application/json",
+		strings.NewReader(`{"username":"admin","password":"test-admin-password"}`),
+	)
+	if err != nil {
+		t.Fatalf("POST /api/v1/auth/login: %v", err)
+	}
+	var loginPayload struct {
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(loginResp.Body).Decode(&loginPayload)
+	_ = loginResp.Body.Close()
+	if loginResp.StatusCode != http.StatusOK || loginPayload.Token == "" {
+		t.Fatalf("login failed: status=%d", loginResp.StatusCode)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	var registered bool
+	for time.Now().Before(deadline) {
+		req, _ := http.NewRequest(http.MethodGet, baseURL+"/api/v1/nodes", nil)
+		req.Header.Set("Authorization", "Bearer "+loginPayload.Token)
+		r, err := client.Do(req)
+		if err == nil && r.StatusCode == http.StatusOK {
+			var list struct {
+				Items []model.Node `json:"items"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&list)
+			_ = r.Body.Close()
+			for _, n := range list.Items {
+				if n.ID == "nod_local" || n.Name == "test-local" {
+					registered = true
+					break
+				}
+			}
+			if registered {
+				break
+			}
+		} else if r != nil {
+			_ = r.Body.Close()
 		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !registered {
+		t.Fatal("embedded nodeagent did not auto-register over PipeTransport within 5s")
+	}
+
+	cancel()
+	select {
+	case err := <-errCh:
+		if err != nil && err != context.Canceled {
+			t.Fatalf("shutdown returned unexpected error: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for computed graceful shutdown")
 	}
 }
 
-func TestValidateStartupConfig(t *testing.T) {
-	base := func() config.GlobalConfig {
-		cfg := config.DefaultConfig()
-		cfg.Server.AuthEnabled = true
-		cfg.Server.ListenAddr = "127.0.0.1:18080"
-		cfg.Server.AdminPassword = "admin"
-		cfg.Server.AdminSecret = ""
-		return cfg
+func TestParseFlagsRejectsUnknownSubcommand(t *testing.T) {
+	if _, err := parseFlags([]string{"service", "--help"}); err == nil {
+		t.Fatal("expected parseFlags to reject unknown subcommand \"service\"")
 	}
-
-	t.Run("loopback allows default admin password", func(t *testing.T) {
-		for _, addr := range []string{"127.0.0.1:18080", "localhost:18080", "[::1]:18080", "unix:///run/compute.sock"} {
-			cfg := base()
-			cfg.Server.ListenAddr = addr
-			if err := validateStartupConfig(cfg); err != nil {
-				t.Fatalf("expected loopback %q to allow default admin password, got %v", addr, err)
-			}
-		}
-	})
-
-	t.Run("non-loopback rejects default admin password", func(t *testing.T) {
-		for _, addr := range []string{"0.0.0.0:18080", ":18080", "[::]:18080", "10.0.0.5:18080"} {
-			cfg := base()
-			cfg.Server.ListenAddr = addr
-			err := validateStartupConfig(cfg)
-			if err == nil || !strings.Contains(err.Error(), "default admin password") {
-				t.Fatalf("expected default password error on %q, got %v", addr, err)
-			}
-		}
-	})
-
-	t.Run("non-loopback rejects default admin password even when admin secret is also set", func(t *testing.T) {
-		cfg := base()
-		cfg.Server.ListenAddr = "0.0.0.0:18080"
-		cfg.Server.AdminSecret = "super-secret-token"
-		err := validateStartupConfig(cfg)
-		if err == nil || !strings.Contains(err.Error(), "default admin password") {
-			t.Fatalf("expected default password error when AdminSecret is also set, got %v", err)
-		}
-	})
-
-	t.Run("non-loopback allows strong password", func(t *testing.T) {
-		cfg := base()
-		cfg.Server.ListenAddr = "0.0.0.0:18080"
-		cfg.Server.AdminPassword = "strong-random-password-123"
-		if err := validateStartupConfig(cfg); err != nil {
-			t.Fatalf("expected strong password to be allowed on non-loopback, got %v", err)
-		}
-	})
-
-	t.Run("non-loopback allows empty password when admin secret is set", func(t *testing.T) {
-		cfg := base()
-		cfg.Server.ListenAddr = "0.0.0.0:18080"
-		cfg.Server.AdminPassword = ""
-		cfg.Server.AdminSecret = "super-secret-token"
-		if err := validateStartupConfig(cfg); err != nil {
-			t.Fatalf("expected empty password with AdminSecret to be allowed, got %v", err)
-		}
-	})
-
-	t.Run("auth enabled with neither password nor secret fails", func(t *testing.T) {
-		cfg := base()
-		cfg.Server.AdminPassword = ""
-		cfg.Server.AdminSecret = ""
-		if err := validateStartupConfig(cfg); err == nil {
-			t.Fatal("expected error when AuthEnabled=true and no admin credentials are configured")
-		}
-	})
-
-	t.Run("auth disabled allows default password on any address", func(t *testing.T) {
-		cfg := base()
-		cfg.Server.AuthEnabled = false
-		cfg.Server.ListenAddr = "0.0.0.0:18080"
-		if err := validateStartupConfig(cfg); err != nil {
-			t.Fatalf("expected AuthEnabled=false to skip credential checks, got %v", err)
-		}
-	})
-
-	t.Run("mismatched TLS cert and key fails", func(t *testing.T) {
-		cfg := base()
-		cfg.Server.TLSCertFile = "/etc/compute/cert.pem"
-		if err := validateStartupConfig(cfg); err == nil {
-			t.Fatal("expected error when only TLSCertFile is set")
-		}
-	})
 }

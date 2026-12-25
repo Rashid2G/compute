@@ -787,10 +787,6 @@ else
     elif command -v firecracker >/dev/null 2>&1; then
         FIRECRACKER_PATH="$(command -v firecracker)"
     fi
-    PUBLIC_URL_JSON_LINE=""
-    if [ -n "${PUBLIC_URL}" ]; then
-        PUBLIC_URL_JSON_LINE="    \"public_url\": \"$(json_escape "${PUBLIC_URL}")\","
-    fi
     FIRECRACKER_JSON_LINE=""
     if [ -n "${FIRECRACKER_PATH}" ]; then
         FIRECRACKER_JSON_LINE="    \"firecracker_bin\": \"$(json_escape "${FIRECRACKER_PATH}")\","
@@ -798,46 +794,17 @@ else
     CFG_TMP="$(mktemp "${CONFIG_DIR}/.daemon.json.tmp.XXXXXX")"
     cat > "${CFG_TMP}" <<EOF
 {
-  "server": {
-    "mode": "$(json_escape "${DAEMON_MODE}")",
-    "listen": "$(json_escape "${LISTEN_ADDR}")",
-${PUBLIC_URL_JSON_LINE}
-    "db_path": "$(json_escape "${DATA_DIR}/data/state.db")",
+  "mode": "$(json_escape "${DAEMON_MODE}")",
+  "listen_addr": "$(json_escape "${LISTEN_ADDR}")",
+  "data_dir": "$(json_escape "${DATA_DIR}")",
+  "db_path": "$(json_escape "${DATA_DIR}/data/state.db")",
+  "artifacts_dir": "$(json_escape "${DATA_DIR}/artifacts")",
+  "log_format": "json",
+  "log_level": "info",
+  "node": {
+    "state_dir": "$(json_escape "${DATA_DIR}/node")",
 ${FIRECRACKER_JSON_LINE}
-    "auth_enabled": true,
-    "auto_bootstrap": true
-  },
-  "network": {
-    "mode": "nat",
-    "bridge_name": "mft3br0",
-    "bridge_ip": "172.16.0.1/16",
-    "subnet": "172.16.0.0/16",
-    "gateway_ip": "172.16.0.1"
-  },
-  "defaults": {
-    "vcpus": 1,
-    "memory_mb": 2048,
-    "disk_size_mb": 51200,
-    "image": "ubuntu-24"
-  },
-  "images": {
-    "images_dir": "$(json_escape "${DATA_DIR}/images")",
-    "vms_dir": "$(json_escape "${DATA_DIR}/vms")",
-    "default_kernel": "vmlinux",
-    "default_rootfs": "ubuntu-24.04.ext4",
-    "ssh_key_path": "$(json_escape "${DATA_DIR}/images/ssh/id_ed25519")"
-  },
-  "resources": {
-    "max_running_vms": 0,
-    "max_total_vcpus": 0,
-    "max_total_memory_mb": 0,
-    "max_total_disk_mb": 0,
-    "min_free_disk_space_mb": 512
-  },
-  "jobs": {
-    "local_execution": true,
-    "max_concurrent": 2,
-    "boot_timeout_seconds": 90
+    "min_free_disk_mb": 512
   }
 }
 EOF

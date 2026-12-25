@@ -95,6 +95,16 @@ func (c *Client) SetVsock(ctx context.Context, vsock VsockConfig) error {
 	return c.request(ctx, http.MethodPut, "/vsock", vsock)
 }
 
+// SetEntropy configures the virtio-rng entropy device
+func (c *Client) SetEntropy(ctx context.Context) error {
+	return c.request(ctx, http.MethodPut, "/entropy", EntropyDevice{})
+}
+
+// SetBalloon configures the virtio-balloon memory device
+func (c *Client) SetBalloon(ctx context.Context, balloon BalloonConfig) error {
+	return c.request(ctx, http.MethodPut, "/balloon", balloon)
+}
+
 // StartInstance sends the InstanceStart action
 func (c *Client) StartInstance(ctx context.Context) error {
 	return c.request(ctx, http.MethodPut, "/actions", Action{ActionType: "InstanceStart"})

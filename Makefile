@@ -66,8 +66,8 @@ dev-ui: web-deps ## Run Vite Web UI development server
 fmt: ## Format Go source files with gofmt
 	gofmt -w ./cmd ./internal ./pkg
 
-typegen: ## Regenerate web/src/lib/types.generated.ts from pkg/api
-	go run ./cmd/compute-typegen -in pkg/api -out web/src/lib/types.generated.ts
+typegen: ## Regenerate web/src/lib/types.generated.ts from pkg/model and pkg/api
+	go run ./cmd/compute-typegen -in pkg/model,pkg/api -out web/src/lib/types.generated.ts
 
 ##@ Testing & Verification
 
@@ -78,7 +78,7 @@ check: vet test test-web validate-compose ## Run local CI checks (gofmt, vet, ty
 		echo "$$unformatted" >&2; \
 		exit 1; \
 	fi
-	@go run ./cmd/compute-typegen -in pkg/api -out web/src/lib/types.generated.ts
+	@go run ./cmd/compute-typegen -in pkg/model,pkg/api -out web/src/lib/types.generated.ts
 	@git diff --exit-code web/src/lib/types.generated.ts || { echo "TypeScript API types drifted (run 'make typegen' and commit)" >&2; exit 1; }
 	@if command -v shellcheck >/dev/null 2>&1; then \
 		shellcheck -S error scripts/*.sh; \
@@ -105,7 +105,7 @@ validate-compose: ## Validate docker-compose.yml and .env.example contract
 	./scripts/validate-compose.sh
 
 bench: ## Run Go microbenchmarks for control-plane hot paths
-	go test ./cmd/computed ./internal/scheduler ./internal/db -run '^$$' -bench . -benchmem
+	go test ./internal/store ./internal/scheduler -run '^$$' -bench . -benchmem
 
 smoke: ## Run live post-deploy smoke test against running daemon
 	./scripts/smoke-deploy.sh

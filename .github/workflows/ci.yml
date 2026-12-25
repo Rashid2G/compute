@@ -42,7 +42,7 @@ jobs:
 
       - name: Check TypeScript API typegen drift
         run: |
-          go run ./cmd/compute-typegen -in pkg/api -out web/src/lib/types.generated.ts
+          go run ./cmd/compute-typegen -in pkg/model,pkg/api -out web/src/lib/types.generated.ts
           git diff --exit-code web/src/lib/types.generated.ts
 
       - name: Go test
