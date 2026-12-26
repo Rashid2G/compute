@@ -10,21 +10,13 @@ User=root
 WorkingDirectory=/var/lib/compute
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment=COMPUTE_DATA_DIR=/var/lib/compute
-# Safe loopback-only quickstart defaults before EnvironmentFile so
-# /etc/compute/compute.env can override them. When exposing on a non-loopback
-# address, remove Environment=COMPUTE_ADMIN_PASSWORD=admin and set a strong
-# password in /etc/compute/compute.env (or run `sudo computed service install --expose`):
-Environment=COMPUTE_ADMIN_PASSWORD=admin
-Environment=COMPUTE_TAILSCALE_ENABLED=false
-Environment=COMPUTE_TAILSCALE_TAILNET=-
-# Credentials and overrides live in an untracked, mode-600 file:
+# Credentials and runtime overrides live in a mode-0600 file:
 #   COMPUTE_ADMIN_PASSWORD=<strong-secret>
-#   COMPUTE_TAILSCALE_API_KEY=<key>
-# The leading '-' makes the file optional for hosts without overrides.
+#   COMPUTE_JWT_SECRET=<strong-secret>
+# The leading '-' makes the file optional when using generated ephemeral secrets.
 EnvironmentFile=-/etc/compute/compute.env
 ExecStart=/usr/local/bin/computed --config /etc/compute/daemon.json
-# Keep Firecracker microVM processes alive across daemon restarts/upgrades.
-# Reconciliation re-adopts them by PID when the daemon comes back.
+# Keep sandbox runtime processes alive across daemon restarts/upgrades.
 KillMode=process
 Restart=always
 RestartSec=3s

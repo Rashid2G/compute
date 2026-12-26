@@ -1060,3 +1060,145 @@ func TestVolumeSnapshotConvergence(t *testing.T) {
 		t.Fatalf("unexpected snapshot status: sizeMB=%d digest=%q", got.Status.SizeMB, got.Status.Digest)
 	}
 }
+
+func TestPodmanDefaultImageAndVethCoordination(t *testing.T) {
+	ag := New(Config{NodeID: "nod_1", StateDir: t.TempDir()})
+	sbx := model.Sandbox{
+		ObjectMeta: model.ObjectMeta{ID: "sbx_pod_default", Name: "demo"},
+		Spec:       model.SandboxSpec{Runtime: model.RuntimePodman},
+	}
+	ag.cacheMu.Lock()
+	ag.sandboxes[sbx.ID] = sbx
+	ag.networks["net_1"] = model.Network{
+		ObjectMeta: model.ObjectMeta{ID: "net_1"},
+		Spec:       model.NetworkSpec{CIDR: "10.100.0.0/24", Gateway: "10.100.0.1", VNI: 100},
+	}
+	ag.endpoints["ep_1"] = model.NetworkEndpoint{
+		ObjectMeta: model.ObjectMeta{ID: "ep_1"},
+		Spec: model.NetworkEndpointSpec{
+			SandboxID: sbx.ID,
+			NetworkID: "net_1",
+			NodeID:    "nod_1",
+			IP:        "10.100.0.2",
+			MAC:       "02:00:0a:64:00:02",
+			Gateway:   "10.100.0.1",
+		},
+	}
+	ag.cacheMu.Unlock()
+
+	att, _, hasEP := ag.buildSandboxNetworkAttachment(sbx.ID)
+	if !hasEP {
+		t.Fatal("expected hasEP=true")
+	}
+	if att.VethName != cni.VethName(sbx.ID) {
+		t.Errorf("VethName = %q, want %q", att.VethName, cni.VethName(sbx.ID))
+	}
+	if att.BridgeName != "cmpbr-100" || att.IP != "10.100.0.2" || att.CIDR != "10.100.0.0/24" {
+		t.Errorf("unexpected NetworkAttachment: %+v", att)
+	}
+
+	cfg := ag.buildSandboxConfig(sbx, "", nil, att)
+	if cfg.ImageRef != "docker.io/library/alpine:3.20" {
+		t.Errorf("ImageRef = %q, want docker.io/library/alpine:3.20", cfg.ImageRef)
+	}
+}
+
+func TestConvergeSandboxWaitsForNetworkEndpoint(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	hub := nodelink.NewHub(nodelink.HubConfig{Store: st})
+	defer hub.Close()
+
+	const nodeID = "nod_net_race"
+	hubConn, nodeConn := nodelink.PipeTransport()
+	if err := hub.AttachInProcess(ctx, nodeID, hubConn); err != nil {
+		t.Fatalf("attach hub: %v", err)
+	}
+
+	rt := newMockRuntime(model.RuntimeFirecracker)
+	criReg := cri.NewRegistry()
+	_ = criReg.Register(rt)
+
+	ag := New(Config{
+		NodeID:        nodeID,
+		StateDir:      t.TempDir(),
+		PipeConn:      nodeConn,
+		LeaseInterval: time.Second,
+	})
+	ag.CRI = criReg
+	go func() { _ = ag.Run(ctx) }()
+
+	waitUntil(t, 3*time.Second, "node connected", func() bool {
+		return hub.IsConnected(nodeID)
+	})
+
+	nw := model.Network{
+		ObjectMeta: model.ObjectMeta{ID: "net_race", Name: "mesh", TenantID: "ten_1"},
+		Spec:       model.NetworkSpec{CIDR: "10.200.0.0/24", Gateway: "10.200.0.1", VNI: 100, Mode: model.NetworkModeShared},
+	}
+	if err := st.Create(ctx, model.KindNetwork, &nw); err != nil {
+		t.Fatalf("create network: %v", err)
+	}
+
+	sbx := model.Sandbox{
+		ObjectMeta: model.ObjectMeta{ID: "sbx_race_1", Name: "race-vm", TenantID: "ten_1"},
+		Spec: model.SandboxSpec{
+			DesiredState: model.DesiredStateRunning,
+			Runtime:      model.RuntimeFirecracker,
+			Networks:     []model.SandboxNetworkRef{{NetworkID: nw.ID}},
+		},
+		Binding: &model.SandboxBinding{NodeID: nodeID, BoundAt: time.Now().UTC(), Epoch: 1},
+	}
+	if err := st.Create(ctx, model.KindSandbox, &sbx); err != nil {
+		t.Fatalf("create sandbox: %v", err)
+	}
+
+	// Wait until nodeagent reports WaitingForEndpoint and verify CRI was NOT called yet.
+	waitUntil(t, 3*time.Second, "sandbox WaitingForEndpoint", func() bool {
+		var cur model.Sandbox
+		return st.Get(ctx, model.KindSandbox, sbx.ID, &cur) == nil && cur.Status.Reason == "WaitingForEndpoint"
+	})
+	rt.mu.Lock()
+	if rt.createCalls != 0 || rt.startCalls != 0 {
+		rt.mu.Unlock()
+		t.Fatalf("expected 0 CRI Create/Start calls before NetworkEndpoint exists, got create=%d start=%d", rt.createCalls, rt.startCalls)
+	}
+	rt.mu.Unlock()
+
+	// Now allocate the NetworkEndpoint -> nodeagent should converge sandbox to Running with IP/MAC.
+	ep := model.NetworkEndpoint{
+		ObjectMeta: model.ObjectMeta{ID: "ep_race_1", Name: "race-vm", TenantID: "ten_1"},
+		Spec: model.NetworkEndpointSpec{
+			SandboxID: sbx.ID,
+			NetworkID: nw.ID,
+			NodeID:    nodeID,
+			IP:        "10.200.0.2",
+			MAC:       "02:42:0a:c8:00:02",
+			Gateway:   "10.200.0.1",
+		},
+	}
+	if err := st.Create(ctx, model.KindNetworkEndpoint, &ep); err != nil {
+		t.Fatalf("create endpoint: %v", err)
+	}
+
+	var got model.Sandbox
+	waitUntil(t, 5*time.Second, "sandbox Running with endpoint", func() bool {
+		return st.Get(ctx, model.KindSandbox, sbx.ID, &got) == nil &&
+			got.Status.Phase == "Running" &&
+			got.Status.Endpoints.OverlayIP == "10.200.0.2"
+	})
+
+	rt.mu.Lock()
+	cfg := rt.configs[sbx.ID]
+	rt.mu.Unlock()
+	if cfg.Network.IP != "10.200.0.2" || cfg.Network.MAC != "02:42:0a:c8:00:02" {
+		t.Fatalf("VM booted with wrong network config: %+v", cfg.Network)
+	}
+}

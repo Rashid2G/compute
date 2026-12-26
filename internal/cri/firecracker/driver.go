@@ -159,7 +159,7 @@ func (d *Driver) Capabilities(ctx context.Context) model.RuntimeCapability {
 		SupportsSnapshots: true,
 	}
 
-	binPath, err := d.cfg.LookPath(d.cfg.BinaryPath)
+	binPath, err := d.resolveBinary()
 	if err != nil {
 		caps.Details = fmt.Sprintf("firecracker binary %q not found: %v", d.cfg.BinaryPath, err)
 		return caps
@@ -278,8 +278,12 @@ func (d *Driver) Start(ctx context.Context, sandboxID string) error {
 	_ = os.Remove(apiSock)
 	_ = os.Remove(vsockPath)
 
+	fcBin, _ := d.resolveBinary()
+	if fcBin == "" {
+		fcBin = d.cfg.BinaryPath
+	}
 	fcInstanceID := strings.ReplaceAll(sandboxID, "_", "-")
-	cmd, err := d.cfg.LaunchProcess(d.cfg.BinaryPath, apiSock, fcInstanceID, logPath)
+	cmd, err := d.cfg.LaunchProcess(fcBin, apiSock, fcInstanceID, logPath)
 	if err != nil {
 		return fmt.Errorf("firecracker: launch process: %w", err)
 	}
@@ -591,7 +595,12 @@ func (d *Driver) Restore(ctx context.Context, cfg cri.SandboxConfig, snapshotDir
 	_ = os.Remove(apiSock)
 	_ = os.Remove(vsockPath)
 
-	cmd, err := d.cfg.LaunchProcess(d.cfg.BinaryPath, apiSock, cfg.ID, logPath)
+	fcBin, _ := d.resolveBinary()
+	if fcBin == "" {
+		fcBin = d.cfg.BinaryPath
+	}
+	fcInstanceID := strings.ReplaceAll(cfg.ID, "_", "-")
+	cmd, err := d.cfg.LaunchProcess(fcBin, apiSock, fcInstanceID, logPath)
 	if err != nil {
 		return nil, fmt.Errorf("firecracker: launch restore process: %w", err)
 	}
@@ -669,6 +678,9 @@ func (d *Driver) Restore(ctx context.Context, cfg cri.SandboxConfig, snapshotDir
 	}
 
 	cleanupOnErr = false
+	if !d.cfg.DisableAgentWait && d.cfg.AgentReadyTimeout > 0 {
+		_ = d.waitForAgent(ctx, vsockPath, d.cfg.AgentReadyTimeout)
+	}
 	return handle, nil
 }
 
@@ -1072,6 +1084,38 @@ func (d *Driver) execStreamWithRetry(ctx context.Context, vsockPath string, req 
 		case <-time.After(150 * time.Millisecond):
 		}
 	}
+}
+
+// ResolveFirecrackerBinary resolves the Firecracker binary path, falling back
+// to /usr/local/bin/firecracker and /usr/bin/firecracker when LookPath omits
+// /usr/local/bin (e.g. under RHEL/Rocky sudo secure_path).
+func ResolveFirecrackerBinary(explicit string, lookPath func(string) (string, error), stat func(string) (os.FileInfo, error)) (string, error) {
+	bin := strings.TrimSpace(explicit)
+	if bin == "" {
+		bin = defaultFirecrackerBin
+	}
+	if stat != nil && filepath.IsAbs(bin) {
+		if fi, err := stat(bin); err == nil && (fi == nil || (!fi.IsDir() && fi.Mode().Perm()&0o111 != 0)) {
+			return bin, nil
+		}
+	}
+	if lookPath != nil {
+		if p, err := lookPath(bin); err == nil {
+			return p, nil
+		}
+	}
+	if stat != nil && !filepath.IsAbs(bin) {
+		for _, cand := range []string{"/usr/local/bin/" + bin, "/usr/bin/" + bin} {
+			if fi, err := stat(cand); err == nil && (fi == nil || (!fi.IsDir() && fi.Mode().Perm()&0o111 != 0)) {
+				return cand, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("%s not found", bin)
+}
+
+func (d *Driver) resolveBinary() (string, error) {
+	return ResolveFirecrackerBinary(d.cfg.BinaryPath, d.cfg.LookPath, d.cfg.Stat)
 }
 
 func cloneFile(src, dst string) error {

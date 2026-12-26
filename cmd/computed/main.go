@@ -48,6 +48,7 @@ import (
 	"github.com/Rashid2G/compute/internal/telemetry"
 	"github.com/Rashid2G/compute/pkg/model"
 	"github.com/Rashid2G/compute/pkg/version"
+	"github.com/Rashid2G/compute/scripts"
 )
 
 func main() {
@@ -320,6 +321,8 @@ func run(ctx context.Context, cfg config.ControlPlaneConfig, onReady func(addr s
 		RateLimitBst:  cfg.RateLimitBurst,
 		AllowedOrigin: cfg.AllowedOrigin,
 		GUIHandler:    guiHandler,
+		DownloadsDir:  filepath.Join(cfg.DataDir, "downloads"),
+		InstallScript: scripts.InstallSH,
 	})
 
 	ln, err := net.Listen("tcp", cfg.ListenAddr)

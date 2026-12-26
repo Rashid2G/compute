@@ -32,6 +32,10 @@ const (
 	LabelManaged   = "compute.managed"
 	LabelSandboxID = "compute.sandbox_id"
 
+	// DefaultImageRef is the fully-qualified default container image for Podman
+	// sandboxes when no image_ref is specified.
+	DefaultImageRef = "docker.io/library/alpine:3.20"
+
 	defaultPodmanBin   = "podman"
 	defaultStorageDir  = "/var/lib/containers/storage"
 	defaultPidsLimit   = 512
@@ -81,6 +85,7 @@ func (execCommandRunner) Run(ctx context.Context, bin string, args []string, std
 // CreateArgsOptions controls Podman `create` / `run` argument building.
 type CreateArgsOptions struct {
 	SupportsDiskQuota bool
+	SELinuxRelabel    bool
 	DefaultPidsLimit  int
 	CgroupParent      string
 }
@@ -95,10 +100,11 @@ type Config struct {
 	StopTimeout      time.Duration
 
 	// Optional hooks for unit testing.
-	Runner           CommandRunner
-	NetNS            NetNSAttacher
-	ProbePQuotaFn    func(storageDir string) bool
-	StartInteractive func(ctx context.Context, bin string, args []string, rows, cols uint16) (PTYStream, error)
+	Runner             CommandRunner
+	NetNS              NetNSAttacher
+	ProbePQuotaFn      func(storageDir string) bool
+	SELinuxEnforcingFn func() bool
+	StartInteractive   func(ctx context.Context, bin string, args []string, rows, cols uint16) (PTYStream, error)
 }
 
 // Driver implements cri.Runtime for Podman containers.
@@ -135,10 +141,22 @@ func NewDriver(cfg Config) *Driver {
 	if cfg.ProbePQuotaFn == nil {
 		cfg.ProbePQuotaFn = isolation.ProbeXFSPQuota
 	}
+	if cfg.SELinuxEnforcingFn == nil {
+		cfg.SELinuxEnforcingFn = SELinuxEnforcing
+	}
 	if cfg.StartInteractive == nil {
 		cfg.StartInteractive = startInteractivePTY
 	}
 	return &Driver{cfg: cfg}
+}
+
+// SELinuxEnforcing reports whether the host has SELinux enabled in enforcing mode.
+func SELinuxEnforcing() bool {
+	data, err := os.ReadFile("/sys/fs/selinux/enforce")
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(string(data)) == "1"
 }
 
 // Kind returns model.RuntimePodman.
@@ -152,8 +170,9 @@ func ContainerName(sandboxID string) string {
 }
 
 // HostVethName returns a deterministic <=15-char Linux veth interface name for sandboxID.
+// Matches cni.VethName exactly.
 func HostVethName(sandboxID string) string {
-	h := sha256.Sum256([]byte(sandboxID))
+	h := sha256.Sum256([]byte(strings.TrimSpace(sandboxID)))
 	return "cmpveth-" + hex.EncodeToString(h[:])[:7]
 }
 
@@ -207,7 +226,7 @@ func BuildCreateArgs(cfg cri.SandboxConfig, opts CreateArgsOptions) ([]string, e
 	}
 	imageRef := strings.TrimSpace(cfg.ImageRef)
 	if imageRef == "" {
-		return nil, fmt.Errorf("%w: image_ref is required for podman", cri.ErrInvalidConfig)
+		imageRef = DefaultImageRef
 	}
 	if strings.ContainsAny(imageRef, " \t\r\n;") {
 		return nil, fmt.Errorf("%w: invalid image_ref %q", cri.ErrInvalidConfig, imageRef)
@@ -282,6 +301,9 @@ func BuildCreateArgs(cfg cri.SandboxConfig, opts CreateArgsOptions) ([]string, e
 		if vol.ReadOnly {
 			opt += ",readonly"
 		}
+		if opts.SELinuxRelabel {
+			opt += ",relabel=shared"
+		}
 		args = append(args, "--mount", opt)
 	}
 
@@ -341,6 +363,9 @@ func (d *Driver) Create(ctx context.Context, cfg cri.SandboxConfig) (*cri.Handle
 	}
 	stateDir := d.resolveStateDir(cfg.StateDir)
 	cfg.StateDir = stateDir
+	if strings.TrimSpace(cfg.ImageRef) == "" {
+		cfg.ImageRef = DefaultImageRef
+	}
 
 	if len(cfg.Network.DNS) > 0 && stateDir != "" {
 		sbxDir, err := cri.SandboxDir(stateDir, cfg.ID)
@@ -371,8 +396,13 @@ func (d *Driver) Create(ctx context.Context, cfg cri.SandboxConfig) (*cri.Handle
 		}
 	}
 
+	seLinux := false
+	if d.cfg.SELinuxEnforcingFn != nil {
+		seLinux = d.cfg.SELinuxEnforcingFn()
+	}
 	args, err := BuildCreateArgs(cfg, CreateArgsOptions{
 		SupportsDiskQuota: d.supportsDiskQuota(),
+		SELinuxRelabel:    seLinux,
 		DefaultPidsLimit:  d.cfg.DefaultPidsLimit,
 		CgroupParent:      d.cfg.CgroupParent,
 	})
@@ -426,8 +456,14 @@ func (d *Driver) Start(ctx context.Context, sandboxID string) error {
 	handle.PID = pid
 
 	// Attach CNI veth pair into container netns so Podman shares nftables/WireGuard policy.
-	if strings.TrimSpace(cfg.Network.BridgeName) != "" && pid > 0 {
-		hostVeth, nErr := d.cfg.NetNS.AttachToPID(ctx, sandboxID, pid, cfg.Network)
+	// Only attach when both BridgeName and sandbox IP are known so cni.Manager.Reconcile()
+	// hits its idempotency fast-path with zero flap or error.
+	if strings.TrimSpace(cfg.Network.BridgeName) != "" && strings.TrimSpace(cfg.Network.IP) != "" && pid > 0 {
+		netCfg := cfg.Network
+		if strings.TrimSpace(netCfg.VethName) == "" {
+			netCfg.VethName = HostVethName(sandboxID)
+		}
+		hostVeth, nErr := d.cfg.NetNS.AttachToPID(ctx, sandboxID, pid, netCfg)
 		if nErr != nil {
 			_, _ = d.cfg.Runner.Run(context.WithoutCancel(ctx), d.cfg.BinaryPath, []string{"stop", "-t", "1", handle.ContainerID}, nil)
 			return fmt.Errorf("podman attach CNI veth for %s: %w", sandboxID, nErr)

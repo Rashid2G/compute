@@ -1,16 +1,20 @@
 #!/usr/bin/env bash
-# Idempotent host preparation for Compute.
+# Idempotent host kernel & sysctl preparation for Compute.
 #
-# Loads the kernel modules and sysctls required by Firecracker sandboxes, and
-# persists them under /etc/modules-load.d/compute.conf and
-# /etc/sysctl.d/99-compute.conf (unless --no-persist is passed). It
-# deliberately does NOT enslave the default network interface: NAT mode keeps
-# the host's normal connectivity and the daemon adds masquerade rules for the
-# sandbox subnet.
+# Loads the kernel modules and IPv4 forwarding sysctl required by Compute's
+# Firecracker/QEMU runtimes, atomic nftables firewall, and WireGuard overlay
+# mesh, and persists them under /etc/modules-load.d/compute.conf and
+# /etc/sysctl.d/99-compute.conf (unless --no-persist is passed).
+#
+# Deliberately does NOT load br_netfilter (Compute isolates per-network bridges
+# and L3 forwarding natively via atomic nftables without forcing bridge frames
+# through legacy iptables chains).
 #
 # Usage:
 #   sudo ./scripts/host-prepare.sh [--no-persist | --revert]
 set -euo pipefail
+
+export PATH="${PATH}:/sbin:/usr/sbin:/usr/local/sbin:/usr/local/bin"
 
 PERSIST=1
 REVERT=0
@@ -35,10 +39,6 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-BRIDGE_NAME="${COMPUTE_BRIDGE_NAME:-mft3br0}"
-BRIDGE_IP="${COMPUTE_BRIDGE_IP:-172.16.0.1/16}"
-CREATE_BRIDGE="${COMPUTE_CREATE_BRIDGE:-0}"
-
 SUDO=""
 if [ "$(id -u)" -ne 0 ]; then
     if command -v sudo >/dev/null 2>&1; then
@@ -53,83 +53,67 @@ if [ "${REVERT}" -eq 1 ]; then
     echo "==> Reverting Compute host preparation"
     for f in /etc/modules-load.d/compute.conf /etc/sysctl.d/99-compute.conf; do
         if [ -f "${f}" ]; then
-            $SUDO rm -f "${f}"
+            ${SUDO} rm -f "${f}"
             echo "  removed ${f}"
         fi
     done
     if command -v sysctl >/dev/null 2>&1; then
-        $SUDO sysctl --system >/dev/null 2>&1 || true
+        ${SUDO} sysctl --system >/dev/null 2>&1 || true
     fi
-    if command -v ip >/dev/null 2>&1 && ip link show "${BRIDGE_NAME}" >/dev/null 2>&1; then
-        $SUDO ip link set "${BRIDGE_NAME}" down 2>/dev/null || true
-        $SUDO ip link delete "${BRIDGE_NAME}" type bridge 2>/dev/null || true
-        echo "  removed bridge ${BRIDGE_NAME}"
-    fi
-    echo "==> Host preparation reverted (loaded kernel modules left active for other services)."
+    echo "==> Host preparation reverted (loaded kernel modules left active for running services)."
     exit 0
 fi
 
-echo "==> Loading kernel modules"
-for module in tun bridge br_netfilter vhost_net vhost_vsock nf_nat; do
+echo "==> Loading Compute kernel modules"
+for module in kvm vhost_vsock wireguard tun nf_tables; do
     if [ -d "/sys/module/${module}" ]; then
         echo "  already loaded: ${module}"
         continue
     fi
-    if command -v modprobe >/dev/null 2>&1 && $SUDO modprobe "${module}" 2>/dev/null; then
+    if command -v modprobe >/dev/null 2>&1 && ${SUDO} modprobe "${module}" 2>/dev/null; then
         echo "  loaded: ${module}"
     else
-        echo "  [WARN] could not load ${module}; install linux-modules-extra or enable it in the kernel" >&2
+        echo "  [WARN] could not load ${module}; module may be built-in or unavailable in this kernel" >&2
     fi
 done
 
-echo "==> Applying sysctls"
-$SUDO sysctl -w net.ipv4.ip_forward=1 >/dev/null
-if [ -d /sys/module/br_netfilter ]; then
-    $SUDO sysctl -w net.bridge.bridge-nf-call-iptables=0 >/dev/null 2>&1 || true
-    $SUDO sysctl -w net.bridge.bridge-nf-call-arptables=0 >/dev/null 2>&1 || true
+# On bare-metal x86_64 hosts, ensure the CPU-specific KVM module is probed so /dev/kvm appears.
+if [ "$(uname -m)" = "x86_64" ] && [ ! -c /dev/kvm ] && command -v modprobe >/dev/null 2>&1; then
+    if grep -qw vmx /proc/cpuinfo 2>/dev/null; then
+        ${SUDO} modprobe kvm_intel 2>/dev/null || true
+    elif grep -qw svm /proc/cpuinfo 2>/dev/null; then
+        ${SUDO} modprobe kvm_amd 2>/dev/null || true
+    fi
 fi
+
+echo "==> Applying sysctls"
+${SUDO} sysctl -w net.ipv4.ip_forward=1 >/dev/null
 
 if [ "${PERSIST}" -eq 1 ]; then
     echo "==> Persisting kernel modules and sysctls for boot"
-    $SUDO mkdir -p /etc/modules-load.d /etc/sysctl.d
+    ${SUDO} mkdir -p /etc/modules-load.d /etc/sysctl.d
     MODS_TMP="$(mktemp)"
     SYSCTL_TMP="$(mktemp)"
     trap 'rm -f "${MODS_TMP}" "${SYSCTL_TMP}"' EXIT
     cat > "${MODS_TMP}" <<'EOF'
 # Managed by Compute host-prepare.sh
-tun
-bridge
-br_netfilter
-vhost_net
+kvm
 vhost_vsock
-nf_nat
+wireguard
+tun
+nf_tables
 EOF
     cat > "${SYSCTL_TMP}" <<'EOF'
 # Managed by Compute host-prepare.sh
 net.ipv4.ip_forward = 1
-net.bridge.bridge-nf-call-iptables = 0
-net.bridge.bridge-nf-call-arptables = 0
 EOF
-    $SUDO install -m 0644 "${MODS_TMP}" /etc/modules-load.d/compute.conf
-    $SUDO install -m 0644 "${SYSCTL_TMP}" /etc/sysctl.d/99-compute.conf
-    $SUDO sysctl -p /etc/sysctl.d/99-compute.conf >/dev/null 2>&1 || true
+    ${SUDO} install -m 0644 "${MODS_TMP}" /etc/modules-load.d/compute.conf
+    ${SUDO} install -m 0644 "${SYSCTL_TMP}" /etc/sysctl.d/99-compute.conf
+    ${SUDO} sysctl -p /etc/sysctl.d/99-compute.conf >/dev/null 2>&1 || true
     echo "  wrote /etc/modules-load.d/compute.conf and /etc/sysctl.d/99-compute.conf"
 else
     echo "==> Skipping boot persistence (--no-persist)"
 fi
 
-if [ "${CREATE_BRIDGE}" = "1" ]; then
-    echo "==> Ensuring bridge ${BRIDGE_NAME} (${BRIDGE_IP})"
-    if ! ip link show "${BRIDGE_NAME}" >/dev/null 2>&1; then
-        $SUDO ip link add "${BRIDGE_NAME}" type bridge
-    fi
-    if ! ip -o -4 addr show dev "${BRIDGE_NAME}" | grep -q "${BRIDGE_IP%%/*}"; then
-        $SUDO ip addr add "${BRIDGE_IP}" dev "${BRIDGE_NAME}"
-    fi
-    $SUDO ip link set "${BRIDGE_NAME}" up
-    echo "  bridge ready (NIC left untouched)"
-else
-    echo "==> Bridge ${BRIDGE_NAME} is created by computed at startup (COMPUTE_CREATE_BRIDGE=1 to pre-create)"
-fi
-
+echo "==> Per-network bridges (cmpbr-*) and WireGuard mesh (wg-compute) are reconciled dynamically by computed / compute-worker."
 echo "==> Host preparation complete."

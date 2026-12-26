@@ -51,15 +51,16 @@ type ImagePaths struct {
 
 // Options configures EnsureImages.
 type Options struct {
-	ImagesDir    string
-	Arch         string
-	AgentBinPath string
-	KernelURL    string
-	KernelSHA256 string
-	RootfsURL    string
-	RootfsSizeMB int
-	HTTPClient   *http.Client
-	SkipQemu     bool
+	ImagesDir         string
+	Arch              string
+	AgentBinPath      string
+	KernelURL         string
+	KernelSHA256      string
+	RootfsURL         string
+	RootfsSizeMB      int
+	HTTPClient        *http.Client
+	SkipQemu          bool
+	AllowMissingAgent bool
 }
 
 // BootArgsOptions configures kernel command-line generation for Firecracker and QEMU.
@@ -194,6 +195,7 @@ func FindAgentBinary(explicit string) string {
 	}
 	for _, cand := range []string{
 		"/usr/local/bin/compute-agent",
+		"/usr/local/libexec/compute/compute-agent",
 		"/usr/bin/compute-agent",
 	} {
 		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
@@ -259,7 +261,7 @@ func EnsureImages(ctx context.Context, opts Options) (*ImagePaths, error) {
 		if sizeMB <= 0 {
 			sizeMB = DefaultRootfsSizeMB
 		}
-		if err := ensureRootfs(ctx, httpClient, rURL, paths.AgentBinPath, paths.FirecrackerRootfsPath, sizeMB); err != nil {
+		if err := ensureRootfs(ctx, httpClient, rURL, paths.AgentBinPath, paths.FirecrackerRootfsPath, sizeMB, opts.AllowMissingAgent); err != nil {
 			return nil, err
 		}
 	}
@@ -307,6 +309,9 @@ if [ -r /proc/cmdline ]; then
 fi
 
 hostname "$GUEST_HOST" 2>/dev/null || true
+if [ ! -s /etc/hosts ] || ! grep -q "127\.0\.0\.1" /etc/hosts 2>/dev/null; then
+    printf '127.0.0.1 localhost %s\n' "$GUEST_HOST" > /etc/hosts
+fi
 ip link set lo up 2>/dev/null || ifconfig lo up 2>/dev/null || true
 
 if [ -n "$GUEST_IP" ]; then
@@ -318,7 +323,7 @@ if [ -n "$GUEST_IP" ]; then
     ip addr flush dev eth0 2>/dev/null || true
     ip addr add "$GUEST_IP" dev eth0 2>/dev/null || true
     if [ -n "$GUEST_GW" ]; then
-        ip route replace default via "$GUEST_GW" dev eth0 2>/dev/null || true
+        ip route replace default via "$GUEST_GW" dev eth0 2>/dev/null || ip route add default via "$GUEST_GW" dev eth0 2>/dev/null || route add default gw "$GUEST_GW" eth0 2>/dev/null || true
     fi
 fi
 
@@ -482,7 +487,10 @@ func ensureKernel(ctx context.Context, client *http.Client, url, expectedSHA, de
 	return nil
 }
 
-func ensureRootfs(ctx context.Context, client *http.Client, url, agentBin, destPath string, sizeMB int) error {
+func ensureRootfs(ctx context.Context, client *http.Client, url, agentBin, destPath string, sizeMB int, allowMissingAgent bool) error {
+	if strings.TrimSpace(agentBin) == "" && !allowMissingAgent {
+		return errors.New("bootstrap: compute-agent binary not found; install compute-agent into /usr/local/bin or next to compute")
+	}
 	mke2fsBin, err := findMke2fs()
 	if err != nil {
 		return err

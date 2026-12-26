@@ -753,6 +753,11 @@ func (a *Agent) currentActiveSet() janitor.ActiveSet {
 			sbxIDs[id] = struct{}{}
 		}
 	}
+	for _, ep := range a.endpoints {
+		if !ep.IsDeleting() && ep.Spec.NodeID == a.Config.NodeID && ep.Spec.SandboxID != "" {
+			sbxIDs[ep.Spec.SandboxID] = struct{}{}
+		}
+	}
 	vnis := make(map[string]struct{}, len(a.networks))
 	for _, nw := range a.networks {
 		if !nw.IsDeleting() && nw.Spec.VNI > 0 {

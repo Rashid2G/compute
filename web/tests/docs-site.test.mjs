@@ -175,13 +175,13 @@ test('GitHub Pages documentation site (docs/index.html) renders, filters section
   try {
     await waitFor(
       cdp,
-      `document.body && document.body.innerText.includes('Self-Hosted Firecracker MicroVM Sandboxes')`,
+      `document.body && document.body.innerText.includes('Compute')`,
       5000,
       'docs hero rendered',
     );
 
     const sectionCount = await cdp.evalJS(`document.querySelectorAll('.doc-section').length`);
-    assert.ok(sectionCount >= 13, `Expected >= 13 documentation sections, got ${sectionCount}`);
+    assert.ok(sectionCount >= 14, `Expected >= 14 documentation sections, got ${sectionCount}`);
 
     // Verify all sidebar nav-links resolve to matching section IDs
     const missingAnchors = await cdp.evalJS(`
@@ -217,44 +217,58 @@ test('GitHub Pages documentation site (docs/index.html) renders, filters section
       );
     }
 
-    // Verify new installation & multi-node sections render expected content cleanly
+    // Verify redesigned installation, runtimes, multi-node, and API sections render cleanly
     const contentCheck = await cdp.evalJS(`
       (() => {
+        const overview = document.getElementById('overview')?.innerText || '';
         const quickstart = document.getElementById('quickstart')?.innerText || '';
         const authEnv = document.getElementById('auth-env')?.innerText || '';
-        const scheduler = document.getElementById('multi-node-scheduler')?.innerText || '';
-        const workers = document.getElementById('distributed-jobs')?.innerText || '';
+        const multiNode = document.getElementById('multi-node')?.innerText || '';
+        const restApi = document.getElementById('rest-api')?.innerText || '';
         return {
-          hasInstallScript:
-            quickstart.includes('./scripts/install.sh') &&
-            quickstart.includes('vmlinux') &&
-            !quickstart.includes('compute-init'),
-          hasEmbeddedUiNote: quickstart.includes(':18080') && quickstart.includes('compute-gui'),
-          hasNonLoopbackNote: authEnv.includes('COMPUTE_BIND_ADDRESS=0.0.0.0') && authEnv.includes('COMPUTE_ADMIN_SECRET'),
-          hasSchedulerStrategies: scheduler.includes('least_loaded') && scheduler.includes('bin_pack') && scheduler.includes('ResourceLimitError'),
-          hasMigrationAndWS: scheduler.includes('/api/v1/vms/{id}/migrate') && scheduler.includes('/api/v1/ws'),
-          hasWorkerTunnel: workers.includes('token.pool_id') && workers.includes('zero inbound ports'),
+          hasExecutables:
+            overview.includes('compute') &&
+            overview.includes('computed') &&
+            overview.includes('compute-worker') &&
+            overview.includes('compute-agent'),
+          hasDistrosAndInstall:
+            quickstart.includes('install.sh') &&
+            quickstart.includes('Ubuntu') &&
+            quickstart.includes('Fedora') &&
+            quickstart.includes('Debian') &&
+            quickstart.includes('Arch') &&
+            quickstart.includes('Rocky'),
+          hasEmbeddedUiPort: quickstart.includes(':8080'),
+          hasSecretEnv: authEnv.includes('COMPUTE_ADMIN_PASSWORD') && authEnv.includes('0600'),
+          hasJoinTokenFlow:
+            multiNode.includes('compute cluster token create') &&
+            multiNode.includes('/api/v1/join/install.sh') &&
+            multiNode.includes('compute cluster join'),
+          hasDeclarativeAPI:
+            restApi.includes('/api/v1/sandboxes') &&
+            restApi.includes('/api/v1/watch') &&
+            restApi.includes('/api/v1/nodelink'),
         };
       })()
     `);
-    assert.ok(contentCheck.hasInstallScript, 'Quickstart must explain ./scripts/install.sh and vmlinux without compute-init');
-    assert.ok(contentCheck.hasEmbeddedUiNote, 'Quickstart must clarify embedded UI on :18080 vs optional compute-gui');
-    assert.ok(contentCheck.hasNonLoopbackNote, 'Auth section must document COMPUTE_BIND_ADDRESS=0.0.0.0 credential requirements');
-    assert.ok(contentCheck.hasSchedulerStrategies, 'Scheduler section must document load balancer strategies & ResourceLimitError');
-    assert.ok(contentCheck.hasMigrationAndWS, 'Scheduler section must document migration & /api/v1/ws');
-    assert.ok(contentCheck.hasWorkerTunnel, 'Workers section must document pool precedence & zero-inbound-port tunnel');
+    assert.ok(contentCheck.hasExecutables, 'Overview must document compute, computed, compute-worker, and compute-agent');
+    assert.ok(contentCheck.hasDistrosAndInstall, 'Quickstart must cover install.sh and Ubuntu, Fedora, Debian, Arch, Rocky');
+    assert.ok(contentCheck.hasEmbeddedUiPort, 'Quickstart must document embedded Web UI on :8080');
+    assert.ok(contentCheck.hasSecretEnv, 'Auth section must document COMPUTE_ADMIN_PASSWORD and mode-0600 env files');
+    assert.ok(contentCheck.hasJoinTokenFlow, 'Multi-node section must document cluster token create, /api/v1/join/install.sh, and cluster join');
+    assert.ok(contentCheck.hasDeclarativeAPI, 'REST API section must document /api/v1/sandboxes, /api/v1/watch, and /api/v1/nodelink');
 
-    // Verify search filter narrows sections (both existing and new topics)
+    // Verify search filter narrows sections
     await cdp.evalJS(`
       (() => {
         const input = document.getElementById('doc-search');
-        input.value = 'save-state';
+        input.value = 'hibernate';
         input.dispatchEvent(new Event('input', { bubbles: true }));
       })()
     `);
     await waitFor(
       cdp,
-      `!document.getElementById('pausing').classList.contains('search-dimmed') && document.getElementById('sdks').classList.contains('search-dimmed')`,
+      `!document.getElementById('pausing').classList.contains('search-dimmed') && document.getElementById('guides').classList.contains('search-dimmed')`,
       3000,
       'search filter highlights pausing section and dims unrelated sections',
     );
@@ -262,15 +276,15 @@ test('GitHub Pages documentation site (docs/index.html) renders, filters section
     await cdp.evalJS(`
       (() => {
         const input = document.getElementById('doc-search');
-        input.value = 'least_loaded';
+        input.value = 'wg-compute';
         input.dispatchEvent(new Event('input', { bubbles: true }));
       })()
     `);
     await waitFor(
       cdp,
-      `!document.getElementById('multi-node-scheduler').classList.contains('search-dimmed') && document.getElementById('pausing').classList.contains('search-dimmed')`,
+      `!document.getElementById('networking-ingress').classList.contains('search-dimmed') && document.getElementById('pausing').classList.contains('search-dimmed')`,
       3000,
-      'search filter highlights multi-node-scheduler section for least_loaded',
+      'search filter highlights networking-ingress section for wg-compute',
     );
 
     // Clear search
@@ -319,8 +333,11 @@ test('Documentation URLs, worker invite flow, and firewall/API references stay c
   const rawMdHrefRe = /href="(?!https?:\/\/)[^"]+\.md(?:#[^"]*)?"/;
   assert.doesNotMatch(indexHtml, rawMdHrefRe, 'docs/index.html must use GitHub blob URLs instead of relative .md links');
 
-  // 3. docs/index.html documents golden-path node invite & nftables, not stale /bulk-actions
-  assert.match(indexHtml, /compute node invite/, 'docs/index.html must document compute node invite');
+  // 3. docs/index.html documents golden-path cluster join & nftables, not stale v1 commands
+  assert.match(indexHtml, /compute cluster token create/, 'docs/index.html must document compute cluster token create');
+  assert.match(indexHtml, /\/api\/v1\/join\/install\.sh/, 'docs/index.html must document /api/v1/join/install.sh');
   assert.match(indexHtml, /nftables/, 'docs/index.html must document nftables');
   assert.doesNotMatch(indexHtml, /\/bulk-actions\b/, 'docs/index.html must not reference stale /bulk-actions');
+  assert.doesNotMatch(indexHtml, /compute node invite/, 'docs/index.html must not reference legacy compute node invite');
+  assert.doesNotMatch(indexHtml, /:18080\b/, 'docs/index.html must not reference legacy :18080 port');
 });

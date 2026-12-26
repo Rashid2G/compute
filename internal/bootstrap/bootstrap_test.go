@@ -42,6 +42,11 @@ func TestInitScript(t *testing.T) {
 		"compute.ip=",
 		"compute.gw=",
 		"compute.dns=",
+		"/etc/hosts",
+		"127.0.0.1 localhost %s",
+		"ip route replace default via \"$GUEST_GW\" dev eth0",
+		"ip route add default via \"$GUEST_GW\" dev eth0",
+		"route add default gw \"$GUEST_GW\" eth0",
 		"/etc/resolv.conf",
 		"/usr/local/bin/compute-agent -port 1024",
 	}
@@ -150,5 +155,27 @@ func TestResolvePathsFromStateDir(t *testing.T) {
 	}
 	if got := ResolveQemuImage(stateDir, ""); got != qPath {
 		t.Errorf("ResolveQemuImage = %q, want %q", got, qPath)
+	}
+}
+
+func TestEnsureRootfsRequiresAgentBinary(t *testing.T) {
+	dir := t.TempDir()
+	err := ensureRootfs(context.Background(), http.DefaultClient, "http://127.0.0.1:1/rootfs.tar.gz", "", filepath.Join(dir, "rootfs.ext4"), 64, false)
+	if err == nil {
+		t.Fatal("expected error when compute-agent binary is missing and AllowMissingAgent=false")
+	}
+	if !strings.Contains(err.Error(), "compute-agent binary not found") {
+		t.Errorf("unexpected error message: %v", err)
+	}
+}
+
+func TestFindAgentBinaryExplicit(t *testing.T) {
+	dir := t.TempDir()
+	agentPath := filepath.Join(dir, "compute-agent")
+	if err := os.WriteFile(agentPath, []byte("agent"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := FindAgentBinary(agentPath); got != agentPath {
+		t.Errorf("FindAgentBinary(%q) = %q", agentPath, got)
 	}
 }

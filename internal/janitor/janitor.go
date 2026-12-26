@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/Rashid2G/compute/internal/cni"
 )
 
 const (
@@ -54,6 +56,45 @@ func (a ActiveSet) HasSandbox(sandboxID string) bool {
 	}
 	_, ok := a.SandboxIDs[sandboxID]
 	return ok
+}
+
+// HasSandboxInterface reports whether a Compute-managed sandbox interface
+// (cmptap-* or cmpveth-*) belongs to an active sandbox. It matches both the
+// deterministic hashed interface names produced by internal/cni (TAPName /
+// VethName) and the direct-suffix form (cmptap-<sandboxID> / cmpveth-<sandboxID>).
+func (a ActiveSet) HasSandboxInterface(ifName string) bool {
+	if len(a.SandboxIDs) == 0 {
+		return false
+	}
+	switch {
+	case strings.HasPrefix(ifName, cni.TAPPrefix):
+		suffix := strings.TrimPrefix(ifName, cni.TAPPrefix)
+		if suffix == "" {
+			return false
+		}
+		if a.HasSandbox(suffix) {
+			return true
+		}
+		for sbxID := range a.SandboxIDs {
+			if cni.TAPName(sbxID) == ifName {
+				return true
+			}
+		}
+	case strings.HasPrefix(ifName, cni.VethPrefix):
+		suffix := strings.TrimPrefix(ifName, cni.VethPrefix)
+		if suffix == "" {
+			return false
+		}
+		if a.HasSandbox(suffix) {
+			return true
+		}
+		for sbxID := range a.SandboxIDs {
+			if cni.VethName(sbxID) == ifName {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // HasVNI reports whether vni is active.
@@ -266,10 +307,10 @@ func isOrphanManagedInterface(name string, active ActiveSet) bool {
 	switch {
 	case strings.HasPrefix(name, "cmptap-"):
 		id := strings.TrimPrefix(name, "cmptap-")
-		return id != "" && !active.HasSandbox(id)
+		return id != "" && !active.HasSandboxInterface(name)
 	case strings.HasPrefix(name, "cmpveth-"):
 		id := strings.TrimPrefix(name, "cmpveth-")
-		return id != "" && !active.HasSandbox(id)
+		return id != "" && !active.HasSandboxInterface(name)
 	case strings.HasPrefix(name, "cmpbr-"):
 		vni := strings.TrimPrefix(name, "cmpbr-")
 		return vni != "" && !active.HasVNI(vni)

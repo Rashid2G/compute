@@ -55,14 +55,16 @@ type QuotaChecker interface {
 
 // Deps supplies shared control-plane dependencies to all domain handlers.
 type Deps struct {
-	Store     *store.Store
-	Scheduler *scheduler.Scheduler
-	Hub       *nodelink.Hub
-	Artifacts *artifact.Service
-	Metrics   *telemetry.ComputeMetrics
-	Logger    *slog.Logger
-	Auth      AuthService
-	Quotas    QuotaChecker
+	Store         *store.Store
+	Scheduler     *scheduler.Scheduler
+	Hub           *nodelink.Hub
+	Artifacts     *artifact.Service
+	Metrics       *telemetry.ComputeMetrics
+	Logger        *slog.Logger
+	Auth          AuthService
+	Quotas        QuotaChecker
+	DownloadsDir  string
+	InstallScript []byte
 }
 
 // TraceID extracts the correlation request ID from r.

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -199,7 +200,7 @@ func newMockServer(t *testing.T) *httptest.Server {
 	mux.HandleFunc("GET /api/v1/volumes/{id}", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, vol)
 	})
-	mux.HandleFunc("POST /api/v1/volumes/{id}/resize", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("PATCH /api/v1/volumes/{id}/resize", func(w http.ResponseWriter, r *http.Request) {
 		var req api.ResizeVolumeRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		out := vol
@@ -274,13 +275,13 @@ func newMockServer(t *testing.T) *httptest.Server {
 		writeJSON(w, 200, api.ActionResponse{OK: true, Action: "delete", ResourceID: r.PathValue("id")})
 	})
 
-	mux.HandleFunc("GET /api/v1/ports", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /api/v1/port-forwards", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, api.PortForwardList{Total: 1, Items: []model.PortForward{{ObjectMeta: model.ObjectMeta{ID: "pf-1", Name: "ssh"}, Spec: model.PortForwardSpec{SandboxID: "sbx-1", ListenPort: 2222, TargetPort: 22}}}})
 	})
-	mux.HandleFunc("POST /api/v1/ports", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /api/v1/port-forwards", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 201, model.PortForward{ObjectMeta: model.ObjectMeta{ID: "pf-1", Name: "ssh"}})
 	})
-	mux.HandleFunc("DELETE /api/v1/ports/{id}", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("DELETE /api/v1/port-forwards/{id}", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, api.ActionResponse{OK: true, Action: "delete", ResourceID: r.PathValue("id")})
 	})
 
@@ -518,9 +519,19 @@ func TestCLIClusterSubcommandsAndHelpers(t *testing.T) {
 	}
 
 	// cluster token create | list | delete
+	expectedJoinURL := advertiseURLForJoin(srv.URL, detectPrimaryIPv4)
 	code, out, stderr := runCLI(t, srv.URL, cfgPath, "cluster", "token", "create", "--name", "w1")
-	if code != 0 || !strings.Contains(out, "compute cluster join "+srv.URL+" --token join-secret") {
+	if code != 0 ||
+		!strings.Contains(out, "sudo compute cluster join "+expectedJoinURL+" --token join-secret") ||
+		!strings.Contains(out, "curl -fsSL "+expectedJoinURL+"/api/v1/join/install.sh | sudo COMPUTE_NODE_TOKEN=\"join-secret\" bash -s -- --role worker --server "+expectedJoinURL) {
 		t.Fatalf("cluster token create failed (%d): out=%q err=%q", code, out, stderr)
+	}
+	// node token create prints both join options as well
+	code, out, stderr = runCLI(t, srv.URL, cfgPath, "node", "token", "create", "--name", "w2")
+	if code != 0 ||
+		!strings.Contains(out, "sudo compute cluster join "+expectedJoinURL+" --token join-secret") ||
+		!strings.Contains(out, "/api/v1/join/install.sh") {
+		t.Fatalf("node token create failed (%d): out=%q err=%q", code, out, stderr)
 	}
 	code, out, stderr = runCLI(t, srv.URL, cfgPath, "cluster", "token", "list", "--json")
 	if code != 0 || !strings.Contains(out, `"id": "nt-1"`) {
@@ -535,5 +546,124 @@ func TestCLIClusterSubcommandsAndHelpers(t *testing.T) {
 	code, _, stderr = runCLI(t, srv.URL, cfgPath, "cluster")
 	if code != 1 || !strings.Contains(stderr, "usage: compute cluster") {
 		t.Fatalf("expected cluster usage error, got %d stderr=%q", code, stderr)
+	}
+}
+
+func TestClusterSystemdHardeningAndHelpers(t *testing.T) {
+	// 1. Smart systemd auto-detection + --systemd / --no-systemd backwards compatibility.
+	sysOS := osInfo{Systemd: true, WSL2: false}
+	wslOS := osInfo{Systemd: true, WSL2: true}
+	noSysOS := osInfo{Systemd: false, WSL2: false}
+
+	if got, err := resolveUseSystemd(false, false, 0, sysOS); err != nil || !got {
+		t.Fatalf("expected auto-systemd=true for root on systemd host, got %v err=%v", got, err)
+	}
+	if got, err := resolveUseSystemd(false, false, 1000, sysOS); err != nil || got {
+		t.Fatalf("expected auto-systemd=false for non-root, got %v err=%v", got, err)
+	}
+	if got, err := resolveUseSystemd(false, true, 0, sysOS); err != nil || got {
+		t.Fatalf("expected --no-systemd to disable systemd for root, got %v err=%v", got, err)
+	}
+	if got, err := resolveUseSystemd(true, false, 0, sysOS); err != nil || !got {
+		t.Fatalf("expected explicit --systemd=true on systemd host, got %v err=%v", got, err)
+	}
+	if got, err := resolveUseSystemd(true, false, 0, wslOS); err != nil || got {
+		t.Fatalf("expected systemd=false on WSL2, got %v err=%v", got, err)
+	}
+	if got, err := resolveUseSystemd(false, false, 0, noSysOS); err != nil || got {
+		t.Fatalf("expected systemd=false when systemd inactive, got %v err=%v", got, err)
+	}
+	if _, err := resolveUseSystemd(true, true, 0, sysOS); err == nil {
+		t.Fatal("expected error when combining --systemd and --no-systemd")
+	}
+
+	// 2. 0600 env file persistence + secret-free systemd unit generation.
+	tmp := t.TempDir()
+	envPath := filepath.Join(tmp, "etc", "compute", "worker.env")
+	if err := writeEnvFile0600(envPath, map[string]string{
+		"COMPUTE_SERVER_URL": "ws://10.0.0.5:8080/api/v1/nodelink",
+		"COMPUTE_NODE_TOKEN": "ntok_super_secret_token",
+	}); err != nil {
+		t.Fatalf("writeEnvFile0600: %v", err)
+	}
+	fi, err := os.Stat(envPath)
+	if err != nil {
+		t.Fatalf("stat envPath: %v", err)
+	}
+	if perm := fi.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("env file permissions = %04o, want 0600", perm)
+	}
+	envRaw, _ := os.ReadFile(envPath)
+	if !strings.Contains(string(envRaw), "COMPUTE_NODE_TOKEN=ntok_super_secret_token") ||
+		!strings.Contains(string(envRaw), "COMPUTE_SERVER_URL=ws://10.0.0.5:8080/api/v1/nodelink") {
+		t.Fatalf("unexpected env file contents:\n%s", string(envRaw))
+	}
+
+	unit := renderSystemdUnit("compute-worker", "/var/lib/compute-worker", "/etc/compute/worker.env", "/usr/local/bin/compute-worker", []string{"--pool", "default", "--state-dir", "/var/lib/compute-worker"})
+	if strings.Contains(unit, "ntok_super_secret_token") || strings.Contains(unit, "--token") || strings.Contains(unit, "COMPUTE_ADMIN_PASSWORD") {
+		t.Fatalf("systemd unit leaked secret:\n%s", unit)
+	}
+	for _, required := range []string{
+		"EnvironmentFile=-/etc/compute/worker.env",
+		"Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+		"KillMode=process",
+		"LimitNOFILE=65536",
+		"TasksMax=infinity",
+		"Restart=always",
+		"RestartSec=3",
+	} {
+		if !strings.Contains(unit, required) {
+			t.Fatalf("systemd unit missing %q:\n%s", required, unit)
+		}
+	}
+
+	// 3. Host modules & sysctl persistence helper.
+	modConf := filepath.Join(tmp, "modules-load.d", "compute.conf")
+	sysConf := filepath.Join(tmp, "sysctl.d", "99-compute.conf")
+	ipFwd := filepath.Join(tmp, "ip_forward")
+	var loadedMods []string
+	persistHostModulesAndSysctl(modConf, sysConf, ipFwd, func(m string) {
+		loadedMods = append(loadedMods, m)
+	})
+	modRaw, _ := os.ReadFile(modConf)
+	for _, mod := range []string{"kvm", "vhost_vsock", "wireguard", "tun", "nf_tables"} {
+		if !strings.Contains(string(modRaw), mod+"\n") {
+			t.Fatalf("modules-load.d missing %s:\n%s", mod, string(modRaw))
+		}
+	}
+	if len(loadedMods) != 5 {
+		t.Fatalf("expected 5 modprobe calls, got %v", loadedMods)
+	}
+	sysRaw, _ := os.ReadFile(sysConf)
+	if !strings.Contains(string(sysRaw), "net.ipv4.ip_forward = 1") {
+		t.Fatalf("sysctl conf missing ip_forward:\n%s", string(sysRaw))
+	}
+	ipRaw, _ := os.ReadFile(ipFwd)
+	if strings.TrimSpace(string(ipRaw)) != "1" {
+		t.Fatalf("ip_forward = %q, want 1", string(ipRaw))
+	}
+
+	// 4. Reachable advertise URL vs local check URL.
+	fakeDetect := func() string { return "192.168.50.10" }
+	if got := httpURLFromListen("0.0.0.0:8080"); got != "http://127.0.0.1:8080" {
+		t.Fatalf("httpURLFromListen(0.0.0.0:8080) = %q, want http://127.0.0.1:8080", got)
+	}
+	if got := advertiseURLFromListen("0.0.0.0:8080", fakeDetect); got != "http://192.168.50.10:8080" {
+		t.Fatalf("advertiseURLFromListen(0.0.0.0:8080) = %q, want http://192.168.50.10:8080", got)
+	}
+	if got := advertiseURLFromListen(":8080", fakeDetect); got != "http://192.168.50.10:8080" {
+		t.Fatalf("advertiseURLFromListen(:8080) = %q, want http://192.168.50.10:8080", got)
+	}
+	if got := advertiseURLFromListen("127.0.0.1:8080", fakeDetect); got != "http://127.0.0.1:8080" {
+		t.Fatalf("advertiseURLFromListen(127.0.0.1:8080) = %q, want http://127.0.0.1:8080", got)
+	}
+	if got := advertiseURLForJoin("http://127.0.0.1:8080", fakeDetect); got != "http://192.168.50.10:8080" {
+		t.Fatalf("advertiseURLForJoin(http://127.0.0.1:8080) = %q, want http://192.168.50.10:8080", got)
+	}
+	if got := advertiseURLForJoin("http://localhost:8080", fakeDetect); got != "http://192.168.50.10:8080" {
+		t.Fatalf("advertiseURLForJoin(http://localhost:8080) = %q, want http://192.168.50.10:8080", got)
+	}
+	if got := advertiseURLForJoin("https://cp.example.com:8443", fakeDetect); got != "https://cp.example.com:8443" {
+		t.Fatalf("advertiseURLForJoin(https://cp.example.com:8443) = %q, want https://cp.example.com:8443", got)
 	}
 }

@@ -12,8 +12,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Rashid2G/compute/internal/bootstrap"
 	"github.com/Rashid2G/compute/internal/config"
+	"github.com/Rashid2G/compute/internal/cri/firecracker"
 	"github.com/Rashid2G/compute/internal/cri/isolation"
+	"github.com/Rashid2G/compute/internal/cri/qemu"
 	"github.com/Rashid2G/compute/internal/csi"
 )
 
@@ -150,11 +153,8 @@ func RunWith(opts Options, p Probes) Report {
 	}
 
 	kvmCheck := checkKVM(p)
-	fcCheck := checkBinary("firecracker", firstNonEmpty(opts.FirecrackerBin, "firecracker"), p,
-		"Install Firecracker or set COMPUTE_FIRECRACKER_BIN to enable the firecracker runtime.")
-	qemuBin := firstNonEmpty(opts.QEMUBin, qemuBinaryForArch(p.GOARCH))
-	qemuCheck := checkBinary("qemu", qemuBin, p,
-		"Install QEMU (qemu-system-x86_64 / qemu-system-aarch64) to enable the qemu runtime.")
+	fcCheck := checkFirecracker(opts.FirecrackerBin, p)
+	qemuCheck := checkQEMU(opts.QEMUBin, p)
 	podmanCheck := checkBinary("podman", firstNonEmpty(opts.PodmanBin, "podman"), p,
 		"Install Podman to enable the container runtime on non-KVM hosts.")
 
@@ -185,7 +185,11 @@ func RunWith(opts Options, p Probes) Report {
 		fcCheck,
 		qemuCheck,
 		podmanCheck,
+		checkComputeAgent(p),
+		checkVMImages(opts.StateDir, p),
+		checkVhostVsock(p),
 		checkPodmanPQuota(opts.PodmanStorageDir, p),
+		checkIPForward(p),
 		checkCgroupV2(p),
 		checkNftables(p),
 		checkWireGuard(p),
@@ -232,7 +236,7 @@ func checkKVM(p Probes) Check {
 
 func checkBinary(name, path string, p Probes, remediation string) Check {
 	if p.Stat != nil && filepath.IsAbs(path) {
-		if info, err := p.Stat(path); err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0 {
+		if info, err := p.Stat(path); err == nil && info != nil && info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0 {
 			return ok(name, Warning, path)
 		}
 	}
@@ -241,7 +245,159 @@ func checkBinary(name, path string, p Probes, remediation string) Check {
 			return ok(name, Warning, found)
 		}
 	}
+	if p.Stat != nil && !filepath.IsAbs(path) {
+		for _, cand := range []string{"/usr/local/bin/" + path, "/usr/bin/" + path} {
+			if info, err := p.Stat(cand); err == nil && info != nil && info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0 {
+				return ok(name, Warning, cand)
+			}
+		}
+	}
 	return fail(name, Warning, path+" not found", remediation)
+}
+
+func checkFirecracker(explicit string, p Probes) Check {
+	bin, err := firecracker.ResolveFirecrackerBinary(explicit, p.LookPath, p.Stat)
+	if err != nil {
+		return fail("firecracker", Warning, err.Error(),
+			"Install Firecracker or set COMPUTE_FIRECRACKER_BIN to enable the firecracker runtime.")
+	}
+	return ok("firecracker", Warning, bin)
+}
+
+func checkQEMU(explicit string, p Probes) Check {
+	bin, err := qemu.ResolveQEMUBinary(explicit, p.GOARCH, p.LookPath, p.Stat)
+	if err != nil {
+		return fail("qemu", Warning, err.Error(),
+			"Install QEMU (qemu-system-x86_64 / qemu-system-aarch64 or qemu-kvm) and qemu-img to enable the qemu runtime.")
+	}
+	imgFound := false
+	if p.LookPath != nil {
+		if _, imgErr := p.LookPath("qemu-img"); imgErr == nil {
+			imgFound = true
+		}
+	}
+	if !imgFound && p.Stat != nil {
+		for _, cand := range []string{"/usr/bin/qemu-img", "/usr/local/bin/qemu-img"} {
+			if fi, sErr := p.Stat(cand); sErr == nil && (fi == nil || (!fi.IsDir() && fi.Mode().Perm()&0o111 != 0)) {
+				imgFound = true
+				break
+			}
+		}
+	}
+	if !imgFound {
+		return fail("qemu", Warning, fmt.Sprintf("%s found, but qemu-img not found", bin),
+			"Install qemu-img (qemu-utils on Debian/Ubuntu, qemu-img on RHEL/Rocky/Fedora) for QEMU overlay disks.")
+	}
+	return ok("qemu", Warning, fmt.Sprintf("%s (qemu-img ok)", bin))
+}
+
+func checkComputeAgent(p Probes) Check {
+	var candidates []string
+	if exe, err := os.Executable(); err == nil {
+		candidates = append(candidates, filepath.Join(filepath.Dir(exe), "compute-agent"))
+	}
+	candidates = append(candidates,
+		"/usr/local/bin/compute-agent",
+		"/usr/local/libexec/compute/compute-agent",
+		"/usr/bin/compute-agent",
+	)
+	if p.Stat != nil {
+		for _, cand := range candidates {
+			if fi, err := p.Stat(cand); err == nil && (fi == nil || !fi.IsDir()) {
+				return ok("compute_agent", Warning, cand)
+			}
+		}
+	}
+	if p.LookPath != nil {
+		if found, err := p.LookPath("compute-agent"); err == nil {
+			return ok("compute_agent", Warning, found)
+		}
+	}
+	return fail("compute_agent", Warning, "compute-agent binary not found",
+		"Install compute-agent into /usr/local/bin/compute-agent or next to compute (required for Firecracker/QEMU guest exec).")
+}
+
+func checkVMImages(stateDir string, p Probes) Check {
+	if p.Stat == nil {
+		return ok("vm_images", Info, "probe unavailable")
+	}
+	dirs := candidateDoctorImageDirs(stateDir)
+	required := []string{"vmlinux", "rootfs.ext4", "qemu.qcow2"}
+	var found, missing []string
+	for _, name := range required {
+		hit := ""
+		for _, dir := range dirs {
+			cand := filepath.Join(dir, name)
+			if fi, err := p.Stat(cand); err == nil && (fi == nil || (!fi.IsDir() && fi.Size() > 0)) {
+				hit = cand
+				break
+			}
+		}
+		if hit != "" {
+			found = append(found, name)
+		} else {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) > 0 {
+		detail := fmt.Sprintf("missing %s (searched %s)", strings.Join(missing, ", "), strings.Join(dirs, ", "))
+		return fail("vm_images", Warning, detail,
+			"Run 'compute cluster images' to download kernel and build VM base images.")
+	}
+	return ok("vm_images", Warning, fmt.Sprintf("present: %s", strings.Join(found, ", ")))
+}
+
+func candidateDoctorImageDirs(stateDir string) []string {
+	seen := make(map[string]struct{}, 3)
+	var out []string
+	add := func(d string) {
+		if strings.TrimSpace(d) == "" {
+			return
+		}
+		c := filepath.Clean(d)
+		if _, ok := seen[c]; ok {
+			return
+		}
+		seen[c] = struct{}{}
+		out = append(out, c)
+	}
+	if sd := strings.TrimSpace(stateDir); sd != "" {
+		clean := filepath.Clean(sd)
+		add(filepath.Join(clean, "images"))
+		add(filepath.Join(filepath.Dir(clean), "images"))
+	}
+	add(bootstrap.DefaultImagesDir)
+	return out
+}
+
+func checkVhostVsock(p Probes) Check {
+	if p.Stat == nil {
+		return ok("vhost_vsock", Info, "probe unavailable")
+	}
+	if _, err := p.Stat("/dev/vhost-vsock"); err != nil {
+		return fail("vhost_vsock", Warning, fmt.Sprintf("/dev/vhost-vsock unavailable: %v", err),
+			"Run 'sudo modprobe vhost_vsock' for QEMU guest agent exec/console.")
+	}
+	return ok("vhost_vsock", Warning, "/dev/vhost-vsock present")
+}
+
+func checkIPForward(p Probes) Check {
+	if p.GOOS != "linux" {
+		return ok("ip_forward", Info, "skipped")
+	}
+	if p.ReadFile == nil {
+		return ok("ip_forward", Info, "probe unavailable")
+	}
+	data, err := p.ReadFile("/proc/sys/net/ipv4/ip_forward")
+	if err != nil {
+		return fail("ip_forward", Warning, fmt.Sprintf("unable to read /proc/sys/net/ipv4/ip_forward: %v", err),
+			"Run 'sudo sysctl -w net.ipv4.ip_forward=1' (and persist in /etc/sysctl.d/99-compute.conf).")
+	}
+	if strings.TrimSpace(string(data)) != "1" {
+		return fail("ip_forward", Warning, fmt.Sprintf("net.ipv4.ip_forward=%s (expected 1)", strings.TrimSpace(string(data))),
+			"Run 'sudo sysctl -w net.ipv4.ip_forward=1' (and persist in /etc/sysctl.d/99-compute.conf).")
+	}
+	return ok("ip_forward", Warning, "net.ipv4.ip_forward=1")
 }
 
 func checkPodmanPQuota(storageDir string, p Probes) Check {
@@ -354,13 +510,6 @@ func containsLegacyComputeChain(line string) bool {
 		}
 	}
 	return false
-}
-
-func qemuBinaryForArch(arch string) string {
-	if arch == "arm64" {
-		return "qemu-system-aarch64"
-	}
-	return "qemu-system-x86_64"
 }
 
 func ok(name string, severity Severity, detail string) Check {

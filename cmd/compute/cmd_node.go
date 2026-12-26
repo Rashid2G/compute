@@ -192,10 +192,17 @@ func (a *app) cmdNodeToken(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
+		joinBase := advertiseURLForJoin(c.BaseURL(), detectPrimaryIPv4)
+		freshJoinCmd, cliJoinCmd := formatWorkerJoinCommands(joinBase, resp.Secret)
 		if a.jsonOut {
-			return a.printJSON(resp)
+			return a.printJSON(map[string]any{
+				"token":           resp.Token,
+				"secret":          resp.Secret,
+				"install_command": freshJoinCmd,
+				"join_command":    cliJoinCmd,
+			})
 		}
-		fmt.Fprintf(a.stdout, "ID: %s\nSECRET: %s\n", resp.Token.ID, resp.Secret)
+		printNodeTokenCommands(a.stdout, resp.Token.ID, resp.Secret, freshJoinCmd, cliJoinCmd)
 		return nil
 	case "list", "ls":
 		fs := a.newFlagSet("node token list")

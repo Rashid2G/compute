@@ -324,8 +324,11 @@ function GenerateJoinTokenDialog({
 
   const serverOrigin =
     typeof window !== 'undefined' ? window.location.origin : 'https://localhost:8080';
+  const freshHostJoinCommand = result
+    ? `curl -fsSL ${serverOrigin}/api/v1/join/install.sh | sudo COMPUTE_NODE_TOKEN=${result.secret} bash -s -- --role worker --server ${serverOrigin}`
+    : '';
   const kubeadmJoinCommand = result
-    ? `compute cluster join ${serverOrigin} --token ${result.secret}`
+    ? `sudo compute cluster join ${serverOrigin} --token ${result.secret}`
     : '';
   const joinCommand = result
     ? `compute-worker --server ${serverOrigin} --token ${result.secret}`
@@ -359,7 +362,7 @@ function GenerateJoinTokenDialog({
         onOpenChange(next);
       }}
     >
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent className="sm:max-w-xl">
         <DialogHeader>
           <DialogTitle>Generate Join Token</DialogTitle>
           <DialogDescription>
@@ -370,8 +373,15 @@ function GenerateJoinTokenDialog({
         {result ? (
           <div className="space-y-3">
             <div className="space-y-1.5">
-              <Label>Quick join (kubeadm-style)</Label>
+              <Label>Fresh Linux host (installs worker dependencies &amp; joins)</Label>
               <div className="flex items-start gap-2 rounded-md border border-primary/30 bg-primary/5 p-3">
+                <code className="flex-1 break-all font-mono text-xs">{freshHostJoinCommand}</code>
+                <CopyButton value={freshHostJoinCommand} />
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              <Label>Quick join (Compute CLI already installed)</Label>
+              <div className="flex items-start gap-2 rounded-md border border-border bg-muted/50 p-3">
                 <code className="flex-1 break-all font-mono text-xs">{kubeadmJoinCommand}</code>
                 <CopyButton value={kubeadmJoinCommand} />
               </div>

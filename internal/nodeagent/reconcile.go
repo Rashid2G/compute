@@ -12,6 +12,7 @@ import (
 
 	"github.com/Rashid2G/compute/internal/cni"
 	"github.com/Rashid2G/compute/internal/cri"
+	"github.com/Rashid2G/compute/internal/cri/podman"
 	"github.com/Rashid2G/compute/internal/csi"
 	"github.com/Rashid2G/compute/internal/store"
 	"github.com/Rashid2G/compute/pkg/model"
@@ -187,7 +188,20 @@ func (a *Agent) convergeSandboxRunning(ctx context.Context, sbx model.Sandbox, r
 			return netErr
 		}
 	}
-	netAttach, endpoints := a.buildSandboxNetworkAttachment(sbx.ID)
+	netAttach, endpoints, hasEP := a.buildSandboxNetworkAttachment(sbx.ID)
+	if len(sbx.Spec.Networks) > 0 && !hasEP {
+		model.SetCondition(&status.Conditions, model.Condition{
+			Type:               condNetworkReady,
+			Status:             model.ConditionFalse,
+			Reason:             "WaitingForEndpoint",
+			Message:            "waiting for network endpoint allocation",
+			ObservedGeneration: gen,
+		})
+		status.Reason = "WaitingForEndpoint"
+		status.Message = "waiting for network endpoint allocation"
+		_ = a.reportSandboxStatus(ctx, sbx, status)
+		return fmt.Errorf("waiting for network endpoint allocation for sandbox %s", sbx.ID)
+	}
 	status.Endpoints = endpoints
 	model.SetCondition(&status.Conditions, model.Condition{
 		Type:               condNetworkReady,
@@ -264,7 +278,7 @@ func (a *Agent) convergeSandboxRunning(ctx context.Context, sbx model.Sandbox, r
 			_ = a.reportSandboxStatus(ctx, sbx, status)
 			return netErr
 		}
-		_, status.Endpoints = a.buildSandboxNetworkAttachment(sbx.ID)
+		_, status.Endpoints, _ = a.buildSandboxNetworkAttachment(sbx.ID)
 		model.SetCondition(&status.Conditions, model.Condition{
 			Type:               condNetworkReady,
 			Status:             model.ConditionTrue,
@@ -431,7 +445,7 @@ func (a *Agent) ensureSandboxVolumes(ctx context.Context, sbx model.Sandbox) ([]
 	return mounts, nil
 }
 
-func (a *Agent) buildSandboxNetworkAttachment(sandboxID string) (cri.NetworkAttachment, model.SandboxEndpoints) {
+func (a *Agent) buildSandboxNetworkAttachment(sandboxID string) (cri.NetworkAttachment, model.SandboxEndpoints, bool) {
 	a.cacheMu.RLock()
 	var ep model.NetworkEndpoint
 	var hasEP bool
@@ -450,7 +464,7 @@ func (a *Agent) buildSandboxNetworkAttachment(sandboxID string) (cri.NetworkAtta
 	a.cacheMu.RUnlock()
 
 	if !hasEP {
-		return cri.NetworkAttachment{}, model.SandboxEndpoints{}
+		return cri.NetworkAttachment{}, model.SandboxEndpoints{}, false
 	}
 
 	var hostIf string
@@ -477,6 +491,13 @@ func (a *Agent) buildSandboxNetworkAttachment(sandboxID string) (cri.NetworkAtta
 		att.VethName = hostIf
 	} else if hostIf != "" {
 		att.TapName = hostIf
+	} else if att.BridgeName != "" {
+		a.cacheMu.RLock()
+		sbx, hasSbx := a.sandboxes[sandboxID]
+		a.cacheMu.RUnlock()
+		if hasSbx && sbx.Spec.Runtime == model.RuntimePodman {
+			att.VethName = cni.VethName(sandboxID)
+		}
 	}
 	if att.Gateway != "" {
 		att.DNS = []string{att.Gateway}
@@ -487,7 +508,7 @@ func (a *Agent) buildSandboxNetworkAttachment(sandboxID string) (cri.NetworkAtta
 		MAC:       ep.Spec.MAC,
 		Gateway:   att.Gateway,
 	}
-	return att, eps
+	return att, eps, true
 }
 
 func (a *Agent) buildSandboxConfig(sbx model.Sandbox, rootfsPath string, mounts []cri.VolumeMount, netAttach cri.NetworkAttachment) cri.SandboxConfig {
@@ -495,13 +516,17 @@ func (a *Agent) buildSandboxConfig(sbx model.Sandbox, rootfsPath string, mounts 
 	if res.IsZero() {
 		res = sbx.Spec.Resources.Requests
 	}
+	imageRef := sbx.Spec.ImageRef
+	if strings.TrimSpace(imageRef) == "" && sbx.Spec.Runtime == model.RuntimePodman {
+		imageRef = podman.DefaultImageRef
+	}
 	return cri.SandboxConfig{
 		ID:            sbx.ID,
 		Name:          sbx.Name,
 		TenantID:      sbx.TenantID,
 		Resources:     res,
 		RootfsPath:    rootfsPath,
-		ImageRef:      sbx.Spec.ImageRef,
+		ImageRef:      imageRef,
 		Volumes:       mounts,
 		Network:       netAttach,
 		StartupScript: sbx.Spec.StartupScript,

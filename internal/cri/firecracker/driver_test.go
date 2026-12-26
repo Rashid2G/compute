@@ -186,3 +186,62 @@ func TestCreateAutoResolvesImagesAndClonesRootfs(t *testing.T) {
 		t.Errorf("expected Exec to retry transient vsock connect error, calls=%d", ag.execCalls.Load())
 	}
 }
+
+func TestRestoreSanitizesInstanceIDAndWaitsForAgent(t *testing.T) {
+	stateDir := t.TempDir()
+	snapDir := filepath.Join(stateDir, "snap")
+	if err := os.MkdirAll(snapDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	api := &fakeAPIClient{}
+	ag := &fakeAgentClient{}
+	ag.pingFailures.Store(1)
+
+	var launchedBin, launchedVMID string
+	drv := NewDriver(Config{
+		StateDir:          stateDir,
+		AgentReadyTimeout: 2 * time.Second,
+		APIClientFactory:  func(string) APIClient { return api },
+		AgentClientFactory: func(string, int) AgentClient {
+			return ag
+		},
+		LookPath: func(string) (string, error) {
+			return "", os.ErrNotExist
+		},
+		Stat: func(path string) (os.FileInfo, error) {
+			if path == "/usr/local/bin/firecracker" {
+				return nil, nil
+			}
+			return nil, os.ErrNotExist
+		},
+		LaunchProcess: func(bin, _, vmID, _ string) (*exec.Cmd, error) {
+			launchedBin = bin
+			launchedVMID = vmID
+			return &exec.Cmd{}, nil
+		},
+		WaitForSocket: func(string, time.Duration) error { return nil },
+	})
+
+	h, err := drv.Restore(context.Background(), cri.SandboxConfig{
+		ID: "sbx_01RESTORE_TEST",
+		Network: cri.NetworkAttachment{
+			TapName: "cmptap-12345678",
+		},
+	}, snapDir)
+	if err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	if h.SandboxID != "sbx_01RESTORE_TEST" {
+		t.Fatalf("handle SandboxID = %q, want sbx_01RESTORE_TEST", h.SandboxID)
+	}
+	if strings.Contains(launchedVMID, "_") || launchedVMID != "sbx-01RESTORE-TEST" {
+		t.Fatalf("Restore launched Firecracker with unsanitized ID %q, want sbx-01RESTORE-TEST", launchedVMID)
+	}
+	if launchedBin != "/usr/local/bin/firecracker" {
+		t.Fatalf("Restore launched binary %q, want /usr/local/bin/firecracker fallback", launchedBin)
+	}
+	if ag.pingCalls.Load() < 2 {
+		t.Fatalf("expected Restore to wait for agent readiness via Ping, calls=%d", ag.pingCalls.Load())
+	}
+}

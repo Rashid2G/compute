@@ -1,8 +1,8 @@
 {
   "mode": "all-in-one",
-  "listen_addr": "127.0.0.1:18080",
+  "listen_addr": "127.0.0.1:8080",
   "data_dir": "/var/lib/compute",
-  "db_path": "/var/lib/compute/data/state.db",
+  "db_path": "/var/lib/compute/compute.db",
   "artifacts_dir": "/var/lib/compute/artifacts",
   "dns_enabled": false,
   "dns_listen_addr": ":53",

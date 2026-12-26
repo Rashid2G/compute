@@ -28,6 +28,7 @@ func (d *Deps) Ready(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	WriteJSON(w, http.StatusOK, map[string]any{
+		"ready":            true,
 		"status":           "ready",
 		"resource_version": rv,
 	})

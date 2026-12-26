@@ -3,10 +3,15 @@ package apiserver
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -19,6 +24,7 @@ import (
 	"github.com/Rashid2G/compute/internal/telemetry"
 	"github.com/Rashid2G/compute/pkg/api"
 	"github.com/Rashid2G/compute/pkg/model"
+	"github.com/Rashid2G/compute/scripts"
 )
 
 type testEnv struct {
@@ -391,6 +397,12 @@ func TestFullDomainCRUDAndZeroGetMutations(t *testing.T) {
 		Spec: model.PortForwardSpec{SandboxID: sbx.ID, ListenPort: 2222, TargetPort: 22},
 	}), http.StatusCreated)
 
+	// Verify /api/v1/ready reports ready=true alongside status="ready".
+	readyResp := decodeBody[api.ReadyResponse](t, env.doJSON(t, http.MethodGet, "/api/v1/ready", "", nil), http.StatusOK)
+	if !readyResp.Ready || readyResp.Status != "ready" {
+		t.Fatalf("unexpected /api/v1/ready response: %+v", readyResp)
+	}
+
 	// Verify ZERO DB mutations across all GET endpoints.
 	rvBefore, err := env.st.LatestResourceVersion(ctx)
 	if err != nil {
@@ -610,4 +622,192 @@ func TestBulkCreateAndBulkActionSandboxes(t *testing.T) {
 		SandboxIDs: ids,
 	})
 	decodeBody[api.APIError](t, respBadAction, http.StatusBadRequest)
+}
+
+func TestPublicJoinInstallScriptAndDownloadsMirror(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	dataDir := t.TempDir()
+	downloadsDir := filepath.Join(dataDir, "downloads")
+	legacyDownloadsDir := filepath.Join(dataDir, "data", "downloads")
+	if err := os.MkdirAll(downloadsDir, 0o755); err != nil {
+		t.Fatalf("mkdir downloads: %v", err)
+	}
+	if err := os.MkdirAll(legacyDownloadsDir, 0o755); err != nil {
+		t.Fatalf("mkdir legacy downloads: %v", err)
+	}
+
+	otherArch := "arm64"
+	if runtime.GOARCH == "arm64" {
+		otherArch = "amd64"
+	}
+
+	// 1. Seed a binary + explicit .sha256 in DownloadsDir for otherArch.
+	workerFile := "compute-worker-linux-" + otherArch
+	workerBytes := []byte("ELF-fake-worker-binary-payload")
+	workerSum := sha256.Sum256(workerBytes)
+	workerSHALine := hex.EncodeToString(workerSum[:]) + "  " + workerFile + "\n"
+	if err := os.WriteFile(filepath.Join(downloadsDir, workerFile), workerBytes, 0o755); err != nil {
+		t.Fatalf("write worker binary: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(downloadsDir, workerFile+".sha256"), []byte(workerSHALine), 0o644); err != nil {
+		t.Fatalf("write worker sha256: %v", err)
+	}
+
+	// 2. Seed a binary only in <DataDir>/data/downloads (no .sha256 file on disk) to test legacy fallback + on-the-fly checksum.
+	cliFile := "compute-linux-" + otherArch
+	cliBytes := []byte("ELF-fake-cli-binary-payload")
+	cliSum := sha256.Sum256(cliBytes)
+	cliExpectedSHA := hex.EncodeToString(cliSum[:]) + "  " + cliFile + "\n"
+	if err := os.WriteFile(filepath.Join(legacyDownloadsDir, cliFile), cliBytes, 0o755); err != nil {
+		t.Fatalf("write legacy cli binary: %v", err)
+	}
+
+	// 3. Seed a fake compute-agent in PATH (and NOT in DownloadsDir) to test runtime.GOARCH local binary + on-the-fly .sha256 fallback.
+	fakePathDir := t.TempDir()
+	agentBytes := []byte("ELF-fake-local-agent-binary")
+	agentSum := sha256.Sum256(agentBytes)
+	if err := os.WriteFile(filepath.Join(fakePathDir, "compute-agent"), agentBytes, 0o755); err != nil {
+		t.Fatalf("write fake compute-agent: %v", err)
+	}
+	t.Setenv("PATH", fakePathDir)
+
+	srv := New(Config{
+		Store:         st,
+		Scheduler:     scheduler.New(st, scheduler.Options{}),
+		Metrics:       telemetry.NewComputeMetrics(nil),
+		JWTSecret:     []byte("test-jwt-secret"),
+		TokenTTL:      time.Hour,
+		DownloadsDir:  downloadsDir,
+		InstallScript: scripts.InstallSH,
+	})
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	noRedirectClient := &http.Client{
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	// Public GET /api/v1/join/install.sh (no auth token).
+	resp, err := noRedirectClient.Get(ts.URL + "/api/v1/join/install.sh")
+	if err != nil {
+		t.Fatalf("GET install.sh: %v", err)
+	}
+	scriptBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("install.sh status = %d, want 200", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/x-shellscript") {
+		t.Fatalf("install.sh Content-Type = %q, want text/x-shellscript", ct)
+	}
+	if cc := resp.Header.Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("install.sh Cache-Control = %q, want no-store", cc)
+	}
+	if len(scriptBody) == 0 || !bytes.Equal(scriptBody, scripts.InstallSH) {
+		t.Fatalf("install.sh body mismatch (len=%d)", len(scriptBody))
+	}
+
+	// Valid binary & .sha256 from DownloadsDir (unauthenticated).
+	resp, err = noRedirectClient.Get(ts.URL + "/api/v1/downloads/" + workerFile)
+	if err != nil {
+		t.Fatalf("GET %s: %v", workerFile, err)
+	}
+	gotWorker, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !bytes.Equal(gotWorker, workerBytes) {
+		t.Fatalf("GET %s: status=%d len=%d", workerFile, resp.StatusCode, len(gotWorker))
+	}
+
+	resp, err = noRedirectClient.Get(ts.URL + "/api/v1/downloads/" + workerFile + ".sha256")
+	if err != nil {
+		t.Fatalf("GET %s.sha256: %v", workerFile, err)
+	}
+	gotWorkerSHA, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(gotWorkerSHA) != workerSHALine {
+		t.Fatalf("GET %s.sha256: status=%d body=%q want %q", workerFile, resp.StatusCode, string(gotWorkerSHA), workerSHALine)
+	}
+
+	// Legacy <DataDir>/data/downloads fallback + computed .sha256.
+	resp, err = noRedirectClient.Get(ts.URL + "/api/v1/downloads/" + cliFile)
+	if err != nil {
+		t.Fatalf("GET %s: %v", cliFile, err)
+	}
+	gotCLI, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !bytes.Equal(gotCLI, cliBytes) {
+		t.Fatalf("GET %s: status=%d", cliFile, resp.StatusCode)
+	}
+
+	resp, err = noRedirectClient.Get(ts.URL + "/api/v1/downloads/" + cliFile + ".sha256")
+	if err != nil {
+		t.Fatalf("GET %s.sha256: %v", cliFile, err)
+	}
+	gotCLISHA, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(gotCLISHA) != cliExpectedSHA {
+		t.Fatalf("GET %s.sha256: status=%d body=%q want %q", cliFile, resp.StatusCode, string(gotCLISHA), cliExpectedSHA)
+	}
+
+	// runtime.GOARCH fallback to PATH binary + on-the-fly .sha256.
+	hostAgentFile := "compute-agent-linux-" + runtime.GOARCH
+	hostAgentExpectedSHA := hex.EncodeToString(agentSum[:]) + "  " + hostAgentFile + "\n"
+	resp, err = noRedirectClient.Get(ts.URL + "/api/v1/downloads/" + hostAgentFile)
+	if err != nil {
+		t.Fatalf("GET %s: %v", hostAgentFile, err)
+	}
+	gotAgent, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !bytes.Equal(gotAgent, agentBytes) {
+		t.Fatalf("GET %s: status=%d", hostAgentFile, resp.StatusCode)
+	}
+
+	resp, err = noRedirectClient.Get(ts.URL + "/api/v1/downloads/" + hostAgentFile + ".sha256")
+	if err != nil {
+		t.Fatalf("GET %s.sha256: %v", hostAgentFile, err)
+	}
+	gotAgentSHA, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(gotAgentSHA) != hostAgentExpectedSHA {
+		t.Fatalf("GET %s.sha256: status=%d body=%q want %q", hostAgentFile, resp.StatusCode, string(gotAgentSHA), hostAgentExpectedSHA)
+	}
+
+	// Missing foreign architecture (not in DownloadsDir, arch != runtime.GOARCH) -> 404.
+	missingArchFile := "compute-agent-linux-" + otherArch
+	resp, err = noRedirectClient.Get(ts.URL + "/api/v1/downloads/" + missingArchFile)
+	if err != nil {
+		t.Fatalf("GET %s: %v", missingArchFile, err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET %s expected 404, got %d", missingArchFile, resp.StatusCode)
+	}
+
+	// Disallowed filenames and path traversal attempts -> 400 or 404 (never 200).
+	badPaths := []string{
+		"/api/v1/downloads/computed-linux-amd64",
+		"/api/v1/downloads/compute.db",
+		"/api/v1/downloads/compute-worker-darwin-arm64",
+		"/api/v1/downloads/compute-worker-linux-386",
+		"/api/v1/downloads/compute-worker-linux-amd64.tar.gz",
+		"/api/v1/downloads/..%2fcompute.db",
+		"/api/v1/downloads/..%2f..%2fetc%2fpasswd",
+		"/api/v1/downloads/%2e%2e%2fsecret",
+		"/api/v1/downloads/..",
+	}
+	for _, p := range badPaths {
+		req := httptest.NewRequest(http.MethodGet, p, nil)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest && rec.Code != http.StatusNotFound {
+			t.Fatalf("GET %s expected 400 or 404, got %d body=%s", p, rec.Code, rec.Body.String())
+		}
+	}
 }

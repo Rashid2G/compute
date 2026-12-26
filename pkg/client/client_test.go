@@ -241,7 +241,7 @@ func TestClientRESTMethods(t *testing.T) {
 	mux.HandleFunc("GET /api/v1/volumes/{id}", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, model.Volume{ObjectMeta: model.ObjectMeta{ID: r.PathValue("id")}})
 	})
-	mux.HandleFunc("POST /api/v1/volumes/{id}/resize", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("PATCH /api/v1/volumes/{id}/resize", func(w http.ResponseWriter, r *http.Request) {
 		var req api.ResizeVolumeRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		writeJSON(w, 200, model.Volume{ObjectMeta: model.ObjectMeta{ID: r.PathValue("id")}, Spec: model.VolumeSpec{SizeMB: req.SizeMB}})
@@ -300,13 +300,13 @@ func TestClientRESTMethods(t *testing.T) {
 	mux.HandleFunc("DELETE /api/v1/ingress/{id}", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, api.ActionResponse{OK: true, Action: "delete", ResourceID: r.PathValue("id")})
 	})
-	mux.HandleFunc("GET /api/v1/ports", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /api/v1/port-forwards", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, api.PortForwardList{Total: 1})
 	})
-	mux.HandleFunc("POST /api/v1/ports", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /api/v1/port-forwards", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 201, model.PortForward{ObjectMeta: model.ObjectMeta{ID: "pf-1"}})
 	})
-	mux.HandleFunc("DELETE /api/v1/ports/{id}", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("DELETE /api/v1/port-forwards/{id}", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, api.ActionResponse{OK: true, Action: "delete", ResourceID: r.PathValue("id")})
 	})
 

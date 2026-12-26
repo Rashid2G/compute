@@ -7,6 +7,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/Rashid2G/compute/internal/cni"
 )
 
 type fakeHostOps struct {
@@ -227,5 +229,41 @@ func TestHostJanitorRunCancelsCleanly(t *testing.T) {
 	defer mu.Unlock()
 	if calls == 0 {
 		t.Fatalf("expected at least one periodic sweep call")
+	}
+}
+
+func TestHostJanitorPreservesHashedCNIInterfaces(t *testing.T) {
+	activeID := "sbx_01MASGBJ5TAE7MW3JR7SM7XPNW"
+	orphanID := "sbx_01MASGBJ6XEV4NGKPA4B7NH1XV"
+
+	activeTAP := cni.TAPName(activeID)
+	activeVeth := cni.VethName(activeID)
+	orphanTAP := cni.TAPName(orphanID)
+	orphanVeth := cni.VethName(orphanID)
+
+	ops := &fakeHostOps{
+		ifaces: []string{
+			"lo",
+			"wg-compute",
+			"cmpbr-100",
+			activeTAP,
+			activeVeth,
+			orphanTAP,
+			orphanVeth,
+		},
+	}
+
+	j := NewHostJanitor(Config{Ops: ops})
+	report := j.Sweep(context.Background(), ActiveSet{
+		SandboxIDs:  map[string]struct{}{activeID: {}},
+		NetworkVNIs: map[string]struct{}{"100": {}},
+	})
+	if len(report.Errors) != 0 {
+		t.Fatalf("unexpected sweep errors: %v", report.Errors)
+	}
+	wantDeleted := []string{orphanTAP, orphanVeth}
+	if !slices.Equal(report.DeletedInterfaces, wantDeleted) {
+		t.Fatalf("DeletedInterfaces = %v, want %v (active interfaces %q/%q must be preserved)",
+			report.DeletedInterfaces, wantDeleted, activeTAP, activeVeth)
 	}
 }

@@ -37,6 +37,62 @@ func NewNetNSAttacher() NetNSAttacher {
 	return &linuxNetNSAttacher{}
 }
 
+// formatIPWithMask combines a sandbox IP with the prefix length from networkCIDR,
+// matching cni.formatIPWithMask (defaulting to /24 if networkCIDR is empty or invalid).
+func formatIPWithMask(ipStr, networkCIDR string) string {
+	ipStr = strings.TrimSpace(ipStr)
+	if ipStr == "" {
+		return ""
+	}
+	if strings.Contains(ipStr, "/") {
+		return ipStr
+	}
+	if _, ipNet, err := net.ParseCIDR(strings.TrimSpace(networkCIDR)); err == nil {
+		ones, _ := ipNet.Mask.Size()
+		return fmt.Sprintf("%s/%d", ipStr, ones)
+	}
+	return ipStr + "/24"
+}
+
+func resolveContainerAddr(netCfg cri.NetworkAttachment) (string, error) {
+	if ipStr := strings.TrimSpace(netCfg.IP); ipStr != "" {
+		return formatIPWithMask(ipStr, netCfg.CIDR), nil
+	}
+	if cidrStr := strings.TrimSpace(netCfg.CIDR); cidrStr != "" {
+		ip, ipNet, err := net.ParseCIDR(cidrStr)
+		if err != nil {
+			return "", fmt.Errorf("podman: invalid CIDR %q: %w", cidrStr, err)
+		}
+		ones, bits := ipNet.Mask.Size()
+		// Avoid assigning a bare network address such as 10.100.0.0/24.
+		if ip.Equal(ipNet.IP) && ones < bits-1 {
+			return "", fmt.Errorf("%w: network CIDR %q has no sandbox IP", cri.ErrInvalidConfig, cidrStr)
+		}
+		return cidrStr, nil
+	}
+	return "", nil
+}
+
+func netnsHasConfiguredEth0(nsHandle *netlink.Handle, wantIP net.IP) bool {
+	eth0, err := nsHandle.LinkByName("eth0")
+	if err != nil || eth0.Attrs() == nil || eth0.Attrs().Flags&net.FlagUp == 0 {
+		return false
+	}
+	if wantIP == nil {
+		return true
+	}
+	addrs, err := nsHandle.AddrList(eth0, netlink.FAMILY_V4)
+	if err != nil {
+		return false
+	}
+	for _, a := range addrs {
+		if a.IP != nil && a.IP.Equal(wantIP) {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *linuxNetNSAttacher) AttachToPID(ctx context.Context, sandboxID string, pid int, netCfg cri.NetworkAttachment) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -47,6 +103,20 @@ func (a *linuxNetNSAttacher) AttachToPID(ctx context.Context, sandboxID string, 
 	bridgeName := strings.TrimSpace(netCfg.BridgeName)
 	if bridgeName == "" {
 		return "", nil
+	}
+
+	addrStr, err := resolveContainerAddr(netCfg)
+	if err != nil {
+		return "", err
+	}
+	var wantAddr *netlink.Addr
+	if addrStr != "" {
+		ip, ipNet, pErr := net.ParseCIDR(addrStr)
+		if pErr != nil {
+			return "", fmt.Errorf("podman: invalid sandbox address %q: %w", addrStr, pErr)
+		}
+		ipNet.IP = ip
+		wantAddr = &netlink.Addr{IPNet: ipNet}
 	}
 
 	bridgeLink, err := netlink.LinkByName(bridgeName)
@@ -61,6 +131,36 @@ func (a *linuxNetNSAttacher) AttachToPID(ctx context.Context, sandboxID string, 
 	peerTemp := "p" + hostVeth
 	if len(peerTemp) > 15 {
 		peerTemp = peerTemp[:15]
+	}
+
+	targetNS, err := netns.GetFromPid(pid)
+	if err != nil {
+		return "", fmt.Errorf("podman: open container netns for pid %d: %w", pid, err)
+	}
+	defer targetNS.Close()
+
+	goruntime.LockOSThread()
+	defer goruntime.UnlockOSThread()
+
+	nsHandle, err := netlink.NewHandleAt(targetNS)
+	if err != nil {
+		return "", fmt.Errorf("podman: open netlink handle in pid %d netns: %w", pid, err)
+	}
+	defer nsHandle.Delete()
+
+	// Idempotency fast-path: if hostVeth already exists, is attached to bridge and UP,
+	// and the container netns already has eth0 UP with the expected IP, leave it intact.
+	if existing, lookupErr := netlink.LinkByName(hostVeth); lookupErr == nil {
+		var wantIP net.IP
+		if wantAddr != nil && wantAddr.IPNet != nil {
+			wantIP = wantAddr.IPNet.IP
+		}
+		if existing.Attrs() != nil &&
+			existing.Attrs().MasterIndex == bridgeLink.Attrs().Index &&
+			existing.Attrs().Flags&net.FlagUp != 0 &&
+			netnsHasConfiguredEth0(nsHandle, wantIP) {
+			return hostVeth, nil
+		}
 	}
 
 	// Best-effort cleanup of stale veth.
@@ -100,12 +200,6 @@ func (a *linuxNetNSAttacher) AttachToPID(ctx context.Context, sandboxID string, 
 		return "", fmt.Errorf("podman: bring %q up: %w", hostVeth, err)
 	}
 
-	targetNS, err := netns.GetFromPid(pid)
-	if err != nil {
-		return "", fmt.Errorf("podman: open container netns for pid %d: %w", pid, err)
-	}
-	defer targetNS.Close()
-
 	peerLink, err := netlink.LinkByName(peerTemp)
 	if err != nil {
 		return "", fmt.Errorf("podman: lookup peer %q: %w", peerTemp, err)
@@ -114,17 +208,13 @@ func (a *linuxNetNSAttacher) AttachToPID(ctx context.Context, sandboxID string, 
 		return "", fmt.Errorf("podman: move peer %q to pid %d netns: %w", peerTemp, pid, err)
 	}
 
-	goruntime.LockOSThread()
-	defer goruntime.UnlockOSThread()
-
-	nsHandle, err := netlink.NewHandleAt(targetNS)
-	if err != nil {
-		return "", fmt.Errorf("podman: open netlink handle in pid %d netns: %w", pid, err)
-	}
-	defer nsHandle.Delete()
-
 	if lo, loErr := nsHandle.LinkByName("lo"); loErr == nil {
 		_ = nsHandle.LinkSetUp(lo)
+	}
+
+	// Clean any stale eth0 inside container netns before renaming peerTemp.
+	if oldEth0, oldErr := nsHandle.LinkByName("eth0"); oldErr == nil {
+		_ = nsHandle.LinkDel(oldEth0)
 	}
 
 	guestLink, err := nsHandle.LinkByName(peerTemp)
@@ -147,16 +237,9 @@ func (a *linuxNetNSAttacher) AttachToPID(ctx context.Context, sandboxID string, 
 	if netCfg.MTU > 0 {
 		_ = nsHandle.LinkSetMTU(guestLink, netCfg.MTU)
 	}
-	addrStr := strings.TrimSpace(netCfg.CIDR)
-	if addrStr == "" && strings.TrimSpace(netCfg.IP) != "" {
-		addrStr = strings.TrimSpace(netCfg.IP) + "/24"
-	}
-	if addrStr != "" {
-		if ip, ipNet, pErr := net.ParseCIDR(addrStr); pErr == nil {
-			ipNet.IP = ip
-			if err := nsHandle.AddrAdd(guestLink, &netlink.Addr{IPNet: ipNet}); err != nil {
-				return "", fmt.Errorf("podman: assign IP %s in container netns: %w", addrStr, err)
-			}
+	if wantAddr != nil {
+		if err := nsHandle.AddrReplace(guestLink, wantAddr); err != nil {
+			return "", fmt.Errorf("podman: assign IP %s in container netns: %w", addrStr, err)
 		}
 	}
 	if err := nsHandle.LinkSetUp(guestLink); err != nil {
@@ -164,7 +247,7 @@ func (a *linuxNetNSAttacher) AttachToPID(ctx context.Context, sandboxID string, 
 	}
 	if gwStr := strings.TrimSpace(netCfg.Gateway); gwStr != "" {
 		if gw := net.ParseIP(gwStr); gw != nil {
-			if err := nsHandle.RouteAdd(&netlink.Route{
+			if err := nsHandle.RouteReplace(&netlink.Route{
 				LinkIndex: guestLink.Attrs().Index,
 				Dst:       defaultIPv4Route,
 				Gw:        gw,

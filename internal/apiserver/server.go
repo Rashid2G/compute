@@ -13,6 +13,7 @@ import (
 	"github.com/Rashid2G/compute/internal/scheduler"
 	"github.com/Rashid2G/compute/internal/store"
 	"github.com/Rashid2G/compute/internal/telemetry"
+	"github.com/Rashid2G/compute/pkg/api"
 	"github.com/Rashid2G/compute/pkg/model"
 )
 
@@ -30,6 +31,8 @@ type Config struct {
 	RateLimitBst  int
 	AllowedOrigin string
 	GUIHandler    http.Handler
+	DownloadsDir  string
+	InstallScript []byte
 }
 
 // Server exposes the Compute control-plane REST/WebSocket API.
@@ -109,14 +112,16 @@ func New(cfg Config) *Server {
 	limiter := NewTenantRateLimiter(cfg.RateLimitRPS, cfg.RateLimitBst)
 
 	deps := &handlers.Deps{
-		Store:     cfg.Store,
-		Scheduler: cfg.Scheduler,
-		Hub:       cfg.Hub,
-		Artifacts: cfg.Artifacts,
-		Metrics:   cfg.Metrics,
-		Logger:    cfg.Logger,
-		Auth:      authBridge{auth: auth},
-		Quotas:    quotaBridge{store: cfg.Store},
+		Store:         cfg.Store,
+		Scheduler:     cfg.Scheduler,
+		Hub:           cfg.Hub,
+		Artifacts:     cfg.Artifacts,
+		Metrics:       cfg.Metrics,
+		Logger:        cfg.Logger,
+		Auth:          authBridge{auth: auth},
+		Quotas:        quotaBridge{store: cfg.Store},
+		DownloadsDir:  cfg.DownloadsDir,
+		InstallScript: cfg.InstallScript,
 	}
 
 	s := &Server{
@@ -158,6 +163,8 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("GET /api/v1/version", d.Version)
 	mux.HandleFunc("GET /metrics", d.ServeMetrics)
 	mux.HandleFunc("POST /api/v1/auth/login", d.Login)
+	mux.HandleFunc("GET /api/v1/join/install.sh", d.ServeJoinInstallScript)
+	mux.HandleFunc("GET /api/v1/downloads/{filename}", d.ServeBinaryDownload)
 
 	// --- Authenticated System Endpoints ---
 	mux.Handle("GET /api/v1/capabilities", protect(d.Capabilities))
@@ -265,17 +272,21 @@ func (s *Server) buildHandler() http.Handler {
 		mux.Handle("/api/v1/nodelink/", nlHandler)
 	}
 
-	// --- Optional Embedded GUI SPA Fallback ---
-	var root http.Handler = mux
-	if s.cfg.GUIHandler != nil {
-		root = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/metrics" {
-				mux.ServeHTTP(w, r)
+	// --- Optional Embedded GUI SPA Fallback & Pre-Mux Traversal Guard ---
+	root := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rawPath := r.URL.EscapedPath()
+		if strings.HasPrefix(r.URL.Path, "/api/v1/downloads/") || strings.HasPrefix(rawPath, "/api/v1/downloads/") {
+			if strings.Contains(r.URL.Path, "..") || strings.Contains(strings.ToLower(rawPath), "..") || strings.Contains(strings.ToLower(rawPath), "%2e") {
+				handlers.WriteJSON(w, http.StatusBadRequest, api.NewAPIError(api.ErrCodeBadRequest, "invalid download filename", handlers.TraceID(r)))
 				return
 			}
+		}
+		if s.cfg.GUIHandler != nil && !strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/metrics" {
 			s.cfg.GUIHandler.ServeHTTP(w, r)
-		})
-	}
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
 
 	h := metricsMiddleware(s.cfg.Metrics, root)
 	h = correlationMiddleware(s.cfg.Logger, h)

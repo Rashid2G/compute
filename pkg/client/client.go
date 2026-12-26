@@ -551,7 +551,7 @@ func (c *Client) GetVolume(ctx context.Context, id string) (*model.Volume, error
 func (c *Client) ResizeVolume(ctx context.Context, id string, req api.ResizeVolumeRequest) (*model.Volume, error) {
 	var res model.Volume
 	path := "/api/v1/volumes/" + url.PathEscape(id) + "/resize"
-	if err := c.doJSON(ctx, http.MethodPost, path, nil, req, &res); err != nil {
+	if err := c.doJSON(ctx, http.MethodPatch, path, nil, req, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -703,7 +703,7 @@ func (c *Client) DeleteIngressRoute(ctx context.Context, id string) (*api.Action
 
 func (c *Client) ListPortForwards(ctx context.Context) (*api.PortForwardList, error) {
 	var res api.PortForwardList
-	if err := c.doJSON(ctx, http.MethodGet, "/api/v1/ports", nil, nil, &res); err != nil {
+	if err := c.doJSON(ctx, http.MethodGet, "/api/v1/port-forwards", nil, nil, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -711,7 +711,7 @@ func (c *Client) ListPortForwards(ctx context.Context) (*api.PortForwardList, er
 
 func (c *Client) CreatePortForward(ctx context.Context, req api.CreatePortForwardRequest) (*model.PortForward, error) {
 	var res model.PortForward
-	if err := c.doJSON(ctx, http.MethodPost, "/api/v1/ports", nil, req, &res); err != nil {
+	if err := c.doJSON(ctx, http.MethodPost, "/api/v1/port-forwards", nil, req, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -719,7 +719,7 @@ func (c *Client) CreatePortForward(ctx context.Context, req api.CreatePortForwar
 
 func (c *Client) DeletePortForward(ctx context.Context, id string) (*api.ActionResponse, error) {
 	var res api.ActionResponse
-	if err := c.doJSON(ctx, http.MethodDelete, "/api/v1/ports/"+url.PathEscape(id), nil, nil, &res); err != nil {
+	if err := c.doJSON(ctx, http.MethodDelete, "/api/v1/port-forwards/"+url.PathEscape(id), nil, nil, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil

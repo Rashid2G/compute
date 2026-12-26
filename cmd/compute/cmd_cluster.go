@@ -5,10 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -27,7 +29,19 @@ const (
 	defaultClusterListen    = "0.0.0.0:8080"
 	defaultClusterAdminPass = "admin"
 	defaultWorkerPool       = "default"
+	defaultComputedEnvPath  = "/etc/compute/compute.env"
+	defaultWorkerEnvPath    = "/etc/compute/worker.env"
+	defaultModulesLoadPath  = "/etc/modules-load.d/compute.conf"
+	defaultSysctlConfPath   = "/etc/sysctl.d/99-compute.conf"
 )
+
+var requiredKernelModules = []string{
+	"kvm",
+	"vhost_vsock",
+	"wireguard",
+	"tun",
+	"nf_tables",
+}
 
 // osInfo captures Linux distribution and WSL2 environment details.
 type osInfo struct {
@@ -159,7 +173,8 @@ func (a *app) cmdClusterInit(ctx context.Context, args []string) error {
 	dataDir := fs.String("data-dir", defaultClusterDataDir, "Data directory for computed")
 	adminPass := fs.String("admin-password", defaultClusterAdminPass, "Initial admin password")
 	skipImages := fs.Bool("skip-images", false, "Skip downloading/building VM kernel and rootfs images")
-	useSystemd := fs.Bool("systemd", false, "Manage computed via systemd when available")
+	useSystemd := fs.Bool("systemd", false, "Manage computed via systemd (auto-enabled when root on systemd host)")
+	noSystemd := fs.Bool("no-systemd", false, "Do not install a systemd unit; run computed as a detached daemon")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -169,11 +184,15 @@ func (a *app) cmdClusterInit(ctx context.Context, args []string) error {
 	}
 
 	info := detectOSInfo()
-	rep := doctor.Run(doctor.Options{StateDir: *dataDir})
+	wantSystemd, err := resolveUseSystemd(*useSystemd, *noSystemd, os.Geteuid(), info)
+	if err != nil {
+		return err
+	}
 
 	if os.Geteuid() == 0 {
 		applyHostSysctlAndModules()
 	}
+	rep := doctor.Run(doctor.Options{StateDir: *dataDir})
 
 	if err := os.MkdirAll(*dataDir, 0o755); err != nil {
 		return fmt.Errorf("create data dir %s: %w", *dataDir, err)
@@ -205,9 +224,11 @@ func (a *app) cmdClusterInit(ctx context.Context, args []string) error {
 	pidPath := filepath.Join(*dataDir, "computed.pid")
 	managedBy := "daemon"
 
-	wantSystemd := *useSystemd && info.Systemd && !info.WSL2
 	if wantSystemd {
-		if err := installAndStartSystemdUnit("computed", computedBin, daemonArgs, []string{"COMPUTE_ADMIN_PASSWORD=" + *adminPass}); err != nil {
+		envUpdates := map[string]string{
+			"COMPUTE_ADMIN_PASSWORD": *adminPass,
+		}
+		if err := installAndStartSystemdUnit("computed", *dataDir, defaultComputedEnvPath, envUpdates, computedBin, daemonArgs); err != nil {
 			fmt.Fprintf(a.stderr, "warning: systemd startup failed (%v); falling back to detached daemon\n", err)
 			wantSystemd = false
 		} else {
@@ -224,6 +245,8 @@ func (a *app) cmdClusterInit(ctx context.Context, args []string) error {
 	}
 
 	apiURL := httpURLFromListen(*listen)
+	joinURL := advertiseURLFromListen(*listen, detectPrimaryIPv4)
+
 	c := client.New(apiURL)
 	if err := waitForReady(ctx, c, 30*time.Second); err != nil {
 		return fmt.Errorf("computed did not become ready at %s (see %s): %w", apiURL, logPath, err)
@@ -264,34 +287,42 @@ func (a *app) cmdClusterInit(ctx context.Context, args []string) error {
 		return fmt.Errorf("create join token: %w", err)
 	}
 
-	joinCmd := fmt.Sprintf("compute cluster join %s --token %s", apiURL, tokResp.Secret)
+	freshJoinCmd, cliJoinCmd := formatWorkerJoinCommands(joinURL, tokResp.Secret)
 
 	if a.jsonOut {
 		return a.printJSON(map[string]any{
-			"ok":           true,
-			"mode":         *mode,
-			"server_url":   apiURL,
-			"managed_by":   managedBy,
-			"data_dir":     *dataDir,
-			"log_path":     logPath,
-			"pid_path":     pidPath,
-			"config_path":  savedCfg,
-			"os":           info,
-			"doctor_ok":    rep.OK,
-			"images":       imagePaths,
-			"join_token":   tokResp.Token.ID,
-			"join_command": joinCmd,
+			"ok":              true,
+			"mode":            *mode,
+			"server_url":      apiURL,
+			"join_url":        joinURL,
+			"managed_by":      managedBy,
+			"data_dir":        *dataDir,
+			"log_path":        logPath,
+			"pid_path":        pidPath,
+			"config_path":     savedCfg,
+			"os":              info,
+			"doctor_ok":       rep.OK,
+			"images":          imagePaths,
+			"join_token":      tokResp.Token.ID,
+			"install_command": freshJoinCmd,
+			"join_command":    cliJoinCmd,
 		})
 	}
 
 	fmt.Fprintf(a.stdout, "Cluster initialized (%s, managed by %s)\n", *mode, managedBy)
-	fmt.Fprintf(a.stdout, "  Server:  %s\n", apiURL)
+	fmt.Fprintf(a.stdout, "  Server:  %s\n", joinURL)
 	fmt.Fprintf(a.stdout, "  Config:  %s (profile %q)\n", savedCfg, profName)
-	fmt.Fprintf(a.stdout, "  Logs:    %s\n", logPath)
+	if managedBy == "systemd" {
+		fmt.Fprintf(a.stdout, "  Unit:    computed.service (env: %s)\n", defaultComputedEnvPath)
+	} else {
+		fmt.Fprintf(a.stdout, "  Logs:    %s\n", logPath)
+	}
 	if !rep.OK {
 		fmt.Fprintf(a.stderr, "warning: %d doctor check(s) failed; run 'compute cluster doctor'\n", len(rep.Failures()))
 	}
-	fmt.Fprintf(a.stdout, "\nTo join a worker node, run:\n  %s\n", joinCmd)
+	fmt.Fprintf(a.stdout, "\nTo join a worker node:\n")
+	fmt.Fprintf(a.stdout, "  Fresh Linux host (installs worker dependencies + daemon & joins):\n    %s\n\n", freshJoinCmd)
+	fmt.Fprintf(a.stdout, "  Existing Compute install:\n    %s\n", cliJoinCmd)
 	return nil
 }
 
@@ -307,12 +338,13 @@ func (a *app) cmdClusterJoin(ctx context.Context, args []string) error {
 	stateDir := fs.String("state-dir", defaultWorkerStateDir, "Worker state directory")
 	wgEndpoint := fs.String("wireguard-endpoint", "", "Advertised WireGuard UDP endpoint (host:port)")
 	skipImages := fs.Bool("skip-images", false, "Skip downloading/building VM kernel and rootfs images")
-	useSystemd := fs.Bool("systemd", false, "Manage compute-worker via systemd when available")
+	useSystemd := fs.Bool("systemd", false, "Manage compute-worker via systemd (auto-enabled when root on systemd host)")
+	noSystemd := fs.Bool("no-systemd", false, "Do not install a systemd unit; run compute-worker as a detached daemon")
 	if err := fs.Parse(rest); err != nil {
 		return err
 	}
 
-	tokVal := firstNonEmptyString(*token, a.token)
+	tokVal := firstNonEmptyString(*token, a.token, os.Getenv("COMPUTE_NODE_TOKEN"))
 	if tokVal == "" {
 		return errUsage("--token is required")
 	}
@@ -323,6 +355,14 @@ func (a *app) cmdClusterJoin(ctx context.Context, args []string) error {
 	}
 
 	info := detectOSInfo()
+	wantSystemd, err := resolveUseSystemd(*useSystemd, *noSystemd, os.Geteuid(), info)
+	if err != nil {
+		return err
+	}
+
+	if os.Geteuid() == 0 {
+		applyHostSysctlAndModules()
+	}
 	rep := doctor.Run(doctor.Options{StateDir: *stateDir})
 
 	if err := os.MkdirAll(*stateDir, 0o755); err != nil {
@@ -341,9 +381,9 @@ func (a *app) cmdClusterJoin(ctx context.Context, args []string) error {
 		return err
 	}
 
+	// Never place --token on CLI argv or inside world-readable systemd unit files;
+	// pass COMPUTE_SERVER_URL and COMPUTE_NODE_TOKEN via 0600 worker.env / process env.
 	workerArgs := []string{
-		"--server", wsURL,
-		"--token", tokVal,
 		"--pool", *pool,
 		"--state-dir", *stateDir,
 	}
@@ -358,9 +398,12 @@ func (a *app) cmdClusterJoin(ctx context.Context, args []string) error {
 	pidPath := filepath.Join(*stateDir, "compute-worker.pid")
 	managedBy := "daemon"
 
-	wantSystemd := *useSystemd && info.Systemd && !info.WSL2
 	if wantSystemd {
-		if err := installAndStartSystemdUnit("compute-worker", workerBin, workerArgs, nil); err != nil {
+		envUpdates := map[string]string{
+			"COMPUTE_SERVER_URL": wsURL,
+			"COMPUTE_NODE_TOKEN": tokVal,
+		}
+		if err := installAndStartSystemdUnit("compute-worker", *stateDir, defaultWorkerEnvPath, envUpdates, workerBin, workerArgs); err != nil {
 			fmt.Fprintf(a.stderr, "warning: systemd startup failed (%v); falling back to detached daemon\n", err)
 			wantSystemd = false
 		} else {
@@ -373,7 +416,11 @@ func (a *app) cmdClusterJoin(ctx context.Context, args []string) error {
 		if *useSystemd && (!info.Systemd || info.WSL2) {
 			fmt.Fprintf(a.stderr, "info: systemd unavailable or WSL2 detected; starting compute-worker as detached daemon (pid: %s)\n", pidPath)
 		}
-		pid, err = startDetachedDaemon(workerBin, workerArgs, os.Environ(), logPath, pidPath)
+		workerEnv := append(os.Environ(),
+			"COMPUTE_SERVER_URL="+wsURL,
+			"COMPUTE_NODE_TOKEN="+tokVal,
+		)
+		pid, err = startDetachedDaemon(workerBin, workerArgs, workerEnv, logPath, pidPath)
 		if err != nil {
 			return fmt.Errorf("start compute-worker: %w", err)
 		}
@@ -402,8 +449,10 @@ func (a *app) cmdClusterJoin(ctx context.Context, args []string) error {
 	fmt.Fprintf(a.stdout, "Worker joined %s (pool %s, managed by %s)\n", wsURL, *pool, managedBy)
 	if pid > 0 {
 		fmt.Fprintf(a.stdout, "  PID:     %d (%s)\n", pid, pidPath)
+		fmt.Fprintf(a.stdout, "  Logs:    %s\n", logPath)
+	} else {
+		fmt.Fprintf(a.stdout, "  Unit:    compute-worker.service (env: %s)\n", defaultWorkerEnvPath)
 	}
-	fmt.Fprintf(a.stdout, "  Logs:    %s\n", logPath)
 	if !rep.OK {
 		fmt.Fprintf(a.stderr, "warning: %d doctor check(s) failed; run 'compute cluster doctor'\n", len(rep.Failures()))
 	}
@@ -445,15 +494,17 @@ func (a *app) cmdClusterToken(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		joinCmd := fmt.Sprintf("compute cluster join %s --token %s", c.BaseURL(), resp.Secret)
+		joinBase := advertiseURLForJoin(c.BaseURL(), detectPrimaryIPv4)
+		freshJoinCmd, cliJoinCmd := formatWorkerJoinCommands(joinBase, resp.Secret)
 		if a.jsonOut {
 			return a.printJSON(map[string]any{
-				"token":        resp.Token,
-				"secret":       resp.Secret,
-				"join_command": joinCmd,
+				"token":           resp.Token,
+				"secret":          resp.Secret,
+				"install_command": freshJoinCmd,
+				"join_command":    cliJoinCmd,
 			})
 		}
-		fmt.Fprintf(a.stdout, "ID: %s\nSECRET: %s\nJOIN: %s\n", resp.Token.ID, resp.Secret, joinCmd)
+		printNodeTokenCommands(a.stdout, resp.Token.ID, resp.Secret, freshJoinCmd, cliJoinCmd)
 		return nil
 	case "list", "ls":
 		fs := a.newFlagSet("cluster token list")
@@ -529,6 +580,18 @@ func (a *app) cmdClusterReset(ctx context.Context, args []string) error {
 	}
 
 	var stopped []string
+	if isSystemdActive() {
+		for _, unit := range []string{"computed.service", "compute-worker.service"} {
+			if systemdUnitExists(unit) {
+				if err := exec.Command("systemctl", "stop", unit).Run(); err == nil {
+					stopped = append(stopped, unit)
+				}
+				_ = exec.Command("systemctl", "disable", unit).Run()
+				_ = exec.Command("systemctl", "reset-failed", unit).Run()
+			}
+		}
+	}
+
 	for _, entry := range []struct {
 		name    string
 		pidFile string
@@ -565,6 +628,35 @@ func (a *app) cmdClusterReset(ctx context.Context, args []string) error {
 	fmt.Fprintf(a.stdout, "Reset complete (stopped: %d, deleted interfaces: %d, deleted cgroups: %d)\n",
 		len(stopped), len(sweepReport.DeletedInterfaces), len(sweepReport.DeletedCgroups))
 	return nil
+}
+
+func resolveUseSystemd(forceSystemd, noSystemd bool, euid int, info osInfo) (bool, error) {
+	if forceSystemd && noSystemd {
+		return false, errUsage("--systemd and --no-systemd cannot be used together")
+	}
+	if noSystemd {
+		return false, nil
+	}
+	if forceSystemd {
+		return info.Systemd && !info.WSL2, nil
+	}
+	return euid == 0 && info.Systemd && !info.WSL2, nil
+}
+
+func formatWorkerJoinCommands(serverURL, secret string) (freshCmd, cliCmd string) {
+	base := strings.TrimRight(strings.TrimSpace(serverURL), "/")
+	freshCmd = fmt.Sprintf(
+		"curl -fsSL %s/api/v1/join/install.sh | sudo COMPUTE_NODE_TOKEN=%q bash -s -- --role worker --server %s",
+		base, secret, base,
+	)
+	cliCmd = fmt.Sprintf("sudo compute cluster join %s --token %s", base, secret)
+	return freshCmd, cliCmd
+}
+
+func printNodeTokenCommands(w interface{ Write([]byte) (int, error) }, id, secret, freshCmd, cliCmd string) {
+	fmt.Fprintf(w, "ID:     %s\nSECRET: %s\n\n", id, secret)
+	fmt.Fprintf(w, "Fresh Linux host (installs worker dependencies + daemon & joins):\n  %s\n\n", freshCmd)
+	fmt.Fprintf(w, "Direct CLI join (if Compute is already installed):\n  %s\n", cliCmd)
 }
 
 // normalizeNodelinkURL converts an HTTP(S) or WS(S) control-plane URL into a
@@ -610,6 +702,9 @@ func httpURLFromListen(listen string) string {
 	if strings.HasPrefix(l, "0.0.0.0:") {
 		return "http://127.0.0.1:" + strings.TrimPrefix(l, "0.0.0.0:")
 	}
+	if strings.HasPrefix(l, "[::]:") {
+		return "http://127.0.0.1:" + strings.TrimPrefix(l, "[::]:")
+	}
 	if strings.HasPrefix(l, ":") {
 		return "http://127.0.0.1" + l
 	}
@@ -617,6 +712,125 @@ func httpURLFromListen(listen string) string {
 		return strings.TrimRight(l, "/")
 	}
 	return "http://" + l
+}
+
+// advertiseURLFromListen computes the reachable control-plane URL printed in worker
+// join instructions. When bound to a wildcard address (0.0.0.0:<port> or :<port>),
+// it substitutes the host's primary non-loopback IPv4 address.
+func advertiseURLFromListen(listen string, detectIP func() string) string {
+	raw := strings.TrimSpace(listen)
+	scheme := "http"
+	addr := raw
+	if strings.HasPrefix(raw, "https://") {
+		scheme = "https"
+		addr = strings.TrimRight(strings.TrimPrefix(raw, "https://"), "/")
+	} else if strings.HasPrefix(raw, "http://") {
+		scheme = "http"
+		addr = strings.TrimRight(strings.TrimPrefix(raw, "http://"), "/")
+	}
+
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return httpURLFromListen(listen)
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		ip := ""
+		if detectIP != nil {
+			ip = strings.TrimSpace(detectIP())
+		}
+		if ip == "" {
+			ip = "127.0.0.1"
+		}
+		return scheme + "://" + net.JoinHostPort(ip, port)
+	}
+	return scheme + "://" + net.JoinHostPort(host, port)
+}
+
+// advertiseURLForJoin rewrites loopback or wildcard control-plane URLs to the
+// host's primary non-loopback IPv4 address so printed worker join commands can
+// be copy-pasted directly onto remote machines.
+func advertiseURLForJoin(raw string, detectIP func() string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return advertiseURLFromListen(raw, detectIP)
+	}
+	host := u.Hostname()
+	port := u.Port()
+	if host == "" || host == "0.0.0.0" || host == "::" || host == "127.0.0.1" || host == "::1" || strings.EqualFold(host, "localhost") {
+		ip := ""
+		if detectIP != nil {
+			ip = strings.TrimSpace(detectIP())
+		}
+		if ip != "" && ip != "127.0.0.1" {
+			if port != "" {
+				u.Host = net.JoinHostPort(ip, port)
+			} else {
+				u.Host = ip
+			}
+			return strings.TrimRight(u.String(), "/")
+		}
+	}
+	return strings.TrimRight(raw, "/")
+}
+
+func detectPrimaryIPv4() string {
+	if conn, err := net.DialTimeout("udp4", "8.8.8.8:80", 500*time.Millisecond); err == nil {
+		localAddr := conn.LocalAddr()
+		_ = conn.Close()
+		if udpAddr, ok := localAddr.(*net.UDPAddr); ok {
+			if ip4 := udpAddr.IP.To4(); ip4 != nil && !ip4.IsLoopback() && !ip4.IsUnspecified() {
+				return ip4.String()
+			}
+		}
+	}
+
+	ifaces, err := net.Interfaces()
+	if err == nil {
+		var fallback string
+		for _, iface := range ifaces {
+			if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+				continue
+			}
+			addrs, err := iface.Addrs()
+			if err != nil {
+				continue
+			}
+			virtual := isVirtualBridgeIface(iface.Name)
+			for _, addr := range addrs {
+				var ip net.IP
+				switch v := addr.(type) {
+				case *net.IPNet:
+					ip = v.IP
+				case *net.IPAddr:
+					ip = v.IP
+				}
+				ip4 := ip.To4()
+				if ip4 == nil || ip4.IsLoopback() || !ip4.IsGlobalUnicast() {
+					continue
+				}
+				if !virtual {
+					return ip4.String()
+				}
+				if fallback == "" {
+					fallback = ip4.String()
+				}
+			}
+		}
+		if fallback != "" {
+			return fallback
+		}
+	}
+	return "127.0.0.1"
+}
+
+func isVirtualBridgeIface(name string) bool {
+	lower := strings.ToLower(name)
+	for _, prefix := range []string{"docker", "br-", "veth", "virbr", "cni", "mft3br", "cmpbr", "podman"} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func detectOSInfo() osInfo {
@@ -668,10 +882,39 @@ func isSystemdActive() bool {
 	return true
 }
 
+func systemdUnitExists(unit string) bool {
+	for _, dir := range []string{"/etc/systemd/system", "/lib/systemd/system", "/usr/lib/systemd/system"} {
+		if _, err := os.Stat(filepath.Join(dir, unit)); err == nil {
+			return true
+		}
+	}
+	return exec.Command("systemctl", "is-active", "--quiet", unit).Run() == nil
+}
+
 func applyHostSysctlAndModules() {
-	_ = os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1\n"), 0o644)
-	for _, mod := range []string{"kvm", "wireguard", "vhost_vsock"} {
+	persistHostModulesAndSysctl(defaultModulesLoadPath, defaultSysctlConfPath, "/proc/sys/net/ipv4/ip_forward", func(mod string) {
 		_ = exec.Command("modprobe", mod).Run()
+	})
+}
+
+func persistHostModulesAndSysctl(modulesConfPath, sysctlConfPath, procIPForwardPath string, modprobe func(string)) {
+	if modulesConfPath != "" {
+		_ = os.MkdirAll(filepath.Dir(modulesConfPath), 0o755)
+		content := "# Managed by Compute (compute cluster init/join)\n" + strings.Join(requiredKernelModules, "\n") + "\n"
+		_ = os.WriteFile(modulesConfPath, []byte(content), 0o644)
+	}
+	if sysctlConfPath != "" {
+		_ = os.MkdirAll(filepath.Dir(sysctlConfPath), 0o755)
+		content := "# Managed by Compute (compute cluster init/join)\nnet.ipv4.ip_forward = 1\n"
+		_ = os.WriteFile(sysctlConfPath, []byte(content), 0o644)
+	}
+	if modprobe != nil {
+		for _, mod := range requiredKernelModules {
+			modprobe(mod)
+		}
+	}
+	if procIPForwardPath != "" {
+		_ = os.WriteFile(procIPForwardPath, []byte("1\n"), 0o644)
 	}
 }
 
@@ -688,31 +931,138 @@ func findSiblingOrPath(name string) (string, error) {
 	return "", fmt.Errorf("%s binary not found next to compute or in PATH", name)
 }
 
-func installAndStartSystemdUnit(name, binPath string, args, env []string) error {
-	unitPath := filepath.Join("/etc/systemd/system", name+".service")
-	var envLines strings.Builder
-	for _, e := range env {
-		envLines.WriteString("Environment=" + e + "\n")
+func writeEnvFile0600(path string, updates map[string]string) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create env dir %s: %w", dir, err)
 	}
-	execStart := binPath
-	if len(args) > 0 {
-		execStart += " " + strings.Join(args, " ")
+
+	var kept []string
+	if existing, err := os.ReadFile(path); err == nil {
+		for _, line := range strings.Split(string(existing), "\n") {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" {
+				continue
+			}
+			if strings.HasPrefix(trimmed, "#") {
+				kept = append(kept, line)
+				continue
+			}
+			k, _, ok := strings.Cut(line, "=")
+			if ok {
+				if _, replaced := updates[strings.TrimSpace(k)]; replaced {
+					continue
+				}
+			}
+			kept = append(kept, line)
+		}
 	}
-	unit := fmt.Sprintf(`[Unit]
+
+	keys := make([]string, 0, len(updates))
+	for k := range updates {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		kept = append(kept, k+"="+formatSystemdEnvValue(updates[k]))
+	}
+
+	payload := strings.Join(kept, "\n") + "\n"
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return fmt.Errorf("create temp env file: %w", err)
+	}
+	tmpName := tmp.Name()
+	cleanupTmp := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}
+
+	if err := tmp.Chmod(0o600); err != nil {
+		cleanupTmp()
+		return fmt.Errorf("chmod env file: %w", err)
+	}
+	if _, err := tmp.WriteString(payload); err != nil {
+		cleanupTmp()
+		return fmt.Errorf("write env file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("close env file: %w", err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("rename env file %s: %w", path, err)
+	}
+	return os.Chmod(path, 0o600)
+}
+
+func formatSystemdEnvValue(v string) string {
+	v = strings.ReplaceAll(v, "\r", "")
+	v = strings.ReplaceAll(v, "\n", "")
+	if v == "" {
+		return `""`
+	}
+	if strings.ContainsAny(v, " \t\"'\\#") {
+		escaped := strings.ReplaceAll(v, `\`, `\\`)
+		escaped = strings.ReplaceAll(escaped, `"`, `\"`)
+		return `"` + escaped + `"`
+	}
+	return v
+}
+
+func formatSystemdExecArg(a string) string {
+	if strings.ContainsAny(a, " \t\"'\\") {
+		escaped := strings.ReplaceAll(a, `\`, `\\`)
+		escaped = strings.ReplaceAll(escaped, `"`, `\"`)
+		return `"` + escaped + `"`
+	}
+	return a
+}
+
+func renderSystemdUnit(name, workDir, envFile, binPath string, args []string) string {
+	parts := make([]string, 0, 1+len(args))
+	parts = append(parts, formatSystemdExecArg(binPath))
+	for _, a := range args {
+		parts = append(parts, formatSystemdExecArg(a))
+	}
+	execStart := strings.Join(parts, " ")
+	var workDirLine string
+	if strings.TrimSpace(workDir) != "" {
+		workDirLine = "WorkingDirectory=" + strings.TrimSpace(workDir) + "\n"
+	}
+	var envFileLine string
+	if strings.TrimSpace(envFile) != "" {
+		envFileLine = "EnvironmentFile=-" + strings.TrimSpace(envFile) + "\n"
+	}
+	return fmt.Sprintf(`[Unit]
 Description=Compute %s daemon
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
+%sEnvironment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 %sExecStart=%s
+KillMode=process
 Restart=always
 RestartSec=3
+LimitNOFILE=65536
+TasksMax=infinity
 
 [Install]
 WantedBy=multi-user.target
-`, name, envLines.String(), execStart)
+`, name, workDirLine, envFileLine, execStart)
+}
 
+func installAndStartSystemdUnit(name, workDir, envFile string, envUpdates map[string]string, binPath string, args []string) error {
+	if envFile != "" && len(envUpdates) > 0 {
+		if err := writeEnvFile0600(envFile, envUpdates); err != nil {
+			return err
+		}
+	}
+	unitPath := filepath.Join("/etc/systemd/system", name+".service")
+	unit := renderSystemdUnit(name, workDir, envFile, binPath, args)
 	if err := os.WriteFile(unitPath, []byte(unit), 0o644); err != nil {
 		return err
 	}

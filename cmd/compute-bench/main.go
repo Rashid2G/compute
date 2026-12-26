@@ -35,7 +35,7 @@ func main() {
 	count := flag.Int("count", 10, "number of sandbox create/delete cycles")
 	concurrency := flag.Int("concurrency", 2, "concurrent workers")
 	runtimeKind := flag.String("runtime", string(model.RuntimeFirecracker), "runtime kind (firecracker|qemu|podman)")
-	imageRef := flag.String("image", "ubuntu-24.04", "image reference")
+	imageRef := flag.String("image", "", "image reference (empty uses auto-bootstrapped default)")
 	cleanup := flag.Bool("cleanup", true, "delete created sandboxes after benchmark")
 	flag.Parse()
 

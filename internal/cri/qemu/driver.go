@@ -87,15 +87,70 @@ type Driver struct {
 
 var _ cri.Runtime = (*Driver)(nil)
 
-// NewDriver constructs a QEMU cri.Runtime driver with sensible defaults.
-func NewDriver(cfg Config) *Driver {
-	if strings.TrimSpace(cfg.BinaryPath) == "" {
-		if goruntime.GOARCH == "arm64" {
-			cfg.BinaryPath = defaultQEMUBinArm64
-		} else {
-			cfg.BinaryPath = defaultQEMUBinAmd64
+// ResolveQEMUBinary resolves a usable QEMU system/KVM binary across Linux
+// distributions (Debian/Ubuntu/Arch qemu-system-<arch>, RHEL/Rocky/AlmaLinux
+// /usr/libexec/qemu-kvm, etc.).
+func ResolveQEMUBinary(explicit, arch string, lookPath func(string) (string, error), stat func(string) (os.FileInfo, error)) (string, error) {
+	if lookPath == nil {
+		lookPath = exec.LookPath
+	}
+	if stat == nil {
+		stat = os.Stat
+	}
+
+	checkCandidate := func(cand string) (string, bool) {
+		cand = strings.TrimSpace(cand)
+		if cand == "" {
+			return "", false
+		}
+		if filepath.IsAbs(cand) {
+			fi, err := stat(cand)
+			if err != nil {
+				return "", false
+			}
+			if fi == nil || (!fi.IsDir() && fi.Mode().Perm()&0o111 != 0) {
+				return cand, true
+			}
+			return "", false
+		}
+		if found, err := lookPath(cand); err == nil && strings.TrimSpace(found) != "" {
+			return found, true
+		}
+		return "", false
+	}
+
+	if exp := strings.TrimSpace(explicit); exp != "" {
+		if found, ok := checkCandidate(exp); ok {
+			return found, nil
+		}
+		return "", fmt.Errorf("explicit qemu binary %q not found", exp)
+	}
+
+	a := strings.ToLower(strings.TrimSpace(arch))
+	if a == "" {
+		a = goruntime.GOARCH
+	}
+	primary := defaultQEMUBinAmd64
+	if a == "arm64" || a == "aarch64" {
+		primary = defaultQEMUBinArm64
+	}
+
+	candidates := []string{
+		primary,
+		"qemu-kvm",
+		"/usr/libexec/qemu-kvm",
+		"/usr/bin/qemu-kvm",
+	}
+	for _, cand := range candidates {
+		if found, ok := checkCandidate(cand); ok {
+			return found, nil
 		}
 	}
+	return "", fmt.Errorf("qemu binary not found (tried %s)", strings.Join(candidates, ", "))
+}
+
+// NewDriver constructs a QEMU cri.Runtime driver with sensible defaults.
+func NewDriver(cfg Config) *Driver {
 	if cfg.VsockPort == 0 {
 		cfg.VsockPort = agent.DefaultVsockPort
 	}
@@ -159,9 +214,9 @@ func (d *Driver) Capabilities(ctx context.Context) model.RuntimeCapability {
 		SupportsSnapshots: true,
 	}
 
-	binPath, err := d.cfg.LookPath(d.cfg.BinaryPath)
+	binPath, err := ResolveQEMUBinary(d.cfg.BinaryPath, goruntime.GOARCH, d.cfg.LookPath, d.cfg.Stat)
 	if err != nil {
-		caps.Details = fmt.Sprintf("qemu binary %q not found: %v", d.cfg.BinaryPath, err)
+		caps.Details = fmt.Sprintf("qemu binary not found: %v", err)
 		return caps
 	}
 
@@ -325,6 +380,9 @@ func (d *Driver) Create(ctx context.Context, cfg cri.SandboxConfig) (*cri.Handle
 			cfg.RootfsPath = cand
 		}
 	}
+	if strings.TrimSpace(cfg.RootfsPath) == "" {
+		return nil, fmt.Errorf("%w: no rootfs/disk image found for qemu sandbox %s; run 'compute cluster images' to download kernel and build VM base images", cri.ErrInvalidConfig, cfg.ID)
+	}
 	sbDir, err := cri.SandboxDir(stateDir, cfg.ID)
 	if err != nil {
 		return nil, err
@@ -452,7 +510,12 @@ func (d *Driver) startWithIncoming(ctx context.Context, sandboxID, incomingURI s
 		VsockCID:    handle.VsockCID,
 	})
 
-	cmd := exec.Command(d.cfg.BinaryPath, args...)
+	binPath, err := ResolveQEMUBinary(d.cfg.BinaryPath, goruntime.GOARCH, d.cfg.LookPath, d.cfg.Stat)
+	if err != nil {
+		return fmt.Errorf("%w: %v", cri.ErrUnavailable, err)
+	}
+
+	cmd := exec.Command(binPath, args...)
 	logFile, logErr := os.OpenFile(filepath.Join(sbDir, "qemu.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if logErr == nil {
 		cmd.Stdout = logFile
