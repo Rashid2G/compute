@@ -73,9 +73,11 @@ type Agent struct {
 	lastRV          int64
 
 	// Node-local runtime bookkeeping.
-	localMu           sync.Mutex
-	acquiredArtifacts map[string]string   // sandboxID -> artifact digest
-	activeMigrations  map[string]struct{} // migrationID -> active
+	localMu                 sync.Mutex
+	acquiredArtifacts       map[string]string   // sandboxID -> artifact digest
+	activeMigrations        map[string]struct{} // migrationID -> active
+	activeSandboxMigrations map[string]int      // sandboxID -> active migration refcount
+	startupScriptDone       map[string]struct{} // sandboxID -> startup script already executed
 
 	watchMu     sync.Mutex
 	watchCancel context.CancelFunc
@@ -114,6 +116,8 @@ func (a *Agent) ensureInit() {
 		a.nodes = make(map[string]model.Node)
 		a.acquiredArtifacts = make(map[string]string)
 		a.activeMigrations = make(map[string]struct{})
+		a.activeSandboxMigrations = make(map[string]int)
+		a.startupScriptDone = make(map[string]struct{})
 
 		a.client = nodelink.NewClient(nodelink.ClientConfig{
 			NodeID:             a.Config.NodeID,
@@ -205,7 +209,12 @@ func (a *Agent) Run(ctx context.Context) error {
 		return a.runReconcileLoop(gctx)
 	})
 
-	// 4. Periodic HostJanitor sweep loop.
+	// 4. Periodic runtime liveness loop for restart_policy enforcement.
+	g.Go(func() error {
+		return a.runLivenessLoop(gctx)
+	})
+
+	// 5. Periodic HostJanitor sweep loop.
 	if a.Janitor != nil {
 		g.Go(func() error {
 			return a.runJanitorLoop(gctx)
@@ -496,6 +505,9 @@ func (a *Agent) applyWatchEvent(ev model.WatchEvent) {
 	case model.KindSandbox:
 		if ev.Type == model.WatchEventDeleted {
 			delete(a.sandboxes, ev.ObjectID)
+			if ev.ObjectID != "" {
+				enqueue = append(enqueue, reconcileKey{kind: keySandbox, id: ev.ObjectID})
+			}
 			needNetwork = true
 		} else {
 			var obj model.Sandbox
@@ -727,6 +739,71 @@ func (a *Agent) runReconcileLoop(ctx context.Context) error {
 			a.queue.Forget(key)
 		}
 		a.queue.Done(key)
+	}
+}
+
+func (a *Agent) runLivenessLoop(ctx context.Context) error {
+	ticker := time.NewTicker(a.Config.HealthCheckInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+			a.checkSandboxLiveness(ctx)
+		}
+	}
+}
+
+func (a *Agent) checkSandboxLiveness(ctx context.Context) {
+	a.cacheMu.RLock()
+	candidates := make([]model.Sandbox, 0, len(a.sandboxes))
+	for _, sbx := range a.sandboxes {
+		if sbx.Binding == nil || sbx.Binding.NodeID != a.Config.NodeID {
+			continue
+		}
+		if sbx.IsDeleting() {
+			continue
+		}
+		if sbx.Spec.DesiredState != model.DesiredStateRunning && sbx.Spec.DesiredState != "" {
+			continue
+		}
+		candidates = append(candidates, sbx)
+	}
+	a.cacheMu.RUnlock()
+
+	for _, sbx := range candidates {
+		a.localMu.Lock()
+		migrating := a.activeSandboxMigrations[sbx.ID] > 0
+		a.localMu.Unlock()
+		if migrating {
+			continue
+		}
+		rt, ok := a.CRI.Get(sbx.Spec.Runtime)
+		if !ok {
+			continue
+		}
+		st, err := rt.Status(ctx, sbx.ID)
+		if err == nil && st.State == cri.StateRunning {
+			continue
+		}
+		if err != nil && !errors.Is(err, cri.ErrNotFound) {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(sbx.Spec.RestartPolicy), "never") {
+			if sbx.Status.Phase != "Failed" || sbx.Status.Reason != "Exited" {
+				next := sbx.Status
+				next.Phase = "Failed"
+				next.Reason = "Exited"
+				next.Message = "sandbox runtime exited with restart_policy=Never"
+				now := time.Now().UTC()
+				next.StoppedAt = &now
+				_ = a.reportSandboxStatus(ctx, sbx, next)
+			}
+			continue
+		}
+		a.queue.Add(reconcileKey{kind: keySandbox, id: sbx.ID})
 	}
 }
 

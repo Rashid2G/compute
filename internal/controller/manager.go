@@ -18,6 +18,7 @@ import (
 	"github.com/Rashid2G/compute/internal/controller/volume"
 	"github.com/Rashid2G/compute/internal/store"
 	"github.com/Rashid2G/compute/internal/telemetry"
+	"github.com/Rashid2G/compute/pkg/model"
 )
 
 // Re-export shared controller interfaces and dependencies for callers of internal/controller.
@@ -28,17 +29,22 @@ type (
 
 // ManagerOptions configures optional per-controller settings on Manager.
 type ManagerOptions struct {
-	Now       func() time.Time
-	Node      node.Options
-	Artifact  artifact.Options
-	Migration migration.Options
-	Ingress   ingress.Options
+	Now              func() time.Time
+	TTLCheckInterval time.Duration
+	Node             node.Options
+	Job              job.Options
+	Artifact         artifact.Options
+	Migration        migration.Options
+	Ingress          ingress.Options
 }
+
+const defaultTTLCheckInterval = 2 * time.Second
 
 // Manager runs all 7 level-triggered Compute controllers under a single root context and errgroup.
 type Manager struct {
-	deps        Deps
-	controllers []Controller
+	deps             Deps
+	ttlCheckInterval time.Duration
+	controllers      []Controller
 
 	Node      *node.Controller
 	Job       *job.Controller
@@ -59,22 +65,28 @@ func NewManager(s *store.Store, metrics *telemetry.ComputeMetrics, logger *slog.
 	}
 
 	nodeCtrl := node.New(deps, opts.Node)
-	jobCtrl := job.New(deps)
+	jobCtrl := job.New(deps, opts.Job)
 	netCtrl := network.New(deps)
 	volCtrl := volume.New(deps)
 	artCtrl := artifact.New(deps, opts.Artifact)
 	migCtrl := migration.New(deps, opts.Migration)
 	ingCtrl := ingress.New(deps, opts.Ingress)
 
+	ttlInterval := opts.TTLCheckInterval
+	if ttlInterval <= 0 {
+		ttlInterval = defaultTTLCheckInterval
+	}
+
 	return &Manager{
-		deps:      deps,
-		Node:      nodeCtrl,
-		Job:       jobCtrl,
-		Network:   netCtrl,
-		Volume:    volCtrl,
-		Artifact:  artCtrl,
-		Migration: migCtrl,
-		Ingress:   ingCtrl,
+		deps:             deps,
+		ttlCheckInterval: ttlInterval,
+		Node:             nodeCtrl,
+		Job:              jobCtrl,
+		Network:          netCtrl,
+		Volume:           volCtrl,
+		Artifact:         artCtrl,
+		Migration:        migCtrl,
+		Ingress:          ingCtrl,
 		controllers: []Controller{
 			nodeCtrl,
 			jobCtrl,
@@ -112,8 +124,69 @@ func (m *Manager) Run(ctx context.Context) error {
 			return nil
 		})
 	}
+	g.Go(func() error {
+		return m.runSandboxTTLSweeper(gctx)
+	})
 	if err := g.Wait(); err != nil && !errors.Is(err, context.Canceled) {
 		return err
 	}
 	return nil
+}
+
+func (m *Manager) runSandboxTTLSweeper(ctx context.Context) error {
+	ticker := time.NewTicker(m.ttlCheckInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			m.sweepExpiredSandboxes(ctx)
+		}
+	}
+}
+
+func (m *Manager) sweepExpiredSandboxes(ctx context.Context) {
+	items, _, err := store.ListTyped[model.Sandbox](ctx, m.deps.Store, model.KindSandbox, store.ListFilter{})
+	if err != nil {
+		if !errors.Is(err, context.Canceled) {
+			m.deps.Log().Warn("sandbox TTL sweep list failed", "error", err)
+		}
+		return
+	}
+
+	now := time.Now().UTC()
+	if m.deps.Now != nil {
+		now = m.deps.Now().UTC()
+	}
+
+	for _, sbx := range items {
+		if sbx.Spec.TTLSeconds <= 0 || sbx.DeletionTime != nil {
+			continue
+		}
+		if now.Sub(sbx.CreatedAt) < time.Duration(sbx.Spec.TTLSeconds)*time.Second {
+			continue
+		}
+		if (sbx.Binding == nil || sbx.Binding.NodeID == "") && sbx.HasFinalizer(model.FinalizerSandboxCleanup) {
+			if _, err := m.deps.Store.UpdateMeta(ctx, model.KindSandbox, sbx.ID, sbx.ResourceVersion, func(meta *model.ObjectMeta) error {
+				meta.RemoveFinalizer(model.FinalizerSandboxCleanup)
+				return nil
+			}); err != nil {
+				if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrConflict) {
+					continue
+				}
+				m.deps.Log().Warn("sandbox TTL strip finalizer failed", "sandbox_id", sbx.ID, "error", err)
+				continue
+			}
+		}
+		if _, err := m.deps.Store.Delete(ctx, model.KindSandbox, sbx.ID); err != nil {
+			if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrConflict) {
+				continue
+			}
+			m.deps.Log().Warn("sandbox TTL expiration delete failed", "sandbox_id", sbx.ID, "error", err)
+			continue
+		}
+		m.deps.Log().Info("expired sandbox via ttl_seconds", "sandbox_id", sbx.ID, "ttl_seconds", sbx.Spec.TTLSeconds)
+	}
 }

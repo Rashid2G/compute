@@ -30,6 +30,8 @@ const (
 	defaultSocketTimeout     = 5 * time.Second
 	defaultStopTimeout       = 10 * time.Second
 	defaultAgentReadyTimeout = 10 * time.Second
+	defaultProbeTimeout      = 3 * time.Second
+	defaultWaitDelay         = 250 * time.Millisecond
 	defaultBootArgs          = "console=ttyS0 reboot=k panic=1 pci=off"
 	defaultDriveBWMBs        = 200 // sensible default drive bandwidth cap when IOPS is configured
 )
@@ -170,7 +172,18 @@ func (d *Driver) Capabilities(ctx context.Context) model.RuntimeCapability {
 		return caps
 	}
 
-	out, err := exec.CommandContext(ctx, binPath, "--version").Output()
+	probeCtx, cancel := context.WithTimeout(ctx, defaultProbeTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(probeCtx, binPath, "--version")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = defaultWaitDelay
+	out, err := cmd.Output()
 	if err == nil {
 		lines := strings.Split(strings.TrimSpace(string(out)), "\n")
 		if len(lines) > 0 {
@@ -207,8 +220,11 @@ func (d *Driver) Create(ctx context.Context, cfg cri.SandboxConfig) (*cri.Handle
 	}
 
 	// Create a per-sandbox writable rootfs copy so concurrent VMs never clobber the base image.
+	// If a pre-staged/migrated rootfs.ext4 already exists in sbDir, reuse it without overwriting.
 	sandboxRootfs := filepath.Join(sbDir, "rootfs.ext4")
-	if fi, statErr := os.Stat(cfg.RootfsPath); statErr == nil && !fi.IsDir() &&
+	if existing, err := os.Stat(sandboxRootfs); err == nil && !existing.IsDir() && existing.Size() > 0 {
+		cfg.RootfsPath = sandboxRootfs
+	} else if fi, statErr := os.Stat(cfg.RootfsPath); statErr == nil && !fi.IsDir() &&
 		filepath.Clean(cfg.RootfsPath) != filepath.Clean(sandboxRootfs) {
 		if err := cloneFile(cfg.RootfsPath, sandboxRootfs); err != nil {
 			return nil, fmt.Errorf("firecracker: copy rootfs for sandbox %s: %w", cfg.ID, err)
@@ -450,6 +466,7 @@ func (d *Driver) Start(ctx context.Context, sandboxID string) error {
 	}
 
 	cleanupOnErr = false
+	d.watchProcess(sandboxID, cmd)
 	if !d.cfg.DisableAgentWait && d.cfg.AgentReadyTimeout > 0 {
 		_ = d.waitForAgent(ctx, vsockPath, d.cfg.AgentReadyTimeout)
 	}
@@ -678,6 +695,7 @@ func (d *Driver) Restore(ctx context.Context, cfg cri.SandboxConfig, snapshotDir
 	}
 
 	cleanupOnErr = false
+	d.watchProcess(cfg.ID, cmd)
 	if !d.cfg.DisableAgentWait && d.cfg.AgentReadyTimeout > 0 {
 		_ = d.waitForAgent(ctx, vsockPath, d.cfg.AgentReadyTimeout)
 	}
@@ -712,6 +730,9 @@ func (d *Driver) Status(_ context.Context, sandboxID string) (cri.RuntimeStatus,
 	handle, err := cri.LoadHandle(stateDir, sandboxID)
 	if err != nil {
 		return cri.RuntimeStatus{}, err
+	}
+	if handle.Runtime != "" && handle.Runtime != model.RuntimeFirecracker {
+		return cri.RuntimeStatus{}, cri.ErrNotFound
 	}
 	return d.handleToStatus(handle), nil
 }
@@ -766,6 +787,7 @@ func (d *Driver) Exec(ctx context.Context, sandboxID string, req cri.ExecSpec) (
 		WorkDir:    req.WorkDir,
 		Env:        req.Env,
 		StdinBytes: req.Stdin,
+		Binary:     true,
 		TimeoutSec: int(req.Timeout.Seconds()),
 	}
 	res, err := d.execWithRetry(ctx, handle.VsockPath, agentReq)
@@ -834,6 +856,12 @@ func (d *Driver) Console(ctx context.Context, sandboxID string, rows, cols uint1
 }
 
 func bridgeBinarySession(ctx context.Context, sess *agent.BinaryStreamSession, stream io.ReadWriteCloser) error {
+	if rs, ok := stream.(cri.ResizeHandlerSetter); ok {
+		rs.SetResizeHandler(func(rows, cols uint16) {
+			_ = sess.SendResize(rows, cols)
+		})
+		defer rs.SetResizeHandler(nil)
+	}
 	errCh := make(chan error, 2)
 
 	// stream -> guest stdin
@@ -965,11 +993,24 @@ func (d *Driver) waitOrKill(sandboxID string, pid int, timeout time.Duration) {
 		_ = syscall.Kill(pid, syscall.SIGKILL)
 	}
 	d.mu.Lock()
-	if cmd, ok := d.procs[sandboxID]; ok {
-		delete(d.procs, sandboxID)
-		go func() { _ = cmd.Wait() }()
-	}
+	delete(d.procs, sandboxID)
 	d.mu.Unlock()
+}
+
+// watchProcess spawns a background reaper goroutine so terminated Firecracker
+// child processes are always waited on and never linger as <defunct> zombies.
+func (d *Driver) watchProcess(sandboxID string, cmd *exec.Cmd) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	go func() {
+		_ = cmd.Wait()
+		d.mu.Lock()
+		if d.procs[sandboxID] == cmd {
+			delete(d.procs, sandboxID)
+		}
+		d.mu.Unlock()
+	}()
 }
 
 func validateConfig(cfg cri.SandboxConfig) error {

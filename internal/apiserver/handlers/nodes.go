@@ -16,8 +16,11 @@ func sanitizeNodeToken(t model.NodeToken) model.NodeToken {
 	return t
 }
 
-// ListNodes handles GET /api/v1/nodes.
+// ListNodes handles GET /api/v1/nodes (admin only).
 func (d *Deps) ListNodes(w http.ResponseWriter, r *http.Request) {
+	if !d.RequireAdmin(w, r) {
+		return
+	}
 	items, rv, err := store.ListTyped[model.Node](r.Context(), d.Store, model.KindNode, store.ListFilter{})
 	if err != nil {
 		WriteError(w, r, err)
@@ -26,8 +29,11 @@ func (d *Deps) ListNodes(w http.ResponseWriter, r *http.Request) {
 	WriteJSON(w, http.StatusOK, api.NodeList{Items: items, ResourceVersion: rv, Total: len(items)})
 }
 
-// GetNode handles GET /api/v1/nodes/{id}.
+// GetNode handles GET /api/v1/nodes/{id} (admin only).
 func (d *Deps) GetNode(w http.ResponseWriter, r *http.Request) {
+	if !d.RequireAdmin(w, r) {
+		return
+	}
 	var node model.Node
 	if err := d.Store.Get(r.Context(), model.KindNode, r.PathValue("id"), &node); err != nil {
 		WriteError(w, r, err)
@@ -94,6 +100,28 @@ func (d *Deps) DeleteNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
+	var node model.Node
+	if err := d.Store.Get(r.Context(), model.KindNode, id, &node); err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	if r.URL.Query().Get("force") != "true" {
+		sandboxes, _, err := store.ListTyped[model.Sandbox](r.Context(), d.Store, model.KindSandbox, store.ListFilter{})
+		if err != nil {
+			WriteError(w, r, err)
+			return
+		}
+		for _, sbx := range sandboxes {
+			if sbx.Binding != nil && sbx.Binding.NodeID == id {
+				WriteJSON(w, http.StatusConflict, api.NewAPIError(
+					api.ErrCodeConflict,
+					"node still has bound sandboxes; delete or migrate them first (or pass ?force=true)",
+					TraceID(r),
+				))
+				return
+			}
+		}
+	}
 	rv, err := d.Store.Delete(r.Context(), model.KindNode, id)
 	if err != nil {
 		WriteError(w, r, err)

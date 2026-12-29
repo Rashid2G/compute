@@ -158,6 +158,26 @@ func TestResolvePathsFromStateDir(t *testing.T) {
 	}
 }
 
+func TestResolvePathsWithoutDefaultFallback(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "state")
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wantImages := filepath.Join(stateDir, "images")
+	if got := ResolveImagesDirFrom(stateDir, false); got != wantImages {
+		t.Errorf("ResolveImagesDirFrom = %q, want %q", got, wantImages)
+	}
+	if got := ResolveKernelPathFrom(stateDir, "", false); got != filepath.Join(wantImages, "vmlinux") {
+		t.Errorf("ResolveKernelPathFrom = %q, want %q", got, filepath.Join(wantImages, "vmlinux"))
+	}
+	if got := ResolveFirecrackerRootfsFrom(stateDir, "", false); got != filepath.Join(wantImages, "rootfs.ext4") {
+		t.Errorf("ResolveFirecrackerRootfsFrom = %q, want %q", got, filepath.Join(wantImages, "rootfs.ext4"))
+	}
+	if got := ResolveQemuImageFrom(stateDir, "", false); got != filepath.Join(wantImages, "qemu.qcow2") {
+		t.Errorf("ResolveQemuImageFrom = %q, want %q", got, filepath.Join(wantImages, "qemu.qcow2"))
+	}
+}
+
 func TestEnsureRootfsRequiresAgentBinary(t *testing.T) {
 	dir := t.TempDir()
 	err := ensureRootfs(context.Background(), http.DefaultClient, "http://127.0.0.1:1/rootfs.tar.gz", "", filepath.Join(dir, "rootfs.ext4"), 64, false)

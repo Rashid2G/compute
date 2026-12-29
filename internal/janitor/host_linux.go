@@ -6,6 +6,8 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"syscall"
 
 	"github.com/vishvananda/netlink"
@@ -15,6 +17,21 @@ import (
 // netlink (zero shell-outs), cgroup v2 directories, and POSIX process signals.
 type LinuxHostOps struct {
 	localFSOps
+}
+
+// RemoveDir unmounts any loop-mounted volume subdirectories under <path>/mounts/
+// before removing the sandbox directory so os.RemoveAll never fails with EBUSY
+// or deletes files inside an attached ext4 volume.
+func (LinuxHostOps) RemoveDir(ctx context.Context, path string) error {
+	mountsDir := filepath.Join(path, "mounts")
+	if entries, err := os.ReadDir(mountsDir); err == nil {
+		for _, entry := range entries {
+			if entry.IsDir() {
+				_ = exec.CommandContext(ctx, "umount", filepath.Join(mountsDir, entry.Name())).Run()
+			}
+		}
+	}
+	return os.RemoveAll(path)
 }
 
 // DefaultHostOps returns the platform's default HostOps implementation.

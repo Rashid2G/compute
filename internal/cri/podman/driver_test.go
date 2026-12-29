@@ -410,3 +410,37 @@ func TestDriverStartSkipsNetNSWithoutIPAndStopsOnAttachError(t *testing.T) {
 		t.Errorf("expected container stop after NetNS attach failure, calls=%v", runner.calls)
 	}
 }
+
+func TestCapabilitiesRespectsTimeoutAndKillsProcessGroup(t *testing.T) {
+	// Write a stub script that mimics rootless podman spawning a descendant
+	// (like catatonit) that holds stdout open past the caller's deadline.
+	dir := t.TempDir()
+	stub := filepath.Join(dir, "podman")
+	script := "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo \"podman version 5.0.0\"\n  exit 0\nfi\n# Spawn a background child inheriting stdout and exit slowly.\nsleep 30 &\necho '{\"store\":{\"graphRoot\":\"/tmp/graph\"}}'\nwait\n"
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	drv := NewDriver(Config{
+		BinaryPath:    stub,
+		StorageDir:    dir,
+		ProbePQuotaFn: func(string) bool { return false },
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	caps := drv.Capabilities(ctx)
+	elapsed := time.Since(start)
+
+	if !caps.Available {
+		t.Fatalf("expected Available=true when --version succeeds and info times out, got %+v", caps)
+	}
+	if caps.Version != "podman version 5.0.0" {
+		t.Errorf("Version = %q, want %q", caps.Version, "podman version 5.0.0")
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("Capabilities hung for %v, expected prompt return after context timeout", elapsed)
+	}
+}

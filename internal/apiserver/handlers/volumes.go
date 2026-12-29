@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 
@@ -128,29 +129,36 @@ func (d *Deps) ResizeVolume(w http.ResponseWriter, r *http.Request) {
 // DeleteVolume handles DELETE /api/v1/volumes/{id}.
 func (d *Deps) DeleteVolume(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	var vol model.Volume
-	if err := d.Store.Get(r.Context(), model.KindVolume, id, &vol); err != nil {
-		WriteError(w, r, err)
+	const maxAttempts = 5
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		var vol model.Volume
+		if err := d.Store.Get(r.Context(), model.KindVolume, id, &vol); err != nil {
+			WriteError(w, r, err)
+			return
+		}
+		if !d.RequireTenantAccess(w, r, vol.TenantID) {
+			return
+		}
+		if vol.HasFinalizer(model.FinalizerVolumeInUse) {
+			WriteJSON(w, http.StatusConflict, api.NewAPIError(api.ErrCodeConflict, "volume is currently attached", TraceID(r)))
+			return
+		}
+		deleted, rv, err := d.RequestDelete(r.Context(), model.KindVolume, id, &vol.ObjectMeta)
+		if err != nil {
+			if errors.Is(err, store.ErrConflict) && attempt+1 < maxAttempts {
+				continue
+			}
+			WriteError(w, r, err)
+			return
+		}
+		action := "terminating"
+		if deleted {
+			action = "delete"
+		}
+		d.RecordAudit(r, "volume.delete", model.KindVolume, id, "ok", nil)
+		WriteJSON(w, http.StatusOK, api.ActionResponse{OK: true, Action: action, ResourceID: id, ResourceVersion: rv})
 		return
 	}
-	if !d.RequireTenantAccess(w, r, vol.TenantID) {
-		return
-	}
-	if vol.HasFinalizer(model.FinalizerVolumeInUse) {
-		WriteJSON(w, http.StatusConflict, api.NewAPIError(api.ErrCodeConflict, "volume is currently attached", TraceID(r)))
-		return
-	}
-	deleted, rv, err := d.RequestDelete(r.Context(), model.KindVolume, id, &vol.ObjectMeta)
-	if err != nil {
-		WriteError(w, r, err)
-		return
-	}
-	action := "terminating"
-	if deleted {
-		action = "delete"
-	}
-	d.RecordAudit(r, "volume.delete", model.KindVolume, id, "ok", nil)
-	WriteJSON(w, http.StatusOK, api.ActionResponse{OK: true, Action: action, ResourceID: id, ResourceVersion: rv})
 }
 
 // CreateVolumeSnapshot handles POST /api/v1/volumes/{id}/snapshots.

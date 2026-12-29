@@ -15,9 +15,10 @@ import (
 )
 
 const (
-	defaultLeaseInterval   = 5 * time.Second
-	defaultJanitorInterval = 60 * time.Second
-	defaultMinLeaseSec     = 15
+	defaultLeaseInterval       = 5 * time.Second
+	defaultHealthCheckInterval = 5 * time.Second
+	defaultJanitorInterval     = 60 * time.Second
+	defaultMinLeaseSec         = 15
 )
 
 // DefaultSystemReserved defines conservative host headroom subtracted from total
@@ -30,19 +31,20 @@ var DefaultSystemReserved = model.ResourceVector{
 
 // Config configures a nodeagent Agent.
 type Config struct {
-	NodeID          string
-	NodeName        string
-	PoolID          string
-	Labels          map[string]string
-	StateDir        string
-	ControlPlaneURL string // WebSocket URL for standalone compute-worker mode
-	Token           string
-	TLSConfig       *tls.Config
-	PipeConn        net.Conn // In-process pipe for --mode all-in-one
-	LeaseInterval   time.Duration
-	JanitorInterval time.Duration
-	SystemReserved  model.ResourceVector
-	ArtifactBaseURL string
+	NodeID              string
+	NodeName            string
+	PoolID              string
+	Labels              map[string]string
+	StateDir            string
+	ControlPlaneURL     string // WebSocket URL for standalone compute-worker mode
+	Token               string
+	TLSConfig           *tls.Config
+	PipeConn            net.Conn // In-process pipe for --mode all-in-one
+	LeaseInterval       time.Duration
+	HealthCheckInterval time.Duration
+	JanitorInterval     time.Duration
+	SystemReserved      model.ResourceVector
+	ArtifactBaseURL     string
 
 	// Optional host/networking metadata reported on Node registration.
 	HostUplinkIface   string
@@ -60,6 +62,9 @@ type Config struct {
 func (c Config) withDefaults() Config {
 	if c.LeaseInterval <= 0 {
 		c.LeaseInterval = defaultLeaseInterval
+	}
+	if c.HealthCheckInterval <= 0 {
+		c.HealthCheckInterval = defaultHealthCheckInterval
 	}
 	if c.JanitorInterval <= 0 {
 		c.JanitorInterval = defaultJanitorInterval

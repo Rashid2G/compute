@@ -363,47 +363,47 @@ export function SandboxDetailDrawer({
               ) : null}
             </div>
             <form onSubmit={handleExec} className="space-y-2.5">
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                <div className="sm:col-span-2 space-y-1">
-                  <Label htmlFor="exec-cmd" className="sr-only">
-                    Command
-                  </Label>
-                  <Input
-                    id="exec-cmd"
-                    placeholder="uname -a && ls -la /"
-                    value={command}
-                    onChange={(e) => setCommand(e.target.value)}
-                    className="h-8 font-mono text-xs"
-                    aria-label="Exec command"
-                  />
-                </div>
-                <div className="space-y-1">
+              <div className="space-y-1">
+                <Label htmlFor="exec-cmd" className="sr-only">
+                  Command
+                </Label>
+                <Input
+                  id="exec-cmd"
+                  placeholder="uname -a && ls -la /"
+                  value={command}
+                  onChange={(e) => setCommand(e.target.value)}
+                  className="h-8 w-full font-mono text-xs"
+                  aria-label="Exec command"
+                />
+              </div>
+              <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+                <div className="flex-1 min-w-[140px]">
                   <Label htmlFor="exec-user" className="sr-only">
                     User (optional)
                   </Label>
                   <Input
                     id="exec-user"
-                    placeholder="user (optional)"
+                    placeholder="User (optional)"
                     value={execUser}
                     onChange={(e) => setExecUser(e.target.value)}
-                    className="h-8 font-mono text-xs"
+                    className="h-8 w-full font-mono text-xs"
                     aria-label="Exec user"
                   />
                 </div>
+                <Button
+                  type="submit"
+                  size="sm"
+                  className="h-8 shrink-0 text-xs"
+                  disabled={execLoading || !isBound}
+                >
+                  {execLoading ? (
+                    <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Play className="mr-1.5 h-3.5 w-3.5" />
+                  )}
+                  Run
+                </Button>
               </div>
-              <Button
-                type="submit"
-                size="sm"
-                className="h-8 text-xs"
-                disabled={execLoading || !isBound}
-              >
-                {execLoading ? (
-                  <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Play className="mr-1.5 h-3.5 w-3.5" />
-                )}
-                Run
-              </Button>
             </form>
 
             {execError ? (

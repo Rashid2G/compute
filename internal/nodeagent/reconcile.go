@@ -51,11 +51,10 @@ func (a *Agent) reconcileSandbox(ctx context.Context, sandboxID string) error {
 	a.cacheMu.RLock()
 	sbx, ok := a.sandboxes[sandboxID]
 	a.cacheMu.RUnlock()
-	if !ok {
-		return nil
-	}
-	if sbx.Binding == nil || sbx.Binding.NodeID != a.Config.NodeID {
-		return nil
+	if !ok || sbx.Binding == nil || sbx.Binding.NodeID != a.Config.NodeID {
+		// Sandbox was deleted or migrated away from this node; clean up any
+		// leftover local runtime/CNI resources without mutating the control plane.
+		return a.cleanupLocalSandbox(ctx, sandboxID)
 	}
 
 	rt, hasRT := a.CRI.Get(sbx.Spec.Runtime)
@@ -287,6 +286,11 @@ func (a *Agent) convergeSandboxRunning(ctx context.Context, sbx model.Sandbox, r
 		})
 	}
 
+	// Execute startup_script once per sandbox across all runtimes (Firecracker, QEMU, Podman).
+	if strings.TrimSpace(sbx.Spec.StartupScript) != "" {
+		a.runStartupScriptOnce(ctx, sbx, rt)
+	}
+
 	model.SetCondition(&status.Conditions, model.Condition{
 		Type:               condRuntimeReady,
 		Status:             model.ConditionTrue,
@@ -304,6 +308,86 @@ func (a *Agent) convergeSandboxRunning(ctx context.Context, sbx model.Sandbox, r
 	status.StoppedAt = nil
 
 	return a.reportSandboxStatus(ctx, sbx, status)
+}
+
+func (a *Agent) cleanupLocalSandbox(ctx context.Context, sandboxID string) error {
+	cleaned := false
+	runtimes := a.CRI.List()
+	if handle, err := cri.LoadHandle(a.Config.StateDir, sandboxID); err == nil && handle.Runtime != "" {
+		if rt, ok := a.CRI.Get(handle.Runtime); ok {
+			runtimes = []cri.Runtime{rt}
+		} else {
+			runtimes = nil
+		}
+	}
+	for _, rt := range runtimes {
+		if _, err := rt.Status(ctx, sandboxID); err == nil {
+			if stopErr := rt.Stop(ctx, sandboxID, defaultStopTimeout); stopErr != nil && !errors.Is(stopErr, cri.ErrNotFound) {
+				return fmt.Errorf("stop migrated/removed sandbox %s: %w", sandboxID, stopErr)
+			}
+			if delErr := rt.Delete(ctx, sandboxID); delErr != nil && !errors.Is(delErr, cri.ErrNotFound) {
+				return fmt.Errorf("delete migrated/removed sandbox %s: %w", sandboxID, delErr)
+			}
+			cleaned = true
+		}
+	}
+	a.releaseSandboxArtifact(sandboxID)
+	a.localMu.Lock()
+	delete(a.startupScriptDone, sandboxID)
+	a.localMu.Unlock()
+	if cleaned && a.CNI != nil {
+		if err := a.reconcileNetwork(ctx); err != nil {
+			return fmt.Errorf("clean CNI for migrated/removed sandbox %s: %w", sandboxID, err)
+		}
+	}
+	return nil
+}
+
+func (a *Agent) runStartupScriptOnce(ctx context.Context, sbx model.Sandbox, rt cri.Runtime) {
+	a.localMu.Lock()
+	if _, done := a.startupScriptDone[sbx.ID]; done {
+		a.localMu.Unlock()
+		return
+	}
+	a.localMu.Unlock()
+
+	var markerPath string
+	if strings.TrimSpace(a.Config.StateDir) != "" {
+		if sbDir, err := cri.SandboxDir(a.Config.StateDir, sbx.ID); err == nil {
+			markerPath = filepath.Join(sbDir, "startup_script.done")
+			if _, statErr := os.Stat(markerPath); statErr == nil {
+				a.localMu.Lock()
+				a.startupScriptDone[sbx.ID] = struct{}{}
+				a.localMu.Unlock()
+				return
+			}
+		}
+	}
+
+	res, err := rt.Exec(ctx, sbx.ID, cri.ExecSpec{
+		Cmd:     []string{"/bin/sh", "-c", sbx.Spec.StartupScript},
+		Timeout: 60 * time.Second,
+	})
+	if err != nil {
+		a.Logger.Warn("nodeagent startup_script failed",
+			"sandbox_id", sbx.ID,
+			"error", err.Error(),
+		)
+	} else if res != nil && res.ExitCode != 0 {
+		a.Logger.Warn("nodeagent startup_script exited non-zero",
+			"sandbox_id", sbx.ID,
+			"exit_code", res.ExitCode,
+			"stderr", strings.TrimSpace(string(res.Stderr)),
+		)
+	}
+
+	a.localMu.Lock()
+	a.startupScriptDone[sbx.ID] = struct{}{}
+	a.localMu.Unlock()
+	if markerPath != "" {
+		_ = os.MkdirAll(filepath.Dir(markerPath), 0o750)
+		_ = os.WriteFile(markerPath, []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o600)
+	}
 }
 
 func (a *Agent) convergeSandboxStopped(ctx context.Context, sbx model.Sandbox, rt cri.Runtime) error {

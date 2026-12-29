@@ -36,7 +36,7 @@ import (
 func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
-		case "version":
+		case "version", "--version", "-version":
 			fmt.Printf("compute-worker %s (%s)\n", version.Version, version.GitCommit)
 			return
 		case "doctor":

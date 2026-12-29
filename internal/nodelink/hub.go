@@ -445,8 +445,51 @@ func (h *Hub) handleRegister(ctx context.Context, ns *nodeSession, raw json.RawM
 	} else if err != nil {
 		return nil, mapStoreErrorCode(err), err
 	} else {
-		// Node already exists; update its observed status under OCC.
-		if _, err := h.store.UpdateStatus(ctx, model.KindNode, ns.nodeID, existing.ResourceVersion, node.Status, node.Status.Phase); err != nil {
+		// Node already exists; merge any worker-reported labels into Meta and Spec,
+		// then update observed status under OCC.
+		rv := existing.ResourceVersion
+		mergedLabels := make(map[string]string)
+		for k, v := range node.Labels {
+			mergedLabels[k] = v
+		}
+		for k, v := range node.Spec.Labels {
+			mergedLabels[k] = v
+		}
+		if len(mergedLabels) > 0 {
+			newRV, uErr := h.store.UpdateMeta(ctx, model.KindNode, ns.nodeID, rv, func(meta *model.ObjectMeta) error {
+				if meta.Labels == nil {
+					meta.Labels = make(map[string]string, len(mergedLabels))
+				}
+				for k, v := range mergedLabels {
+					meta.Labels[k] = v
+				}
+				return nil
+			})
+			if uErr != nil {
+				return nil, mapStoreErrorCode(uErr), uErr
+			}
+			rv = newRV
+
+			newRV, uErr = h.store.UpdateSpec(ctx, model.KindNode, ns.nodeID, rv, func(cur json.RawMessage) (any, error) {
+				var spec model.NodeSpec
+				if err := json.Unmarshal(cur, &spec); err != nil {
+					return nil, err
+				}
+				if spec.Labels == nil {
+					spec.Labels = make(map[string]string, len(mergedLabels))
+				}
+				for k, v := range mergedLabels {
+					spec.Labels[k] = v
+				}
+				return spec, nil
+			})
+			if uErr != nil {
+				return nil, mapStoreErrorCode(uErr), uErr
+			}
+			rv = newRV
+		}
+
+		if _, err := h.store.UpdateStatus(ctx, model.KindNode, ns.nodeID, rv, node.Status, node.Status.Phase); err != nil {
 			return nil, mapStoreErrorCode(err), err
 		}
 		if err := h.store.Get(ctx, model.KindNode, ns.nodeID, &node); err != nil {
@@ -537,6 +580,21 @@ func (h *Hub) handleWatch(ctx context.Context, ns *nodeSession, raw json.RawMess
 		return nil, mapStoreErrorCode(err), err
 	}
 
+	// Track sandboxes currently known to belong to this node so that if a
+	// sandbox's Binding.NodeID switches to another node (e.g. cold migration),
+	// we emit a synthetic DELETED event to this node to tear down its local VM.
+	sentSandboxes := make(map[string]struct{})
+	if _, watchingSandboxes := kindSet[model.KindSandbox]; watchingSandboxes {
+		if existing, _, lErr := store.ListTyped[model.Sandbox](ctx, h.store, model.KindSandbox, store.ListFilter{
+			NodeID:          ns.nodeID,
+			IncludeDeleting: true,
+		}); lErr == nil {
+			for _, s := range existing {
+				sentSandboxes[s.ID] = struct{}{}
+			}
+		}
+	}
+
 	filtered := make(chan model.WatchEvent, 128)
 	go func() {
 		defer close(filtered)
@@ -555,7 +613,29 @@ func (h *Hub) handleWatch(ctx context.Context, ns *nodeSession, raw json.RawMess
 					}
 					return
 				}
-				if !isEventRelevantToNode(ev, ns.nodeID, kindSet) {
+				if ev.Kind == model.KindSandbox {
+					if _, want := kindSet[model.KindSandbox]; !want {
+						continue
+					}
+					if ev.NodeID == ns.nodeID {
+						if ev.Type == model.WatchEventDeleted {
+							delete(sentSandboxes, ev.ObjectID)
+						} else {
+							sentSandboxes[ev.ObjectID] = struct{}{}
+						}
+					} else if _, wasSent := sentSandboxes[ev.ObjectID]; wasSent {
+						delete(sentSandboxes, ev.ObjectID)
+						ev = model.WatchEvent{
+							Type:            model.WatchEventDeleted,
+							Kind:            model.KindSandbox,
+							ObjectID:        ev.ObjectID,
+							NodeID:          ns.nodeID,
+							ResourceVersion: ev.ResourceVersion,
+						}
+					} else {
+						continue
+					}
+				} else if !isEventRelevantToNode(ev, ns.nodeID, kindSet) {
 					continue
 				}
 				select {

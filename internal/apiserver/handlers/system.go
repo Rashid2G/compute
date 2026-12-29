@@ -36,7 +36,13 @@ func (d *Deps) Ready(w http.ResponseWriter, r *http.Request) {
 
 // Version handles GET /api/v1/version.
 func (d *Deps) Version(w http.ResponseWriter, r *http.Request) {
-	WriteJSON(w, http.StatusOK, version.Get("computed", "Compute Daemon"))
+	WriteJSON(w, http.StatusOK, struct {
+		version.Info
+		APIVersion string `json:"api_version"`
+	}{
+		Info:       version.Get("computed", "Compute Daemon"),
+		APIVersion: api.APIVersion,
+	})
 }
 
 // Capabilities handles GET /api/v1/capabilities.

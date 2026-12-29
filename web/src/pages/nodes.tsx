@@ -371,26 +371,32 @@ function GenerateJoinTokenDialog({
         </DialogHeader>
 
         {result ? (
-          <div className="space-y-3">
+          <div className="space-y-3 min-w-0">
             <div className="space-y-1.5">
               <Label>Fresh Linux host (installs worker dependencies &amp; joins)</Label>
-              <div className="flex items-start gap-2 rounded-md border border-primary/30 bg-primary/5 p-3">
-                <code className="flex-1 break-all font-mono text-xs">{freshHostJoinCommand}</code>
-                <CopyButton value={freshHostJoinCommand} />
+              <div className="flex min-w-0 items-start gap-2 rounded-md border border-primary/30 bg-primary/5 p-3">
+                <code className="min-w-0 flex-1 overflow-x-auto whitespace-pre pb-1 font-mono text-xs">
+                  {freshHostJoinCommand}
+                </code>
+                <CopyButton value={freshHostJoinCommand} className="shrink-0" />
               </div>
             </div>
             <div className="space-y-1.5">
               <Label>Quick join (Compute CLI already installed)</Label>
-              <div className="flex items-start gap-2 rounded-md border border-border bg-muted/50 p-3">
-                <code className="flex-1 break-all font-mono text-xs">{kubeadmJoinCommand}</code>
-                <CopyButton value={kubeadmJoinCommand} />
+              <div className="flex min-w-0 items-start gap-2 rounded-md border border-border bg-muted/50 p-3">
+                <code className="min-w-0 flex-1 overflow-x-auto whitespace-pre pb-1 font-mono text-xs">
+                  {kubeadmJoinCommand}
+                </code>
+                <CopyButton value={kubeadmJoinCommand} className="shrink-0" />
               </div>
             </div>
             <div className="space-y-1.5">
               <Label>Standalone worker</Label>
-              <div className="flex items-start gap-2 rounded-md border border-border bg-muted/50 p-3">
-                <code className="flex-1 break-all font-mono text-xs">{joinCommand}</code>
-                <CopyButton value={joinCommand} />
+              <div className="flex min-w-0 items-start gap-2 rounded-md border border-border bg-muted/50 p-3">
+                <code className="min-w-0 flex-1 overflow-x-auto whitespace-pre pb-1 font-mono text-xs">
+                  {joinCommand}
+                </code>
+                <CopyButton value={joinCommand} className="shrink-0" />
               </div>
             </div>
             <p className="text-xs text-muted-foreground">

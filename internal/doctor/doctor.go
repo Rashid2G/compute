@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/Rashid2G/compute/internal/bootstrap"
@@ -127,6 +128,16 @@ func defaultProbes() Probes {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, name, args...)
+			// Kill the entire process group on timeout and bound pipe draining so
+			// descendant processes (e.g., podman's catatonit) cannot hold stdout open
+			// and stall doctor checks past the deadline.
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			cmd.Cancel = func() error {
+				if cmd.Process == nil {
+					return nil
+				}
+				return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			}
 			cmd.WaitDelay = 250 * time.Millisecond
 			return cmd.Output()
 		},

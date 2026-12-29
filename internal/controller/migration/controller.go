@@ -191,6 +191,15 @@ func (c *Controller) Reconcile(ctx context.Context, migrationID string) error {
 	case PhaseReserving:
 		// Wait for scheduler to assign TargetNodeID and TargetClaimID.
 		if mig.Status.TargetNodeID == "" || mig.Status.TargetClaimID == "" {
+			if mig.Spec.TargetNodeID != "" {
+				var targetNode model.Node
+				if err := c.deps.Store.Get(ctx, model.KindNode, mig.Spec.TargetNodeID, &targetNode); err != nil {
+					if errors.Is(err, store.ErrNotFound) {
+						return c.failMigration(ctx, &mig, "TargetNodeNotFound", fmt.Sprintf("target node %s not found", mig.Spec.TargetNodeID))
+					}
+					return err
+				}
+			}
 			return nil
 		}
 		status := mig.Status

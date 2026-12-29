@@ -61,8 +61,11 @@ func (d *Deps) AuthMe(w http.ResponseWriter, r *http.Request) {
 	WriteJSON(w, http.StatusOK, sanitizeUser(user))
 }
 
-// ListUsers handles GET /api/v1/users.
+// ListUsers handles GET /api/v1/users (admin only).
 func (d *Deps) ListUsers(w http.ResponseWriter, r *http.Request) {
+	if !d.RequireAdmin(w, r) {
+		return
+	}
 	items, rv, err := store.ListTyped[model.User](r.Context(), d.Store, model.KindUser, d.ListFilterFor(r))
 	if err != nil {
 		WriteError(w, r, err)
@@ -125,8 +128,11 @@ func (d *Deps) CreateUser(w http.ResponseWriter, r *http.Request) {
 	WriteJSON(w, http.StatusCreated, sanitizeUser(user))
 }
 
-// GetUser handles GET /api/v1/users/{id}.
+// GetUser handles GET /api/v1/users/{id} (admin only).
 func (d *Deps) GetUser(w http.ResponseWriter, r *http.Request) {
+	if !d.RequireAdmin(w, r) {
+		return
+	}
 	var user model.User
 	if err := d.Store.Get(r.Context(), model.KindUser, r.PathValue("id"), &user); err != nil {
 		WriteError(w, r, err)

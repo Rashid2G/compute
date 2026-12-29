@@ -467,7 +467,7 @@ func (a *app) cmdClusterToken(ctx context.Context, args []string) error {
 	switch sub {
 	case "create":
 		fs := a.newFlagSet("cluster token create")
-		name := fs.String("name", "worker-join", "Token name")
+		name := fs.String("name", "", "Token name (auto-generated if omitted)")
 		pool := fs.String("pool", defaultWorkerPool, "Pool ID")
 		singleUse := fs.Bool("single-use", false, "Allow only one node enrollment")
 		ttl := fs.Int("ttl", 24*3600, "TTL in seconds")
@@ -484,8 +484,12 @@ func (a *app) cmdClusterToken(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
+		tokName := strings.TrimSpace(*name)
+		if tokName == "" {
+			tokName = fmt.Sprintf("join-%d", time.Now().UnixNano())
+		}
 		resp, err := c.CreateNodeToken(ctx, api.CreateNodeTokenRequest{
-			Name:       *name,
+			Name:       tokName,
 			PoolID:     *pool,
 			NodeLabels: lm,
 			SingleUse:  *singleUse,

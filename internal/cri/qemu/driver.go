@@ -32,6 +32,8 @@ const (
 	defaultSocketTimeout     = 5 * time.Second
 	defaultStopTimeout       = 15 * time.Second
 	defaultAgentReadyTimeout = 10 * time.Second
+	defaultProbeTimeout      = 3 * time.Second
+	defaultWaitDelay         = 250 * time.Millisecond
 )
 
 // AgentClient abstracts the compute-agent AF_VSOCK client for testability.
@@ -57,15 +59,16 @@ type LaunchArgsOptions struct {
 
 // Config configures the QEMU cri.Runtime driver.
 type Config struct {
-	BinaryPath        string
-	StateDir          string
-	CgroupRoot        string
-	VsockPort         uint32
-	AllowTCGFallback  bool
-	SocketWaitTimeout time.Duration
-	StopTimeout       time.Duration
-	AgentReadyTimeout time.Duration
-	DisableAgentWait  bool
+	BinaryPath                   string
+	StateDir                     string
+	CgroupRoot                   string
+	VsockPort                    uint32
+	AllowTCGFallback             bool
+	SocketWaitTimeout            time.Duration
+	StopTimeout                  time.Duration
+	AgentReadyTimeout            time.Duration
+	DisableAgentWait             bool
+	DisableDefaultImagesFallback bool
 
 	// Optional hooks for unit testing.
 	QMPDialFn          func(ctx context.Context, sockPath string) (QMPConn, error)
@@ -226,7 +229,18 @@ func (d *Driver) Capabilities(ctx context.Context) model.RuntimeCapability {
 		return caps
 	}
 
-	out, err := exec.CommandContext(ctx, binPath, "--version").Output()
+	probeCtx, cancel := context.WithTimeout(ctx, defaultProbeTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(probeCtx, binPath, "--version")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = defaultWaitDelay
+	out, err := cmd.Output()
 	if err == nil {
 		lines := strings.Split(strings.TrimSpace(string(out)), "\n")
 		if len(lines) > 0 {
@@ -370,13 +384,14 @@ func (d *Driver) Create(ctx context.Context, cfg cri.SandboxConfig) (*cri.Handle
 
 	stateDir := d.resolveStateDir(cfg.StateDir)
 	cfg.StateDir = stateDir
+	allowFallback := !d.cfg.DisableDefaultImagesFallback
 	if strings.TrimSpace(cfg.KernelPath) == "" {
-		if cand := bootstrap.ResolveKernelPath(stateDir, ""); fileNonEmpty(cand) {
+		if cand := bootstrap.ResolveKernelPathFrom(stateDir, "", allowFallback); fileNonEmpty(cand) {
 			cfg.KernelPath = cand
 		}
 	}
 	if strings.TrimSpace(cfg.RootfsPath) == "" {
-		if cand := bootstrap.ResolveQemuImage(stateDir, ""); fileNonEmpty(cand) {
+		if cand := bootstrap.ResolveQemuImageFrom(stateDir, "", allowFallback); fileNonEmpty(cand) {
 			cfg.RootfsPath = cand
 		}
 	}
@@ -392,8 +407,11 @@ func (d *Driver) Create(ctx context.Context, cfg cri.SandboxConfig) (*cri.Handle
 	}
 
 	// Create a per-sandbox QCOW2 copy-on-write overlay when a backing image exists on disk.
+	// If a pre-staged/migrated disk.qcow2 already exists in sbDir, reuse it without overwriting.
 	overlayPath := filepath.Join(sbDir, "disk.qcow2")
-	if rootfs := strings.TrimSpace(cfg.RootfsPath); rootfs != "" &&
+	if fileNonEmpty(overlayPath) {
+		cfg.RootfsPath = overlayPath
+	} else if rootfs := strings.TrimSpace(cfg.RootfsPath); rootfs != "" &&
 		filepath.Clean(rootfs) != filepath.Clean(overlayPath) && fileNonEmpty(rootfs) {
 		if err := createQCOW2Overlay(ctx, rootfs, overlayPath); err != nil {
 			return nil, fmt.Errorf("qemu: create overlay disk for %s: %w", cfg.ID, err)
@@ -572,7 +590,38 @@ func (d *Driver) startWithIncoming(ctx context.Context, sandboxID, incomingURI s
 	}
 
 	cleanupOnErr = false
-	if incomingURI == "" && vsockErr == nil && handle.VsockCID >= 3 && !d.cfg.DisableAgentWait && d.cfg.AgentReadyTimeout > 0 {
+	d.watchProcess(sandboxID, cmd, logFile)
+
+	// When restoring from a hibernation state file (-incoming), QEMU loads the
+	// snapshot into a paused runstate (since Hibernate stopped vCPUs before
+	// migrating). Wait for incoming load to finish and issue QMP `cont` so the
+	// guest resumes and compute-agent becomes reachable over AF_VSOCK.
+	if incomingURI != "" {
+		if qc, qErr := d.cfg.QMPDialFn(ctx, qmpSock); qErr == nil {
+			deadline := time.Now().Add(d.cfg.SocketWaitTimeout)
+			for time.Now().Before(deadline) {
+				st, sErr := qc.QueryStatus(ctx)
+				if sErr == nil && st != nil {
+					if st.Running {
+						break
+					}
+					if st.Status != "inmigrate" {
+						_ = qc.Cont(ctx)
+						break
+					}
+				}
+				select {
+				case <-ctx.Done():
+					_ = qc.Close()
+					return ctx.Err()
+				case <-time.After(25 * time.Millisecond):
+				}
+			}
+			_ = qc.Close()
+		}
+	}
+
+	if vsockErr == nil && handle.VsockCID >= 3 && !d.cfg.DisableAgentWait && d.cfg.AgentReadyTimeout > 0 {
 		_ = d.waitForAgent(ctx, handle.VsockCID, d.cfg.AgentReadyTimeout)
 	}
 	return nil
@@ -734,6 +783,9 @@ func (d *Driver) Status(_ context.Context, sandboxID string) (cri.RuntimeStatus,
 	if err != nil {
 		return cri.RuntimeStatus{}, err
 	}
+	if handle.Runtime != "" && handle.Runtime != model.RuntimeQEMU {
+		return cri.RuntimeStatus{}, cri.ErrNotFound
+	}
 	return d.handleToStatus(handle), nil
 }
 
@@ -784,6 +836,7 @@ func (d *Driver) Exec(ctx context.Context, sandboxID string, req cri.ExecSpec) (
 		WorkDir:    req.WorkDir,
 		Env:        req.Env,
 		StdinBytes: req.Stdin,
+		Binary:     true,
 		TimeoutSec: int(req.Timeout.Seconds()),
 	})
 	if err != nil {
@@ -832,6 +885,12 @@ func (d *Driver) ExecStream(ctx context.Context, sandboxID string, req cri.ExecS
 		return err
 	}
 	defer sess.Close()
+	if rs, ok := stream.(cri.ResizeHandlerSetter); ok {
+		rs.SetResizeHandler(func(rows, cols uint16) {
+			_ = sess.SendResize(rows, cols)
+		})
+		defer rs.SetResizeHandler(nil)
+	}
 
 	errCh := make(chan error, 2)
 	go func() {
@@ -974,11 +1033,30 @@ func (d *Driver) resolveStateDir(override string) string {
 
 func (d *Driver) reap(sandboxID string) {
 	d.mu.Lock()
-	if cmd, ok := d.procs[sandboxID]; ok {
-		delete(d.procs, sandboxID)
-		go func() { _ = cmd.Wait() }()
-	}
+	delete(d.procs, sandboxID)
 	d.mu.Unlock()
+}
+
+// watchProcess spawns a background reaper goroutine so terminated QEMU child
+// processes are always waited on and never linger as <defunct> zombies.
+func (d *Driver) watchProcess(sandboxID string, cmd *exec.Cmd, logFile *os.File) {
+	if cmd == nil || cmd.Process == nil {
+		if logFile != nil {
+			_ = logFile.Close()
+		}
+		return
+	}
+	go func() {
+		_ = cmd.Wait()
+		if logFile != nil {
+			_ = logFile.Close()
+		}
+		d.mu.Lock()
+		if d.procs[sandboxID] == cmd {
+			delete(d.procs, sandboxID)
+		}
+		d.mu.Unlock()
+	}()
 }
 
 func waitForSocket(ctx context.Context, sockPath string, timeout time.Duration) error {

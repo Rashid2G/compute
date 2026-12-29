@@ -150,6 +150,13 @@ type ExecResult struct {
 	Duration time.Duration `json:"duration"`
 }
 
+// ResizeHandlerSetter is optionally implemented by streams passed to
+// Runtime.ExecStream and Runtime.Console so drivers can wire terminal resize
+// notifications (e.g. from nodelink FrameResize frames) into PTY/vsock sessions.
+type ResizeHandlerSetter interface {
+	SetResizeHandler(fn func(rows, cols uint16))
+}
+
 // Runtime is the unified interface implemented by Firecracker, QEMU, and Podman.
 type Runtime interface {
 	Kind() model.RuntimeKind

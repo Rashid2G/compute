@@ -53,6 +53,7 @@ func TestAllInOneStartupAndPipeRegistration(t *testing.T) {
 	}
 
 	client := &http.Client{Timeout: 5 * time.Second}
+	defer client.CloseIdleConnections()
 
 	// /api/v1/health
 	resp, err := client.Get(baseURL + "/api/v1/health")

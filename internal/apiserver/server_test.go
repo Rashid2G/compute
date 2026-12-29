@@ -171,10 +171,23 @@ func TestAuthJWTAPIKeyAndRBAC(t *testing.T) {
 		t.Fatal("key_hash leaked in api key response")
 	}
 
-	// API key works on /api/v1/auth/me.
+	// API key works on /api/v1/auth/me via Authorization: Bearer and via X-API-Key header.
 	me2 := decodeBody[model.User](t, env.doJSON(t, http.MethodGet, "/api/v1/auth/me", keyResp.Secret, nil), http.StatusOK)
 	if me2.ID != me.ID {
 		t.Fatalf("api key auth user mismatch: got %s want %s", me2.ID, me.ID)
+	}
+	reqXAPI, err := http.NewRequest(http.MethodGet, env.ts.URL+"/api/v1/auth/me", nil)
+	if err != nil {
+		t.Fatalf("new X-API-Key request: %v", err)
+	}
+	reqXAPI.Header.Set("X-API-Key", keyResp.Secret)
+	respXAPI, err := http.DefaultClient.Do(reqXAPI)
+	if err != nil {
+		t.Fatalf("do X-API-Key request: %v", err)
+	}
+	me3 := decodeBody[model.User](t, respXAPI, http.StatusOK)
+	if me3.ID != me.ID {
+		t.Fatalf("X-API-Key auth user mismatch: got %s want %s", me3.ID, me.ID)
 	}
 
 	// Create a second tenant + member user to verify RBAC & tenant isolation.
@@ -202,8 +215,16 @@ func TestAuthJWTAPIKeyAndRBAC(t *testing.T) {
 
 	aliceToken := env.login(t, "alice", "alice-password")
 
-	// Non-admin cannot create tenants.
+	// Non-admin cannot create tenants or list/get nodes or users.
 	resp = env.doJSON(t, http.MethodPost, "/api/v1/tenants", aliceToken, api.CreateTenantRequest{Name: "forbidden"})
+	decodeBody[api.APIError](t, resp, http.StatusForbidden)
+	resp = env.doJSON(t, http.MethodGet, "/api/v1/nodes", aliceToken, nil)
+	decodeBody[api.APIError](t, resp, http.StatusForbidden)
+	resp = env.doJSON(t, http.MethodGet, "/api/v1/nodes/nod_nonexistent", aliceToken, nil)
+	decodeBody[api.APIError](t, resp, http.StatusForbidden)
+	resp = env.doJSON(t, http.MethodGet, "/api/v1/users", aliceToken, nil)
+	decodeBody[api.APIError](t, resp, http.StatusForbidden)
+	resp = env.doJSON(t, http.MethodGet, "/api/v1/users/"+me.ID, aliceToken, nil)
 	decodeBody[api.APIError](t, resp, http.StatusForbidden)
 
 	// Revoke API key and verify it no longer works.
@@ -348,6 +369,24 @@ func TestFullDomainCRUDAndZeroGetMutations(t *testing.T) {
 	decodeBody[api.ActionResponse](t, env.doJSON(t, http.MethodPost, "/api/v1/sandboxes/"+sbx.ID+"/resume", env.token, nil), http.StatusOK)
 	decodeBody[api.ActionResponse](t, env.doJSON(t, http.MethodPost, "/api/v1/sandboxes/"+sbx.ID+"/hibernate", env.token, nil), http.StatusOK)
 	decodeBody[api.ActionResponse](t, env.doJSON(t, http.MethodPost, "/api/v1/sandboxes/"+sbx.ID+"/stop", env.token, nil), http.StatusOK)
+
+	// Podman sandbox rejects hibernate with 400 Bad Request without mutating DesiredState.
+	podSbx := decodeBody[model.Sandbox](t, env.doJSON(t, http.MethodPost, "/api/v1/sandboxes", env.token, api.CreateSandboxRequest{
+		Name: "pod-box",
+		Spec: model.SandboxSpec{
+			DesiredState: model.DesiredStateRunning,
+			Runtime:      model.RuntimePodman,
+			ImageRef:     "alpine:latest",
+		},
+	}), http.StatusCreated)
+	hibErr := decodeBody[api.APIError](t, env.doJSON(t, http.MethodPost, "/api/v1/sandboxes/"+podSbx.ID+"/hibernate", env.token, nil), http.StatusBadRequest)
+	if hibErr.Code != api.ErrCodeBadRequest || !strings.Contains(hibErr.Message, "podman") {
+		t.Fatalf("unexpected podman hibernate error: %+v", hibErr)
+	}
+	podAfter := decodeBody[model.Sandbox](t, env.doJSON(t, http.MethodGet, "/api/v1/sandboxes/"+podSbx.ID, env.token, nil), http.StatusOK)
+	if podAfter.Spec.DesiredState != model.DesiredStateRunning {
+		t.Fatalf("podman DesiredState mutated on rejected hibernate: got %q", podAfter.Spec.DesiredState)
+	}
 
 	// Networks CRUD + endpoints.
 	netObj := decodeBody[model.Network](t, env.doJSON(t, http.MethodPost, "/api/v1/networks", env.token, api.CreateNetworkRequest{
@@ -809,5 +848,122 @@ func TestPublicJoinInstallScriptAndDownloadsMirror(t *testing.T) {
 		if rec.Code != http.StatusBadRequest && rec.Code != http.StatusNotFound {
 			t.Fatalf("GET %s expected 400 or 404, got %d body=%s", p, rec.Code, rec.Body.String())
 		}
+	}
+}
+
+func TestDeleteNodeProtectedWhenSandboxesBound(t *testing.T) {
+	env := newTestEnv(t, 100, 100)
+	ctx := context.Background()
+
+	node := &model.Node{
+		ObjectMeta: model.ObjectMeta{ID: "nod_del_guard", Name: "guard-node", TenantID: "tnt_default"},
+		Status:     model.NodeStatus{Phase: "Ready"},
+	}
+	if err := env.st.Create(ctx, model.KindNode, node); err != nil {
+		t.Fatalf("create node: %v", err)
+	}
+
+	sbx := &model.Sandbox{
+		ObjectMeta: model.ObjectMeta{ID: "sbx_del_guard", Name: "bound-sbx", TenantID: "tnt_default"},
+		Spec: model.SandboxSpec{
+			Runtime:      model.RuntimePodman,
+			DesiredState: model.DesiredStateRunning,
+		},
+		Binding: &model.SandboxBinding{NodeID: node.ID, BoundAt: time.Now().UTC(), Epoch: 1},
+	}
+	if err := env.st.Create(ctx, model.KindSandbox, sbx); err != nil {
+		t.Fatalf("create sandbox: %v", err)
+	}
+
+	doDelete := func(path string) *http.Response {
+		req, err := http.NewRequest(http.MethodDelete, env.ts.URL+path, nil)
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+env.token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("DELETE %s: %v", path, err)
+		}
+		return resp
+	}
+
+	// 1. Missing node -> 404.
+	resp := doDelete("/api/v1/nodes/nod_missing")
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing node, got %d", resp.StatusCode)
+	}
+
+	// 2. Bound sandbox present -> 409 Conflict.
+	resp = doDelete("/api/v1/nodes/" + node.ID)
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 for node with bound sandbox, got %d body=%s", resp.StatusCode, string(body))
+	}
+
+	// 3. Delete sandbox, then DELETE node -> 200 OK.
+	if _, err := env.st.Delete(ctx, model.KindSandbox, sbx.ID); err != nil {
+		t.Fatalf("delete sandbox: %v", err)
+	}
+	resp = doDelete("/api/v1/nodes/" + node.ID)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 after sandbox removed, got %d", resp.StatusCode)
+	}
+
+	// 4. Recreate node + bound sandbox, DELETE with ?force=true -> 200 OK.
+	node2 := &model.Node{
+		ObjectMeta: model.ObjectMeta{ID: "nod_del_force", Name: "force-node", TenantID: "tnt_default"},
+		Status:     model.NodeStatus{Phase: "Ready"},
+	}
+	if err := env.st.Create(ctx, model.KindNode, node2); err != nil {
+		t.Fatalf("create node2: %v", err)
+	}
+	sbx2 := &model.Sandbox{
+		ObjectMeta: model.ObjectMeta{ID: "sbx_del_force", Name: "bound-sbx-2", TenantID: "tnt_default"},
+		Spec:       model.SandboxSpec{Runtime: model.RuntimePodman, DesiredState: model.DesiredStateRunning},
+		Binding:    &model.SandboxBinding{NodeID: node2.ID, BoundAt: time.Now().UTC(), Epoch: 1},
+	}
+	if err := env.st.Create(ctx, model.KindSandbox, sbx2); err != nil {
+		t.Fatalf("create sbx2: %v", err)
+	}
+	resp = doDelete("/api/v1/nodes/" + node2.ID + "?force=true")
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 with ?force=true, got %d", resp.StatusCode)
+	}
+}
+
+func TestDeleteUnboundPendingSandboxHardDeletesImmediately(t *testing.T) {
+	env := newTestEnv(t, 0, 0)
+
+	// Create an unbound Pending sandbox (no nodes exist, so Binding == nil and FinalizerSandboxCleanup is set).
+	created := decodeBody[model.Sandbox](t, env.doJSON(t, http.MethodPost, "/api/v1/sandboxes", env.token, api.CreateSandboxRequest{
+		Name: "unbound-pending-sbx",
+		Spec: model.SandboxSpec{
+			Runtime:      model.RuntimeFirecracker,
+			DesiredState: model.DesiredStateRunning,
+		},
+	}), http.StatusCreated)
+	if created.Binding != nil {
+		t.Fatalf("expected unbound sandbox, got binding=%+v", created.Binding)
+	}
+	if !created.HasFinalizer(model.FinalizerSandboxCleanup) {
+		t.Fatalf("expected %s finalizer on newly created sandbox", model.FinalizerSandboxCleanup)
+	}
+
+	// DELETE should strip FinalizerSandboxCleanup and hard-delete immediately.
+	delResp := decodeBody[api.ActionResponse](t, env.doJSON(t, http.MethodDelete, "/api/v1/sandboxes/"+created.ID, env.token, nil), http.StatusOK)
+	if delResp.Action != "delete" {
+		t.Fatalf("expected immediate hard-delete action=%q, got %q", "delete", delResp.Action)
+	}
+
+	// Subsequent GET must return 404 Not Found (not stuck in Terminating).
+	getResp := env.doJSON(t, http.MethodGet, "/api/v1/sandboxes/"+created.ID, env.token, nil)
+	_ = getResp.Body.Close()
+	if getResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 after deleting unbound Pending sandbox, got %d", getResp.StatusCode)
 	}
 }

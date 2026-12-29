@@ -13,20 +13,21 @@ Compute (`on-demand-vms`) is a Go-based platform for managing isolated microVM a
 
 ## Architecture map
 
-- `cmd/computed`: control-plane daemon startup, HTTP/WebSocket APIs, DNS/ingress, and project/invite endpoints.
+- `cmd/computed`: control-plane daemon startup, HTTP/WebSocket APIs, DNS/ingress, and embedded GUI serving.
 - `cmd/compute`: user CLI (sandboxes, runtimes, `compute run`/`env`, jobs, nodes/workers, networks, and GUI entry point).
 - `cmd/compute-worker`, `cmd/compute-agent`: worker node daemon and in-guest vsock agent.
 - `cmd/compute-bench`, `cmd/compute-typegen`: lifecycle benchmark tool and Go-to-TypeScript API type generator.
-- `internal/master`: control-plane services (auth, audit, IPAM, PKI, WebSocket relay).
-- `internal/store`, `internal/db`: unified SQLite persistence (`Repository` interface) with embedded Goose SQL migrations under `internal/store/migrations/`; preserve migration ordering and make schema changes forward-compatible.
-- `internal/runtime`, `internal/vm`, `internal/firecracker`, `internal/sandbox`: pluggable runtime drivers (Firecracker, QEMU, Podman), VM lifecycle, and sandbox service layer.
-- `internal/node`, `internal/worker`, `internal/agent`: worker runtime, guest/OCI/storage helpers, worker supervisor/RPC, and guest agent protocol.
-- `internal/network`, `internal/dns`, `internal/storage`, `internal/image`: bridge/TAP, atomic `nftables`, WireGuard/DHCP/IPAM, DNS responder, volumes/COW storage, and image building.
-- `internal/scheduler`, `internal/jobs`, `internal/project`: placement scheduler, distributed job runner, and declarative `compute.json` project environments.
-- `internal/config`, `internal/doctor`, `internal/typegen`: configuration/env loading, host readiness checks, and API schema codegen.
-- `pkg/api`, `pkg/client`, `pkg/version`: shared API contracts, unified Go client, and build version metadata.
+- `pkg/model`, `pkg/api`, `pkg/client`, `pkg/version`: declarative first-class resource models, `/api/v1/` REST/WebSocket wire contracts, typed Go client, and build version metadata.
+- `internal/store`: unified SQLite resource store with optimistic concurrency (`resource_version`), watch broker, workqueue, and embedded Goose SQL migrations under `internal/store/migrations/`.
+- `internal/apiserver`: control-plane HTTP/WebSocket API server, auth/JWT/RBAC middleware, APF tenant rate limiting, quotas, and domain handlers under `internal/apiserver/handlers/`.
+- `internal/scheduler`, `internal/controller`: placement scheduler with atomic capacity ledger and reconciliation controllers (`artifact`, `ingress`, `job`, `migration`, `network`, `node`, `reconcile`, `volume`).
+- `internal/nodelink`, `internal/nodeagent`: control-plane-to-worker multiplexed transport hub and worker node reconciliation agent.
+- `internal/cri`, `internal/cni`, `internal/csi`: pluggable runtime drivers (`firecracker`, `qemu`, `podman`, `isolation`), networking (bridge/TAP, atomic `nftables`, WireGuard, DNS), and storage drivers (local ext4, COW/reflink, artifact cache).
+- `internal/artifact`, `internal/ingress`, `internal/janitor`: content-addressed artifact store/service, HTTP/HTTPS ingress & port forwarding, and host resource cleanup/GC.
+- `internal/telemetry`, `internal/doctor`, `internal/bootstrap`, `internal/config`, `internal/typegen`: Prometheus metrics/telemetry, host readiness checks, image/cluster bootstrap, configuration/env loading, and API schema codegen.
+- `internal/agent`, `internal/firecracker`: guest agent protocol and Firecracker runtime helpers.
 - `internal/gui`: embedded GUI assets/server (`internal/gui/assets` is built from `web/`); `web`: React/Vite source (`web/src/lib/types.generated.ts` is generated from `pkg/api`).
-- `sdk/`: language SDKs; `config/`, `scripts/`, Dockerfiles and `Makefile`: operations and packaging.
+- `sdk/`: language SDKs (`sdk/python`, `sdk/typescript`); `config/`, `scripts/`, Dockerfiles and `Makefile`: operations and packaging.
 
 ## Engineering rules
 

@@ -93,7 +93,13 @@ func Paths(imagesDir string) ImagePaths {
 // It checks <stateDir>/images, <stateDir>/../images, and /var/lib/compute/images,
 // preferring the first directory that already contains a kernel or rootfs image.
 func ResolveImagesDir(stateDir string) string {
-	candidates := candidateImagesDirs(stateDir)
+	return ResolveImagesDirFrom(stateDir, true)
+}
+
+// ResolveImagesDirFrom is like ResolveImagesDir, allowing callers (such as
+// isolated tests) to disable falling back to DefaultImagesDir on the host.
+func ResolveImagesDirFrom(stateDir string, allowDefaultFallback bool) string {
+	candidates := candidateImagesDirs(stateDir, allowDefaultFallback)
 	for _, dir := range candidates {
 		p := Paths(dir)
 		if fileNonEmpty(p.KernelPath) || fileNonEmpty(p.FirecrackerRootfsPath) || fileNonEmpty(p.QemuImagePath) {
@@ -109,55 +115,73 @@ func ResolveImagesDir(stateDir string) string {
 // ResolveKernelPath returns explicit if non-empty, otherwise searches standard
 // image directories for vmlinux.
 func ResolveKernelPath(stateDir, explicit string) string {
+	return ResolveKernelPathFrom(stateDir, explicit, true)
+}
+
+// ResolveKernelPathFrom is like ResolveKernelPath, allowing callers to disable
+// falling back to DefaultImagesDir.
+func ResolveKernelPathFrom(stateDir, explicit string, allowDefaultFallback bool) string {
 	if s := strings.TrimSpace(explicit); s != "" {
 		return s
 	}
-	for _, dir := range candidateImagesDirs(stateDir) {
+	for _, dir := range candidateImagesDirs(stateDir, allowDefaultFallback) {
 		p := filepath.Join(dir, "vmlinux")
 		if fileNonEmpty(p) {
 			return p
 		}
 	}
-	return filepath.Join(ResolveImagesDir(stateDir), "vmlinux")
+	return filepath.Join(ResolveImagesDirFrom(stateDir, allowDefaultFallback), "vmlinux")
 }
 
 // ResolveFirecrackerRootfs returns explicit if non-empty, otherwise searches
 // standard image directories for rootfs.ext4.
 func ResolveFirecrackerRootfs(stateDir, explicit string) string {
+	return ResolveFirecrackerRootfsFrom(stateDir, explicit, true)
+}
+
+// ResolveFirecrackerRootfsFrom is like ResolveFirecrackerRootfs, allowing
+// callers to disable falling back to DefaultImagesDir.
+func ResolveFirecrackerRootfsFrom(stateDir, explicit string, allowDefaultFallback bool) string {
 	if s := strings.TrimSpace(explicit); s != "" {
 		return s
 	}
-	for _, dir := range candidateImagesDirs(stateDir) {
+	for _, dir := range candidateImagesDirs(stateDir, allowDefaultFallback) {
 		p := filepath.Join(dir, "rootfs.ext4")
 		if fileNonEmpty(p) {
 			return p
 		}
 	}
-	return filepath.Join(ResolveImagesDir(stateDir), "rootfs.ext4")
+	return filepath.Join(ResolveImagesDirFrom(stateDir, allowDefaultFallback), "rootfs.ext4")
 }
 
 // ResolveQemuImage returns explicit if non-empty, otherwise searches standard
 // image directories for qemu.qcow2 (falling back to rootfs.ext4 if present).
 func ResolveQemuImage(stateDir, explicit string) string {
+	return ResolveQemuImageFrom(stateDir, explicit, true)
+}
+
+// ResolveQemuImageFrom is like ResolveQemuImage, allowing callers to disable
+// falling back to DefaultImagesDir.
+func ResolveQemuImageFrom(stateDir, explicit string, allowDefaultFallback bool) string {
 	if s := strings.TrimSpace(explicit); s != "" {
 		return s
 	}
-	for _, dir := range candidateImagesDirs(stateDir) {
+	for _, dir := range candidateImagesDirs(stateDir, allowDefaultFallback) {
 		p := filepath.Join(dir, "qemu.qcow2")
 		if fileNonEmpty(p) {
 			return p
 		}
 	}
-	for _, dir := range candidateImagesDirs(stateDir) {
+	for _, dir := range candidateImagesDirs(stateDir, allowDefaultFallback) {
 		p := filepath.Join(dir, "rootfs.ext4")
 		if fileNonEmpty(p) {
 			return p
 		}
 	}
-	return filepath.Join(ResolveImagesDir(stateDir), "qemu.qcow2")
+	return filepath.Join(ResolveImagesDirFrom(stateDir, allowDefaultFallback), "qemu.qcow2")
 }
 
-func candidateImagesDirs(stateDir string) []string {
+func candidateImagesDirs(stateDir string, allowDefaultFallback bool) []string {
 	seen := make(map[string]struct{}, 3)
 	var out []string
 	add := func(d string) {
@@ -176,7 +200,9 @@ func candidateImagesDirs(stateDir string) []string {
 		add(filepath.Join(clean, "images"))
 		add(filepath.Join(filepath.Dir(clean), "images"))
 	}
-	add(DefaultImagesDir)
+	if allowDefaultFallback {
+		add(DefaultImagesDir)
+	}
 	return out
 }
 

@@ -176,7 +176,10 @@ func TestResolveQEMUBinaryFallbacks(t *testing.T) {
 
 func TestQEMUCreateMissingImageReturnsActionableError(t *testing.T) {
 	stateDir := t.TempDir()
-	drv := NewDriver(Config{StateDir: stateDir})
+	drv := NewDriver(Config{
+		StateDir:                     stateDir,
+		DisableDefaultImagesFallback: true,
+	})
 
 	_, err := drv.Create(context.Background(), cri.SandboxConfig{
 		ID:       "sb-no-img",

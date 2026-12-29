@@ -165,7 +165,7 @@ func securityHeadersMiddleware(allowedOrigin string, next http.Handler) http.Han
 		if origin != "" {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Vary", "Origin")
-			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Request-ID")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, X-API-Key, Content-Type, X-Request-ID")
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 		}
 		if r.Method == http.MethodOptions {
@@ -341,11 +341,14 @@ func CheckNetworkQuota(ctx context.Context, st *store.Store, tenantID string, tr
 	return nil
 }
 
-// extractBearerToken extracts a Bearer token from Authorization header or query param "token" (for WebSockets).
+// extractBearerToken extracts a Bearer token from Authorization header, X-API-Key header, or query param "token" (for WebSockets).
 func extractBearerToken(r *http.Request) string {
 	auth := strings.TrimSpace(r.Header.Get("Authorization"))
 	if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
 		return strings.TrimSpace(auth[7:])
+	}
+	if apiKey := strings.TrimSpace(r.Header.Get("X-API-Key")); apiKey != "" {
+		return apiKey
 	}
 	if tok := strings.TrimSpace(r.URL.Query().Get("token")); tok != "" {
 		return tok

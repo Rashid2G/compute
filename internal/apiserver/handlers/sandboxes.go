@@ -245,7 +245,7 @@ func (d *Deps) BulkSandboxAction(w http.ResponseWriter, r *http.Request) {
 			if sbx.Spec.Protected {
 				opErr = fmt.Errorf("sandbox is protected from deletion")
 			} else {
-				_, _, opErr = d.RequestDelete(ctx, model.KindSandbox, id, &sbx.ObjectMeta)
+				_, _, opErr = d.requestSandboxDelete(ctx, &sbx)
 			}
 		}
 
@@ -332,6 +332,24 @@ func (d *Deps) UpdateSandbox(w http.ResponseWriter, r *http.Request) {
 	WriteJSON(w, http.StatusOK, updated)
 }
 
+// requestSandboxDelete strips FinalizerSandboxCleanup for unbound sandboxes
+// (which have no nodeagent watching them) so DELETE immediately hard-deletes them
+// instead of leaving them stuck in Terminating forever.
+func (d *Deps) requestSandboxDelete(ctx context.Context, sbx *model.Sandbox) (bool, int64, error) {
+	if (sbx.Binding == nil || sbx.Binding.NodeID == "") && sbx.HasFinalizer(model.FinalizerSandboxCleanup) {
+		newRV, err := d.Store.UpdateMeta(ctx, model.KindSandbox, sbx.ID, sbx.ResourceVersion, func(m *model.ObjectMeta) error {
+			m.RemoveFinalizer(model.FinalizerSandboxCleanup)
+			return nil
+		})
+		if err != nil {
+			return false, 0, err
+		}
+		sbx.RemoveFinalizer(model.FinalizerSandboxCleanup)
+		sbx.ResourceVersion = newRV
+	}
+	return d.RequestDelete(ctx, model.KindSandbox, sbx.ID, &sbx.ObjectMeta)
+}
+
 // DeleteSandbox handles DELETE /api/v1/sandboxes/{id}.
 func (d *Deps) DeleteSandbox(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
@@ -347,7 +365,7 @@ func (d *Deps) DeleteSandbox(w http.ResponseWriter, r *http.Request) {
 		WriteJSON(w, http.StatusConflict, api.NewAPIError(api.ErrCodeConflict, "sandbox is protected from deletion", TraceID(r)))
 		return
 	}
-	deleted, rv, err := d.RequestDelete(r.Context(), model.KindSandbox, id, &sbx.ObjectMeta)
+	deleted, rv, err := d.requestSandboxDelete(r.Context(), &sbx)
 	if err != nil {
 		WriteError(w, r, err)
 		return
@@ -448,6 +466,21 @@ func (d *Deps) HibernateSandbox(w http.ResponseWriter, r *http.Request) {
 	}
 	if !d.RequireTenantAccess(w, r, sbx.TenantID) {
 		return
+	}
+	if sbx.Spec.Runtime == model.RuntimePodman {
+		WriteJSON(w, http.StatusBadRequest, api.NewAPIError(api.ErrCodeBadRequest, "runtime podman does not support hibernate", TraceID(r)))
+		return
+	}
+	if sbx.Binding != nil && sbx.Binding.NodeID != "" {
+		var node model.Node
+		if err := d.Store.Get(r.Context(), model.KindNode, sbx.Binding.NodeID, &node); err == nil {
+			for _, rc := range node.Status.Runtimes {
+				if rc.Name == sbx.Spec.Runtime && !rc.SupportsHibernate {
+					WriteJSON(w, http.StatusBadRequest, api.NewAPIError(api.ErrCodeBadRequest, fmt.Sprintf("runtime %s does not support hibernate", sbx.Spec.Runtime), TraceID(r)))
+					return
+				}
+			}
+		}
 	}
 	rv := sbx.ResourceVersion
 	newRV, err := d.Store.UpdateMeta(r.Context(), model.KindSandbox, id, rv, func(m *model.ObjectMeta) error {

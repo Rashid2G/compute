@@ -728,3 +728,304 @@ func TestManager_RunsAllSevenControllersGracefully(t *testing.T) {
 		t.Fatalf("manager run returned error: %v", err)
 	}
 }
+
+func TestJobController_ExecSuccessRetryAndTimeout(t *testing.T) {
+	t.Run("exec success and sandbox cleanup", func(t *testing.T) {
+		ctx := context.Background()
+		s := openTestStore(t)
+		var execCalls atomic.Int32
+		doneCh := make(chan struct{}, 1)
+		ctrl := job.New(newTestDeps(s, nil), job.Options{
+			ExecFunc: func(_ context.Context, nodeID, sbxID string, cmd []string, _ map[string]string, _ time.Duration) (int, []byte, []byte, error) {
+				execCalls.Add(1)
+				if nodeID != "nod_1" || len(cmd) != 2 || cmd[0] != "echo" {
+					return 2, nil, nil, errors.New("unexpected args")
+				}
+				select {
+				case doneCh <- struct{}{}:
+				default:
+				}
+				return 0, []byte("ok\n"), nil, nil
+			},
+		})
+
+		j := &model.Job{
+			ObjectMeta: model.ObjectMeta{Name: "exec-ok", TenantID: "tnt_1"},
+			Spec: model.JobSpec{
+				Template: model.SandboxSpec{Runtime: model.RuntimePodman, ImageRef: "alpine"},
+				Command:  []string{"echo", "ok"},
+			},
+		}
+		if err := s.Create(ctx, model.KindJob, j); err != nil {
+			t.Fatalf("create job: %v", err)
+		}
+		if err := ctrl.Reconcile(ctx, j.ID); err != nil {
+			t.Fatalf("reconcile spawn: %v", err)
+		}
+		var gotJob model.Job
+		if err := s.Get(ctx, model.KindJob, j.ID, &gotJob); err != nil {
+			t.Fatalf("get job: %v", err)
+		}
+		sbxID := gotJob.Status.ActiveSandboxID
+		var sbx model.Sandbox
+		if err := s.Get(ctx, model.KindSandbox, sbxID, &sbx); err != nil {
+			t.Fatalf("get sbx: %v", err)
+		}
+		rv, err := s.UpdateBinding(ctx, model.KindSandbox, sbx.ID, sbx.ResourceVersion, &model.SandboxBinding{NodeID: "nod_1", Epoch: 1})
+		if err != nil {
+			t.Fatalf("bind sbx: %v", err)
+		}
+		if _, err := s.UpdateStatus(ctx, model.KindSandbox, sbx.ID, rv, model.SandboxStatus{Phase: job.PhaseRunning}, job.PhaseRunning); err != nil {
+			t.Fatalf("set sbx running: %v", err)
+		}
+
+		// Reconcile triggers async exec; calling twice should deduplicate.
+		if err := ctrl.Reconcile(ctx, j.ID); err != nil {
+			t.Fatalf("reconcile running 1: %v", err)
+		}
+		if err := ctrl.Reconcile(ctx, j.ID); err != nil {
+			t.Fatalf("reconcile running 2: %v", err)
+		}
+
+		select {
+		case <-doneCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for exec")
+		}
+		// Wait for sandbox status update from exec goroutine.
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if err := s.Get(ctx, model.KindSandbox, sbxID, &sbx); err == nil && sbx.Status.Phase == job.PhaseSucceeded {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if err := ctrl.Reconcile(ctx, j.ID); err != nil {
+			t.Fatalf("reconcile complete: %v", err)
+		}
+		if err := s.Get(ctx, model.KindJob, j.ID, &gotJob); err != nil {
+			t.Fatalf("get final job: %v", err)
+		}
+		if gotJob.Status.Phase != job.PhaseSucceeded || gotJob.Status.ExitCode == nil || *gotJob.Status.ExitCode != 0 {
+			t.Fatalf("expected Succeeded exit 0, got %+v", gotJob.Status)
+		}
+		if err := s.Get(ctx, model.KindSandbox, sbxID, &sbx); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("expected ephemeral sandbox deleted, got err=%v", err)
+		}
+		if execCalls.Load() != 1 {
+			t.Fatalf("expected 1 exec call, got %d", execCalls.Load())
+		}
+	})
+
+	t.Run("failing job retries and captures exit_code", func(t *testing.T) {
+		ctx := context.Background()
+		s := openTestStore(t)
+		var attempts atomic.Int32
+		ctrl := job.New(newTestDeps(s, nil), job.Options{
+			ExecFunc: func(_ context.Context, _, _ string, _ []string, _ map[string]string, _ time.Duration) (int, []byte, []byte, error) {
+				attempts.Add(1)
+				return 42, nil, []byte("boom"), nil
+			},
+		})
+
+		j := &model.Job{
+			ObjectMeta: model.ObjectMeta{Name: "exec-fail", TenantID: "tnt_1"},
+			Spec: model.JobSpec{
+				Template: model.SandboxSpec{Runtime: model.RuntimePodman, ImageRef: "alpine"},
+				Command:  []string{"sh", "-c", "exit 42"},
+				Retries:  2,
+			},
+		}
+		if err := s.Create(ctx, model.KindJob, j); err != nil {
+			t.Fatalf("create job: %v", err)
+		}
+
+		for attempt := 1; attempt <= 3; attempt++ {
+			if err := ctrl.Reconcile(ctx, j.ID); err != nil {
+				t.Fatalf("attempt %d spawn: %v", attempt, err)
+			}
+			var gotJob model.Job
+			if err := s.Get(ctx, model.KindJob, j.ID, &gotJob); err != nil {
+				t.Fatalf("get job: %v", err)
+			}
+			sbxID := gotJob.Status.ActiveSandboxID
+			var sbx model.Sandbox
+			if err := s.Get(ctx, model.KindSandbox, sbxID, &sbx); err != nil {
+				t.Fatalf("get sbx: %v", err)
+			}
+			rv, _ := s.UpdateBinding(ctx, model.KindSandbox, sbx.ID, sbx.ResourceVersion, &model.SandboxBinding{NodeID: "nod_1", Epoch: 1})
+			_, _ = s.UpdateStatus(ctx, model.KindSandbox, sbx.ID, rv, model.SandboxStatus{Phase: job.PhaseRunning}, job.PhaseRunning)
+
+			if err := ctrl.Reconcile(ctx, j.ID); err != nil {
+				t.Fatalf("attempt %d exec: %v", attempt, err)
+			}
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				if err := s.Get(ctx, model.KindSandbox, sbxID, &sbx); err == nil && sbx.Status.Phase == job.PhaseFailed {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if err := ctrl.Reconcile(ctx, j.ID); err != nil {
+				t.Fatalf("attempt %d finalize: %v", attempt, err)
+			}
+		}
+
+		var finalJob model.Job
+		if err := s.Get(ctx, model.KindJob, j.ID, &finalJob); err != nil {
+			t.Fatalf("get final job: %v", err)
+		}
+		if finalJob.Status.Phase != job.PhaseFailed || finalJob.Status.Attempts != 3 || finalJob.Status.ExitCode == nil || *finalJob.Status.ExitCode != 42 {
+			t.Fatalf("expected Failed after 3 attempts with exit_code=42, got %+v", finalJob.Status)
+		}
+		if attempts.Load() != 3 {
+			t.Fatalf("expected 3 exec calls, got %d", attempts.Load())
+		}
+	})
+
+	t.Run("timeout_sec enforcement", func(t *testing.T) {
+		ctx := context.Background()
+		s := openTestStore(t)
+		now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+		ctrl := job.New(newTestDeps(s, func() time.Time { return now }), job.Options{})
+
+		j := &model.Job{
+			ObjectMeta: model.ObjectMeta{Name: "exec-timeout", TenantID: "tnt_1"},
+			Spec: model.JobSpec{
+				Template:   model.SandboxSpec{Runtime: model.RuntimePodman, ImageRef: "alpine"},
+				Command:    []string{"sleep", "60"},
+				TimeoutSec: 5,
+			},
+		}
+		if err := s.Create(ctx, model.KindJob, j); err != nil {
+			t.Fatalf("create job: %v", err)
+		}
+		if err := ctrl.Reconcile(ctx, j.ID); err != nil {
+			t.Fatalf("reconcile spawn: %v", err)
+		}
+		var gotJob model.Job
+		if err := s.Get(ctx, model.KindJob, j.ID, &gotJob); err != nil {
+			t.Fatalf("get job: %v", err)
+		}
+		sbxID := gotJob.Status.ActiveSandboxID
+
+		// Advance clock past TimeoutSec and reconcile.
+		now = now.Add(6 * time.Second)
+		if err := ctrl.Reconcile(ctx, j.ID); err != nil {
+			t.Fatalf("reconcile timeout: %v", err)
+		}
+		if err := s.Get(ctx, model.KindJob, j.ID, &gotJob); err != nil {
+			t.Fatalf("get timed out job: %v", err)
+		}
+		if gotJob.Status.Phase != job.PhaseFailed {
+			t.Fatalf("expected Failed on timeout, got %q", gotJob.Status.Phase)
+		}
+		cond := findCondition(gotJob.Status.Conditions, "Complete")
+		if cond == nil || cond.Reason != "TimedOut" {
+			t.Fatalf("expected Complete condition with Reason=TimedOut, got %+v", cond)
+		}
+		if err := s.Get(ctx, model.KindSandbox, sbxID, &model.Sandbox{}); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("expected ephemeral sandbox deleted on timeout, got err=%v", err)
+		}
+	})
+}
+
+func TestManager_SandboxTTLExpiration(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	s := openTestStore(t)
+
+	// Sandbox without finalizer -> should be hard-deleted after TTLSeconds.
+	sbxNoFin := &model.Sandbox{
+		ObjectMeta: model.ObjectMeta{Name: "ttl-no-fin", TenantID: "tnt_1"},
+		Spec: model.SandboxSpec{
+			Runtime:      model.RuntimePodman,
+			DesiredState: model.DesiredStateRunning,
+			TTLSeconds:   1,
+		},
+	}
+	if err := s.Create(ctx, model.KindSandbox, sbxNoFin); err != nil {
+		t.Fatalf("create sbxNoFin: %v", err)
+	}
+
+	// Bound sandbox with finalizer -> should have DeletionTime set after TTLSeconds.
+	sbxWithFin := &model.Sandbox{
+		ObjectMeta: model.ObjectMeta{
+			Name:       "ttl-with-fin",
+			TenantID:   "tnt_1",
+			Finalizers: []string{model.FinalizerSandboxCleanup},
+		},
+		Spec: model.SandboxSpec{
+			Runtime:      model.RuntimePodman,
+			DesiredState: model.DesiredStateRunning,
+			TTLSeconds:   1,
+		},
+		Binding: &model.SandboxBinding{NodeID: "nod_ttl_1", BoundAt: time.Now().UTC(), Epoch: 1},
+	}
+	if err := s.Create(ctx, model.KindSandbox, sbxWithFin); err != nil {
+		t.Fatalf("create sbxWithFin: %v", err)
+	}
+
+	// Sandbox without TTL -> should remain untouched.
+	sbxNoTTL := &model.Sandbox{
+		ObjectMeta: model.ObjectMeta{Name: "ttl-none", TenantID: "tnt_1"},
+		Spec: model.SandboxSpec{
+			Runtime:      model.RuntimePodman,
+			DesiredState: model.DesiredStateRunning,
+		},
+	}
+	if err := s.Create(ctx, model.KindSandbox, sbxNoTTL); err != nil {
+		t.Fatalf("create sbxNoTTL: %v", err)
+	}
+
+	// Advance manager clock by 2 seconds so TTLSeconds=1 is already expired.
+	mgr := controller.NewManager(s, telemetry.NewComputeMetrics(nil), slog.Default(), controller.ManagerOptions{
+		Now:              func() time.Time { return time.Now().UTC().Add(2 * time.Second) },
+		TTLCheckInterval: 50 * time.Millisecond,
+	})
+
+	done := make(chan error, 1)
+	go func() {
+		done <- mgr.Run(ctx)
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		errNoFin := s.Get(ctx, model.KindSandbox, sbxNoFin.ID, &model.Sandbox{})
+		var gotWithFin model.Sandbox
+		errWithFin := s.Get(ctx, model.KindSandbox, sbxWithFin.ID, &gotWithFin)
+		if errors.Is(errNoFin, store.ErrNotFound) && errWithFin == nil && gotWithFin.DeletionTime != nil {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	if err := s.Get(ctx, model.KindSandbox, sbxNoFin.ID, &model.Sandbox{}); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected sbxNoFin to be deleted by TTL sweeper, got err=%v", err)
+	}
+	var gotWithFin model.Sandbox
+	if err := s.Get(ctx, model.KindSandbox, sbxWithFin.ID, &gotWithFin); err != nil {
+		t.Fatalf("get sbxWithFin: %v", err)
+	}
+	if gotWithFin.DeletionTime == nil {
+		t.Fatal("expected sbxWithFin to have DeletionTime set by TTL sweeper")
+	}
+	var gotNoTTL model.Sandbox
+	if err := s.Get(ctx, model.KindSandbox, sbxNoTTL.ID, &gotNoTTL); err != nil {
+		t.Fatalf("expected sbxNoTTL to remain, got err=%v", err)
+	}
+	if gotNoTTL.DeletionTime != nil {
+		t.Fatal("expected sbxNoTTL not to be marked for deletion")
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("manager.Run returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("manager did not stop after cancel")
+	}
+}

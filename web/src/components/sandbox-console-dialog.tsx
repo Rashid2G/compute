@@ -27,7 +27,7 @@ export function SandboxConsoleDialog({
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
-  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [containerEl, setContainerEl] = useState<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
@@ -61,7 +61,7 @@ export function SandboxConsoleDialog({
   }, []);
 
   useEffect(() => {
-    if (!open || !sandbox || !containerRef.current) return;
+    if (!open || !sandbox || !containerEl) return;
 
     const term = new Terminal({
       cursorBlink: true,
@@ -80,7 +80,7 @@ export function SandboxConsoleDialog({
     });
     const fitAddon = new FitAddon();
     term.loadAddon(fitAddon);
-    term.open(containerRef.current);
+    term.open(containerEl);
     fitAddon.fit();
     term.focus();
 
@@ -137,7 +137,7 @@ export function SandboxConsoleDialog({
         // ignore layout errors during dialog close
       }
     });
-    observer.observe(containerRef.current);
+    observer.observe(containerEl);
 
     return () => {
       observer.disconnect();
@@ -157,7 +157,7 @@ export function SandboxConsoleDialog({
       termRef.current = null;
       fitRef.current = null;
     };
-  }, [open, sandbox?.id, connectSeq, sendResize]);
+  }, [open, sandbox?.id, containerEl, connectSeq, sendResize]);
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -234,7 +234,7 @@ export function SandboxConsoleDialog({
         </DialogHeader>
 
         <div className="flex-1 bg-[#0a0a0b] p-2 overflow-hidden">
-          <div ref={containerRef} className="h-full w-full" />
+          <div ref={setContainerEl} className="h-full w-full" />
         </div>
       </DialogContent>
     </Dialog>

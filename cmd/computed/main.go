@@ -31,6 +31,7 @@ import (
 	"github.com/Rashid2G/compute/internal/cni"
 	"github.com/Rashid2G/compute/internal/config"
 	"github.com/Rashid2G/compute/internal/controller"
+	"github.com/Rashid2G/compute/internal/controller/job"
 	"github.com/Rashid2G/compute/internal/controller/migration"
 	"github.com/Rashid2G/compute/internal/cri"
 	"github.com/Rashid2G/compute/internal/cri/firecracker"
@@ -217,6 +218,53 @@ func run(ctx context.Context, cfg config.ControlPlaneConfig, onReady func(addr s
 	})
 
 	ctrlMgr := controller.NewManager(st, metrics, logger, controller.ManagerOptions{
+		Job: job.Options{
+			ExecFunc: func(ctx context.Context, nodeID, sandboxID string, cmd []string, env map[string]string, timeout time.Duration) (int, []byte, []byte, error) {
+				execCtx := ctx
+				var cancel context.CancelFunc
+				if timeout > 0 {
+					execCtx, cancel = context.WithTimeout(ctx, timeout)
+					defer cancel()
+				}
+				stream, err := hub.OpenExec(execCtx, nodeID, nodelink.StreamHeader{
+					Type:      nodelink.StreamExec,
+					SandboxID: sandboxID,
+					Command:   cmd,
+					Env:       env,
+				})
+				if err != nil {
+					return 1, nil, nil, err
+				}
+				defer func() { _ = stream.Close() }()
+
+				_ = nodelink.WriteFrame(stream, nodelink.FrameStdin, nil)
+
+				var stdout, stderr []byte
+				for {
+					typ, payload, err := nodelink.ReadFrame(stream)
+					if err != nil {
+						if errors.Is(err, io.EOF) {
+							return 0, stdout, stderr, nil
+						}
+						return 1, stdout, stderr, err
+					}
+					switch typ {
+					case nodelink.FrameStdout:
+						stdout = append(stdout, payload...)
+					case nodelink.FrameStderr:
+						stderr = append(stderr, payload...)
+					case nodelink.FrameExit:
+						code, decErr := nodelink.DecodeExitPayload(payload)
+						if decErr != nil {
+							return 1, stdout, stderr, decErr
+						}
+						return int(code), stdout, stderr, nil
+					case nodelink.FrameError:
+						return 1, stdout, stderr, errors.New(string(payload))
+					}
+				}
+			},
+		},
 		Migration: migration.Options{
 			TransferFunc: func(ctx context.Context, mig *model.Migration, sbx *model.Sandbox) (int64, error) {
 				targetNodeID := mig.Status.TargetNodeID
@@ -276,6 +324,28 @@ func run(ctx context.Context, cfg config.ControlPlaneConfig, onReady func(addr s
 					return total, fmt.Errorf("target %s disk transfer ack: %w", targetNodeID, err)
 				}
 				return total, nil
+			},
+			CleanupSourceFunc: func(ctx context.Context, mig *model.Migration, sbx *model.Sandbox) error {
+				if mig.Status.SourceNodeID == "" {
+					return nil
+				}
+				stream, err := hub.OpenDiskTransfer(ctx, mig.Status.SourceNodeID, nodelink.StreamHeader{
+					Type:        nodelink.StreamDiskTransfer,
+					SandboxID:   sbx.ID,
+					MigrationID: mig.ID,
+				})
+				if err != nil {
+					return fmt.Errorf("open cleanup stream to %s: %w", mig.Status.SourceNodeID, err)
+				}
+				defer func() { _ = stream.Close() }()
+
+				if _, err := stream.Write([]byte{nodeagent.DiskTransferModeCleanup}); err != nil {
+					return fmt.Errorf("request source cleanup on %s: %w", mig.Status.SourceNodeID, err)
+				}
+				if err := nodeagent.ReadDiskTransferAck(stream); err != nil {
+					return fmt.Errorf("source %s cleanup ack: %w", mig.Status.SourceNodeID, err)
+				}
+				return nil
 			},
 		},
 	})
@@ -431,7 +501,13 @@ func run(ctx context.Context, cfg config.ControlPlaneConfig, onReady func(addr s
 		<-gctx.Done()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		return httpSrv.Shutdown(shutCtx)
+		if err := httpSrv.Shutdown(shutCtx); err != nil {
+			_ = httpSrv.Close()
+			if !errors.Is(err, context.DeadlineExceeded) {
+				return err
+			}
+		}
+		return nil
 	})
 
 	return g.Wait()

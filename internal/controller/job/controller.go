@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"sync"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -34,18 +35,40 @@ const (
 	PhaseFailed    = "Failed"
 )
 
+// ExecFunc executes a command inside a running sandbox on nodeID and returns
+// its exit code, stdout, stderr, and any transport/execution error.
+type ExecFunc func(ctx context.Context, nodeID, sandboxID string, cmd []string, env map[string]string, timeout time.Duration) (exitCode int, stdout, stderr []byte, err error)
+
+// Options configures optional behavior on the Job Controller.
+type Options struct {
+	ExecFunc ExecFunc
+}
+
 // Controller watches Job and Sandbox objects, spawns ephemeral Sandboxes for
 // pending Jobs, handles retries/timeouts, and finalizes output Artifacts.
 type Controller struct {
-	deps  reconcile.Deps
-	queue *store.WorkQueue[string]
+	deps     reconcile.Deps
+	queue    *store.WorkQueue[string]
+	execFunc ExecFunc
+
+	runCtxMu sync.RWMutex
+	runCtx   context.Context
+
+	inFlightMu sync.Mutex
+	inFlight   map[string]struct{}
 }
 
-// New constructs a Job reconcile.
-func New(deps reconcile.Deps) *Controller {
+// New constructs a Job controller.
+func New(deps reconcile.Deps, opts ...Options) *Controller {
+	var opt Options
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
 	return &Controller{
-		deps:  deps,
-		queue: store.NewWorkQueue[string](),
+		deps:     deps,
+		queue:    store.NewWorkQueue[string](),
+		execFunc: opt.ExecFunc,
+		inFlight: make(map[string]struct{}),
 	}
 }
 
@@ -54,6 +77,9 @@ func (c *Controller) Name() string { return ControllerName }
 
 // Run starts watching Jobs and Sandboxes and reconciles queued Job IDs.
 func (c *Controller) Run(ctx context.Context) error {
+	c.runCtxMu.Lock()
+	c.runCtx = ctx
+	c.runCtxMu.Unlock()
 	defer c.queue.ShutDown()
 
 	rv, err := c.resync(ctx)
@@ -157,13 +183,16 @@ func (c *Controller) Reconcile(ctx context.Context, jobID string) error {
 		if err != nil && errors.Is(err, store.ErrConflict) {
 			c.deps.RecordOCCConflict(model.KindJob)
 		}
+		if err == nil && job.Spec.TimeoutSec > 0 {
+			c.queue.AddAfter(job.ID, time.Duration(job.Spec.TimeoutSec)*time.Second)
+		}
 		return err
 	}
 
 	// Enforce job timeout.
 	if job.Spec.TimeoutSec > 0 && job.Status.StartedAt != nil {
 		deadline := job.Status.StartedAt.Add(time.Duration(job.Spec.TimeoutSec) * time.Second)
-		if now.After(deadline) {
+		if !now.Before(deadline) {
 			_ = c.deleteSandboxIfExists(ctx, sbx.ID)
 			status := job.Status
 			status.Phase = PhaseFailed
@@ -173,7 +202,7 @@ func (c *Controller) Reconcile(ctx context.Context, jobID string) error {
 			model.SetCondition(&status.Conditions, model.Condition{
 				Type:               "Complete",
 				Status:             model.ConditionFalse,
-				Reason:             "Timeout",
+				Reason:             "TimedOut",
 				Message:            fmt.Sprintf("job exceeded timeout of %ds", job.Spec.TimeoutSec),
 				ObservedGeneration: job.Generation,
 				LastTransitionTime: now,
@@ -184,6 +213,7 @@ func (c *Controller) Reconcile(ctx context.Context, jobID string) error {
 			}
 			return err
 		}
+		c.queue.AddAfter(job.ID, deadline.Sub(now))
 	}
 
 	// React to terminal sandbox phases.
@@ -286,6 +316,22 @@ func (c *Controller) Reconcile(ctx context.Context, jobID string) error {
 		return err
 
 	default:
+		if sbx.Status.Phase == PhaseRunning && c.execFunc != nil && sbx.Binding != nil && sbx.Binding.NodeID != "" && len(job.Spec.Command) > 0 {
+			if sbx.Annotations == nil || sbx.Annotations[AnnotationExitCode] == "" {
+				var remaining time.Duration
+				if job.Spec.TimeoutSec > 0 {
+					if job.Status.StartedAt != nil {
+						remaining = job.Status.StartedAt.Add(time.Duration(job.Spec.TimeoutSec) * time.Second).Sub(now)
+						if remaining <= 0 {
+							remaining = time.Millisecond
+						}
+					} else {
+						remaining = time.Duration(job.Spec.TimeoutSec) * time.Second
+					}
+				}
+				c.launchExec(job.ID, sbx.Binding.NodeID, sbx.ID, job.Spec.Command, job.Spec.Env, remaining)
+			}
+		}
 		if job.Status.Phase != PhaseRunning {
 			status := job.Status
 			status.Phase = PhaseRunning
@@ -297,6 +343,91 @@ func (c *Controller) Reconcile(ctx context.Context, jobID string) error {
 		}
 		return nil
 	}
+}
+
+func (c *Controller) launchExec(jobID, nodeID, sandboxID string, cmd []string, env map[string]string, timeout time.Duration) {
+	c.inFlightMu.Lock()
+	if _, exists := c.inFlight[sandboxID]; exists {
+		c.inFlightMu.Unlock()
+		return
+	}
+	c.inFlight[sandboxID] = struct{}{}
+	c.inFlightMu.Unlock()
+
+	cmdCopy := make([]string, len(cmd))
+	copy(cmdCopy, cmd)
+	var envCopy map[string]string
+	if len(env) > 0 {
+		envCopy = make(map[string]string, len(env))
+		for k, v := range env {
+			envCopy[k] = v
+		}
+	}
+
+	c.runCtxMu.RLock()
+	baseCtx := c.runCtx
+	c.runCtxMu.RUnlock()
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+
+	go func() {
+		defer func() {
+			c.inFlightMu.Lock()
+			delete(c.inFlight, sandboxID)
+			c.inFlightMu.Unlock()
+		}()
+
+		execCtx := baseCtx
+		var cancel context.CancelFunc
+		if timeout > 0 {
+			execCtx, cancel = context.WithTimeout(baseCtx, timeout)
+			defer cancel()
+		}
+
+		exitCode, _, _, err := c.execFunc(execCtx, nodeID, sandboxID, cmdCopy, envCopy, timeout)
+		if err != nil && exitCode == 0 {
+			exitCode = 1
+		}
+
+		targetPhase := PhaseSucceeded
+		if err != nil || exitCode != 0 {
+			targetPhase = PhaseFailed
+		}
+
+		updateCtx, updateCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer updateCancel()
+
+		for attempt := 0; attempt < 5; attempt++ {
+			var cur model.Sandbox
+			if getErr := c.deps.Store.Get(updateCtx, model.KindSandbox, sandboxID, &cur); getErr != nil {
+				if errors.Is(getErr, store.ErrNotFound) {
+					c.queue.Add(jobID)
+					return
+				}
+				return
+			}
+			rv, metaErr := c.deps.Store.UpdateMeta(updateCtx, model.KindSandbox, sandboxID, cur.ResourceVersion, func(m *model.ObjectMeta) error {
+				if m.Annotations == nil {
+					m.Annotations = make(map[string]string)
+				}
+				m.Annotations[AnnotationExitCode] = strconv.Itoa(exitCode)
+				return nil
+			})
+			if errors.Is(metaErr, store.ErrConflict) {
+				continue
+			}
+			if metaErr != nil {
+				return
+			}
+			cur.Status.Phase = targetPhase
+			if _, stErr := c.deps.Store.UpdateStatus(updateCtx, model.KindSandbox, sandboxID, rv, cur.Status, targetPhase); errors.Is(stErr, store.ErrConflict) {
+				continue
+			}
+			c.queue.Add(jobID)
+			return
+		}
+	}()
 }
 
 func (c *Controller) createAttemptSandbox(ctx context.Context, job *model.Job, attempt int) (*model.Sandbox, error) {

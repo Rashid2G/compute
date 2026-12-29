@@ -11,8 +11,10 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -27,6 +29,9 @@ const (
 	// DiskTransferModePull streams sparse SHA-256 chunks from
 	// <stateDir>/sandboxes/<id>/rootfs.ext4 to the caller.
 	DiskTransferModePull byte = 2
+	// DiskTransferModeCleanup synchronously stops and deletes the local
+	// runtime and host state for a migrated sandbox before returning an ACK.
+	DiskTransferModeCleanup byte = 3
 
 	diskTransferAckOK    byte = 0
 	diskTransferAckError byte = 1
@@ -183,7 +188,9 @@ func writeChunkedFrames(w io.Writer, typ nodelink.FrameType, data []byte) error 
 // nodelinkFramePipe adapts a nodelink binary framed net.Conn into a raw
 // io.ReadWriteCloser for TTY ExecStream and Console runtime sessions.
 type nodelinkFramePipe struct {
-	conn     net.Conn
+	conn net.Conn
+
+	resizeMu sync.RWMutex
 	onResize func(rows, cols uint16)
 
 	readMu  sync.Mutex
@@ -193,11 +200,21 @@ type nodelinkFramePipe struct {
 	done    bool
 }
 
+var _ cri.ResizeHandlerSetter = (*nodelinkFramePipe)(nil)
+
 func newNodelinkFramePipe(conn net.Conn, onResize func(rows, cols uint16)) *nodelinkFramePipe {
 	return &nodelinkFramePipe{
 		conn:     conn,
 		onResize: onResize,
 	}
+}
+
+// SetResizeHandler registers (or clears) the callback invoked when a
+// nodelink.FrameResize frame arrives on the stream.
+func (p *nodelinkFramePipe) SetResizeHandler(fn func(rows, cols uint16)) {
+	p.resizeMu.Lock()
+	p.onResize = fn
+	p.resizeMu.Unlock()
 }
 
 func (p *nodelinkFramePipe) Read(dst []byte) (int, error) {
@@ -226,9 +243,12 @@ func (p *nodelinkFramePipe) Read(dst []byte) (int, error) {
 			}
 			return n, nil
 		case nodelink.FrameResize:
-			if p.onResize != nil {
+			p.resizeMu.RLock()
+			fn := p.onResize
+			p.resizeMu.RUnlock()
+			if fn != nil {
 				if rows, cols, decErr := nodelink.DecodeResizePayload(payload); decErr == nil {
-					p.onResize(rows, cols)
+					fn(rows, cols)
 				}
 			}
 		case nodelink.FrameExit, nodelink.FrameError:
@@ -349,6 +369,20 @@ func (a *Agent) handleDiskTransferStream(ctx context.Context, hdr nodelink.Strea
 			a.localMu.Unlock()
 		}()
 	}
+	if hdr.SandboxID != "" {
+		a.localMu.Lock()
+		a.activeSandboxMigrations[hdr.SandboxID]++
+		a.localMu.Unlock()
+		defer func() {
+			a.localMu.Lock()
+			if a.activeSandboxMigrations[hdr.SandboxID] <= 1 {
+				delete(a.activeSandboxMigrations, hdr.SandboxID)
+			} else {
+				a.activeSandboxMigrations[hdr.SandboxID]--
+			}
+			a.localMu.Unlock()
+		}()
+	}
 
 	var modeBuf [1]byte
 	if _, err := io.ReadFull(stream, modeBuf[:]); err != nil {
@@ -369,13 +403,26 @@ func (a *Agent) handleDiskTransferStream(ctx context.Context, hdr nodelink.Strea
 		_ = writeDiskTransferAck(stream, diskTransferAckOK, "")
 
 	case DiskTransferModePull:
-		srcPath := filepath.Join(sbxDir, "rootfs.ext4")
-		if _, statErr := os.Stat(srcPath); errors.Is(statErr, os.ErrNotExist) {
-			// OCI-backed container sandboxes (e.g. Podman) have no rootfs.ext4;
+		// Quiesce any running local VM/runtime before reading disk bytes so
+		// QEMU/Firecracker flush dirty pages and QCOW2 metadata cleanly.
+		a.quiesceLocalSandbox(ctx, hdr.SandboxID)
+		srcPath := findSandboxDiskPath(sbxDir)
+		if srcPath == "" {
+			// OCI-backed container sandboxes (e.g. Podman) have no VM disk file;
 			// return 0-byte clean EOF so container migrations succeed seamlessly.
 			return
 		}
-		if err := sendSparseDisk(ctx, stream, srcPath); err != nil {
+		transferPath, cleanup, err := flattenQCOW2IfNeeded(ctx, srcPath)
+		if err != nil {
+			a.Logger.Warn("nodeagent disk transfer flatten qcow2 failed",
+				slog.String("sandbox_id", hdr.SandboxID),
+				slog.String("migration_id", hdr.MigrationID),
+				slog.String("error", err.Error()),
+			)
+			return
+		}
+		defer cleanup()
+		if err := sendSparseDisk(ctx, stream, transferPath); err != nil {
 			a.Logger.Warn("nodeagent disk transfer send failed",
 				slog.String("sandbox_id", hdr.SandboxID),
 				slog.String("migration_id", hdr.MigrationID),
@@ -383,9 +430,86 @@ func (a *Agent) handleDiskTransferStream(ctx context.Context, hdr nodelink.Strea
 			)
 		}
 
+	case DiskTransferModeCleanup:
+		if err := a.cleanupLocalSandbox(ctx, hdr.SandboxID); err != nil {
+			a.Logger.Warn("nodeagent migration source cleanup failed",
+				slog.String("sandbox_id", hdr.SandboxID),
+				slog.String("migration_id", hdr.MigrationID),
+				slog.String("error", err.Error()),
+			)
+			_ = writeDiskTransferAck(stream, diskTransferAckError, err.Error())
+			return
+		}
+		_ = writeDiskTransferAck(stream, diskTransferAckOK, "")
+
 	default:
 		_ = writeDiskTransferAck(stream, diskTransferAckError, fmt.Sprintf("unknown disk transfer mode %d", modeBuf[0]))
 	}
+}
+
+func (a *Agent) quiesceLocalSandbox(ctx context.Context, sandboxID string) {
+	stopped := false
+	a.cacheMu.RLock()
+	sbx, ok := a.sandboxes[sandboxID]
+	a.cacheMu.RUnlock()
+	if ok && sbx.Spec.Runtime != "" {
+		if rt, exists := a.CRI.Get(sbx.Spec.Runtime); exists {
+			if st, err := rt.Status(ctx, sandboxID); err == nil && st.State != cri.StateStopped {
+				if stopErr := rt.Stop(ctx, sandboxID, defaultStopTimeout); stopErr != nil && !errors.Is(stopErr, cri.ErrNotFound) {
+					a.Logger.Warn("nodeagent migration quiesce stop failed",
+						slog.String("sandbox_id", sandboxID),
+						slog.String("runtime", string(sbx.Spec.Runtime)),
+						slog.String("error", stopErr.Error()),
+					)
+				}
+				stopped = true
+			}
+		}
+	}
+	if !stopped {
+		runtimes := a.CRI.List()
+		if handle, err := cri.LoadHandle(a.Config.StateDir, sandboxID); err == nil && handle.Runtime != "" {
+			if rt, exists := a.CRI.Get(handle.Runtime); exists {
+				runtimes = []cri.Runtime{rt}
+			} else {
+				runtimes = nil
+			}
+		}
+		for _, rt := range runtimes {
+			if st, err := rt.Status(ctx, sandboxID); err == nil && st.State != cri.StateStopped {
+				if stopErr := rt.Stop(ctx, sandboxID, defaultStopTimeout); stopErr != nil && !errors.Is(stopErr, cri.ErrNotFound) {
+					a.Logger.Warn("nodeagent migration quiesce stop failed",
+						slog.String("sandbox_id", sandboxID),
+						slog.String("error", stopErr.Error()),
+					)
+				}
+			}
+		}
+	}
+}
+
+// flattenQCOW2IfNeeded converts a thin QCOW2 overlay (which references a node-local
+// backing file) into a standalone QCOW2 image before streaming it to a peer node.
+func flattenQCOW2IfNeeded(ctx context.Context, srcPath string) (string, func(), error) {
+	noop := func() {}
+	if !strings.HasSuffix(strings.ToLower(srcPath), ".qcow2") {
+		return srcPath, noop, nil
+	}
+	qemuImg, err := exec.LookPath("qemu-img")
+	if err != nil {
+		return srcPath, noop, nil
+	}
+	outPath := srcPath + ".standalone.migrating"
+	_ = os.Remove(outPath)
+	cmd := exec.CommandContext(ctx, qemuImg, "convert", "-f", "qcow2", "-O", "qcow2", srcPath, outPath)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		_ = os.Remove(outPath)
+		return "", noop, fmt.Errorf("qemu-img convert %s: %w: %s", srcPath, err, strings.TrimSpace(string(out)))
+	}
+	cleanup := func() {
+		_ = os.Remove(outPath)
+	}
+	return outPath, cleanup, nil
 }
 
 // PushSparseDisk streams srcPath over a StreamDiskTransfer connection using sparse
@@ -554,6 +678,14 @@ func receiveSparseDisk(ctx context.Context, r io.Reader, sbxDir string) error {
 	if err := f.Sync(); err != nil {
 		return fmt.Errorf("sync migrating rootfs: %w", err)
 	}
+
+	// Detect QCOW2 magic ("QFI\xfb") so QEMU disks land at disk.qcow2 while
+	// Firecracker ext4 disks land at rootfs.ext4.
+	var magic [4]byte
+	if _, err := f.ReadAt(magic[:], 0); err == nil && magic == [4]byte{'Q', 'F', 'I', 0xfb} {
+		finalPath = filepath.Join(sbxDir, "disk.qcow2")
+	}
+
 	if err := f.Close(); err != nil {
 		return fmt.Errorf("close migrating rootfs: %w", err)
 	}
@@ -563,6 +695,18 @@ func receiveSparseDisk(ctx context.Context, r io.Reader, sbxDir string) error {
 	}
 	cleanup = false
 	return nil
+}
+
+// findSandboxDiskPath returns the primary VM disk file in sbxDir, supporting
+// both Firecracker (rootfs.ext4) and QEMU (disk.qcow2).
+func findSandboxDiskPath(sbxDir string) string {
+	for _, name := range []string{"rootfs.ext4", "disk.qcow2"} {
+		cand := filepath.Join(sbxDir, name)
+		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() && fi.Size() > 0 {
+			return cand
+		}
+	}
+	return ""
 }
 
 func writeDiskTransferAck(w io.Writer, status byte, msg string) error {
