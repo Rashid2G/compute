@@ -8,10 +8,12 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -19,22 +21,33 @@ import (
 type Client struct {
 	socketPath string
 	httpClient *http.Client
+	transport  *http.Transport
 }
 
 // NewClient creates an HTTP client connected to Firecracker's Unix domain socket
 func NewClient(socketPath string) *Client {
-	httpClient := &http.Client{
-		Transport: &http.Transport{
-			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				return (&net.Dialer{}).DialContext(ctx, "unix", socketPath)
-			},
+	transport := &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", socketPath)
 		},
-		Timeout: 60 * time.Second,
+	}
+	httpClient := &http.Client{
+		Transport: transport,
+		Timeout:   60 * time.Second,
 	}
 
 	return &Client{
 		socketPath: socketPath,
 		httpClient: httpClient,
+		transport:  transport,
+	}
+}
+
+// Close releases any idle connections held by the underlying HTTP transport.
+func (c *Client) Close() {
+	if c != nil && c.transport != nil {
+		c.transport.CloseIdleConnections()
 	}
 }
 
@@ -63,10 +76,11 @@ func (c *Client) request(ctx context.Context, method, endpoint string, body inte
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
 		return nil
 	}
 
-	respBody, _ := io.ReadAll(resp.Body)
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	return fmt.Errorf("firecracker api error (%s %s, status %d): %s", method, endpoint, resp.StatusCode, string(respBody))
 }
 
@@ -82,17 +96,27 @@ func (c *Client) SetBootSource(ctx context.Context, bs BootSource) error {
 
 // AttachDrive attaches a drive (e.g. rootfs)
 func (c *Client) AttachDrive(ctx context.Context, drive Drive) error {
-	return c.request(ctx, http.MethodPut, "/drives/"+drive.DriveID, drive)
+	return c.request(ctx, http.MethodPut, "/drives/"+url.PathEscape(drive.DriveID), drive)
 }
 
 // AttachNetworkInterface attaches a network TAP interface
 func (c *Client) AttachNetworkInterface(ctx context.Context, iface NetworkInterface) error {
-	return c.request(ctx, http.MethodPut, "/network-interfaces/"+iface.IfaceID, iface)
+	return c.request(ctx, http.MethodPut, "/network-interfaces/"+url.PathEscape(iface.IfaceID), iface)
 }
 
 // SetVsock configures the virtio-vsock device
 func (c *Client) SetVsock(ctx context.Context, vsock VsockConfig) error {
 	return c.request(ctx, http.MethodPut, "/vsock", vsock)
+}
+
+// SetEntropy configures the virtio-rng entropy device
+func (c *Client) SetEntropy(ctx context.Context) error {
+	return c.request(ctx, http.MethodPut, "/entropy", EntropyDevice{})
+}
+
+// SetBalloon configures the virtio-balloon memory device
+func (c *Client) SetBalloon(ctx context.Context, balloon BalloonConfig) error {
+	return c.request(ctx, http.MethodPut, "/balloon", balloon)
 }
 
 // StartInstance sends the InstanceStart action
@@ -156,16 +180,46 @@ func (c *Client) SendCtrlAltDel(ctx context.Context) error {
 
 // WaitForSocket polls until the Firecracker Unix socket exists and accepts connections
 func WaitForSocket(socketPath string, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		conn, err := net.DialTimeout("unix", socketPath, 100*time.Millisecond)
+	return WaitForSocketContext(context.Background(), socketPath, timeout, nil)
+}
+
+// WaitForSocketContext polls until socketPath accepts connections, respecting ctx
+// cancellation, timeout, and an optional child-liveness probe checkAlive.
+func WaitForSocketContext(ctx context.Context, socketPath string, timeout time.Duration, checkAlive func() error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	for {
+		if checkAlive != nil {
+			if err := checkAlive(); err != nil {
+				return err
+			}
+		}
+		var d net.Dialer
+		dialCtx, dialCancel := context.WithTimeout(ctx, 100*time.Millisecond)
+		conn, err := d.DialContext(dialCtx, "unix", socketPath)
+		dialCancel()
 		if err == nil {
-			conn.Close()
+			_ = conn.Close()
 			return nil
 		}
-		time.Sleep(50 * time.Millisecond)
+		if timeout <= 0 {
+			return fmt.Errorf("timeout waiting for socket %s: %w", socketPath, err)
+		}
+		if ctx.Err() != nil {
+			return fmt.Errorf("timeout waiting for socket %s: %w", socketPath, ctx.Err())
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("timeout waiting for socket %s: %w", socketPath, ctx.Err())
+		case <-time.After(50 * time.Millisecond):
+		}
 	}
-	return fmt.Errorf("timeout waiting for socket %s", socketPath)
 }
 
 // LaunchProcess spawns the Firecracker background process
@@ -190,6 +244,7 @@ func LaunchProcess(binaryPath, socketPath, vmID, logPath string) (*exec.Cmd, err
 	}
 
 	cmd := exec.Command(resolvedBin, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if filepath.IsAbs(socketPath) {
 		// Run in the VM directory so relative drive/vsock paths baked into snapshots
 		// remain portable across worker hosts with different --vms-dir roots.
@@ -199,6 +254,7 @@ func LaunchProcess(binaryPath, socketPath, vmID, logPath string) (*exec.Cmd, err
 	if logPath != "" {
 		logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 		if err == nil {
+			defer logFile.Close()
 			cmd.Stdout = logFile
 			cmd.Stderr = logFile
 		}

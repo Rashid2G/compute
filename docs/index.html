@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Compute v0.1.0 — Operator Manual &amp; Reference</title>
-  <meta name="description" content="Operator manual and API reference for Compute v0.1.0: Firecracker microVM sandboxes, multi-node workers, load balancing, live migration, resource limits, CLI, REST/WS API, and SDKs." />
+  <meta name="description" content="Operator manual and API reference for Compute v0.1.0: modular Firecracker, QEMU, and Podman sandboxes, multi-node WireGuard clusters, atomic nftables CNI, CLI, embedded Web Dashboard on :8080, and REST/WebSocket API." />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -44,38 +44,38 @@
       <div class="nav-group">
         <div class="nav-group-title">System</div>
         <ul class="nav-list">
-          <li><a class="nav-link active" href="#overview"><span class="nav-num">01</span>Architecture</a></li>
-          <li><a class="nav-link" href="#quickstart"><span class="nav-num">02</span>Host Setup &amp; Boot</a></li>
+          <li><a class="nav-link active" href="#overview"><span class="nav-num">01</span>Architecture &amp; Binaries</a></li>
+          <li><a class="nav-link" href="#quickstart"><span class="nav-num">02</span>Install &amp; Quickstart</a></li>
           <li><a class="nav-link" href="#auth-env"><span class="nav-num">03</span>Auth &amp; Configuration</a></li>
         </ul>
       </div>
 
       <div class="nav-group">
-        <div class="nav-group-title">MicroVM Lifecycle</div>
+        <div class="nav-group-title">Workloads &amp; Storage</div>
         <ul class="nav-list">
-          <li><a class="nav-link" href="#sandboxes"><span class="nav-num">04</span>Sandboxes, Exec &amp; Bulk</a></li>
-          <li><a class="nav-link" href="#replicating"><span class="nav-num">05</span>Replication (Clone)</a></li>
-          <li><a class="nav-link" href="#pausing"><span class="nav-num">06</span>Pause &amp; Auto-Hibernate</a></li>
-          <li><a class="nav-link" href="#snapshots"><span class="nav-num">07</span>Snapshots &amp; Templates</a></li>
+          <li><a class="nav-link" href="#sandboxes"><span class="nav-num">04</span>Sandboxes &amp; Runtimes</a></li>
+          <li><a class="nav-link" href="#pausing"><span class="nav-num">05</span>Pause &amp; Hibernate</a></li>
+          <li><a class="nav-link" href="#storage-artifacts"><span class="nav-num">06</span>Volumes &amp; Artifacts</a></li>
         </ul>
       </div>
 
       <div class="nav-group">
-        <div class="nav-group-title">Cluster &amp; Network</div>
+        <div class="nav-group-title">Cluster &amp; Networking</div>
         <ul class="nav-list">
-          <li><a class="nav-link" href="#distributed-jobs"><span class="nav-num">08</span>Workers, Pools &amp; Jobs</a></li>
-          <li><a class="nav-link" href="#multi-node-scheduler"><span class="nav-num">09</span>Load Balancing &amp; Migration</a></li>
-          <li><a class="nav-link" href="#serving"><span class="nav-num">10</span>Serving Apps</a></li>
-          <li><a class="nav-link" href="#networking-dns-ssh"><span class="nav-num">11</span>Bridge, DNS &amp; SSH</a></li>
+          <li><a class="nav-link" href="#multi-node"><span class="nav-num">07</span>Multi-Node Join Flow</a></li>
+          <li><a class="nav-link" href="#scheduler-migration"><span class="nav-num">08</span>Scheduler &amp; Migration</a></li>
+          <li><a class="nav-link" href="#networking-ingress"><span class="nav-num">09</span>CNI, nftables &amp; Ingress</a></li>
         </ul>
       </div>
 
       <div class="nav-group">
-        <div class="nav-group-title">Interfaces</div>
+        <div class="nav-group-title">Interfaces &amp; Ops</div>
         <ul class="nav-list">
-          <li><a class="nav-link" href="#cli-reference"><span class="nav-num">12</span>CLI Reference</a></li>
-          <li><a class="nav-link" href="#rest-api"><span class="nav-num">13</span>REST &amp; WebSocket API</a></li>
-          <li><a class="nav-link" href="#sdks"><span class="nav-num">14</span>TypeScript &amp; Python SDKs</a></li>
+          <li><a class="nav-link" href="#web-gui"><span class="nav-num">10</span>Web Dashboard (:8080)</a></li>
+          <li><a class="nav-link" href="#cli-reference"><span class="nav-num">11</span>CLI Reference</a></li>
+          <li><a class="nav-link" href="#rest-api"><span class="nav-num">12</span>REST &amp; WS API</a></li>
+          <li><a class="nav-link" href="#security-doctor"><span class="nav-num">13</span>Security &amp; Doctor</a></li>
+          <li><a class="nav-link" href="#guides"><span class="nav-num">14</span>Markdown Guides</a></li>
         </ul>
       </div>
 
@@ -87,1042 +87,434 @@
     <main class="content">
       <header class="manual-header">
         <div class="manual-meta">COMPUTE(7) &middot; OPERATOR &amp; API MANUAL &middot; LINUX / KVM</div>
-        <h1>Self-Hosted Firecracker MicroVM Sandboxes</h1>
+        <h1>Owned-Infrastructure MicroVM &amp; Container Sandboxes</h1>
         <p class="manual-lead">
-          Compute runs hardware-isolated Firecracker microVMs and distributed worker pools on Linux hosts with
-          <code>/dev/kvm</code>. A single <code>computed</code> control plane serves the REST/WebSocket APIs, real-time
-          <code>/api/v1/ws</code> UI sync, and embedded Web Dashboard on <code>:18080</code>, while remote
-          <code>compute-worker</code> nodes connect outbound with zero inbound ports required.
+          Compute runs hardware-isolated <strong>Firecracker</strong>, <strong>QEMU</strong>, and <strong>Podman</strong>
+          sandboxes from a single static Go control plane (<code>computed</code>) on <code>:8080</code>. It is
+          <strong>CLI-first</strong> with an embedded React Web Dashboard included as a plus—and expands seamlessly from
+          a personal workstation to remote <code>compute-worker</code> nodes behind NAT, CGNAT, or Tailscale with
+          <strong>zero inbound worker ports</strong>.
         </p>
         <div class="manual-actions">
-          <a class="btn-primary" href="#quickstart">Install &amp; Boot</a>
-          <a class="btn-secondary" href="#multi-node-scheduler">Load Balancing &amp; Limits</a>
-          <a class="btn-secondary" href="#rest-api">REST &amp; WS Endpoints</a>
-        </div>
-
-        <div class="spec-matrix" role="list" aria-label="Platform Specifications">
-          <div class="spec-cell" role="listitem">
-            <div class="spec-label">Hypervisor</div>
-            <div class="spec-val">Firecracker + KVM</div>
-          </div>
-          <div class="spec-cell" role="listitem">
-            <div class="spec-label">Control Plane &amp; UI</div>
-            <div class="spec-val">:18080 &middot; /api/v1/ws</div>
-          </div>
-          <div class="spec-cell" role="listitem">
-            <div class="spec-label">Load Balancer</div>
-            <div class="spec-val">least_loaded &middot; bin_pack &middot; spread</div>
-          </div>
-          <div class="spec-cell" role="listitem">
-            <div class="spec-label">Authentication</div>
-            <div class="spec-val">Session + cmp_ Bearer</div>
-          </div>
+          <a class="btn-primary" href="#quickstart">Install &amp; Start</a>
+          <a class="btn-secondary" href="#multi-node">Join Worker Nodes</a>
+          <a class="btn-secondary" href="#rest-api">REST &amp; WS API</a>
         </div>
       </header>
 
-      <!-- 01. Architecture -->
-      <section id="overview" class="doc-section" data-keywords="overview architecture firecracker microvm computed compute-worker cli kvm topology embedded ui websocket">
-        <div class="section-head">
-          <span class="section-id">01</span>
-          <h2>Architecture &amp; Binaries</h2>
+      <!-- 01. ARCHITECTURE & BINARIES -->
+      <section id="overview" class="doc-section" data-keywords="overview architecture modular v0.1.0 computed compute-worker compute compute-agent compute-typegen compute-bench executables nodelink store scheduler cni csi cri janitor">
+        <div class="section-header">
+          <span class="section-num">01</span>
+          <h2>Modular Architecture &amp; Executables</h2>
         </div>
         <p>
-          The system consists of three Go binaries with no external orchestrator, etcd cluster, or cloud control plane required.
-          Control-plane state lives in a single SQLite database (<code>state.db</code>) alongside ext4 disk images and snapshots
-          under <code>COMPUTE_DATA_DIR</code> (default <code>/var/lib/compute</code> for systemd installs, <code>./data</code> for Docker Compose).
+          Compute v0.1.0 uses a clean Kubernetes-inspired declarative model (<code>Spec</code> / <code>Binding</code> /
+          <code>Status</code> with optimistic concurrency via <code>ResourceVersion</code>) backed by a single embedded
+          SQLite WAL store and an in-memory <code>WatchBroker</code>.
         </p>
-
-        <figure class="figure-frame">
-          <div class="figure-bar">
-            <span>Figure 1 &mdash; Control Plane, Host Network &amp; MicroVM Data Path</span>
-            <span>HOST NETNS + /dev/kvm</span>
-          </div>
-          <svg class="topology-svg" viewBox="0 0 820 230" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Diagram showing CLI and browser connecting to computed, bridged via mft3br0 to Firecracker microVMs and remote compute-worker">
-            <rect x="12" y="20" width="160" height="72" fill="none" stroke="var(--border-strong)" stroke-width="1.2"/>
-            <text x="24" y="42" fill="var(--fg)" font-family="monospace" font-size="11" font-weight="600">Clients</text>
-            <text x="24" y="60" fill="var(--fg-muted)" font-family="monospace" font-size="10">compute CLI / Browser</text>
-            <text x="24" y="75" fill="var(--fg-muted)" font-family="monospace" font-size="10">TS &amp; Python SDKs</text>
-
-            <line x1="172" y1="56" x2="220" y2="56" stroke="var(--accent-bright)" stroke-width="1.4"/>
-            <polygon points="220,56 213,52 213,60" fill="var(--accent-bright)"/>
-            <text x="174" y="47" fill="var(--fg-muted)" font-family="monospace" font-size="9">HTTP / WS</text>
-
-            <rect x="220" y="14" width="215" height="114" fill="var(--bg-2)" stroke="var(--accent)" stroke-width="1.4"/>
-            <text x="234" y="36" fill="var(--accent-bright)" font-family="monospace" font-size="11" font-weight="600">computed</text>
-            <text x="310" y="36" fill="var(--fg-muted)" font-family="monospace" font-size="9.5">:18080</text>
-            <text x="234" y="55" fill="var(--fg-muted)" font-family="monospace" font-size="10">- API + Embedded UI + /ws</text>
-            <text x="234" y="71" fill="var(--fg-muted)" font-family="monospace" font-size="10">- Scheduler + Live Migration</text>
-            <text x="234" y="87" fill="var(--fg-muted)" font-family="monospace" font-size="10">- DNS (:53) + Edge (:80)</text>
-            <text x="234" y="103" fill="var(--fg-muted)" font-family="monospace" font-size="10">- cgroup v2 + Disk Limits</text>
-
-            <line x1="435" y1="62" x2="488" y2="62" stroke="var(--border-strong)" stroke-width="1.2"/>
-            <polygon points="488,62 481,58 481,66" fill="var(--border-strong)"/>
-            <text x="441" y="53" fill="var(--fg-muted)" font-family="monospace" font-size="9">TAP/NAT</text>
-
-            <rect x="488" y="14" width="318" height="114" fill="none" stroke="var(--border-strong)" stroke-width="1.2" stroke-dasharray="4 3"/>
-            <text x="500" y="34" fill="var(--fg)" font-family="monospace" font-size="10.5" font-weight="600">Linux Bridge mft3br0 (172.16.0.1/16)</text>
-
-            <rect x="502" y="48" width="136" height="68" fill="var(--bg-2)" stroke="var(--border-strong)" stroke-width="1.2"/>
-            <text x="512" y="67" fill="var(--fg)" font-family="monospace" font-size="10.5" font-weight="600">MicroVM #1</text>
-            <text x="512" y="83" fill="var(--fg-muted)" font-family="monospace" font-size="9.5">mftap-0 &middot; 172.16.0.2</text>
-            <text x="512" y="98" fill="var(--fg-muted)" font-family="monospace" font-size="9.5">vmlinux + ext4</text>
-
-            <rect x="652" y="48" width="140" height="68" fill="var(--bg-2)" stroke="var(--border-strong)" stroke-width="1.2"/>
-            <text x="662" y="67" fill="var(--fg)" font-family="monospace" font-size="10.5" font-weight="600">MicroVM #2</text>
-            <text x="662" y="83" fill="var(--fg-muted)" font-family="monospace" font-size="9.5">mftap-1 &middot; 172.16.0.3</text>
-            <text x="662" y="98" fill="var(--fg-muted)" font-family="monospace" font-size="9.5">vm.snap + vm.mem</text>
-
-            <line x1="327" y1="128" x2="327" y2="162" stroke="var(--accent-bright)" stroke-width="1.2" stroke-dasharray="3 3"/>
-            <polygon points="327,128 323,135 331,135" fill="var(--accent-bright)"/>
-            <text x="336" y="150" fill="var(--fg-muted)" font-family="monospace" font-size="9">Outbound WS RPC / TCP Tunnel</text>
-
-            <rect x="220" y="162" width="586" height="54" fill="var(--bg-2)" stroke="var(--border-strong)" stroke-width="1.2"/>
-            <text x="234" y="184" fill="var(--fg)" font-family="monospace" font-size="10.5" font-weight="600">compute-worker (multi-node remote host pools)</text>
-            <text x="234" y="201" fill="var(--fg-muted)" font-family="monospace" font-size="9.5">Zero inbound ports &middot; runs remote sandboxes &amp; jobs &middot; supports live chunked disk/snapshot migration</text>
-          </svg>
-        </figure>
-
-        <div class="component-grid">
-          <div class="component-cell">
-            <div class="component-head">
-              <span class="component-name">computed</span>
-              <span class="component-role">Control Plane</span>
-            </div>
-            <p>Manages users, scoped API keys, microVM lifecycle, scheduler placement, live migration, TAP/NAT/DNS/edge, and the embedded Web UI on <code>:18080</code>.</p>
-          </div>
-          <div class="component-cell">
-            <div class="component-head">
-              <span class="component-name">compute</span>
-              <span class="component-role">CLI &amp; UI</span>
-            </div>
-            <p>Client CLI for sandboxes, SSH, streaming exec, <code>scp</code> file transfers, templates, workers, pools, jobs, and optional standalone <code>compute gui</code> mode.</p>
-          </div>
-          <div class="component-cell">
-            <div class="component-head">
-              <span class="component-name">compute-worker</span>
-              <span class="component-role">Worker Agent</span>
-            </div>
-            <p>Outward-dialing host agent invited via one-line command (<code>compute node invite --wait</code>); runs sandboxes and jobs over multiplexed WS RPC/TCP tunnels.</p>
-          </div>
-        </div>
-
-        <div class="note-box">
-          <div class="note-label">Resource Enforcement &amp; Embedded Web UI</div>
-          <code>computed</code> enforces hard disk ceilings, soft + hard CPU overcommit cgroup weights, and RAM hard guarantees
-          with idle SSD auto-hibernation (<code>auto_hibernated</code>). Rejections return HTTP <code>429 Too Many Requests</code>
-          with a structured <code>ResourceLimitError</code>. Port <code>:18080</code> serves both the API and the embedded Web Dashboard;
-          <code>compute-gui</code> (<code>:8080</code>) is strictly optional and disabled by default.
-        </div>
-      </section>
-
-      <!-- 02. Quickstart -->
-      <section id="quickstart" class="doc-section" data-keywords="quickstart install systemd service boot no docker compose setup host kvm preflight rootfs kernel build auto prebuilt vmlinux compute-gui embedded ui credentials default password user login admin compute">
-        <div class="section-head">
-          <span class="section-id">02</span>
-          <h2>Host Setup, Images &amp; Boot</h2>
-        </div>
-        <p>
-          Requires Linux (<code>x86_64</code> or <code>arm64</code>), read/write <code>/dev/kvm</code> (or Podman for containers), unified cgroup v2 hierarchy,
-          and at least 10 GB of free disk space. Run <code>computed</code> natively as a <strong>systemd service</strong> that starts automatically on boot with <strong>no Docker required</strong>,
-          or optionally deploy via Docker Compose.
-        </p>
-
-        <div class="tab-group" data-tabs>
-          <div class="tab-bar" role="tablist" aria-label="Installation method">
-            <button class="tab-btn active" type="button" role="tab" aria-selected="true" data-tab-target="systemd">Native systemd (Recommended — No Docker)</button>
-            <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab-target="compose">Docker Compose (Optional)</button>
-            <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab-target="binaries">Standalone Binaries</button>
-            <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab-target="source">Build from Source</button>
-          </div>
-
-          <div class="tab-panel active" data-tab-panel="systemd">
-            <div class="code-block">
-              <div class="code-header"><span>1. install computed, compute CLI &amp; Firecracker and enable computed.service on boot (no Docker required)</span><button class="copy-btn" type="button">Copy</button></div>
-              <pre><code>curl -fsSL https://raw.githubusercontent.com/Rashid2G/compute/main/scripts/install.sh | sudo bash
-# or from a local checkout:
-sudo ./scripts/install.sh --systemd --from-source
-compute setup status --wait
-compute doctor</code></pre>
-            </div>
-            <div class="code-block">
-              <div class="code-header"><span>2. manage the systemd service directly with computed service</span><button class="copy-btn" type="button">Copy</button></div>
-              <pre><code>sudo computed service install              # install, enable on boot, and start computed.service
-sudo computed service install --expose     # bind 0.0.0.0:18080 with generated mode-0600 admin password
-computed service install --user-service    # non-root systemd user unit (e.g. master mode)
-computed service status                    # check boot startup, active state, and /api/v1/health
-computed service logs -f                   # stream journald logs
-sudo computed service uninstall            # stop, disable, and remove unit (preserves data)</code></pre>
-            </div>
-          </div>
-
-          <div class="tab-panel" data-tab-panel="compose">
-            <div class="code-block">
-              <div class="code-header"><span>1. build &amp; start daemon via Docker Compose (local build; GHCR images optional/not auto-published yet)</span><button class="copy-btn" type="button">Copy</button></div>
-              <pre><code>docker compose up -d --build
-curl -fsS http://127.0.0.1:18080/api/v1/setup/status
-curl -fsS http://127.0.0.1:18080/api/v1/ready | python3 -m json.tool</code></pre>
-            </div>
-            <div class="code-block">
-              <div class="code-header"><span>2. optional .env customization and pre-start base image bootstrap</span><button class="copy-btn" type="button">Copy</button></div>
-              <pre><code>cp .env.example .env &amp;&amp; chmod 600 .env
-./scripts/install.sh --docker
-docker compose up -d --build</code></pre>
-            </div>
-          </div>
-
-          <div class="tab-panel" data-tab-panel="binaries">
-            <div class="code-block">
-              <div class="code-header"><span>1. download pre-built binaries and enable computed as a systemd service</span><button class="copy-btn" type="button">Copy</button></div>
-              <pre><code>curl -fsSL https://github.com/Rashid2G/compute/releases/download/v0.1.0/compute-suite_0.1.0_linux_amd64.tar.gz | sudo tar -xz -C /usr/local/bin
-sudo computed service install
-compute setup status --wait</code></pre>
-            </div>
-            <div class="code-block">
-              <div class="code-header"><span>2. verify SHA-256 checksums</span><button class="copy-btn" type="button">Copy</button></div>
-              <pre><code>curl -fsSLO https://github.com/Rashid2G/compute/releases/download/v0.1.0/compute-suite_0.1.0_linux_amd64.tar.gz
-curl -fsSLO https://github.com/Rashid2G/compute/releases/download/v0.1.0/checksums.txt
-sha256sum --check --ignore-missing checksums.txt</code></pre>
-            </div>
-          </div>
-
-          <div class="tab-panel" data-tab-panel="source">
-            <div class="code-block">
-              <div class="code-header"><span>build web bundle + Go binaries and install systemd service (Go 1.26+, Node 20+)</span><button class="copy-btn" type="button">Copy</button></div>
-              <pre><code>cd web &amp;&amp; npm ci &amp;&amp; cd ..
-make build-ui              # embeds Web UI assets into computed &amp; compute gui
-make build                 # outputs compute, computed, compute-worker, compute-bench in ./bin/
-sudo ./bin/computed service install  # installs /usr/local/bin/computed, enables on boot, and starts computed.service
-# or in one step: make install-systemd</code></pre>
-            </div>
-          </div>
-        </div>
-
-        <div class="note-box warn">
-          <div class="note-label">Automatic Boot Persistence &amp; Background Image Bootstrap</div>
-          <code>computed service install</code> writes <code>/etc/systemd/system/computed.service</code> (<code>KillMode=process</code> keeps running microVMs alive across restarts),
-          persists kernel modules (<code>/etc/modules-load.d/compute.conf</code>) and sysctls (<code>/etc/sysctl.d/99-compute.conf</code>) across reboots,
-          and starts <code>computed</code> immediately while bootstrapping <code>vmlinux</code>, <code>ubuntu-24.04.ext4</code>, and the internal SSH key in the background.
-        </div>
-
         <div class="table-wrap">
           <table>
             <thead>
               <tr>
-                <th>Component</th>
-                <th>Default Value</th>
-                <th>Quickstart Usage</th>
+                <th>Executable</th>
+                <th>Role</th>
               </tr>
             </thead>
             <tbody>
               <tr>
-                <td><strong>Web Dashboard URL</strong></td>
-                <td><code>http://127.0.0.1:18080/</code></td>
-                <td>Embedded Web UI served directly on loopback (no extra container).</td>
+                <td><code>computed</code></td>
+                <td>Control-plane daemon (API server, scheduler, controllers, artifact blob server, L7 ingress, Edge DNS, embedded Web Dashboard on <code>:8080</code>). In <code>--mode all-in-one</code> (default) it also embeds a uniform <code>nodeagent</code> over an in-process pipe.</td>
               </tr>
               <tr>
-                <td><strong>Default User</strong></td>
-                <td><code>admin</code></td>
-                <td>Initial system administrator username (<code>COMPUTE_ADMIN_USERNAME</code>).</td>
+                <td><code>compute-worker</code></td>
+                <td>Standalone node daemon running the exact same <code>nodeagent</code> engine (<code>cri</code>, <code>cni</code>, <code>csi</code>, <code>janitor</code>), dialing outbound via <code>yamux</code>-over-WebSocket (<code>/api/v1/nodelink</code>).</td>
               </tr>
               <tr>
-                <td><strong>Default Password</strong></td>
-                <td><code>admin</code></td>
-                <td>Initial administrator password on loopback (<code>COMPUTE_ADMIN_PASSWORD</code>).</td>
-              </tr>
-              <tr>
-                <td><strong>Admin Email</strong></td>
-                <td><code>admin@compute.local</code></td>
-                <td>Default admin email address (<code>COMPUTE_ADMIN_EMAIL</code>).</td>
-              </tr>
-              <tr>
-                <td><strong>CLI Login</strong></td>
-                <td><code>compute auth login --username admin --password admin</code></td>
-                <td>Logs in against local daemon at <code>http://127.0.0.1:18080</code>.</td>
-              </tr>
-              <tr>
-                <td><strong>Sandbox Guest User</strong></td>
                 <td><code>compute</code></td>
-                <td>Default guest user (UID 1000) with passwordless <code>sudo</code>.</td>
+                <td>Primary CLI for clusters, sandboxes, nodes, networks, volumes, jobs, artifacts, migrations, ingress, port forwards, and host diagnostics.</td>
               </tr>
               <tr>
-                <td><strong>Sandbox Root User</strong></td>
-                <td><code>root</code></td>
-                <td>Guest root account (UID 0); switch via <code>sudo su -</code>.</td>
+                <td><code>compute-agent</code></td>
+                <td>In-guest vsock agent handling binary-safe exec streams, user/UID/GID dropping, and interactive PTY resize frames for Firecracker and QEMU.</td>
               </tr>
               <tr>
-                <td><strong>Sandbox SSH Key</strong></td>
-                <td><code>/var/lib/compute/images/ssh/id_ed25519</code></td>
-                <td>Ed25519 key (<code>./data/images/ssh/id_ed25519</code> in Docker); used by <code>compute sandbox ssh &lt;name&gt;</code>.</td>
+                <td><code>compute-typegen</code></td>
+                <td>Generates TypeScript API definitions (<code>web/src/lib/types.generated.ts</code>) directly from Go <code>pkg/api</code> contracts.</td>
               </tr>
               <tr>
-                <td><strong>Sandbox Password Auth</strong></td>
-                <td><em>Disabled by default</em></td>
-                <td>sshd key-only by default; opt-in with <code>--ssh-password &lt;pass&gt;</code> on create.</td>
-              </tr>
-              <tr>
-                <td><strong>Base Image &amp; Kernel</strong></td>
-                <td><code>ubuntu-24</code> / <code>vmlinux</code></td>
-                <td>Ubuntu 24.04 LTS (<code>ubuntu-24.04.ext4</code>) with 1 vCPU, 2048 MB RAM, 50 GB disk.</td>
+                <td><code>compute-bench</code></td>
+                <td>Lifecycle benchmark utility for measuring sandbox boot, exec, and teardown latency.</td>
               </tr>
             </tbody>
           </table>
         </div>
-
         <p>
-          <code>/api/v1/health</code> checks process liveness; <code>/api/v1/ready</code> inspects KVM, Firecracker binary,
-          base kernel/rootfs, internal Ed25519 SSH key, SQLite DB, cgroup v2, and <code>mft3br0</code> bridge usability (also exposed via <code>compute doctor</code>).
-          Open the full Web Dashboard at <code>http://&lt;host&gt;:18080/</code> — the standalone <code>compute-gui</code> container (<code>:8080</code>, <code>--profile gui</code>) is strictly optional.
+          See <a href="https://github.com/Rashid2G/compute/blob/main/docs/architecture.md" target="_blank" rel="noopener noreferrer">docs/architecture.md</a>
+          and <a href="https://github.com/Rashid2G/compute/blob/main/docs/rfc/0001-modular-architecture.md" target="_blank" rel="noopener noreferrer">RFC 0001</a>
+          for subsystem invariants.
         </p>
       </section>
 
-      <!-- 03. Authentication & Configuration -->
-      <section id="auth-env" class="doc-section" data-keywords="auth authentication login signup env admin bootstrap password secret bind 0.0.0.0 healthcheck users cmp_ config daemon.json">
-        <div class="section-head">
-          <span class="section-id">03</span>
-          <h2>Authentication &amp; Configuration Precedence</h2>
+      <!-- 02. INSTALL & QUICKSTART -->
+      <section id="quickstart" class="doc-section" data-keywords="quickstart install ubuntu fedora debian arch rocky alma rhel systemd cluster init images vmlinux rootfs qcow2 :8080 cli gui">
+        <div class="section-header">
+          <span class="section-num">02</span>
+          <h2>Install &amp; Quickstart (Top 5 Linux Distros)</h2>
         </div>
         <p>
-          Configuration resolves across four layers (lowest to highest priority):
-          <code>internal/config.DefaultConfig</code> &rarr; optional JSON file (<code>--config</code> or <code>/etc/compute/daemon.json</code>) &rarr;
-          <code>COMPUTE_*</code> environment variables &rarr; CLI flags.
+          Compute supports the top 5 Linux distributions natively via systemd (no Docker required on the host):
         </p>
-
-        <div class="note-box warn">
-          <div class="note-label">Non-Loopback Bind Credentials (COMPUTE_BIND_ADDRESS=0.0.0.0)</div>
-          Setting <code>COMPUTE_BIND_ADDRESS=0.0.0.0</code> (or any non-loopback IP) <strong>without</strong> setting a non-default
-          <code>COMPUTE_ADMIN_PASSWORD</code> (or explicitly clearing <code>COMPUTE_ADMIN_PASSWORD=</code> and setting
-          <code>COMPUTE_ADMIN_SECRET</code>) in <code>.env</code> causes <code>computed</code> to refuse startup.
-          If binding a specific non-loopback IP (e.g. <code>10.0.0.5</code>), also set <code>COMPUTE_HEALTHCHECK_HOST=10.0.0.5</code>.
-        </div>
-
-        <div class="code-block">
-          <div class="code-header"><span>.env snippet for non-loopback / LAN / Tailscale exposure</span><button class="copy-btn" type="button">Copy</button></div>
-          <pre><code>COMPUTE_BIND_ADDRESS=0.0.0.0
-COMPUTE_ADMIN_PASSWORD=replace-with-openssl-rand-base64-32
-# Or use a static admin secret instead of a seeded password:
-# COMPUTE_ADMIN_PASSWORD=
-# COMPUTE_ADMIN_SECRET=replace-with-openssl-rand-base64-32
-# If binding a specific IP (e.g. 10.0.0.5), match healthcheck host:
-# COMPUTE_HEALTHCHECK_HOST=10.0.0.5</code></pre>
-        </div>
-
         <div class="table-wrap">
           <table>
             <thead>
               <tr>
-                <th>Variable</th>
-                <th>Default</th>
-                <th>Behavior</th>
+                <th>Distribution</th>
+                <th>Notes</th>
               </tr>
             </thead>
             <tbody>
-              <tr>
-                <td><code>COMPUTE_LISTEN</code></td>
-                <td><code>127.0.0.1:18080</code></td>
-                <td>Full listen address; overrides <code>COMPUTE_BIND_ADDRESS</code> and <code>COMPUTE_API_PORT</code>.</td>
-              </tr>
-              <tr>
-                <td><code>COMPUTE_HEALTHCHECK_HOST</code></td>
-                <td><code>127.0.0.1</code></td>
-                <td>Host probed by Compose healthcheck; set to <code>COMPUTE_BIND_ADDRESS</code> when binding a specific non-loopback IP.</td>
-              </tr>
-              <tr>
-                <td><code>COMPUTE_AUTH_ENABLED</code></td>
-                <td><code>true</code></td>
-                <td>Enforces session cookie (<code>compute_session</code>) or <code>Authorization: Bearer cmp_...</code> on API/WS/UI routes.</td>
-              </tr>
-              <tr>
-                <td><code>COMPUTE_SIGNUP_ENABLED</code></td>
-                <td><code>false</code></td>
-                <td>When <code>false</code>, <code>POST /api/v1/auth/signup</code> returns <code>403 signup_disabled</code> and registration is hidden in the UI.</td>
-              </tr>
-              <tr>
-                <td><code>COMPUTE_ADMIN_USERNAME</code></td>
-                <td><code>admin</code></td>
-                <td>Bootstrap admin username synced at startup (companion: <code>COMPUTE_ADMIN_EMAIL=admin@compute.local</code>).</td>
-              </tr>
-              <tr>
-                <td><code>COMPUTE_ADMIN_PASSWORD</code></td>
-                <td><code>admin</code> <em>(loopback only)</em></td>
-                <td>Admin password synced on boot; must be rotated or cleared (<code>COMPUTE_ADMIN_PASSWORD=</code>) on non-loopback binds.</td>
-              </tr>
-              <tr>
-                <td><code>COMPUTE_ADMIN_SECRET</code></td>
-                <td>&mdash;</td>
-                <td>Optional static bearer secret resolving directly to the bootstrap admin identity.</td>
-              </tr>
-              <tr>
-                <td><code>COMPUTE_DATA_DIR</code></td>
-                <td><code>/var/lib/compute</code></td>
-                <td>Root directory for SQLite DB (<code>data/state.db</code>), base images (<code>images/</code>), and VM disks (<code>vms/</code>). Use <code>./data</code> in Docker Compose.</td>
-              </tr>
-              <tr>
-                <td><code>COMPUTE_TLS_CERT_FILE</code></td>
-                <td>&mdash;</td>
-                <td>Optional PEM certificate (must be paired with <code>COMPUTE_TLS_KEY_FILE</code>) for native HTTPS.</td>
-              </tr>
+              <tr><td><strong>Ubuntu</strong></td><td>22.04 / 24.04 LTS (<code>amd64</code> / <code>arm64</code>)</td></tr>
+              <tr><td><strong>Fedora</strong></td><td>SELinux &amp; <code>firewalld</code> aware</td></tr>
+              <tr><td><strong>Debian</strong></td><td>12+ (configure Podman short-name registries if pulling unqualified tags)</td></tr>
+              <tr><td><strong>Arch Linux</strong></td><td>Rolling kernel with cgroup v2 &amp; <code>nf_tables</code></td></tr>
+              <tr><td><strong>Rocky / Alma / RHEL</strong></td><td>9+ (note <code>sudo secure_path</code> may omit <code>/usr/local/bin</code>)</td></tr>
             </tbody>
           </table>
         </div>
-
-        <div class="note-box">
-          <div class="note-label">Key Paths for Debugging &amp; Investigation</div>
-          When diagnosing sandbox boot failures, SSH connection refusals, or state issues, inspect these host paths:
-          <ul style="margin: 0.5rem 0 0 1.25rem; padding: 0;">
-            <li><code>/var/lib/compute/vms/&lt;sandbox_id&gt;/firecracker.log</code> &mdash; Hypervisor serial console and kernel boot messages (check first if SSH dial fails).</li>
-            <li><code>/var/lib/compute/vms/&lt;sandbox_id&gt;/rootfs.ext4</code> &mdash; Dedicated sparse root disk image (inspectable offline via loop mount).</li>
-            <li><code>/var/lib/compute/vms/&lt;sandbox_id&gt;/snapshot.state</code> &mdash; MicroVM CPU/device snapshot state (for paused, snapshotted, or auto-hibernated sandboxes).</li>
-            <li><code>/var/lib/compute/data/state.db</code> &mdash; Primary SQLite database storing sandbox metadata and IPAM allocations (auto-migrates legacy <code>compute.db</code>).</li>
-            <li><code>/var/lib/compute/images/ssh/id_ed25519</code> &mdash; Internal daemon SSH private key (mode <code>0600</code>).</li>
-          </ul>
-        </div>
-      </section>
-
-      <!-- 04. Sandboxes -->
-      <section id="sandboxes" class="doc-section" data-keywords="sandbox create start stop ssh exec command build-command console web preview options settings vcpus memory disk scp files process bulk-delete bulk-action">
-        <div class="section-head">
-          <span class="section-id">04</span>
-          <h2>Creating, Operating &amp; Bulk Managing Sandboxes</h2>
-        </div>
-        <p>
-          Each sandbox allocates an ext4 root volume copied from a base image (default <code>ubuntu-24</code>, 50 GiB sparse),
-          a MAC/IP lease on <code>mft3br0</code>, a dedicated TAP interface (<code>mftap-*</code>), and an interactive SSH/exec target.
-          Pin placement to a specific pool or node using <code>pool_id</code> / <code>worker_id</code> in <code>POST /api/v1/vms</code>
-          or the Web UI (the scheduler selects automatically otherwise).
-          Execute commands inside running guests using <code>compute exec &lt;sandbox&gt; -- &lt;cmd...&gt;</code> with real-time streamed
-          feedback, exit codes, and durations. Newly provisioned machines can run automatic post-boot setup routines via
-          <code>--command &lt;cmd&gt;</code> / <code>--build-command &lt;cmd&gt;</code>, triggering <code>sandbox.build_command_executed</code> audit logging.
-          In the Web Console, use the interactive <strong>Execute Command dialog</strong> (Cmd+K or sandbox action menu) with command presets,
-          and configure sandboxes via the <strong>Sandbox Options &amp; Settings</strong> dialog featuring sidebar navigation across Overview,
-          Access &amp; Keys, Networking, Preview &amp; Terminal Settings, Resource Ceilings, and Danger Zone.
-          Bulk lifecycle operations run concurrently in a single request via <code>POST /api/v1/vms/bulk-create</code>,
-          <code>POST /api/v1/vms/bulk-clone</code>, <code>POST /api/v1/vms/bulk-delete</code>, and
-          <code>POST /api/v1/vms/bulk-action</code> (<code>start</code>, <code>stop</code>, <code>restart</code>, <code>save-state</code>,
-          <code>resume</code>, <code>protect</code>, <code>unprotect</code>, <code>delete</code>).
-          Send <code>"async": true</code> to queue the work on the daemon: it returns <code>202</code> with a
-          <code>task_id</code> and keeps running even if the browser refreshes or disconnects. Poll
-          <code>GET /api/v1/tasks/{id}</code> for the final per-item outcome. Requests are capped at 100 items and
-          rejected with <code>429</code> when the backend queue is saturated.
-        </p>
-
         <div class="code-block">
-          <div class="code-header"><span>sandbox lifecycle, streaming exec, build commands, file copy, and bulk actions</span><button class="copy-btn" type="button">Copy</button></div>
-          <pre><code># Provision and start a 2 vCPU / 2048 MiB sandbox with post-boot build command
-compute sandbox create --name dev-api --vcpus 2 --memory 2048 --disk 20480 --image ubuntu-24 --command "npm install &amp;&amp; npm run build" --start
+          <div class="code-header">
+            <span>One-line native install &amp; verification</span>
+            <button class="copy-btn" type="button">Copy</button>
+          </div>
+          <pre><code># 1. Install dependencies, Firecracker/QEMU/Podman, base images, and systemd service
+curl -fsSL https://raw.githubusercontent.com/Rashid2G/compute/main/scripts/install.sh | sudo bash
 
-# Interactive shell or streamed command execution
-compute sandbox ssh dev-api
-compute exec dev-api -- uname -a
-compute exec --json dev-api -- cat /etc/os-release
+# Or initialize directly with the CLI on :8080 (all-in-one or --mode control-plane)
+sudo compute cluster init --listen 0.0.0.0:8080
 
-# Copy local directory tree into guest /workspace and publish it over HTTP ingress
-compute scp -r ./my-service dev-api:/workspace/
-compute expose dev-api 3000        # -> http://dev-api-3000.localhost:18080/ (loopback default)
-compute ports dev-api
-compute unexpose dev-api 3000
+# 2. Verify health &amp; host readiness
+curl -fsS http://127.0.0.1:8080/api/v1/health
+compute cluster doctor</code></pre>
+        </div>
+        <p>
+          Once running, <code>computed</code> serves the REST/WebSocket API and the embedded Web Dashboard together at
+          <code>http://&lt;control-plane&gt;:8080/</code>. Full installation instructions live in
+          <a href="https://github.com/Rashid2G/compute/blob/main/docs/install.md" target="_blank" rel="noopener noreferrer">docs/install.md</a>.
+        </p>
+      </section>
 
-# Single-request bulk stop across multiple sandboxes (synchronous by default)
-curl -fsS -X POST http://127.0.0.1:18080/api/v1/vms/bulk-action \
-  -H "Authorization: Bearer $COMPUTE_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"ids":["dev-api","staging-box"],"action":"stop"}'
+      <!-- 03. AUTH & CONFIGURATION -->
+      <section id="auth-env" class="doc-section" data-keywords="auth configuration daemon.json compute.env worker.env 0600 COMPUTE_LISTEN COMPUTE_ADMIN_PASSWORD COMPUTE_JWT_SECRET tls rate limit apf metrics prometheus">
+        <div class="section-header">
+          <span class="section-num">03</span>
+          <h2>Auth, Configuration &amp; Observability</h2>
+        </div>
+        <p>
+          Precedence: built-in defaults &rarr; JSON config (<code>/etc/compute/daemon.json</code>) &rarr;
+          <code>COMPUTE_*</code> environment variables &rarr; CLI flags. Store secrets in mode-<code>0600</code> env files:
+        </p>
+        <div class="code-block">
+          <div class="code-header">
+            <span>/etc/compute/compute.env (mode 0600)</span>
+            <button class="copy-btn" type="button">Copy</button>
+          </div>
+          <pre><code>COMPUTE_ADMIN_PASSWORD=&lt;strong-secret&gt;
+COMPUTE_JWT_SECRET=&lt;strong-random-hex&gt;
+# Optional TLS (both required together):
+# COMPUTE_TLS_CERT_FILE=/etc/compute/tls.crt
+# COMPUTE_TLS_KEY_FILE=/etc/compute/tls.key</code></pre>
+        </div>
+        <ul>
+          <li><strong>Default Listen</strong>: <code>127.0.0.1:8080</code> (<code>compute cluster init</code> defaults to <code>0.0.0.0:8080</code>).</li>
+          <li><strong>Per-Tenant APF Rate Limiting</strong>: <code>COMPUTE_RATE_LIMIT_RPS</code> (default <code>100</code>) and <code>COMPUTE_RATE_LIMIT_BURST</code> (default <code>200</code>).</li>
+          <li><strong>Prometheus Metrics</strong>: Unauthenticated scrape endpoint at <code>GET /metrics</code>.</li>
+          <li><strong>Systemd Safety</strong>: Units set <code>KillMode=process</code> so running VMs survive daemon restarts.</li>
+        </ul>
+        <p>
+          Every <code>COMPUTE_*</code> variable and JSON field is documented in
+          <a href="https://github.com/Rashid2G/compute/blob/main/docs/configuration.md" target="_blank" rel="noopener noreferrer">docs/configuration.md</a>.
+        </p>
+      </section>
 
-# Queue 10 sandboxes for durable creation; work survives a refresh/disconnect
-curl -fsS -X POST http://127.0.0.1:18080/api/v1/vms/bulk-create \
-  -H "Authorization: Bearer $COMPUTE_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"async":true,"items":[{"name":"worker-1","vcpus":2,"memory_mb":2048,"auto_start":true}]}'
-
-# Resolve the queued task: queued | completed | partial | failed
-curl -fsS http://127.0.0.1:18080/api/v1/tasks/task_1a2b3c4d \
-  -H "Authorization: Bearer $COMPUTE_API_KEY"</code></pre>
+      <!-- 04. SANDBOXES & RUNTIMES -->
+      <section id="sandboxes" class="doc-section" data-keywords="sandboxes firecracker qemu podman runtime cri cgroupv2 exec console pty bulk create bulk-action">
+        <div class="section-header">
+          <span class="section-num">04</span>
+          <h2>Sandboxes &amp; 3 VM/Container Runtimes</h2>
+        </div>
+        <p>
+          All three runtimes implement the single <code>internal/cri.Runtime</code> interface and share cgroup v2
+          isolation (<code>cpu.max</code>, <code>cpu.weight</code>, <code>memory.max</code>, <code>pids.max</code>,
+          <code>io.max</code>) plus identical <code>nftables</code> CNI policies:
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Runtime</th><th>Isolation</th><th>Notes</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><strong>Firecracker</strong></td><td>KVM microVM</td><td>Sub-second boots, drive/NIC rate limiters, <code>cmptap-*</code> interface, <code>compute-agent</code> over vsock.</td></tr>
+              <tr><td><strong>QEMU</strong></td><td>KVM full VM</td><td>QCOW2 overlays (<code>qemu-img</code>), broad guest OS support, requires <code>/dev/vhost-vsock</code> for guest agent.</td></tr>
+              <tr><td><strong>Podman</strong></td><td>Container + cgroup v2</td><td>Runs on hosts without <code>/dev/kvm</code>; <code>cmpveth-*</code> attached to the exact same CNI bridges.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="code-block">
+          <div class="code-header">
+            <span>Sandbox lifecycle &amp; exec</span>
+            <button class="copy-btn" type="button">Copy</button>
+          </div>
+          <pre><code>compute sandbox create --name dev --runtime firecracker
+compute sandbox list
+compute sandbox exec &lt;sandbox-id&gt; -- uname -a
+compute sandbox console &lt;sandbox-id&gt;
+compute sandbox stop &lt;sandbox-id&gt;
+compute sandbox delete &lt;sandbox-id&gt;</code></pre>
         </div>
       </section>
 
-      <!-- 05. Replicating -->
-      <section id="replicating" class="doc-section" data-keywords="replicate clone sandbox copy fleet replicas vcpus memory disk network isolation auto_start">
-        <div class="section-head">
-          <span class="section-id">05</span>
-          <h2>Replicating (Cloning) Sandboxes</h2>
+      <!-- 05. PAUSE & HIBERNATE -->
+      <section id="pausing" class="doc-section" data-keywords="pause resume hibernate save-state snapshot ram disk suspended">
+        <div class="section-header">
+          <span class="section-num">05</span>
+          <h2>Pause &amp; Hibernate</h2>
         </div>
         <p>
-          Cloning duplicates a sandbox's disk image and metadata into independent microVMs with optional CPU, memory,
-          disk size, and network isolation overrides.
+          Compute explicitly distinguishes RAM-resident pausing from full disk+memory hibernation:
         </p>
         <ul>
-          <li><strong>Web UI</strong>: Use <em>Replicate</em> on any sandbox row or Inspector toolbar to create 1&ndash;5 numbered replicas (<code>&lt;base&gt;-1 .. &lt;base&gt;-N</code>) with per-tier overrides and optional auto-start.</li>
-          <li><strong>REST API</strong>: Invoke <code>POST /api/v1/vms/{id}/clone</code> (see REST API below).</li>
+          <li><code>POST /api/v1/sandboxes/{id}/pause</code> — Freezes execution while keeping guest memory resident on the host.</li>
+          <li><code>POST /api/v1/sandboxes/{id}/hibernate</code> — Captures disk and memory state into a snapshot so RAM can be reclaimed.</li>
+          <li><code>POST /api/v1/sandboxes/{id}/resume</code> — Resumes a paused or hibernated sandbox.</li>
         </ul>
+      </section>
 
+      <!-- 06. STORAGE & ARTIFACTS -->
+      <section id="storage-artifacts" class="doc-section" data-keywords="storage volumes local-ext4 resize attach detach snapshots finalizers artifact sha256 blobs ArtifactCache lru eviction bootstrap">
+        <div class="section-header">
+          <span class="section-num">06</span>
+          <h2>Volumes &amp; Content-Addressed Artifacts</h2>
+        </div>
+        <p>
+          Persistent volumes use the <code>local-ext4</code> CSI driver with sparse files, Linux reflinks, and
+          safety finalizers (<code>compute.io/volume-in-use</code>, <code>compute.io/storage-cleanup</code>).
+          Kernels, ext4 rootfs, QCOW2 overlays, OCI tarballs, and VM snapshots are stored as immutable SHA-256
+          content-addressed <code>Artifact</code> objects served via <code>/api/v1/artifacts/blobs/</code>.
+        </p>
+        <ul>
+          <li><strong>Single-Flight Pulls</strong>: Concurrent boots requesting the same digest share one download stream.</li>
+          <li><strong>LRU Eviction</strong>: Under disk pressure (<code>COMPUTE_MIN_FREE_DISK_MB</code>), unreferenced artifacts evict automatically.</li>
+          <li><strong>Volume Resize &amp; Snapshots</strong>: <code>PATCH /api/v1/volumes/{id}/resize</code>, <code>POST /api/v1/volumes/{id}/snapshots</code>.</li>
+        </ul>
+        <p>
+          See <a href="https://github.com/Rashid2G/compute/blob/main/docs/storage-and-artifacts.md" target="_blank" rel="noopener noreferrer">docs/storage-and-artifacts.md</a>.
+        </p>
+      </section>
+
+      <!-- 07. MULTI-NODE JOIN FLOW -->
+      <section id="multi-node" class="doc-section" data-keywords="multi-node cluster join token install.sh downloads sha256 compute-worker nodelink yamux nat cgnat tailscale zero inbound ports pools labels taints cordon lease">
+        <div class="section-header">
+          <span class="section-num">07</span>
+          <h2>Multi-Node Join Token Flow</h2>
+        </div>
+        <p>
+          Expand your cluster with spare laptops, mini-PCs, or cloud VMs behind NAT/CGNAT/Tailscale. Workers dial
+          outbound to <code>/api/v1/nodelink</code>—requiring <strong>zero inbound ports</strong> on worker hosts.
+        </p>
         <div class="code-block">
-          <div class="code-header"><span>clone with resource &amp; isolation overrides via REST API</span><button class="copy-btn" type="button">Copy</button></div>
-          <pre><code>curl -fsS -X POST http://127.0.0.1:18080/api/v1/vms/dev-api/clone \
-  -H "Authorization: Bearer $COMPUTE_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "name": "dev-api-canary",
-    "vcpus": 4,
-    "memory_mb": 4096,
-    "disk_gb": 30,
-    "network_isolated": true,
-    "auto_start": true
-  }'</code></pre>
-        </div>
-      </section>
-
-      <!-- 06. Pausing & Auto-Hibernation -->
-      <section id="pausing" class="doc-section" data-keywords="pause resume save-state freeze memory cpu snapshot firecracker state saved auto_hibernated ssd idle reclaim">
-        <div class="section-head">
-          <span class="section-id">06</span>
-          <h2>Pausing, Resuming &amp; Idle SSD Auto-Hibernation</h2>
-        </div>
-        <p>
-          <code>save-state</code> checkpoints a running Firecracker microVM via the Firecracker snapshot API, writing exact vCPU registers,
-          virtio device state, and guest RAM pages (<code>vm.snap</code> + <code>vm.mem</code>) to SSD before stopping the VMM process.
-          Host CPU and RAM capacity return to the scheduler while the sandbox state changes to <code>paused</code> (<code>PAUSED (STATE SAVED)</code> in the Web UI).
-        </p>
-        <p>
-          When <code>idle_ram_snapshot_enabled=true</code> (default), the control plane also automatically snapshots idle non-protected sandboxes
-          to SSD after <code>idle_threshold_seconds</code> (default <code>900</code>s) &mdash; or earlier under memory pressure when
-          <code>auto_reclaim_on_pressure=true</code> &mdash; marking them <code>auto_hibernated=true</code> so active workloads keep guaranteed RAM.
-        </p>
-
-        <div class="code-block">
-          <div class="code-header"><span>serialize live guest state to SSD and resume</span><button class="copy-btn" type="button">Copy</button></div>
-          <pre><code>compute sandbox save-state dev-api
-compute sandbox resume dev-api</code></pre>
-        </div>
-      </section>
-
-      <!-- 07. Snapshots & Templates -->
-      <section id="snapshots" class="doc-section" data-keywords="snapshot template image golden restore launch spawn">
-        <div class="section-head">
-          <span class="section-id">07</span>
-          <h2>Snapshots &amp; Reusable Templates</h2>
-        </div>
-        <p>
-          Disk templates freeze a sandbox's ext4 root filesystem as a named template so subsequent sandboxes boot with compilers,
-          toolchains, or dependencies already installed on disk.
-        </p>
-
-        <div class="code-block">
-          <div class="code-header"><span>create a reusable disk template and launch a sandbox from it</span><button class="copy-btn" type="button">Copy</button></div>
-          <pre><code># Snapshot sandbox disk into a named template
-compute template create rust-toolchain --vm dev-api --desc "Rust 1.85 + cargo cache"
-
-# Provision and start a new sandbox from that template
-compute template launch rust-toolchain --name build-runner-01 --tier 4vcpu</code></pre>
-        </div>
-      </section>
-
-      <!-- 08. Workers, Pools & Distributed Jobs -->
-      <section id="distributed-jobs" class="doc-section" data-keywords="distributed jobs worker compute-worker pool ci build test token enroll outbound tunnel precedence">
-        <div class="section-head">
-          <span class="section-id">08</span>
-          <h2>Workers, Pools &amp; Distributed Jobs</h2>
-        </div>
-        <p>
-          Remote <code>compute-worker</code> nodes enroll over an <strong>outbound WebSocket RPC &amp; multiplexed TCP tunnel</strong>
-          to <code>computed</code> &mdash; <strong>zero inbound ports</strong> are needed on worker hosts. Control-plane SSH, file APIs,
-          streaming exec, process control, and disk migrations tunnel back over that outbound session.
-        </p>
-        <p>
-          <strong>Pool precedence on enrollment:</strong> <code>token.pool_id</code> (if set on the token) &rarr;
-          worker <code>--pool</code> / <code>COMPUTE_POOL_ID</code> &rarr; <code>default</code>. Tokens created with <code>--name</code>
-          pin to that worker name; unnamed tokens bind to the first worker that enrolls and allow seamless reconnects across restarts.
-        </p>
-
-        <div class="code-block">
-          <div class="code-header"><span>invite a remote worker (zero git checkout) and dispatch a distributed job</span><button class="copy-btn" type="button">Copy</button></div>
-          <pre><code># 1. On control plane (CLI or GUI "Add Worker"), generate a one-line invite
-compute node invite --wait
-# Optional: auto-enable private Tailscale Serve for the control plane
-compute node invite --tailscale --wait
-
-# 2. On the target Linux KVM host, paste the printed one-liner (zero inbound firewall ports needed)
-curl -fsSL "https://&lt;control-plane&gt;/join/install.sh?token=..." | sudo sh
-
-# 3. Dispatch an ephemeral job with workspace sync and live log streaming
-compute job run --image ubuntu-24 --pool gpu-pool --files ./ --cwd /workspace -- go test ./...</code></pre>
-        </div>
-        <p>
-          Optional Docker Compose worker deployment (<code>docker-compose.worker.yml</code>) requires a local git checkout;
-          the older <code>compute worker token create</code> command is kept for legacy compatibility only.
-        </p>
-      </section>
-
-      <!-- 09. Load Balancing, Limits & Live Migration -->
-      <section id="multi-node-scheduler" class="doc-section" data-keywords="load balancer scheduler policy least_loaded round_robin bin_pack spread cpu overcommit ram hard disk 429 ResourceLimitError migrate pool live sync ws">
-        <div class="section-head">
-          <span class="section-id">09</span>
-          <h2>Load Balancing, Resource Limits &amp; Live Migration</h2>
-        </div>
-        <p>
-          The cluster scheduler places sandboxes and jobs across ready workers (plus the local control-plane node <code>nod_host_local</code>)
-          using configurable placement policies, per-node allocation caps, strict resource enforcement, and live sandbox/pool migration.
-          The embedded Web Dashboard maintains a persistent <code>/api/v1/ws</code> WebSocket connection for real-time cluster sync.
-        </p>
-
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Mechanism / Policy</th>
-                <th>Behavior &amp; Endpoints</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td>Node Allocation Limits</td>
-                <td><code>PATCH /api/v1/workers/{id}</code> updates <code>allocated_vcpus</code>, <code>allocated_mem_mb</code>, <code>allocated_disk_mb</code>, <code>pool_id</code>, <code>labels</code>, and <code>status</code> (<code>ready</code>, <code>cordoned</code>, <code>draining</code>, <code>offline</code>) immediately.</td>
-              </tr>
-              <tr>
-                <td>Load Balancer Strategies</td>
-                <td><code>GET/PUT /api/v1/scheduler/policy</code> configures <code>strategy</code>: <code>least_loaded</code> (weighted CPU/RAM/Disk headroom), <code>round_robin</code>, <code>bin_pack</code> (fullest fit first), or <code>spread</code> (fewest running VMs).</td>
-              </tr>
-              <tr>
-                <td>CPU Soft + Hard Overcommit</td>
-                <td><code>cpu_soft_overcommit_ratio</code> (<code>1.5</code>) &amp; <code>cpu_hard_overcommit_ratio</code> (<code>2.0</code>): full cgroup CPU weight below soft ratio, proportional weight scaling between soft &amp; hard, hard rejection above ceiling.</td>
-              </tr>
-              <tr>
-                <td>RAM Hard Guarantee + Idle SSD</td>
-                <td><code>memory_hard_guarantee=true</code> forbids RAM overcommit; idle non-protected VMs auto-snapshot to SSD (<code>auto_hibernated=true</code>) via <code>idle_threshold_seconds</code> / <code>auto_reclaim_on_pressure</code>.</td>
-              </tr>
-              <tr>
-                <td>Disk Hard-Limit-Only &amp; HTTP 429</td>
-                <td><code>disk_hard_enforcement=true</code> enforces <code>allocated_disk_mb</code>, <code>host_reserved_disk_mb</code> (<code>2048</code> MB), and free disk. Any disk/RAM/CPU hard limit breach returns HTTP <code>429</code> <code>ResourceLimitError</code> (<code>RESOURCE_LIMIT_EXCEEDED</code>).</td>
-              </tr>
-              <tr>
-                <td>Sandbox, Worker &amp; Pool Migration</td>
-                <td><code>POST /api/v1/vms/{id}/migrate</code>, <code>POST /api/v1/workers/{id}/migrate</code>, and <code>POST /api/v1/pools/{id}/migrate</code> move sandboxes across worker nodes via disk-only sparse delta sync (base-image copy-on-write seeding + SHA-256 verification). Running sandboxes pre-copy online, stop cleanly for final delta sync, and optionally start on the target (controlled by <code>start</code>, defaulting to current run state).</td>
-              </tr>
-              <tr>
-                <td>Persistent <code>/api/v1/ws</code> Sync</td>
-                <td>Single RBAC-scoped WebSocket pushes immediate snapshots on connect and cluster mutations across sandboxes, workers, pools, templates, images, port forwards, and events.</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-
-        <div class="code-block">
-          <div class="code-header"><span>configure scheduler policy, cap node resources, and migrate a sandbox</span><button class="copy-btn" type="button">Copy</button></div>
-          <pre><code># Switch cluster load balancer to spread with 1.5x soft / 2.0x hard CPU overcommit
-curl -fsS -X PUT http://127.0.0.1:18080/api/v1/scheduler/policy \
-  -H "Authorization: Bearer $COMPUTE_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "strategy": "spread",
-    "cpu_soft_overcommit_ratio": 1.5,
-    "cpu_hard_overcommit_ratio": 2.0,
-    "memory_hard_guarantee": true,
-    "idle_ram_snapshot_enabled": true,
-    "disk_hard_enforcement": true
-  }'
-
-# Cap allocation limits on a worker node
-curl -fsS -X PATCH http://127.0.0.1:18080/api/v1/workers/gpu-node-01 \
-  -H "Authorization: Bearer $COMPUTE_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"allocated_vcpus": 12, "allocated_mem_mb": 24576, "allocated_disk_mb": 153600}'
-
-# Migrate a sandbox's disk to another worker or pool (running sandboxes pre-copy online, stop for delta sync, and restart)
-curl -fsS -X POST http://127.0.0.1:18080/api/v1/vms/dev-api/migrate \
-  -H "Authorization: Bearer $COMPUTE_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"target_pool_id": "gpu-pool"}'
-
-# Evacuate all sandboxes off a worker node and cordon it
-curl -fsS -X POST http://127.0.0.1:18080/api/v1/workers/worker-01/migrate \
-  -H "Authorization: Bearer $COMPUTE_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"cordon_source": true}'</code></pre>
-        </div>
-      </section>
-
-      <!-- 10. Serving apps from sandboxes -->
-      <section id="serving" class="doc-section" data-keywords="serve expose publish port ingress subdomain localhost wildcard tls tailnet origin redirect spa cookies websocket private token public_url">
-        <div class="section-head">
-          <span class="section-id">10</span>
-          <h2>Serving Apps at Their Own Origin</h2>
-        </div>
-        <p>
-          Every published guest port gets a dedicated origin instead of a path prefix. The app sees
-          <code>/</code> as its root, so redirects, <code>history.pushState</code>, absolute asset imports,
-          cookies and service workers behave exactly as they do when the app runs locally. No HTML or
-          JavaScript rewriting is involved.
-        </p>
-
-        <div class="code-block">
-          <div class="code-header"><span>publish a port and inspect its origin</span><button class="copy-btn" type="button">Copy</button></div>
-          <pre><code># Public: anyone with the URL can reach the app
-compute expose web 8080
-# -> http://web-8080.localhost:18080/            (loopback daemon, no DNS needed)
-
-# Private: owning tenant session or short-lived token
-compute expose web 8080 --private
-
-# Preferred label (made globally unique)
-compute expose web 8080 --subdomain my-app
-
-compute ports web
-compute unexpose web 8080</code></pre>
-        </div>
-
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr><th>Mode</th><th>URL shape</th><th>Selected when</th></tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td>Subdomain</td>
-                <td><code>https://&lt;slug&gt;.&lt;serve-domain&gt;/</code></td>
-                <td><code>COMPUTE_SERVE_DOMAIN</code> is set, or the API binds loopback (domain defaults to <code>localhost</code>). Requires a wildcard DNS record and wildcard certificate for public domains.</td>
-              </tr>
-              <tr>
-                <td>Port</td>
-                <td><code>https://&lt;daemon-host&gt;:&lt;serve-port&gt;/</code></td>
-                <td><code>COMPUTE_PUBLIC_URL</code> points at a non-loopback host, or the API binds a non-loopback address without a serve domain. Listeners are allocated from <code>COMPUTE_SERVE_PORT_START..COMPUTE_SERVE_PORT_END</code>.</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-
-        <div class="note-box">
-          <div class="note-label">Wildcard DNS + TLS for public subdomains</div>
-          Point <code>*.serves.example.com</code> at the daemon and set
-          <code>COMPUTE_SERVE_DOMAIN=serves.example.com</code>. Terminate TLS either at the daemon
-          (<code>COMPUTE_SERVE_TLS_CERT_FILE</code> / <code>COMPUTE_SERVE_TLS_KEY_FILE</code>) or in front of it
-          (Caddy/nginx wildcard). For a tailnet or bare public IP, use port mode: map each allocated port with
-          <code>tailscale serve --bg --tcp=&lt;port&gt; tcp://127.0.0.1:&lt;port&gt;</code> (tailnet-only HTTP) or
-          <code>--https=8443</code> (Tailscale can terminate HTTPS only on 443/8443/10000). Port-mode URLs use
-          <code>http://</code> unless <code>COMPUTE_SERVE_TLS_*</code> is configured.
-        </div>
-
-        <p>
-          <strong>Access control.</strong> A <code>public</code> exposure bypasses tenant authentication.
-          A <code>private</code> exposure accepts the daemon session/bearer credentials, or a short-lived
-          HMAC token minted by <code>POST /api/v1/sandboxes/&lt;id&gt;/serve-token</code>. Browsers are bounced through
-          <code>GET /api/v1/serve/authorize</code>, which exchanges the daemon session for a
-          <code>compute_serve</code> cookie scoped to the serve origin. Tokens are signed with
-          <code>COMPUTE_SERVE_TOKEN_KEY</code> (or a key derived from <code>COMPUTE_ADMIN_SECRET</code>).
-        </p>
-
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr><th>Environment</th><th>Default</th><th>Behavior</th></tr>
-            </thead>
-            <tbody>
-              <tr><td><code>COMPUTE_PUBLIC_URL</code></td><td>&mdash;</td><td>Externally reachable daemon base URL used in port-mode serve URLs and advertised on <code>/api/v1/version</code>.</td></tr>
-              <tr><td><code>COMPUTE_SERVE_DOMAIN</code></td><td>&mdash;</td><td>Enables subdomain mode: <code>&lt;slug&gt;.&lt;serve-domain&gt;</code>.</td></tr>
-              <tr><td><code>COMPUTE_SERVE_BIND</code></td><td><code>127.0.0.1</code></td><td>Bind address for port-mode listeners; use <code>0.0.0.0</code> for direct public exposure.</td></tr>
-              <tr><td><code>COMPUTE_SERVE_PORT_START</code> / <code>_END</code></td><td><code>18400</code> / <code>18500</code></td><td>Inclusive port range for port-mode serve listeners.</td></tr>
-              <tr><td><code>COMPUTE_SERVE_TLS_CERT_FILE</code> / <code>_KEY_FILE</code></td><td>&mdash;</td><td>Optional TLS for port-mode listeners (falls back to the API listener's certificate).</td></tr>
-              <tr><td><code>COMPUTE_SERVE_TOKEN_KEY</code></td><td>&mdash;</td><td>HMAC key for private-serve tokens. Empty derives from <code>COMPUTE_ADMIN_SECRET</code>, else a random per-process key.</td></tr>
-            </tbody>
-          </table>
-        </div>
-
-        <div class="note-box warn">
-          <div class="note-label">Port mode and cookies</div>
-          Distinct ports are distinct origins for storage, service workers and CORS, but browsers scope cookies by
-          host, not port. Use subdomain mode when apps must not share cookies. Apps that hard-code an absolute
-          base URL at build time still need their own base-URL configuration.
-        </div>
-      </section>
-
-      <!-- 11. Networking, DNS & SSH -->
-      <section id="networking-dns-ssh" class="doc-section" data-keywords="network bridge mft3br0 mftap nat dns ssh port forward ingress nftables tailscale">
-        <div class="section-head">
-          <span class="section-id">11</span>
-          <h2>Networking, DNS &amp; SSH Routing</h2>
-        </div>
-        <p>
-          By default (<code>COMPUTE_NETWORK_MODE=nat</code>), <code>computed</code> creates Linux bridge <code>mft3br0</code>
-          (<code>172.16.0.1/16</code>, subnet <code>172.16.0.0/16</code>), attaches per-sandbox TAP interfaces (<code>mftap-*</code>),
-          and configures masquerade/forwarding rules without modifying the host's default route.
-        </p>
-
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Mode / Mechanism</th>
-                <th>Behavior</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td><code>network_isolation=account</code></td>
-                <td>Default. Sandboxes belonging to the same account can reach one another across <code>mft3br0</code>.</td>
-              </tr>
-              <tr>
-                <td><code>network_isolation=isolated</code></td>
-                <td>Installs atomic per-TAP <code>nftables</code> isolation dropping east-west traffic to sibling sandboxes while retaining gateway egress.</td>
-              </tr>
-              <tr>
-                <td>DNS Responder (<code>:53</code>)</td>
-                <td>When <code>COMPUTE_DNS_ENABLED=true</code> and <code>COMPUTE_DNS_BASE_DOMAIN</code> (or <code>COMPUTE_DOMAIN</code> in Compose) is set, resolves <code>&lt;sandbox&gt;.&lt;user&gt;.&lt;zone&gt;</code> (tailnet IP first, guest IP fallback) plus apex/<code>api</code>/<code>gui</code>/<code>www</code>.</td>
-              </tr>
-              <tr>
-                <td>HTTP Edge (<code>:80</code>) &amp; Port Exposures</td>
-                <td>Routes wildcard hostnames to sandboxes. Published ports use their own origin (subdomain or dedicated port) instead of a shared path prefix; see <a href="#serving">Serving Apps</a>, <a href="https://github.com/Rashid2G/compute/blob/main/docs/dns-ssh.md" target="_blank" rel="noopener noreferrer">docs/dns-ssh.md</a> and <a href="https://github.com/Rashid2G/compute/blob/main/docs/domain-options.md" target="_blank" rel="noopener noreferrer">docs/domain-options.md</a>.</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </section>
-
-      <!-- 12. CLI Reference -->
-      <section id="cli-reference" class="doc-section" data-keywords="cli reference commands flags compute sandbox template job auth keys worker pool scp url serve expose">
-        <div class="section-head">
-          <span class="section-id">12</span>
-          <h2>CLI Reference (<code>compute</code>)</h2>
-        </div>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Command Group</th>
-                <th>Subcommands &amp; Key Flags</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td><code>compute auth</code></td>
-                <td><code>login --username &lt;user&gt;</code>, <code>whoami</code>, <code>keys create|list|revoke</code> for scoped <code>cmp_</code> tokens.</td>
-              </tr>
-              <tr>
-                <td><code>compute sandbox</code></td>
-                <td><code>list</code>, <code>create --name --tier|--vcpus --memory --disk --image --template --command &lt;cmd&gt; --ssh-key &lt;name|path&gt; --ssh-password --isolated --protected --start</code>, <code>start</code>, <code>stop</code>, <code>delete</code>, <code>info</code>.</td>
-              </tr>
-              <tr>
-                <td><code>compute exec</code></td>
-                <td><code>[user@]&lt;target&gt; [--] &lt;command...&gt;</code>: executes command inside sandbox with real-time streaming feedback, exit codes, and durations (flags: <code>--no-stream</code>, <code>--json</code>, <code>--timeout</code>, <code>--user</code>). Also accessible via <code>compute sandbox exec</code>.</td>
-              </tr>
-              <tr>
-                <td><code>compute sandbox save-state|resume</code></td>
-                <td>Checkpoints live Firecracker memory/CPU state to disk (<code>save-state</code>) and restores execution (<code>resume</code>).</td>
-              </tr>
-              <tr>
-                <td><code>compute sandbox ssh|exec|file|cp|process</code></td>
-                <td><code>ssh [user@]&lt;target&gt;</code>, <code>exec [--no-stream|--json|--timeout] [user@]&lt;target&gt; -- &lt;cmd...&gt;</code>, <code>file read|write|list|mkdir|remove</code>, <code>process list|start|kill</code>.</td>
-              </tr>
-              <tr>
-                <td><code>compute scp</code> / <code>compute url</code></td>
-                <td><code>scp [-r] &lt;src&gt; &lt;dst&gt;</code> using <code>&lt;sandbox&gt;:&lt;path&gt;</code>; <code>url [--port &lt;n&gt;] [--json] &lt;sandbox&gt;</code>.</td>
-              </tr>
-              <tr>
-                <td><code>compute expose|ports|unexpose</code></td>
-                <td><code>expose [--private] [--subdomain &lt;label&gt;] &lt;sandbox&gt; &lt;guest-port&gt;</code> publishes the port at its own origin; <code>ports &lt;sandbox&gt;</code> lists the absolute serve URLs; <code>unexpose &lt;sandbox&gt; &lt;guest-port&gt;</code> removes the exposure and closes its listener.</td>
-              </tr>
-              <tr>
-                <td><code>compute template</code></td>
-                <td><code>list</code>, <code>create &lt;name&gt; --vm &lt;sandbox&gt; [--desc]</code>, <code>launch &lt;name&gt; [--name] [--tier] [--isolated]</code>, <code>inspect</code>, <code>delete</code>.</td>
-              </tr>
-              <tr>
-                <td><code>compute image</code></td>
-                <td><code>list</code>, <code>build --name &lt;name&gt; [--base &lt;image&gt;] [--packages a,b] [--command &lt;cmd&gt;] [--size &lt;MiB&gt;] [--desc &lt;text&gt;]</code>, <code>inspect</code>, <code>delete</code>.</td>
-              </tr>
-              <tr>
-                <td><code>compute job</code> / <code>worker</code> / <code>pool</code></td>
-                <td><code>job run [--image --pool --vcpus --mem --files --cwd] -- &lt;cmd&gt;</code>, <code>node invite [--wait --tailscale]</code>, <code>worker cordon|drain|delete</code>, <code>pool create|list|delete</code>.</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </section>
-
-      <!-- 13. REST & WebSocket API Reference -->
-      <section id="rest-api" class="doc-section" data-keywords="rest api endpoints http json vms sandboxes clone save-state resume migrate bulk-delete bulk-action scheduler policy workers pools ws websocket serve expose token">
-        <div class="section-head">
-          <span class="section-id">13</span>
-          <h2>REST &amp; WebSocket API Reference (<code>/api/v1</code>)</h2>
-        </div>
-        <p>
-          Control-plane routes serve JSON under <code>/api/v1</code>. Authenticate using the <code>compute_session</code> HttpOnly cookie
-          or <code>Authorization: Bearer cmp_...</code>. Both <code>/api/v1/vms/*</code> and <code>/api/v1/sandboxes/*</code> address sandboxes.
-        </p>
-
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Method</th>
-                <th>Path</th>
-                <th>Behavior</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td><span class="method-badge method-get">GET</span></td>
-                <td><code>/api/v1/health</code> &middot; <code>/api/v1/ready</code></td>
-                <td>Public liveness probe (<code>health</code>) and full KVM/Firecracker/image/bridge readiness report (<code>ready</code>).</td>
-              </tr>
-              <tr>
-                <td><span class="method-badge method-get">GET</span> / <span class="method-badge method-post">POST</span></td>
-                <td><code>/api/v1/auth/status</code> &middot; <code>/api/v1/auth/login</code></td>
-                <td>Query auth/signup policy; exchange credentials for session cookie and bearer token.</td>
-              </tr>
-              <tr>
-                <td><span class="method-badge method-post">POST</span></td>
-                <td><code>/api/v1/auth/signup</code></td>
-                <td>Self-register when <code>COMPUTE_SIGNUP_ENABLED=true</code>; otherwise returns <code>403 signup_disabled</code>.</td>
-              </tr>
-              <tr>
-                <td><span class="method-badge method-get">GET</span> / <span class="method-badge method-post">POST</span> / <span class="method-badge method-delete">DELETE</span></td>
-                <td><code>/api/v1/users</code> &middot; <code>/api/v1/users/{id}</code></td>
-                <td>Admin-only user listing, provisioning, and deletion (protects bootstrap admin and caller).</td>
-              </tr>
-              <tr>
-                <td><span class="method-badge method-get">GET</span> / <span class="method-badge method-post">POST</span> / <span class="method-badge method-patch">PATCH</span> / <span class="method-badge method-delete">DELETE</span></td>
-                <td><code>/api/v1/vms</code> &middot; <code>/api/v1/vms/{id}</code></td>
-                <td>List, create (optional <code>pool_id</code> / <code>worker_id</code> placement), inspect, patch, or delete microVM sandboxes (returns HTTP <code>429</code> <code>ResourceLimitError</code> if node limits exceeded).</td>
-              </tr>
-              <tr>
-                <td><span class="method-badge method-post">POST</span></td>
-                <td><code>/api/v1/vms/{id}/run</code> &middot; <code>/stop</code> &middot; <code>/exec</code></td>
-                <td>Boot microVM, stop microVM, or execute shell command with real-time streaming output (also available at <code>/api/v1/sandboxes/{id}/exec</code>).</td>
-              </tr>
-              <tr>
-                <td><span class="method-badge method-post">POST</span></td>
-                <td><code>/api/v1/vms/{id}/clone</code></td>
-                <td>Clone sandbox disk with overrides (<code>name</code>, <code>vcpus</code>, <code>memory_mb</code>, <code>disk_gb</code>, <code>network_isolated</code>, <code>auto_start</code>).</td>
-              </tr>
-              <tr>
-                <td><span class="method-badge method-post">POST</span></td>
-                <td><code>/api/v1/vms/{id}/save-state</code> &middot; <code>/resume</code></td>
-                <td>Serialize running Firecracker vCPU/memory state to SSD or resume from saved state.</td>
-              </tr>
-              <tr>
-                <td><span class="method-badge method-post">POST</span></td>
-                <td><code>/api/v1/vms/{id}/migrate</code></td>
-                <td>Migrate a sandbox disk to <code>target_worker_id</code> or <code>target_pool_id</code> (running sandboxes pre-copy online, stop briefly for final delta sync, and start on target unless <code>start: false</code>).</td>
-              </tr>
-              <tr>
-                <td><span class="method-badge method-post">POST</span></td>
-                <td><code>/api/v1/vms/bulk-create</code> &middot; <code>/bulk-clone</code> &middot; <code>/bulk-delete</code> &middot; <code>/bulk-action</code></td>
-                <td>Single-request bulk create, clone, delete, or lifecycle action (<code>start</code>, <code>stop</code>, <code>restart</code>, <code>save-state</code>, <code>resume</code>, <code>protect</code>, <code>unprotect</code>, <code>delete</code>). Send <code>"async": true</code> to queue durably and resolve via <code>GET /api/v1/tasks/{id}</code>.</td>
-              </tr>
-              <tr>
-                <td><span class="method-badge method-get">GET</span> / <span class="method-badge method-post">POST</span> / <span class="method-badge method-delete">DELETE</span></td>
-                <td><code>/api/v1/templates</code> &middot; <code>/api/v1/templates/{id}</code> &middot; <code>/launch</code></td>
-                <td>List, create from <code>vm_id</code>, inspect, delete, or launch new sandboxes from reusable disk templates.</td>
-              </tr>
-              <tr>
-                <td><span class="method-badge method-get">GET</span> / <span class="method-badge method-patch">PATCH</span></td>
-                <td><code>/api/v1/workers</code> &middot; <code>/api/v1/workers/{id}</code></td>
-                <td>List workers or update node <code>allocated_vcpus</code>, <code>allocated_mem_mb</code>, <code>allocated_disk_mb</code>, <code>pool_id</code>, <code>labels</code>, and <code>status</code>.</td>
-              </tr>
-              <tr>
-                <td><span class="method-badge method-post">POST</span></td>
-                <td><code>/api/v1/workers/{id}/migrate</code></td>
-                <td>Migrate all sandbox disks off a worker node (optionally cordoning source with <code>cordon_source</code>).</td>
-              </tr>
-              <tr>
-                <td><span class="method-badge method-post">POST</span></td>
-                <td><code>/api/v1/pools/{id}/migrate</code></td>
-                <td>Migrate pool sandboxes (capacity-preflighted across target workers) and optionally workers (<code>migrate_workers</code>).</td>
-              </tr>
-              <tr>
-                <td><span class="method-badge method-get">GET</span> / <span class="method-badge method-patch">PUT</span></td>
-                <td><code>/api/v1/scheduler/policy</code></td>
-                <td>Read or update cluster load balancer strategy (<code>least_loaded</code>, <code>round_robin</code>, <code>bin_pack</code>, <code>spread</code>), CPU overcommit ratios, RAM/idle SSD rules, and disk limits.</td>
-              </tr>
-              <tr>
-                <td><span class="method-badge method-post">POST</span> / <span class="method-badge method-delete">DELETE</span></td>
-                <td><code>/api/v1/sandboxes/{id}/expose</code> &middot; <code>/ports/{port}</code></td>
-                <td>Publish or remove a guest port. Responses include the absolute <code>public_url</code> for the exposure's own origin.</td>
-              </tr>
-              <tr>
-                <td><span class="method-badge method-post">POST</span></td>
-                <td><code>/api/v1/sandboxes/{id}/serve-token</code></td>
-                <td>Mint a short-lived URL for a private exposure (<code>{"guest_port":8080}</code>).</td>
-              </tr>
-              <tr>
-                <td><span class="method-badge method-get">GET</span></td>
-                <td><code>/api/v1/serve/authorize</code></td>
-                <td>Browser auth hop for private serves: exchanges the daemon session for a serve-scoped token.</td>
-              </tr>
-              <tr>
-                <td><span class="method-badge method-get">WS</span></td>
-                <td><code>/api/v1/ws</code></td>
-                <td>Persistent RBAC-scoped WebSocket streaming real-time cluster state snapshots to the Web Dashboard and live clients.</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </section>
-
-      <!-- 14. SDKs -->
-      <section id="sdks" class="doc-section" data-keywords="sdk python typescript javascript client programmatic commands files process serve expose">
-        <div class="section-head">
-          <span class="section-id">14</span>
-          <h2>TypeScript &amp; Python SDKs</h2>
-        </div>
-        <p>
-          First-party SDKs in <code>sdk/typescript</code> and <code>sdk/python</code> wrap sandbox creation,
-          <code>commands.run</code>, <code>files</code> (<code>read</code>/<code>write</code>/<code>list</code>/<code>mkdir</code>/<code>remove</code>),
-          <code>process</code> management, and cleanup context managers.
-        </p>
-
-        <div class="tab-group" data-tabs>
-          <div class="tab-bar" role="tablist" aria-label="SDK Language">
-            <button class="tab-btn active" type="button" role="tab" aria-selected="true" data-tab-target="ts">TypeScript</button>
-            <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab-target="py">Python</button>
+          <div class="code-header">
+            <span>1. Create a join token on the control plane</span>
+            <button class="copy-btn" type="button">Copy</button>
           </div>
-
-          <div class="tab-panel active" data-tab-panel="ts">
-            <div class="code-block">
-              <div class="code-header"><span>sdk/typescript &mdash; create, write file, run command, kill</span><button class="copy-btn" type="button">Copy</button></div>
-              <pre><code>import { Sandbox } from "@compute/sdk";
-
-const sbx = await Sandbox.create({
-  host: "http://127.0.0.1:18080",
-  apiKey: process.env.COMPUTE_API_KEY,
-  name: "agent-runner",
-  vcpus: 2,
-  memoryMb: 2048,
-});
-
-await sbx.files.write("/workspace/hello.txt", "hello microvm\n");
-const res = await sbx.commands.run("cat /workspace/hello.txt && uname -r");
-console.log(res.stdout, res.exitCode, res.durationMs);
-await sbx.kill();</code></pre>
-            </div>
+          <pre><code>compute cluster token create --pool default</code></pre>
+        </div>
+        <div class="code-block">
+          <div class="code-header">
+            <span>2. Join a worker via self-hosted installer (SHA-256 verified)</span>
+            <button class="copy-btn" type="button">Copy</button>
           </div>
-
-          <div class="tab-panel" data-tab-panel="py">
-            <div class="code-block">
-              <div class="code-header"><span>sdk/python &mdash; context-managed sandbox lifecycle</span><button class="copy-btn" type="button">Copy</button></div>
-              <pre><code>import os
-from compute import Sandbox
-
-with Sandbox.create(
-    host="http://127.0.0.1:18080",
-    api_key=os.environ.get("COMPUTE_API_KEY"),
-    name="py-runner",
-    vcpus=2,
-    memory_mb=2048,
-) as sbx:
-    sbx.files.write("/workspace/script.py", "print(6 * 7)\n")
-    res = sbx.commands.run("python3 /workspace/script.py")
-    print(res.stdout.strip())</code></pre>
-            </div>
+          <pre><code>curl -fsSL http://&lt;control-plane&gt;:8080/api/v1/join/install.sh \
+  | sudo COMPUTE_NODE_TOKEN="&lt;token&gt;" bash -s -- \
+      --role worker \
+      --server http://&lt;control-plane&gt;:8080</code></pre>
+        </div>
+        <div class="code-block">
+          <div class="code-header">
+            <span>Or join using an existing compute binary</span>
+            <button class="copy-btn" type="button">Copy</button>
           </div>
+          <pre><code>sudo compute cluster join http://&lt;control-plane&gt;:8080 --token "&lt;token&gt;"</code></pre>
+        </div>
+        <p>
+          The installer pulls binaries from the control plane's read-only mirror (<code>/api/v1/downloads/{filename}</code>),
+          verifies <code>.sha256</code> checksums, configures <code>/etc/compute/worker.env</code> (mode <code>0600</code>),
+          and starts <code>compute-worker.service</code>. Intermittent laptops are handled cleanly via 5-second
+          <code>NodeLease</code> renewals, <code>Watch(since_rv)</code> replay on reconnect, and WireGuard endpoint roaming.
+          See <a href="https://github.com/Rashid2G/compute/blob/main/docs/multi-node.md" target="_blank" rel="noopener noreferrer">docs/multi-node.md</a>.
+        </p>
+      </section>
+
+      <!-- 08. SCHEDULER & MIGRATION -->
+      <section id="scheduler-migration" class="doc-section" data-keywords="scheduler capacity ledger allocatable allocated drr fair queue migration cross-node delta transfer">
+        <div class="section-header">
+          <span class="section-num">08</span>
+          <h2>Scheduler &amp; Cross-Node Migration</h2>
+        </div>
+        <p>
+          The unified scheduler computes <code>Allocatable = Capacity - SystemReserved</code> (disk probed on
+          <code>state_dir</code> via <code>Statfs</code>) and tracks <code>Allocated</code> strictly from committed
+          <code>Binding</code>s in SQLite. A per-tenant Deficit Round-Robin (DRR) fair queue prevents cross-tenant
+          starvation during bulk bursts.
+        </p>
+        <div class="code-block">
+          <div class="code-header">
+            <span>Declarative cross-node migration</span>
+            <button class="copy-btn" type="button">Copy</button>
+          </div>
+          <pre><code>compute migration create --sandbox &lt;sandbox-id&gt; --target-node &lt;node-id&gt;
+compute migration list</code></pre>
         </div>
       </section>
 
-      <footer class="doc-footer">
-        <span>Compute v0.1.0 &middot; MIT License</span>
-        <div class="doc-footer-links">
+      <!-- 09. NETWORKING, NFTABLES & INGRESS -->
+      <section id="networking-ingress" class="doc-section" data-keywords="networking cni netlink cmpbr cmptap cmpveth nftables compute_cni compute_cni_l2 anti-spoof imds 169.254.169.254 rfc1918 wireguard wg-compute 51820 ingress edge dns tailscale serve port forward zero iptables">
+        <div class="section-header">
+          <span class="section-num">09</span>
+          <h2>Netlink CNI, Atomic <code>nftables</code> &amp; Ingress</h2>
+        </div>
+        <p>
+          <code>internal/cni</code> manages bridges (<code>cmpbr-&lt;vni&gt;</code>), VM TAPs (<code>cmptap-*</code>),
+          and container veths (<code>cmpveth-*</code>) via pure Linux netlink and applies firewall/NAT policy in a
+          single atomic <code>nftables</code> transaction—<strong>zero <code>iptables</code></strong>:
+        </p>
+        <ul>
+          <li><code>table inet compute_cni</code>: L3/L4 filtering, IMDS (<code>169.254.169.254/32</code>) &amp; RFC1918 egress block, no-internet mode, NAT masquerade, DNAT port forwards, and WireGuard TCP MSS clamp (<code>1380</code>).</li>
+          <li><code>table bridge compute_cni_l2</code>: MAC/IP/ARP anti-spoofing, rogue DHCP drop, IPv6 drop, and L2 peer isolation.</li>
+          <li><strong>WireGuard Mesh (<code>wg-compute</code>)</strong>: UDP <code>51820</code>, MTU <code>1420</code>, <code>25s</code> keepalive, pure-Go Curve25519 keys, and endpoint roaming for laptops.</li>
+          <li><strong>Scoped Per-Bridge DNS</strong>: Binds strictly to <code>&lt;gateway-ip&gt;:53</code>—no wildcard <code>:53</code> collision with Edge DNS.</li>
+          <li><strong>Exposure</strong>: L7 <code>IngressRoute</code> (<code>compute ingress</code>), optional Edge DNS (<code>COMPUTE_DNS_ENABLED</code>), Tailscale Serve, and L4 DNAT (<code>compute port</code>).</li>
+        </ul>
+        <p>
+          See <a href="https://github.com/Rashid2G/compute/blob/main/docs/networking-and-ingress.md" target="_blank" rel="noopener noreferrer">docs/networking-and-ingress.md</a>,
+          <a href="https://github.com/Rashid2G/compute/blob/main/docs/dns-ssh.md" target="_blank" rel="noopener noreferrer">docs/dns-ssh.md</a>,
+          and <a href="https://github.com/Rashid2G/compute/blob/main/docs/domain-options.md" target="_blank" rel="noopener noreferrer">docs/domain-options.md</a>.
+        </p>
+      </section>
+
+      <!-- 10. WEB DASHBOARD -->
+      <section id="web-gui" class="doc-section" data-keywords="web gui dashboard embedded :8080 watch live sync sandboxes nodes networks volumes jobs artifacts ingress access">
+        <div class="section-header">
+          <span class="section-num">10</span>
+          <h2>Embedded Web Dashboard (<code>:8080</code>)</h2>
+        </div>
+        <p>
+          As a plus on top of the CLI, <code>computed</code> serves an embedded React dashboard directly at
+          <code>http://&lt;control-plane&gt;:8080/</code> backed by live WebSocket state sync (<code>/api/v1/watch</code>):
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Page</th><th>Capabilities</th></tr></thead>
+            <tbody>
+              <tr><td><strong>Sandboxes</strong></td><td>Runtime cards, bulk create/actions, Conditions timeline drawer, Quick Exec runner, interactive PTY Console with resize frames.</td></tr>
+              <tr><td><strong>Nodes</strong></td><td>Allocatable/Allocated capacity bars, cordon/uncordon, and Join Token dialog with copyable worker join commands.</td></tr>
+              <tr><td><strong>Networks / Volumes / Jobs / Artifacts / Ingress / Access</strong></td><td>Full declarative management for every cluster resource, users, tenants, API keys, and audit events.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>
+          See <a href="https://github.com/Rashid2G/compute/blob/main/docs/web-gui.md" target="_blank" rel="noopener noreferrer">docs/web-gui.md</a>.
+        </p>
+      </section>
+
+      <!-- 11. CLI REFERENCE -->
+      <section id="cli-reference" class="doc-section" data-keywords="cli reference compute cluster sandbox node network volume job artifact migration ingress port">
+        <div class="section-header">
+          <span class="section-num">11</span>
+          <h2>CLI Reference</h2>
+        </div>
+        <div class="code-block">
+          <div class="code-header">
+            <span>Core command groups</span>
+            <button class="copy-btn" type="button">Copy</button>
+          </div>
+          <pre><code>compute cluster &lt;init|join|doctor|images|token|reset&gt;
+compute node &lt;list|get|cordon|uncordon|delete&gt;
+compute sandbox &lt;create|list|get|start|stop|pause|resume|hibernate|exec|console|delete&gt;
+compute network &lt;create|list|get|delete&gt;
+compute volume &lt;create|list|get|resize|attach|detach|snapshot|delete&gt;
+compute job &lt;create|list|get|delete&gt;
+compute artifact &lt;list|get|delete&gt;
+compute migration &lt;create|list|get|delete&gt;
+compute ingress &lt;create|list|delete&gt;
+compute port &lt;create|list|delete&gt;</code></pre>
+        </div>
+        <p>
+          See <a href="https://github.com/Rashid2G/compute/blob/main/docs/cli-reference.md" target="_blank" rel="noopener noreferrer">docs/cli-reference.md</a>.
+        </p>
+      </section>
+
+      <!-- 12. REST & WEBSOCKET API -->
+      <section id="rest-api" class="doc-section" data-keywords="rest api websocket endpoints /api/v1/health /api/v1/ready /api/v1/watch /api/v1/nodelink /api/v1/join/install.sh /api/v1/downloads sandboxes nodes node-tokens networks volumes artifacts migrations ingress port-forwards">
+        <div class="section-header">
+          <span class="section-num">12</span>
+          <h2>REST &amp; WebSocket API</h2>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Group</th><th>Key Endpoints</th></tr></thead>
+            <tbody>
+              <tr><td>Public &amp; Bootstrap</td><td><code>GET /api/v1/health</code>, <code>/ready</code>, <code>/version</code>, <code>/metrics</code>, <code>POST /api/v1/auth/login</code>, <code>GET /api/v1/join/install.sh</code>, <code>GET /api/v1/downloads/{filename}</code></td></tr>
+              <tr><td>Nodes &amp; Tokens</td><td><code>GET/PATCH/DELETE /api/v1/nodes/{id}</code>, <code>GET/POST /api/v1/node-tokens</code>, <code>DELETE /api/v1/node-tokens/{id}</code></td></tr>
+              <tr><td>Sandboxes</td><td><code>/api/v1/sandboxes</code>, <code>/bulk</code>, <code>/bulk-action</code>, <code>/{id}/start|stop|pause|resume|hibernate|exec</code>, <code>GET /{id}/console</code> (WS)</td></tr>
+              <tr><td>Resources</td><td><code>/api/v1/jobs</code>, <code>/networks</code>, <code>/volumes</code> (+ <code>/resize</code>, <code>/snapshots</code>, <code>/attach</code>, <code>/detach</code>), <code>/artifacts</code> (+ <code>/blobs/</code>), <code>/migrations</code>, <code>/ingress</code>, <code>/port-forwards</code></td></tr>
+              <tr><td>Streams</td><td><code>GET /api/v1/watch</code> (WebSocket event stream), <code>/api/v1/nodelink</code> (<code>yamux</code>-over-WS worker hub)</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>
+          Full endpoint catalog: <a href="https://github.com/Rashid2G/compute/blob/main/docs/api-reference.md" target="_blank" rel="noopener noreferrer">docs/api-reference.md</a>.
+        </p>
+      </section>
+
+      <!-- 13. SECURITY & DOCTOR -->
+      <section id="security-doctor" class="doc-section" data-keywords="security doctor legacy_iptables janitor HostJanitor selinux firewalld secure_path podman pquota vhost_vsock wsl2">
+        <div class="section-header">
+          <span class="section-num">13</span>
+          <h2>Security, Doctor &amp; <code>HostJanitor</code></h2>
+        </div>
+        <ul>
+          <li><code>compute cluster doctor</code> validates OS, arch, runtimes, KVM, Firecracker, QEMU + <code>qemu-img</code>, Podman, <code>compute-agent</code>, VM base images, <code>vhost_vsock</code>, XFS <code>pquota</code>, <code>ip_forward</code>, cgroup v2, <code>nftables</code>, WireGuard, disk space, and stale <code>legacy_iptables</code> rules.</li>
+          <li><code>HostJanitor</code> cleans orphaned <code>cmptap-</code>, <code>cmpveth-</code>, and <code>cmpbr-</code> interfaces, cgroup scopes, and expired staging dirs while strictly protecting <code>docker</code>, <code>br-</code>, <code>tailscale</code>, <code>wg-compute</code>, and host NICs.</li>
+        </ul>
+        <p>
+          Full check-by-check remediation and distro notes:
+          <a href="https://github.com/Rashid2G/compute/blob/main/docs/security-and-troubleshooting.md" target="_blank" rel="noopener noreferrer">docs/security-and-troubleshooting.md</a>.
+        </p>
+      </section>
+
+      <!-- 14. GUIDES -->
+      <section id="guides" class="doc-section" data-keywords="guides documentation markdown multi-node networking storage configuration web-gui api-reference security troubleshooting dns ssh domain">
+        <div class="section-header">
+          <span class="section-num">14</span>
+          <h2>Documentation Guides</h2>
+        </div>
+        <div class="footer-links">
+          <a href="https://github.com/Rashid2G/compute/blob/main/docs/architecture.md" target="_blank" rel="noopener noreferrer">architecture.md</a>
           <a href="https://github.com/Rashid2G/compute/blob/main/docs/install.md" target="_blank" rel="noopener noreferrer">install.md</a>
+          <a href="https://github.com/Rashid2G/compute/blob/main/docs/cli-reference.md" target="_blank" rel="noopener noreferrer">cli-reference.md</a>
+          <a href="https://github.com/Rashid2G/compute/blob/main/docs/runtimes.md" target="_blank" rel="noopener noreferrer">runtimes.md</a>
+          <a href="https://github.com/Rashid2G/compute/blob/main/docs/multi-node.md" target="_blank" rel="noopener noreferrer">multi-node.md</a>
+          <a href="https://github.com/Rashid2G/compute/blob/main/docs/networking-and-ingress.md" target="_blank" rel="noopener noreferrer">networking-and-ingress.md</a>
+          <a href="https://github.com/Rashid2G/compute/blob/main/docs/storage-and-artifacts.md" target="_blank" rel="noopener noreferrer">storage-and-artifacts.md</a>
           <a href="https://github.com/Rashid2G/compute/blob/main/docs/configuration.md" target="_blank" rel="noopener noreferrer">configuration.md</a>
+          <a href="https://github.com/Rashid2G/compute/blob/main/docs/web-gui.md" target="_blank" rel="noopener noreferrer">web-gui.md</a>
+          <a href="https://github.com/Rashid2G/compute/blob/main/docs/api-reference.md" target="_blank" rel="noopener noreferrer">api-reference.md</a>
+          <a href="https://github.com/Rashid2G/compute/blob/main/docs/security-and-troubleshooting.md" target="_blank" rel="noopener noreferrer">security-and-troubleshooting.md</a>
           <a href="https://github.com/Rashid2G/compute/blob/main/docs/dns-ssh.md" target="_blank" rel="noopener noreferrer">dns-ssh.md</a>
           <a href="https://github.com/Rashid2G/compute/blob/main/docs/domain-options.md" target="_blank" rel="noopener noreferrer">domain-options.md</a>
         </div>
-      </footer>
+      </section>
     </main>
   </div>
 

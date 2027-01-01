@@ -50,7 +50,7 @@ build-ui: web-deps ## Build React/Vite Web UI into internal/gui/assets
 
 build-all: build-ui build ## Build Web UI assets and all Go binaries
 
-dev: build ## Build and run computed locally on 127.0.0.1:18080 (no host mutation)
+dev: build ## Build and run computed locally on 127.0.0.1:8080 (no host mutation)
 	@set -e; \
 	if [ -f .env ]; then \
 		echo "Loading environment from $(CURDIR)/.env"; \
@@ -58,7 +58,7 @@ dev: build ## Build and run computed locally on 127.0.0.1:18080 (no host mutatio
 	else \
 		echo "No env file found at $(CURDIR)/.env; using environment / default admin password"; \
 	fi; \
-	COMPUTE_ADMIN_PASSWORD="$${COMPUTE_ADMIN_PASSWORD:-admin}" exec ./bin/computed -listen 127.0.0.1:18080
+	COMPUTE_ADMIN_PASSWORD="$${COMPUTE_ADMIN_PASSWORD:-admin}" exec ./bin/computed -listen 127.0.0.1:8080
 
 dev-ui: web-deps ## Run Vite Web UI development server
 	@cd web && if command -v bun >/dev/null 2>&1; then bun run dev; else npm run dev; fi
@@ -66,8 +66,8 @@ dev-ui: web-deps ## Run Vite Web UI development server
 fmt: ## Format Go source files with gofmt
 	gofmt -w ./cmd ./internal ./pkg
 
-typegen: ## Regenerate web/src/lib/types.generated.ts from pkg/api
-	go run ./cmd/compute-typegen -in pkg/api -out web/src/lib/types.generated.ts
+typegen: ## Regenerate web/src/lib/types.generated.ts from pkg/model and pkg/api
+	go run ./cmd/compute-typegen -in pkg/model,pkg/api -out web/src/lib/types.generated.ts
 
 ##@ Testing & Verification
 
@@ -78,7 +78,7 @@ check: vet test test-web validate-compose ## Run local CI checks (gofmt, vet, ty
 		echo "$$unformatted" >&2; \
 		exit 1; \
 	fi
-	@go run ./cmd/compute-typegen -in pkg/api -out web/src/lib/types.generated.ts
+	@go run ./cmd/compute-typegen -in pkg/model,pkg/api -out web/src/lib/types.generated.ts
 	@git diff --exit-code web/src/lib/types.generated.ts || { echo "TypeScript API types drifted (run 'make typegen' and commit)" >&2; exit 1; }
 	@if command -v shellcheck >/dev/null 2>&1; then \
 		shellcheck -S error scripts/*.sh; \
@@ -105,7 +105,7 @@ validate-compose: ## Validate docker-compose.yml and .env.example contract
 	./scripts/validate-compose.sh
 
 bench: ## Run Go microbenchmarks for control-plane hot paths
-	go test ./cmd/computed ./internal/scheduler ./internal/db -run '^$$' -bench . -benchmem
+	go test ./internal/store ./internal/scheduler -run '^$$' -bench . -benchmem
 
 smoke: ## Run live post-deploy smoke test against running daemon
 	./scripts/smoke-deploy.sh
@@ -115,29 +115,27 @@ preflight: ## Run read-only host readiness checks for KVM, Docker, and cgroups
 
 ##@ System Install & Revert (Paired)
 
-install: build ## Build and install binaries, helper script, and default config to PREFIX (requires root)
-	$(SUDO) install -d "$(BINDIR)" "$(SHAREDIR)" "$(SYSCONFDIR)"
+install: build ## Build and install binaries, downloads mirror, helper script, and default config to PREFIX (requires root)
+	$(SUDO) install -d "$(BINDIR)" "$(SHAREDIR)" "$(SYSCONFDIR)" "$(DATADIR)/downloads"
 	$(SUDO) install -m 755 bin/compute "$(BINDIR)/compute"
 	$(SUDO) install -m 755 bin/computed "$(BINDIR)/computed"
-	@if [ -f bin/compute-worker ]; then \
-		$(SUDO) install -m 755 bin/compute-worker "$(BINDIR)/compute-worker"; \
-		arch="$$(uname -m)"; \
-		case "$$arch" in x86_64|amd64) arch="amd64" ;; aarch64|arm64) arch="arm64" ;; *) arch="" ;; esac; \
-		if [ -n "$$arch" ]; then \
-			dl_name="compute-worker-linux-$$arch"; \
-			sha="$$(sha256sum bin/compute-worker 2>/dev/null | awk '{print $$1}' || true)"; \
-			for dl_dir in "$(DATADIR)/data/downloads" "$(DATADIR)/downloads"; do \
-				if [ -d "$$dl_dir" ]; then \
-					$(SUDO) install -m 755 bin/compute-worker "$$dl_dir/$$dl_name"; \
-					if [ -n "$$sha" ]; then \
-						printf '%s  %s\n' "$$sha" "$$dl_name" | $(SUDO) tee "$$dl_dir/$$dl_name.sha256" >/dev/null; \
-					fi; \
-				fi; \
-			done; \
-		fi; \
-	fi
+	@if [ -f bin/compute-worker ]; then $(SUDO) install -m 755 bin/compute-worker "$(BINDIR)/compute-worker"; fi
 	@if [ -f bin/compute-agent ]; then $(SUDO) install -m 755 bin/compute-agent "$(BINDIR)/compute-agent"; fi
 	@if [ -f bin/compute-bench ]; then $(SUDO) install -m 755 bin/compute-bench "$(BINDIR)/compute-bench"; fi
+	@arch="$$(uname -m)"; \
+	case "$$arch" in x86_64|amd64) arch="amd64" ;; aarch64|arm64) arch="arm64" ;; *) arch="" ;; esac; \
+	if [ -n "$$arch" ]; then \
+		for b in compute compute-worker compute-agent; do \
+			if [ -f "bin/$$b" ]; then \
+				dl_name="$${b}-linux-$${arch}"; \
+				$(SUDO) install -m 755 "bin/$$b" "$(DATADIR)/downloads/$$dl_name"; \
+				sha="$$(sha256sum "bin/$$b" 2>/dev/null | awk '{print $$1}' || shasum -a 256 "bin/$$b" 2>/dev/null | awk '{print $$1}' || true)"; \
+				if [ -n "$$sha" ]; then \
+					printf '%s  %s\n' "$$sha" "$$dl_name" | $(SUDO) tee "$(DATADIR)/downloads/$$dl_name.sha256" >/dev/null; \
+				fi; \
+			fi; \
+		done; \
+	fi
 	@if [ -f scripts/build-rootfs-chroot.sh ]; then $(SUDO) install -m 755 scripts/build-rootfs-chroot.sh "$(SHAREDIR)/build-rootfs-chroot.sh"; fi
 	@if [ -f config/daemon.json ] && [ ! -f "$(SYSCONFDIR)/daemon.json" ]; then $(SUDO) install -m 644 config/daemon.json "$(SYSCONFDIR)/daemon.json"; fi
 	@shadow_dirs=""; \
@@ -175,7 +173,7 @@ uninstall: ## Revert install: remove binaries, helper script, worker downloads, 
 	@$(SUDO) rmdir "$(SHAREDIR)" 2>/dev/null || true
 	@for dl_dir in "$(DATADIR)/data/downloads" "$(DATADIR)/downloads"; do \
 		if [ -d "$$dl_dir" ]; then \
-			$(SUDO) rm -f "$$dl_dir"/compute-worker-linux-*; \
+			$(SUDO) rm -f "$$dl_dir"/compute-linux-* "$$dl_dir"/compute-worker-linux-* "$$dl_dir"/compute-agent-linux-*; \
 		fi; \
 	done
 	@if [ -e "$(SYSCONFDIR)/daemon.json" ]; then \
@@ -184,28 +182,26 @@ uninstall: ## Revert install: remove binaries, helper script, worker downloads, 
 	fi
 	@$(SUDO) rmdir "$(SYSCONFDIR)" 2>/dev/null || true
 
-install-systemd: install ## Build, install binaries, configure host, enable and start computed.service (requires root)
-	$(SUDO) "$(BINDIR)/computed" service install
+install-systemd: install ## Build from source, install binaries, configure host, enable and start computed.service (requires root)
+	$(SUDO) ./scripts/install.sh --from-source --systemd
 
-uninstall-systemd: ## Revert install-systemd: stop/remove service, sysctls, config, and all binaries (requires root)
-	@if [ -x "$(BINDIR)/computed" ]; then \
-		$(SUDO) "$(BINDIR)/computed" service uninstall --purge-sysctl || true; \
-	else \
-		if command -v systemctl >/dev/null 2>&1; then \
-			$(SUDO) systemctl stop computed.service compute-worker.service 2>/dev/null || true; \
-			$(SUDO) systemctl disable computed.service compute-worker.service 2>/dev/null || true; \
-		fi; \
-		$(SUDO) rm -f /etc/systemd/system/computed.service /etc/systemd/system/compute-worker.service; \
-		$(SUDO) rm -f /etc/modules-load.d/compute.conf /etc/sysctl.d/99-compute.conf; \
-		if command -v systemctl >/dev/null 2>&1; then \
-			$(SUDO) systemctl daemon-reload 2>/dev/null || true; \
-			$(SUDO) systemctl reset-failed computed.service compute-worker.service 2>/dev/null || true; \
-		fi; \
+uninstall-systemd: ## Revert install-systemd: stop/remove systemd services, sysctls, config, and all binaries (requires root)
+	@if command -v systemctl >/dev/null 2>&1; then \
+		$(SUDO) systemctl stop computed.service compute-worker.service 2>/dev/null || true; \
+		$(SUDO) systemctl disable computed.service compute-worker.service 2>/dev/null || true; \
 	fi
-	@if [ -e "$(SYSCONFDIR)/compute.env" ]; then \
-		$(SUDO) rm -f "$(SYSCONFDIR)/compute.env"; \
-		echo "Removed $(SYSCONFDIR)/compute.env"; \
+	@$(SUDO) rm -f /etc/systemd/system/computed.service /etc/systemd/system/compute-worker.service
+	@$(SUDO) rm -f /etc/modules-load.d/compute.conf /etc/sysctl.d/99-compute.conf
+	@if command -v systemctl >/dev/null 2>&1; then \
+		$(SUDO) systemctl daemon-reload 2>/dev/null || true; \
+		$(SUDO) systemctl reset-failed computed.service compute-worker.service 2>/dev/null || true; \
 	fi
+	@for envf in "$(SYSCONFDIR)/compute.env" "$(SYSCONFDIR)/worker.env"; do \
+		if [ -e "$$envf" ]; then \
+			$(SUDO) rm -f "$$envf"; \
+			echo "Removed $$envf"; \
+		fi; \
+	done
 	@$(MAKE) uninstall
 
 admin-password: ## Prompt for a new admin password, write it to the daemon env file, and (after confirmation) restart computed

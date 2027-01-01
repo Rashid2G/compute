@@ -1,173 +1,113 @@
-# Compute v0.1.0 — Self-Hosted Firecracker MicroVM Platform
+# Compute — Self-Hosted MicroVM & Container Sandbox Platform
 
-Compute is an open-source, self-hosted platform for running hardware-isolated **Firecracker microVM sandboxes** and **distributed compute jobs** on Linux hosts with `/dev/kvm`.
+Compute is a clean-slate, Kubernetes-inspired sandbox platform built for **owned infrastructure**. It runs effortlessly on a personal laptop, desktop, or homelab server and scales seamlessly to remote servers or spare machines over LAN, NAT, or Tailscale — with zero external database dependencies (static Go binaries + embedded SQLite WAL).
 
-- **Sub-Second MicroVMs**: Boot, clone, pause/resume live memory (`save-state`), snapshot templates, stream terminals/exec, run build commands, and serve guest HTTP ports at their own origin (subdomain or dedicated port) so redirects, cookies and SPAs just work.
-- **Multi-Node Workers & Load Balancing**: Enroll remote `compute-worker` nodes over outbound WebSocket RPC/TCP tunnels (zero inbound worker ports) with configurable placement (`least_loaded`, `round_robin`, `bin_pack`, `spread`).
-- **Live Migration & Bulk Operations**: Migrate sandboxes and entire pools across workers (`POST /api/v1/vms/:id/migrate`, `POST /api/v1/pools/:id/migrate`) and run single-request bulk actions/deletes.
-- **Resource Management**: Hard disk ceilings, soft + hard CPU overcommit weights, RAM hard guarantees with idle SSD auto-hibernation (`auto_hibernated`), and HTTP 429 `ResourceLimitError` admission responses.
-- **Unified Control Plane & Persistent WS UI**: Single `computed` binary embeds the Web Dashboard on `:18080` synced in real time over `/api/v1/ws`, alongside the `compute` CLI, REST API, and TypeScript/Python SDKs.
+- **CLI-First, Web GUI Included**: The `compute` CLI is the primary interface for managing every resource. The embedded React Web Dashboard served by `computed` on `:8080` is a zero-config bonus on top.
+- **Servers AND Personal Devices**: Starts locally in `--mode all-in-one` (default) with an embedded node engine. Add spare laptops, mini-PCs, or cloud VMs by enrolling `compute-worker` with a single join token over an outbound `yamux`-over-WebSocket tunnel (zero inbound worker ports).
+- **Three Unified Runtimes**: Run hardware-isolated **Firecracker** microVMs, full **QEMU/KVM** virtual machines, and rootful **Podman** containers through one declarative `Sandbox` API and `cri.Runtime` interface.
+- **Zero-Config Networking & Storage**: Pure `netlink` + atomic `nftables` firewalling, WireGuard mesh overlays with endpoint roaming, scoped per-bridge DNS, content-addressed SHA-256 artifacts, and persistent `local-ext4` volumes.
+
+---
+
+## Executables & System Map
+
+| Executable | Role | Description |
+| --- | --- | --- |
+| **`compute`** | Primary CLI | Works on Linux, macOS, and Windows. Manages clusters, sandboxes, nodes, networks, volumes, jobs, artifacts, migrations, ingress routes, port-forwards, auth, and host diagnostics. |
+| **`computed`** | Control Plane + Web GUI | Control-plane daemon serving REST/WS APIs, the embedded Web Dashboard on `:8080`, Prometheus `/metrics`, `/api/v1/nodelink`, `/api/v1/join/install.sh`, and `/api/v1/downloads/*`. Runs in `--mode all-in-one` (default; embeds `nodeagent` via in-process pipe) or `--mode control-plane` (zero KVM/host privileges). |
+| **`compute-worker`** | Worker Node Daemon | Standalone node daemon running `nodeagent` + CRI (`firecracker`, `qemu`, `podman`) + CNI (`netlink`/`nftables`/WireGuard/bridge DNS) + CSI (`ArtifactCache` + `local-ext4`) + `HostJanitor`. Connects outbound to `computed` via `yamux`-over-WebSocket using a join token. |
+| **`compute-agent`** | In-Guest Agent | Static Linux binary running inside Firecracker and QEMU VMs over `virtio-vsock` port `1024` (with optional TCP fallback). Powers `exec`, binary streaming, PTY `console` + resize, user credential drop, PID 1 zombie reaping, and graceful shutdown. |
+| **`compute-bench`** | Benchmark Tool | Concurrent sandbox lifecycle benchmark suite. |
+| **`compute-typegen`** | Codegen Tool | Build-time generator syncing `pkg/model` and `pkg/api` Go types to `web/src/lib/types.generated.ts`. |
 
 ---
 
 ## Quickstart
 
-### Single-Script Native Install (Recommended — No Docker Required)
+### 1. Install on Your Machine (All-in-One)
 
-Requires Linux (`x86_64` or `arm64`) with `/dev/kvm` (or Podman for container sandboxes).
-
-One command installs `computed` (daemon), `compute` (CLI), and Firecracker, applies and persists kernel modules/sysctls across reboots, enables and starts `computed.service` on boot, and prints the Web Dashboard URL and credentials (data lands in `/var/lib/compute` for system installs or `~/.compute` for non-root user installs, and base images bootstrap automatically in the background):
+Supports **Ubuntu (22.04/24.04+)**, **Debian (12/13)**, **Fedora (41–45)**, **Arch Linux**, and **Rocky Linux 9 / AlmaLinux 9 / RHEL 9** on `x86_64` and `arm64`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Rashid2G/compute/main/scripts/install.sh | sudo bash
 ```
 
-Or from a local git checkout (build from source, install, enable on boot, and start):
+Or from a local git checkout:
 
 ```bash
-sudo ./scripts/install.sh --systemd --from-source
-# or:
-make build && sudo ./bin/computed service install
+sudo ./scripts/install.sh --from-source --systemd
 ```
 
-Already have `computed` installed? Manage the systemd service directly without Docker:
+The installer sets up `computed`, `compute`, `compute-worker`, `compute-agent`, runtimes (Firecracker `v1.17.0`, QEMU, Podman), kernel modules/sysctls, VM base images (`vmlinux`, `rootfs.ext4`, `qemu.qcow2`), and `computed.service` on `:8080`.
+
+### 2. Verify Health & Run a Sandbox
 
 ```bash
-sudo computed service install              # install, enable on boot, and start computed.service
-sudo computed service install --expose     # bind 0.0.0.0:18080 with generated admin password
-computed service install --user-service    # non-root systemd user service (e.g. master mode)
-computed service status                    # check boot startup, active state, and /api/v1/health
-computed service logs -f                   # tail journald logs
-sudo computed service uninstall            # stop, disable, and remove the unit (keeps data)
+compute cluster doctor
+compute status
+
+# Create and run a Firecracker microVM (default runtime)
+compute sandbox create --name dev --runtime firecracker --milli-vcpu 1000 --memory-mb 512
+compute sandbox list
+compute sandbox exec <sandbox-id> -- uname -a
+compute sandbox console <sandbox-id>
+
+# Or run a QEMU VM or Podman container using the exact same API
+compute sandbox create --name vm-box --runtime qemu
+compute sandbox create --name ctr-box --runtime podman --image docker.io/library/alpine:3.20
 ```
 
-Watch background base-image installation and verify readiness:
+Open **`http://127.0.0.1:8080/`** in your browser for the embedded Web Dashboard (configured with the admin credentials written to `/etc/compute/compute.env`).
+
+### 3. Add a Remote Worker (Laptop, Homelab, or Cloud Server)
+
+Generate a join token on the control plane:
 
 ```bash
-compute setup status --wait
-compute doctor
+compute cluster token create --name laptop-worker --pool default
 ```
 
-### Docker Compose (Optional Alternative)
+On the remote Linux machine (no inbound firewall ports required):
 
-Requires a local git checkout on Linux (`x86_64` or `arm64`) with `/dev/kvm`, cgroup v2, and rootful Docker Engine 24+ / Compose v2.20+. Firecracker and Jailer are bundled inside the daemon container.
+```bash
+# Fresh host (installs worker dependencies + compute-worker.service and joins):
+curl -fsSL http://<control-plane>:8080/api/v1/join/install.sh | sudo COMPUTE_NODE_TOKEN="<token>" bash -s -- --role worker --server http://<control-plane>:8080
 
-1. **Build and start the daemon locally** (GHCR container images are optional and not auto-published yet; `computed` bootstraps `vmlinux`, `ubuntu-24.04.ext4`, and the internal SSH key automatically in the background after startup):
+# Or if Compute is already installed on the host:
+sudo compute cluster join http://<control-plane>:8080 --token "<token>"
+```
 
-   ```bash
-   docker compose up -d --build
-   ```
-
-   *(To pre-build base images before starting containers, run `./scripts/install.sh --docker`.)*
-
-2. **Watch setup & verify readiness**:
-
-   ```bash
-   curl -fsS http://127.0.0.1:18080/api/v1/health
-   curl -fsS http://127.0.0.1:18080/api/v1/setup/status
-   curl -fsS http://127.0.0.1:18080/api/v1/ready
-   ```
-
-   Port `:18080` serves **both** the REST/WebSocket API and the embedded Web Dashboard (`http://127.0.0.1:18080/`, default loopback login `admin` / `admin`). The standalone `compute-gui` service (`:8080`) is strictly optional and disabled by default.
-
-3. **Configure `.env` before exposing beyond loopback**:
-
-   ```bash
-   cp .env.example .env && chmod 600 .env
-   ```
-
-   > **Important**: Setting `COMPUTE_BIND_ADDRESS=0.0.0.0` (or any non-loopback IP) without changing `COMPUTE_ADMIN_PASSWORD` from `admin` (or clearing `COMPUTE_ADMIN_PASSWORD=` and setting `COMPUTE_ADMIN_SECRET`) causes `computed` to refuse startup. See [docs/install.md](docs/install.md).
-
-### Default Credentials & Quickstart Settings
-
-After quick installation, the following defaults are active immediately on loopback:
-
-| Component | Default Value | Notes |
-| --- | --- | --- |
-| **Web Dashboard** | `http://127.0.0.1:18080/` | Embedded directly in `computed` (no extra container) |
-| **Admin Username** | `admin` | Default administrator account (`COMPUTE_ADMIN_USERNAME`) |
-| **Admin Password** | `admin` | Initial loopback password (`COMPUTE_ADMIN_PASSWORD`) |
-| **Admin Email** | `admin@compute.local` | Default administrator email (`COMPUTE_ADMIN_EMAIL`) |
-| **CLI Login** | `compute auth login --username admin --password admin` | Authenticates against `http://127.0.0.1:18080` |
-| **Sandbox Guest User** | `compute` | Non-root guest user (UID 1000) with passwordless `sudo` |
-| **Sandbox Root User** | `root` | Root account (UID 0); switch via `sudo su -` |
-| **Sandbox SSH Key** | `/var/lib/compute/images/ssh/id_ed25519` (systemd) · `./data/images/ssh/id_ed25519` (Docker) | Key pair generated during install; used by `compute sandbox ssh` |
-| **Sandbox SSH Password** | *Disabled by default* | Opt-in per sandbox via `--ssh-password <secret>` on creation |
-| **Default Image / Kernel** | `ubuntu-24` / `vmlinux` | Ubuntu 24.04 LTS (`ubuntu-24.04.ext4` under the data dir `images/`) |
-| **Default VM Resources** | 1 vCPU, 2048 MB RAM, 50 GB disk | Tier `1vcpu` micro (customizable via CLI or Web UI) |
+See [docs/install.md](docs/install.md) for all roles (`all-in-one`, `control-plane`, `worker`, `cli`), flags, and manual per-distro instructions.
 
 ---
 
-## CLI Install & Building from Source
+## Documentation Handbook
 
-**Pre-built `compute` CLI or full suite** (Linux `amd64` / `arm64`, see [GitHub Releases](https://github.com/Rashid2G/compute/releases)):
+Start at the **[Documentation Index](docs/README.md)** or jump straight to a guide:
+
+- **[Installation Guide](docs/install.md)** — Automated `scripts/install.sh` + manual instructions for Ubuntu, Debian, Fedora, Arch, and Rocky/Alma/RHEL 9.
+- **[Architecture](docs/architecture.md)** — Executables, declarative resource model, subsystem boundaries, and data flow.
+- **[CLI Reference](docs/cli-reference.md)** — Complete reference for every `compute` command, alias, flag, and environment variable.
+- **[Runtimes](docs/runtimes.md)** — Firecracker, QEMU, and Podman capabilities, default images, cgroup v2 isolation, and `compute-agent`.
+- **[Multi-Node Clusters](docs/multi-node.md)** — Joining workers, node pools, leases, WireGuard roaming, and migrations.
+- **[Networking & Ingress](docs/networking-and-ingress.md)** — Subnets, `nftables` egress policy, scoped bridge DNS, ingress routes, and port-forwards.
+- **[Storage & Artifacts](docs/storage-and-artifacts.md)** — Content-addressed artifacts, `ArtifactCache`, and `local-ext4` volumes/snapshots.
+- **[Configuration](docs/configuration.md)** — Daemon, worker, and CLI configuration files and environment variables.
+- **[Web GUI](docs/web-gui.md)** — Using the embedded dashboard on `:8080`.
+- **[API Reference](docs/api-reference.md)** — REST/WebSocket endpoints, watch streams, and `/metrics`.
+- **[Security & Troubleshooting](docs/security-and-troubleshooting.md)** — Hardening, SELinux, firewalling, `compute cluster doctor`, and recovery.
+
+---
+
+## Development
 
 ```bash
-# CLI only:
-curl -fsSL https://github.com/Rashid2G/compute/releases/download/v0.1.0/compute_0.1.0_linux_amd64.tar.gz | sudo tar -xz -C /usr/local/bin
-compute --version
-
-# Full Linux suite (compute, computed, compute-worker, compute-agent, compute-bench):
-curl -fsSL https://github.com/Rashid2G/compute/releases/download/v0.1.0/compute-suite_0.1.0_linux_amd64.tar.gz | sudo tar -xz -C /usr/local/bin
+make build          # Build compute, computed, compute-worker, compute-bench, compute-agent
+make build-ui       # Build React/Vite dashboard into internal/gui/assets/
+make test           # Run Go unit and integration tests
+make test-race      # Run Go tests with -race (matching CI)
+make test-web       # Typecheck and test the Web UI
+make typegen        # Regenerate web/src/lib/types.generated.ts
 ```
 
-**Build from source** (requires Go 1.26+ and Node.js 20+):
-
-```bash
-cd web && npm ci && cd ..
-make build-ui && make build
-```
-
-Run `make vet`, `make test`, and `make test-web` to verify local builds (see `make help` for image and systemd targets).
-
----
-
-## Multi-Node Workers (Zero Inbound Ports)
-
-Add remote Linux KVM worker nodes with **zero git checkout on the worker** using the one-line invite flow (workers connect outbound over WebSocket RPC/TCP tunnels — zero inbound worker ports required):
-
-```bash
-# 1. On control plane (CLI or GUI "Add Worker"):
-compute node invite --wait
-# Optional: auto-enable private Tailscale Serve for the control plane:
-compute node invite --tailscale --wait
-
-# 2. On each target Linux KVM machine, paste the printed one-liner:
-curl -fsSL "https://<control-plane>/join/install.sh?token=..." | sudo sh
-```
-
-Prefer Docker Compose on worker hosts? See the optional `docker-compose.worker.yml` workflow (requires a git checkout) in [docs/multi-node.md](docs/multi-node.md). The older `compute worker token create` command is kept for backward compatibility (legacy/deprecated).
-
-See [docs/multi-node.md](docs/multi-node.md) and [docs/architecture.md](docs/architecture.md).
-
----
-
-## Security Architecture & Hardening
-
-Compute is engineered with multi-tenant defense-in-depth from the hypervisor to the control plane:
-
-- **KVM Virtualization & Firecracker Jailer**: Dedicated kernel and unprivileged `chroot`/namespace isolation with deterministic per-VM UID/GIDs and detached process lifecycles.
-- **Isolated Image Builds**: Custom image builds run exclusively within ephemeral microVM sandboxes (host chroot and Docker daemon builds removed).
-- **Default Egress Firewall**: Outbound guest traffic filtering blocks Cloud IMDS (`169.254.0.0/16`), RFC1918 subnets, CGNAT, loopback, and daemon ports, alongside per-VM `no-internet` isolation.
-- **Encryption at Rest**: AES-256-GCM envelope encryption protects stored secrets (`master.key`) alongside SHA-256 hashed API/worker tokens.
-- **Hardened HTTP API & WebSockets**: Server header/idle timeouts, `0660` Unix control sockets, 4 MiB / 512 MiB request body limits (HTTP 413), session-bound CSRF validation (`X-CSRF-Token`), strict cross-origin WebSocket protection, trusted-proxy-aware per-IP rate limiting (HTTP 429), and dial-time webhook SSRF prevention.
-
-For comprehensive details and production checklists, see [SECURITY.md](SECURITY.md).
-
----
-
-## Documentation
-
-- **Live Operator Manual & API Site**: [https://rashid2g.github.io/compute/](https://rashid2g.github.io/compute/)
-- **Architecture & Engineering Decisions**: [docs/architecture.md](docs/architecture.md)
-- **Multi-Node Master + Worker Guide**: [docs/multi-node.md](docs/multi-node.md)
-- **Host Installation & Upgrade Guide**: [docs/install.md](docs/install.md)
-- **Configuration Reference**: [docs/configuration.md](docs/configuration.md)
-- **DNS & SSH Routing**: [docs/dns-ssh.md](docs/dns-ssh.md) · [docs/domain-options.md](docs/domain-options.md)
-- **Security & Contributing**: [SECURITY.md](SECURITY.md) · [CONTRIBUTING.md](CONTRIBUTING.md)
-
----
-
-## License
-
-Compute is open-source software licensed under the [MIT License](LICENSE).
+For repository conventions and contribution workflow, see [AGENTS.md](AGENTS.md).

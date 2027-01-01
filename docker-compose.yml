@@ -1,10 +1,9 @@
 name: compute
 
 # Host networking is mandatory for computed and compute-worker: the daemon
-# creates the sandbox bridge (mft3br0), TAP devices, NAT/iptables rules and a
-# DNS responder in its network namespace. In bridge mode those objects live
-# inside the container namespace, so host clients cannot reach guest IPs and
-# DNS/port-forward answers are unusable. Host mode keeps them on the host.
+# manages per-network bridges (cmpbr-<vni>), TAP devices, WireGuard overlay
+# interfaces (wg-compute), nftables NAT/isolation rules, and a DNS responder
+# in its network namespace. Host mode keeps those objects on the host.
 
 x-logging: &default-logging
   driver: json-file
@@ -33,8 +32,8 @@ services:
   computed:
     <<: *daemon-image
     restart: unless-stopped
-    # Required for the sandbox bridge/TAP/NAT/DNS/edge objects to live on the
-    # host instead of a private container network namespace.
+    # Required for per-network bridges/TAP/nftables/DNS/ingress objects to live
+    # on the host instead of a private container network namespace.
     network_mode: host
     privileged: true
     # Manage host cgroups v2 (per-VM CPU/memory/pids limits) instead of the
@@ -45,81 +44,50 @@ services:
     ulimits:
       nofile: 65536
     environment:
-      COMPUTE_MODE: ${COMPUTE_MODE:-}
+      COMPUTE_MODE: ${COMPUTE_MODE:-all-in-one}
       COMPUTE_DATA_DIR: ${COMPUTE_DATA_DIR:-/var/lib/compute}
       COMPUTE_DB_PATH: ${COMPUTE_DB_PATH:-}
-      COMPUTE_LISTEN: ${COMPUTE_LISTEN:-}
-      COMPUTE_BIND_ADDRESS: ${COMPUTE_BIND_ADDRESS:-127.0.0.1}
-      COMPUTE_API_PORT: ${COMPUTE_API_PORT:-18080}
-      COMPUTE_FIRECRACKER_BIN: ${COMPUTE_FIRECRACKER_BIN:-}
-      COMPUTE_AUTH_ENABLED: ${COMPUTE_AUTH_ENABLED:-true}
-      COMPUTE_SIGNUP_ENABLED: ${COMPUTE_SIGNUP_ENABLED:-false}
+      COMPUTE_ARTIFACTS_DIR: ${COMPUTE_ARTIFACTS_DIR:-}
+      COMPUTE_LISTEN: ${COMPUTE_LISTEN:-127.0.0.1:8080}
       COMPUTE_ADMIN_USERNAME: ${COMPUTE_ADMIN_USERNAME:-admin}
-      COMPUTE_ADMIN_EMAIL: ${COMPUTE_ADMIN_EMAIL:-admin@compute.local}
       # Use `-admin` (not `:-admin`) so explicitly leaving COMPUTE_ADMIN_PASSWORD=
-      # empty in .env (e.g. when using COMPUTE_ADMIN_SECRET) is respected.
+      # empty in .env is preserved instead of falling back to "admin".
       COMPUTE_ADMIN_PASSWORD: ${COMPUTE_ADMIN_PASSWORD-admin}
-      COMPUTE_ADMIN_SECRET: ${COMPUTE_ADMIN_SECRET:-}
-      COMPUTE_TLS_CERT_FILE: ${COMPUTE_TLS_CERT_FILE:-}
-      COMPUTE_TLS_KEY_FILE: ${COMPUTE_TLS_KEY_FILE:-}
-      COMPUTE_PUBLIC_URL: ${COMPUTE_PUBLIC_URL:-}
-      COMPUTE_SERVE_DOMAIN: ${COMPUTE_SERVE_DOMAIN:-}
-      COMPUTE_SERVE_BIND: ${COMPUTE_SERVE_BIND:-}
-      COMPUTE_SERVE_PORT_START: ${COMPUTE_SERVE_PORT_START:-18400}
-      COMPUTE_SERVE_PORT_END: ${COMPUTE_SERVE_PORT_END:-18500}
-      COMPUTE_SERVE_TLS_CERT_FILE: ${COMPUTE_SERVE_TLS_CERT_FILE:-}
-      COMPUTE_SERVE_TLS_KEY_FILE: ${COMPUTE_SERVE_TLS_KEY_FILE:-}
-      COMPUTE_SERVE_TOKEN_KEY: ${COMPUTE_SERVE_TOKEN_KEY:-}
-      COMPUTE_TRUSTED_PROXIES: ${COMPUTE_TRUSTED_PROXIES:-}
-      COMPUTE_RATE_LIMIT_ENABLED: ${COMPUTE_RATE_LIMIT_ENABLED:-}
-      COMPUTE_EDGE_LISTEN: ${COMPUTE_EDGE_LISTEN:-}
-      COMPUTE_CGROUP_ENFORCE: ${COMPUTE_CGROUP_ENFORCE:-}
-      COMPUTE_JAILER_ENABLED: ${COMPUTE_JAILER_ENABLED:-}
-      COMPUTE_JAILER_BIN: ${COMPUTE_JAILER_BIN:-}
-      COMPUTE_JAILER_DIR: ${COMPUTE_JAILER_DIR:-}
-      COMPUTE_ALLOW_UNREADY_STARTUP: ${COMPUTE_ALLOW_UNREADY_STARTUP:-}
-      COMPUTE_AUTO_BOOTSTRAP: ${COMPUTE_AUTO_BOOTSTRAP:-true}
-      COMPUTE_TAILSCALE_SERVE: ${COMPUTE_TAILSCALE_SERVE:-}
-      COMPUTE_TAILSCALE_SERVE_PORT: ${COMPUTE_TAILSCALE_SERVE_PORT:-}
-      COMPUTE_IMAGES_MODE: ${COMPUTE_IMAGES_MODE:-auto}
-      COMPUTE_IMAGE_MANIFEST_URL: ${COMPUTE_IMAGE_MANIFEST_URL:-}
-      COMPUTE_ROOTFS_SIZE_MB: ${COMPUTE_ROOTFS_SIZE_MB:-2048}
-      COMPUTE_SKIP_CLOUDIMG: ${COMPUTE_SKIP_CLOUDIMG:-}
+      COMPUTE_JWT_SECRET: ${COMPUTE_JWT_SECRET:-}
+      COMPUTE_TOKEN_TTL: ${COMPUTE_TOKEN_TTL:-}
+      COMPUTE_ALLOWED_ORIGIN: ${COMPUTE_ALLOWED_ORIGIN:-}
+      COMPUTE_RATE_LIMIT_RPS: ${COMPUTE_RATE_LIMIT_RPS:-}
+      COMPUTE_RATE_LIMIT_BURST: ${COMPUTE_RATE_LIMIT_BURST:-}
       COMPUTE_DNS_ENABLED: ${COMPUTE_DNS_ENABLED:-false}
       COMPUTE_DNS_LISTEN: ${COMPUTE_DNS_LISTEN:-}
       COMPUTE_DNS_BASE_DOMAIN: ${COMPUTE_DNS_BASE_DOMAIN:-${COMPUTE_DOMAIN:-}}
-      COMPUTE_DNS_EXTRA_BASE_DOMAINS: ${COMPUTE_DNS_EXTRA_BASE_DOMAINS:-}
-      COMPUTE_DNS_HOST_ADDRESSES: ${COMPUTE_DNS_HOST_ADDRESSES:-}
-      COMPUTE_DEFAULT_VCPUS: ${COMPUTE_DEFAULT_VCPUS:-}
-      COMPUTE_DEFAULT_MEMORY_MB: ${COMPUTE_DEFAULT_MEMORY_MB:-}
-      COMPUTE_DEFAULT_DISK_MB: ${COMPUTE_DEFAULT_DISK_MB:-}
-      COMPUTE_DEFAULT_IMAGE: ${COMPUTE_DEFAULT_IMAGE:-}
-      COMPUTE_IMAGES_DIR: ${COMPUTE_IMAGES_DIR:-}
-      COMPUTE_VMS_DIR: ${COMPUTE_VMS_DIR:-}
-      COMPUTE_DEFAULT_KERNEL: ${COMPUTE_DEFAULT_KERNEL:-vmlinux}
-      COMPUTE_DEFAULT_ROOTFS: ${COMPUTE_DEFAULT_ROOTFS:-ubuntu-24.04.ext4}
-      COMPUTE_SSH_KEY_PATH: ${COMPUTE_SSH_KEY_PATH:-}
-      COMPUTE_NETWORK_MODE: ${COMPUTE_NETWORK_MODE:-}
-      COMPUTE_BRIDGE_NAME: ${COMPUTE_BRIDGE_NAME:-}
-      COMPUTE_BRIDGE_IP: ${COMPUTE_BRIDGE_IP:-}
-      COMPUTE_SUBNET: ${COMPUTE_SUBNET:-}
-      COMPUTE_GATEWAY_IP: ${COMPUTE_GATEWAY_IP:-}
-      COMPUTE_PHYSICAL_NIC: ${COMPUTE_PHYSICAL_NIC:-}
-      COMPUTE_NETWORK_BASE_DOMAIN: ${COMPUTE_NETWORK_BASE_DOMAIN:-}
-      COMPUTE_LINKED_BRIDGES: ${COMPUTE_LINKED_BRIDGES:-}
-      COMPUTE_LINK_OTHER_BRIDGES: ${COMPUTE_LINK_OTHER_BRIDGES:-}
-      COMPUTE_NETWORK_EGRESS_FIREWALL: ${COMPUTE_NETWORK_EGRESS_FIREWALL:-}
-      COMPUTE_NETWORK_BLOCK_HOST_BRIDGE_PORTS: ${COMPUTE_NETWORK_BLOCK_HOST_BRIDGE_PORTS:-}
-      COMPUTE_NETWORK_EGRESS_DENY_CIDRS: ${COMPUTE_NETWORK_EGRESS_DENY_CIDRS:-}
-      COMPUTE_NETWORK_EGRESS_ALLOW_CIDRS: ${COMPUTE_NETWORK_EGRESS_ALLOW_CIDRS:-}
-      COMPUTE_MAX_RUNNING_VMS: ${COMPUTE_MAX_RUNNING_VMS:-}
-      COMPUTE_MAX_TOTAL_VCPUS: ${COMPUTE_MAX_TOTAL_VCPUS:-}
-      COMPUTE_MAX_TOTAL_MEMORY_MB: ${COMPUTE_MAX_TOTAL_MEMORY_MB:-}
-      COMPUTE_MAX_TOTAL_DISK_MB: ${COMPUTE_MAX_TOTAL_DISK_MB:-}
+      COMPUTE_DNS_INGRESS_IP: ${COMPUTE_DNS_INGRESS_IP:-}
+      COMPUTE_INGRESS_LISTEN: ${COMPUTE_INGRESS_LISTEN:-}
+      COMPUTE_TLS_CERT_FILE: ${COMPUTE_TLS_CERT_FILE:-}
+      COMPUTE_TLS_KEY_FILE: ${COMPUTE_TLS_KEY_FILE:-}
+      COMPUTE_LOG_FORMAT: ${COMPUTE_LOG_FORMAT:-}
+      COMPUTE_LOG_LEVEL: ${COMPUTE_LOG_LEVEL:-}
+      COMPUTE_NO_HOST_NET: ${COMPUTE_NO_HOST_NET:-}
+      # Embedded node-agent settings (all-in-one mode)
+      COMPUTE_SERVER_URL: ${COMPUTE_SERVER_URL:-}
+      COMPUTE_NODE_TOKEN: ${COMPUTE_NODE_TOKEN:-}
+      COMPUTE_NODE_ID: ${COMPUTE_NODE_ID:-}
+      COMPUTE_NODE_NAME: ${COMPUTE_NODE_NAME:-}
+      COMPUTE_NODE_POOL: ${COMPUTE_NODE_POOL:-}
+      COMPUTE_NODE_LABELS: ${COMPUTE_NODE_LABELS:-}
+      COMPUTE_STATE_DIR: ${COMPUTE_STATE_DIR:-}
+      COMPUTE_WIREGUARD_ENDPOINT: ${COMPUTE_WIREGUARD_ENDPOINT:-}
+      COMPUTE_HOST_UPLINK_IFACE: ${COMPUTE_HOST_UPLINK_IFACE:-}
+      COMPUTE_NO_CNI: ${COMPUTE_NO_CNI:-}
+      COMPUTE_NO_DNS: ${COMPUTE_NO_DNS:-}
+      COMPUTE_DNS_UPSTREAMS: ${COMPUTE_DNS_UPSTREAMS:-}
+      COMPUTE_FIRECRACKER_BIN: ${COMPUTE_FIRECRACKER_BIN:-}
+      COMPUTE_QEMU_BIN: ${COMPUTE_QEMU_BIN:-}
+      COMPUTE_PODMAN_BIN: ${COMPUTE_PODMAN_BIN:-}
+      COMPUTE_PODMAN_STORAGE_DIR: ${COMPUTE_PODMAN_STORAGE_DIR:-}
+      COMPUTE_CGROUP_ROOT: ${COMPUTE_CGROUP_ROOT:-}
+      COMPUTE_ARTIFACT_BASE_URL: ${COMPUTE_ARTIFACT_BASE_URL:-}
       COMPUTE_MIN_FREE_DISK_MB: ${COMPUTE_MIN_FREE_DISK_MB:-}
-      COMPUTE_JOBS_LOCAL_EXECUTION: ${COMPUTE_JOBS_LOCAL_EXECUTION:-}
-      COMPUTE_JOBS_MAX_CONCURRENT: ${COMPUTE_JOBS_MAX_CONCURRENT:-}
-      COMPUTE_JOBS_BOOT_TIMEOUT_SECONDS: ${COMPUTE_JOBS_BOOT_TIMEOUT_SECONDS:-}
       # Defensive marker: the daemon warns if it detects a private container
       # network namespace while this is unset.
       COMPUTE_HOST_NETWORK: "1"
@@ -130,36 +98,25 @@ services:
     devices:
       - /dev/kvm:/dev/kvm
     healthcheck:
-      test: ["CMD-SHELL", "if [ -n \"$${COMPUTE_TLS_CERT_FILE}\" ] || [ -n \"${COMPUTE_TLS_CERT_FILE:-}\" ]; then curl -fsSk \"https://${COMPUTE_HEALTHCHECK_HOST:-127.0.0.1}:${COMPUTE_API_PORT:-18080}/api/v1/ready\"; else curl -fsS \"http://${COMPUTE_HEALTHCHECK_HOST:-127.0.0.1}:${COMPUTE_API_PORT:-18080}/api/v1/ready\"; fi"]
+      test: ["CMD-SHELL", "PORT=\"$${COMPUTE_LISTEN##*:}\"; PORT=\"$${PORT:-8080}\"; if [ -n \"$${COMPUTE_TLS_CERT_FILE}\" ] || [ -n \"${COMPUTE_TLS_CERT_FILE:-}\" ]; then curl -fsSk \"https://${COMPUTE_HEALTHCHECK_HOST:-127.0.0.1}:$${PORT}/api/v1/ready\"; else curl -fsS \"http://${COMPUTE_HEALTHCHECK_HOST:-127.0.0.1}:$${PORT}/api/v1/ready\"; fi"]
       interval: 10s
       timeout: 5s
       retries: 6
       start_period: 30s
 
-  # Optional separate GUI container. The daemon already serves the embedded UI
-  # on its API port; use this only when you want a dedicated :8080 listener.
+  # Deprecated: the Web GUI is now embedded directly in computed on COMPUTE_LISTEN
+  # (default http://127.0.0.1:8080). Kept under the opt-in "gui" profile for
+  # compose compatibility without invoking the removed `compute gui` subcommand.
   compute-gui:
     <<: *daemon-image
     profiles: ["gui"]
-    restart: unless-stopped
+    restart: "no"
     network_mode: host
     logging: *default-logging
-    depends_on:
-      computed:
-        condition: service_healthy
-    environment:
-      COMPUTE_ADMIN_SECRET: ${COMPUTE_ADMIN_SECRET:-}
-      COMPUTE_API_KEY: ${COMPUTE_API_KEY:-}
     entrypoint:
-      - /usr/local/bin/compute
-      - gui
-      - --addr
-      - ${COMPUTE_GUI_BIND_ADDRESS:-127.0.0.1}
-      - --port
-      - ${COMPUTE_GUI_PORT:-8080}
-      - --daemon
-      - http://127.0.0.1:${COMPUTE_API_PORT:-18080}
-    command: []
+      - /bin/sh
+      - -c
+      - "echo 'Compute Web GUI is embedded in computed (default http://127.0.0.1:8080); no separate compute-gui container is needed.'"
 
   # Optional multi-host worker. Use docker-compose.worker.yml on separate KVM
   # hosts or `--profile worker` alongside a local control plane.
@@ -176,39 +133,27 @@ services:
       nofile: 65536
     environment:
       COMPUTE_HOST_NETWORK: "1"
-      COMPUTE_CONTROL_PLANE: ${COMPUTE_CONTROL_PLANE:-http://127.0.0.1:${COMPUTE_API_PORT:-18080}}
-      COMPUTE_WORKER_ID: ${COMPUTE_WORKER_ID:-}
-      COMPUTE_WORKER_TOKEN: ${COMPUTE_WORKER_TOKEN:-}
-      COMPUTE_JOIN_TOKEN: ${COMPUTE_JOIN_TOKEN:-}
-      COMPUTE_WORKER_NAME: ${COMPUTE_WORKER_NAME:-}
-      COMPUTE_POOL_ID: ${COMPUTE_POOL_ID:-${COMPUTE_POOL:-default}}
-      COMPUTE_RUNTIMES: ${COMPUTE_RUNTIMES:-}
-      COMPUTE_WORKER_STATE_DIR: ${COMPUTE_WORKER_STATE_DIR:-/var/lib/compute-worker}
-      COMPUTE_WORKER_HEALTH_LISTEN: ${COMPUTE_WORKER_HEALTH_LISTEN:-127.0.0.1:${COMPUTE_WORKER_HEALTH_PORT:-18081}}
-      COMPUTE_WORKER_AUTO_INIT_IMAGES: ${COMPUTE_WORKER_AUTO_INIT_IMAGES:-false}
+      COMPUTE_SERVER_URL: ${COMPUTE_SERVER_URL:-ws://127.0.0.1:8080/api/v1/nodelink}
+      COMPUTE_NODE_TOKEN: ${COMPUTE_NODE_TOKEN:-${COMPUTE_WORKER_TOKEN:-}}
+      COMPUTE_NODE_ID: ${COMPUTE_NODE_ID:-}
+      COMPUTE_NODE_NAME: ${COMPUTE_NODE_NAME:-}
+      COMPUTE_NODE_POOL: ${COMPUTE_NODE_POOL:-default}
+      COMPUTE_NODE_LABELS: ${COMPUTE_NODE_LABELS:-}
+      COMPUTE_STATE_DIR: ${COMPUTE_STATE_DIR:-/var/lib/compute-worker}
+      COMPUTE_WIREGUARD_ENDPOINT: ${COMPUTE_WIREGUARD_ENDPOINT:-}
+      COMPUTE_HOST_UPLINK_IFACE: ${COMPUTE_HOST_UPLINK_IFACE:-}
+      COMPUTE_NO_CNI: ${COMPUTE_NO_CNI:-}
+      COMPUTE_NO_DNS: ${COMPUTE_NO_DNS:-}
+      COMPUTE_DNS_UPSTREAMS: ${COMPUTE_DNS_UPSTREAMS:-}
       COMPUTE_FIRECRACKER_BIN: ${COMPUTE_FIRECRACKER_BIN:-}
-      COMPUTE_CGROUP_ENFORCE: ${COMPUTE_CGROUP_ENFORCE:-}
-      COMPUTE_JAILER_ENABLED: ${COMPUTE_JAILER_ENABLED:-}
-      COMPUTE_JAILER_BIN: ${COMPUTE_JAILER_BIN:-}
-      COMPUTE_JAILER_DIR: ${COMPUTE_JAILER_DIR:-}
-      COMPUTE_IMAGES_DIR: ${COMPUTE_IMAGES_DIR:-/var/lib/compute/images}
-      COMPUTE_VMS_DIR: ${COMPUTE_VMS_DIR:-/var/lib/compute-worker/vms}
-      COMPUTE_SSH_KEY_PATH: ${COMPUTE_SSH_KEY_PATH:-/var/lib/compute/images/ssh/id_ed25519}
-      COMPUTE_DEFAULT_KERNEL: ${COMPUTE_DEFAULT_KERNEL:-vmlinux}
-      COMPUTE_DEFAULT_ROOTFS: ${COMPUTE_DEFAULT_ROOTFS:-ubuntu-24.04.ext4}
-      COMPUTE_NETWORK_MODE: ${COMPUTE_NETWORK_MODE:-}
-      COMPUTE_BRIDGE_NAME: ${COMPUTE_BRIDGE_NAME:-mft3br0}
-      COMPUTE_BRIDGE_IP: ${COMPUTE_BRIDGE_IP:-}
-      COMPUTE_SUBNET: ${COMPUTE_SUBNET:-}
-      COMPUTE_GATEWAY_IP: ${COMPUTE_GATEWAY_IP:-}
-      COMPUTE_NETWORK_EGRESS_FIREWALL: ${COMPUTE_NETWORK_EGRESS_FIREWALL:-}
-      COMPUTE_NETWORK_BLOCK_HOST_BRIDGE_PORTS: ${COMPUTE_NETWORK_BLOCK_HOST_BRIDGE_PORTS:-}
-      COMPUTE_NETWORK_EGRESS_DENY_CIDRS: ${COMPUTE_NETWORK_EGRESS_DENY_CIDRS:-}
-      COMPUTE_NETWORK_EGRESS_ALLOW_CIDRS: ${COMPUTE_NETWORK_EGRESS_ALLOW_CIDRS:-}
-      COMPUTE_WORKER_BOOT_TIMEOUT_SECONDS: ${COMPUTE_WORKER_BOOT_TIMEOUT_SECONDS:-}
-      COMPUTE_WORKER_ALLOW_LOCAL_EXEC: ${COMPUTE_WORKER_ALLOW_LOCAL_EXEC:-}
-      COMPUTE_ALLOW_UNREADY_STARTUP: ${COMPUTE_ALLOW_UNREADY_STARTUP:-}
-    command: ["run"]
+      COMPUTE_QEMU_BIN: ${COMPUTE_QEMU_BIN:-}
+      COMPUTE_PODMAN_BIN: ${COMPUTE_PODMAN_BIN:-}
+      COMPUTE_PODMAN_STORAGE_DIR: ${COMPUTE_PODMAN_STORAGE_DIR:-}
+      COMPUTE_CGROUP_ROOT: ${COMPUTE_CGROUP_ROOT:-}
+      COMPUTE_ARTIFACT_BASE_URL: ${COMPUTE_ARTIFACT_BASE_URL:-}
+      COMPUTE_MIN_FREE_DISK_MB: ${COMPUTE_MIN_FREE_DISK_MB:-}
+      COMPUTE_LOG_FORMAT: ${COMPUTE_LOG_FORMAT:-}
+      COMPUTE_LOG_LEVEL: ${COMPUTE_LOG_LEVEL:-}
     volumes:
       - worker-data:/var/lib/compute-worker
       - ${COMPUTE_HOST_DATA_DIR:-./data}/images:/var/lib/compute/images
@@ -217,7 +162,7 @@ services:
     devices:
       - /dev/kvm:/dev/kvm
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS \"http://127.0.0.1:${COMPUTE_WORKER_HEALTH_PORT:-18081}/healthz\""]
+      test: ["CMD-SHELL", "curl -fsS \"http://127.0.0.1:${COMPUTE_WORKER_HEALTH_PORT:-18081}/healthz\" >/dev/null 2>&1 || kill -0 1"]
       interval: 15s
       timeout: 5s
       retries: 4

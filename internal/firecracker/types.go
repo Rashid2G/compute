@@ -2,9 +2,33 @@ package firecracker
 
 // MachineConfig defines vCPU and memory allocation
 type MachineConfig struct {
-	VCPUCount  int  `json:"vcpu_count"`
-	MemSizeMiB int  `json:"mem_size_mib"`
-	Smt        bool `json:"smt,omitempty"`
+	VCPUCount   int    `json:"vcpu_count"`
+	MemSizeMiB  int    `json:"mem_size_mib"`
+	Smt         bool   `json:"smt,omitempty"`
+	CPUTemplate string `json:"cpu_template,omitempty"`
+}
+
+// TokenBucket defines a Firecracker rate-limiter token bucket.
+type TokenBucket struct {
+	Size         int64 `json:"size"`
+	OneTimeBurst int64 `json:"one_time_burst,omitempty"`
+	RefillTime   int64 `json:"refill_time"` // milliseconds
+}
+
+// RateLimiter defines bandwidth and/or ops rate limits for Firecracker drives and NICs.
+type RateLimiter struct {
+	Bandwidth *TokenBucket `json:"bandwidth,omitempty"`
+	Ops       *TokenBucket `json:"ops,omitempty"`
+}
+
+// EntropyDevice configures the Firecracker virtio-rng entropy device.
+type EntropyDevice struct{}
+
+// BalloonConfig configures the Firecracker virtio-balloon memory device.
+type BalloonConfig struct {
+	AmountMiB             int  `json:"amount_mib"`
+	DeflateOnOOM          bool `json:"deflate_on_oom"`
+	StatsPollingIntervals int  `json:"stats_polling_interval_s,omitempty"`
 }
 
 // BootSource defines kernel and boot parameters
@@ -15,17 +39,20 @@ type BootSource struct {
 
 // Drive defines disk storage for Firecracker
 type Drive struct {
-	DriveID      string `json:"drive_id"`
-	PathOnHost   string `json:"path_on_host"`
-	IsRootDevice bool   `json:"is_root_device"`
-	IsReadOnly   bool   `json:"is_read_only"`
+	DriveID      string       `json:"drive_id"`
+	PathOnHost   string       `json:"path_on_host"`
+	IsRootDevice bool         `json:"is_root_device"`
+	IsReadOnly   bool         `json:"is_read_only"`
+	RateLimiter  *RateLimiter `json:"rate_limiter,omitempty"`
 }
 
 // NetworkInterface configures guest NIC connected to a host TAP device
 type NetworkInterface struct {
-	IfaceID     string `json:"iface_id"`
-	GuestMAC    string `json:"guest_mac"`
-	HostDevName string `json:"host_dev_name"`
+	IfaceID       string       `json:"iface_id"`
+	GuestMAC      string       `json:"guest_mac"`
+	HostDevName   string       `json:"host_dev_name"`
+	RxRateLimiter *RateLimiter `json:"rx_rate_limiter,omitempty"`
+	TxRateLimiter *RateLimiter `json:"tx_rate_limiter,omitempty"`
 }
 
 // Action defines instance actions like InstanceStart

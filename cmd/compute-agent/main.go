@@ -24,25 +24,15 @@ func main() {
 	}
 
 	vsockPort := uint32(*portFlag)
-	ln, err := listenVsock(vsockPort)
+	ln, desc, err := openAgentListener(vsockPort, *tcpFallback, listenVsock)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "compute-agent: failed to listen on vsock port %d: %v\n", vsockPort, err)
-		fallbackPort := *tcpFallback
-		if fallbackPort <= 0 {
-			fallbackPort = int(vsockPort)
+		fmt.Fprintf(os.Stderr, "compute-agent: %v\n", err)
+		if isPID1 {
+			select {} // Keep PID 1 alive so kernel does not panic
 		}
-		ln, err = net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", fallbackPort))
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "compute-agent: failed to listen on fallback tcp %d: %v\n", fallbackPort, err)
-			if isPID1 {
-				select {} // Keep PID 1 alive
-			}
-			os.Exit(1)
-		}
-		fmt.Printf("compute-agent: listening on fallback tcp 0.0.0.0:%d (PID 1: %v)\n", fallbackPort, isPID1)
-	} else {
-		fmt.Printf("compute-agent: listening on vsock port %d (PID 1: %v)\n", vsockPort, isPID1)
+		os.Exit(1)
 	}
+	fmt.Printf("compute-agent: listening on %s (PID 1: %v)\n", desc, isPID1)
 	defer ln.Close()
 
 	srv := agent.NewServer()
@@ -55,4 +45,20 @@ func main() {
 		}
 		go srv.HandleConn(conn)
 	}
+}
+
+func openAgentListener(vsockPort uint32, tcpFallbackPort int, vsockFn func(uint32) (net.Listener, error)) (net.Listener, string, error) {
+	ln, err := vsockFn(vsockPort)
+	if err == nil {
+		return ln, fmt.Sprintf("vsock port %d", vsockPort), nil
+	}
+	fmt.Fprintf(os.Stderr, "compute-agent: failed to listen on vsock port %d: %v\n", vsockPort, err)
+	if tcpFallbackPort <= 0 {
+		return nil, "", fmt.Errorf("vsock unavailable (%w) and TCP fallback is disabled (-tcp-port=0)", err)
+	}
+	ln, tcpErr := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", tcpFallbackPort))
+	if tcpErr != nil {
+		return nil, "", fmt.Errorf("failed to listen on fallback tcp %d: %w", tcpFallbackPort, tcpErr)
+	}
+	return ln, fmt.Sprintf("fallback tcp 0.0.0.0:%d", tcpFallbackPort), nil
 }

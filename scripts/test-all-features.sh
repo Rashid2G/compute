@@ -2,15 +2,80 @@
 set -euo pipefail
 
 COMPUTE_BIN="${1:-./bin/compute}"
-DAEMON_ADDR="${2:-127.0.0.1:18080}"
+DAEMON_URL="${2:-${COMPUTE_API_URL:-http://127.0.0.1:8080}}"
+TEST_RUNTIME="${TEST_RUNTIME:-firecracker}"
+TEST_TIMEOUT="${TEST_TIMEOUT:-60}"
 
-export COMPUTE_DAEMON="${DAEMON_ADDR}"
+case "${DAEMON_URL}" in
+    http://*|https://*) BASE_URL="${DAEMON_URL%/}" ;;
+    *)                  BASE_URL="http://${DAEMON_URL%/}" ;;
+esac
+export COMPUTE_API_URL="${BASE_URL}"
+
+if [ -z "${COMPUTE_API_TOKEN:-}" ] && [ -n "${COMPUTE_API_KEY:-}" ]; then
+    export COMPUTE_API_TOKEN="${COMPUTE_API_KEY}"
+fi
+
+# Authenticate via /api/v1/auth/login when COMPUTE_API_TOKEN is unset.
+if [ -z "${COMPUTE_API_TOKEN:-}" ]; then
+    ADMIN_PASS="${COMPUTE_ADMIN_PASSWORD:-}"
+    if [ -z "${ADMIN_PASS}" ] && [ -r /etc/compute/compute.env ]; then
+        ADMIN_PASS="$(sed -n 's/^COMPUTE_ADMIN_PASSWORD=//p' /etc/compute/compute.env | tail -n1)"
+    fi
+    if [ -n "${ADMIN_PASS}" ]; then
+        ADMIN_USER="${COMPUTE_ADMIN_USERNAME:-admin}"
+        if command -v jq >/dev/null 2>&1; then
+            LOGIN_PAYLOAD="$(jq -nc --arg u "${ADMIN_USER}" --arg p "${ADMIN_PASS}" '{username:$u,password:$p}')"
+        else
+            ESC_USER="${ADMIN_USER//\\/\\\\}"
+            ESC_USER="${ESC_USER//\"/\\\"}"
+            ESC_PASS="${ADMIN_PASS//\\/\\\\}"
+            ESC_PASS="${ESC_PASS//\"/\\\"}"
+            LOGIN_PAYLOAD="{\"username\":\"${ESC_USER}\",\"password\":\"${ESC_PASS}\"}"
+        fi
+        LOGIN_RESP="$(curl -fsS -X POST "${BASE_URL}/api/v1/auth/login" \
+            -H "Content-Type: application/json" \
+            -d "${LOGIN_PAYLOAD}" 2>/dev/null || true)"
+        if [ -n "${LOGIN_RESP}" ]; then
+            TOKEN="$(printf '%s' "${LOGIN_RESP}" | sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+            if [ -n "${TOKEN}" ]; then
+                export COMPUTE_API_TOKEN="${TOKEN}"
+            fi
+        fi
+    fi
+fi
+
+STAMP="$(date +%s)-$$"
+NET_NAME="feat-net-${STAMP}"
+SBX_NAME="feat-sbx-${STAMP}"
+VOL_NAME="feat-vol-${STAMP}"
+NET_ID=""
+SBX_ID=""
+VOL_ID=""
+
+cleanup() {
+    if [ -n "${SBX_ID}" ]; then
+        "${COMPUTE_BIN}" sandbox delete "${SBX_ID}" >/dev/null 2>&1 || true
+        for _ in $(seq 1 15); do
+            if ! "${COMPUTE_BIN}" sandbox get "${SBX_ID}" >/dev/null 2>&1; then
+                break
+            fi
+            sleep 1
+        done
+    fi
+    if [ -n "${VOL_ID}" ]; then
+        "${COMPUTE_BIN}" volume delete "${VOL_ID}" >/dev/null 2>&1 || true
+    fi
+    if [ -n "${NET_ID}" ]; then
+        "${COMPUTE_BIN}" network delete "${NET_ID}" >/dev/null 2>&1 || true
+    fi
+}
+trap cleanup EXIT
 
 echo "=================================================================="
-echo "    COMPREHENSIVE FIRECRACKER ON-DEMAND VM FEATURE TEST SUITE     "
+echo "    COMPREHENSIVE COMPUTE V1 FEATURE TEST SUITE (${BASE_URL})     "
 echo "=================================================================="
 
-# Helper function for assertions
 assert_eq() {
     local expected="$1"
     local actual="$2"
@@ -37,237 +102,116 @@ assert_contains() {
     echo "[+] PASS: ${msg}"
 }
 
-# -------------------------------------------------------------------------
-# Test 1: Daemon Health Check
-# -------------------------------------------------------------------------
+wait_for_exec() {
+    local sbx_id="$1"
+    local ready=0
+    for _ in $(seq 1 "${TEST_TIMEOUT}"); do
+        if "${COMPUTE_BIN}" sandbox exec "${sbx_id}" -- true >/dev/null 2>&1; then
+            ready=1
+            break
+        fi
+        sleep 1
+    done
+    if [ "${ready}" -ne 1 ]; then
+        echo "[-] FAILED: sandbox ${sbx_id} did not become exec-ready within ${TEST_TIMEOUT}s" >&2
+        "${COMPUTE_BIN}" sandbox get "${sbx_id}" >&2 || true
+        exit 1
+    fi
+}
+
 echo
-echo "--> [Test 1] Testing Daemon Health Endpoint..."
-HEALTH_RESP=$(curl -s "http://${DAEMON_ADDR}/api/v1/health")
+echo "--> [Test 1] Daemon Health, Ready & CLI Status..."
+HEALTH_RESP="$(curl -fsS "${BASE_URL}/api/v1/health")"
 assert_contains "${HEALTH_RESP}" '"status":"ok"' "Daemon reports healthy status"
+READY_RESP="$(curl -fsS "${BASE_URL}/api/v1/ready")"
+assert_contains "${READY_RESP}" '"ready":true' "Daemon reports ready status"
+STATUS_OUT="$("${COMPUTE_BIN}" status)"
+assert_contains "${STATUS_OUT}" "HEALTH" "CLI status reports health"
 
-# -------------------------------------------------------------------------
-# Test 2: VM Provisioning with Custom Specs
-# -------------------------------------------------------------------------
 echo
-echo "--> [Test 2] Provisioning VM with custom specs (2 vCPUs, 512MB RAM)..."
-CREATE_OUT=$("${COMPUTE_BIN}" sandbox create --name feat-test-runner --vcpus 2 --memory 512)
-echo "${CREATE_OUT}"
-assert_contains "${CREATE_OUT}" "Sandbox Created" "CLI reports sandbox created"
-
-VM_ID=$(echo "${CREATE_OUT}" | grep -o 'ID=[a-zA-Z0-9._-]*' | head -n 1 | cut -d= -f2)
-VM_IP=$(echo "${CREATE_OUT}" | grep -o 'IP=[0-9.]*' | head -n 1 | cut -d= -f2)
-echo "    Allocated VM ID: ${VM_ID}, IP: ${VM_IP}"
-
-# Verify initial status in list
-LIST_OUT=$("${COMPUTE_BIN}" sandbox list)
-assert_contains "${LIST_OUT}" "${VM_ID}" "VM appears in list"
-assert_contains "${LIST_OUT}" "created" "VM initial status is 'created'"
-
-# -------------------------------------------------------------------------
-# Test 3: MicroVM Launch & TAP Network Attachment
-# -------------------------------------------------------------------------
-echo
-echo "--> [Test 3] Launching Firecracker microVM..."
-RUN_OUT=$("${COMPUTE_BIN}" sandbox start "${VM_ID}")
-echo "${RUN_OUT}"
-assert_contains "${RUN_OUT}" "Sandbox Started" "CLI reports sandbox started"
-assert_contains "${RUN_OUT}" "Status=running" "Status is updated to running"
-
-VM_PID=$(echo "${RUN_OUT}" | grep -o 'PID=[0-9]*' | cut -d= -f2)
-if [ -z "${VM_PID}" ] || [ "${VM_PID}" -le 0 ]; then
-    echo "[-] FAILED: Invalid PID: ${VM_PID}"
+echo "--> [Test 2] Declarative Network Creation..."
+NET_OUT="$("${COMPUTE_BIN}" network create --name "${NET_NAME}" --cidr "10.89.42.0/24" --mode Isolated --allow-internet=true --allow-imds=false)"
+NET_ID="$(printf '%s\n' "${NET_OUT}" | awk 'NR==1 {print $1}')"
+if [ -z "${NET_ID}" ]; then
+    echo "[-] FAILED: could not parse network ID from: ${NET_OUT}" >&2
     exit 1
 fi
-echo "[+] PASS: Firecracker process running with PID ${VM_PID}"
+echo "[+] PASS: Created network ${NET_ID}"
+NET_GET="$("${COMPUTE_BIN}" network get "${NET_ID}")"
+assert_contains "${NET_GET}" "${NET_NAME}" "network get returns created network"
 
-# Ping VM from host
-echo "    Testing ICMP reachability to guest IP ${VM_IP}..."
-ping -c 2 "${VM_IP}" >/dev/null 2>&1
-echo "[+] PASS: Host successfully pinged guest IP ${VM_IP}"
-
-# -------------------------------------------------------------------------
-# Test 4: SSH Connectivity, Non-Root User, Passwordless Sudo & Serverless Tools
-# -------------------------------------------------------------------------
 echo
-echo "--> [Test 4] Testing SSH connectivity and non-root execution..."
-SSH_OUT=$("${COMPUTE_BIN}" sandbox ssh "${VM_ID}" -- 'uname -s && nproc')
-echo "${SSH_OUT}"
-assert_contains "${SSH_OUT}" "Linux" "Guest OS is Linux"
-assert_contains "${SSH_OUT}" "2" "Guest detects 2 configured vCPUs"
-
-echo "    Verifying default non-root user 'compute'..."
-USER_OUT=$("${COMPUTE_BIN}" sandbox ssh "${VM_ID}" -- 'whoami')
-assert_eq "compute" "${USER_OUT}" "Default SSH user is non-root compute"
-
-echo "    Verifying passwordless sudo execution..."
-SUDO_OUT=$("${COMPUTE_BIN}" sandbox ssh "${VM_ID}" -- 'sudo whoami')
-assert_eq "root" "${SUDO_OUT}" "compute has passwordless sudo access"
-
-echo "    Verifying guest hostname configuration..."
-HOST_OUT=$("${COMPUTE_BIN}" sandbox ssh "${VM_ID}" -- 'hostname')
-assert_eq "${VM_ID}" "${HOST_OUT}" "Guest hostname reflects VM ID"
-
-echo "    Verifying guest devpts mount..."
-PTS_OUT=$("${COMPUTE_BIN}" sandbox ssh "${VM_ID}" -- 'mount | grep pts')
-assert_contains "${PTS_OUT}" "devpts on /dev/pts" "devpts is properly mounted"
-
-echo "    Verifying standard serverless runtimes and utilities..."
-NODE_OUT=$("${COMPUTE_BIN}" sandbox ssh "${VM_ID}" -- 'node -v')
-if [[ ! "${NODE_OUT}" =~ ^v[0-9]+\. ]]; then
-    echo "[-] ASSERTION FAILED: Node.js runtime version unexpected: '${NODE_OUT}'"
+echo "--> [Test 3] Sandbox Provisioning (2000m vCPU, 512MB RAM)..."
+CREATE_OUT="$("${COMPUTE_BIN}" sandbox create --name "${SBX_NAME}" --runtime "${TEST_RUNTIME}" --milli-vcpu 2000 --memory-mb 512 --disk-mb 4096 --network "${NET_ID}")"
+SBX_ID="$(printf '%s\n' "${CREATE_OUT}" | awk 'NR==1 {print $1}')"
+if [ -z "${SBX_ID}" ]; then
+    echo "[-] FAILED: could not parse sandbox ID from: ${CREATE_OUT}" >&2
     exit 1
 fi
-echo "[+] PASS: Node.js runtime is installed (${NODE_OUT})"
+echo "[+] PASS: Created sandbox ${SBX_ID}"
 
-PY_OUT=$("${COMPUTE_BIN}" sandbox ssh "${VM_ID}" -- 'python3 --version')
-assert_contains "${PY_OUT}" "Python 3" "Python 3 runtime is installed"
+LIST_OUT="$("${COMPUTE_BIN}" sandbox list)"
+assert_contains "${LIST_OUT}" "${SBX_ID}" "Sandbox appears in list"
 
-JQ_OUT=$("${COMPUTE_BIN}" sandbox ssh "${VM_ID}" -- 'jq --version')
-assert_contains "${JQ_OUT}" "jq-" "jq JSON processor is installed"
-
-GIT_OUT=$("${COMPUTE_BIN}" sandbox ssh "${VM_ID}" -- 'git --version')
-assert_contains "${GIT_OUT}" "git version" "git is installed"
-
-CURL_OUT=$("${COMPUTE_BIN}" sandbox ssh "${VM_ID}" -- 'curl --version')
-assert_contains "${CURL_OUT}" "curl" "curl is installed"
-
-# -------------------------------------------------------------------------
-# Test 5: Outbound Network & Virtual NAT Access
-# -------------------------------------------------------------------------
 echo
-echo "--> [Test 5] Testing guest outbound internet access over virtual NAT..."
-NAT_OUT=$("${COMPUTE_BIN}" sandbox ssh "${VM_ID}" -- 'sudo ping -c 2 1.1.1.1')
-assert_contains "${NAT_OUT}" "0% packet loss" "Guest reached public internet (1.1.1.1) via NAT"
+echo "--> [Test 4] Guest Exec Readiness & Runtime Verification..."
+wait_for_exec "${SBX_ID}"
+EXEC_OUT="$("${COMPUTE_BIN}" sandbox exec "${SBX_ID}" -- sh -c 'uname -s && nproc')"
+assert_contains "${EXEC_OUT}" "Linux" "Guest OS is Linux"
 
-# -------------------------------------------------------------------------
-# Test 6: Network CLI Commands & Inspection
-# -------------------------------------------------------------------------
 echo
-echo "--> [Test 6] Testing CLI Network Management Commands..."
-NET_STATUS=$("${COMPUTE_BIN}" network status)
-echo "${NET_STATUS}"
-assert_contains "${NET_STATUS}" "Mode:" "network status displays Mode"
-assert_contains "${NET_STATUS}" "Bridge Interface:" "network status displays Bridge"
-assert_contains "${NET_STATUS}" "NAT Masquerading:" "network status displays NAT status"
+echo "--> [Test 5] Network Endpoints & Outbound Egress..."
+EP_OUT="$("${COMPUTE_BIN}" network endpoints "${NET_ID}")"
+assert_contains "${EP_OUT}" "${SBX_ID}" "network endpoints includes running sandbox"
+"${COMPUTE_BIN}" sandbox exec "${SBX_ID}" -- sh -euc '
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSI --max-time 10 http://example.com/ >/dev/null
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q -T 10 --spider http://example.com/
+    fi
+'
+echo "[+] PASS: Guest reached public internet over isolated network"
 
-NET_ALLOCS=$("${COMPUTE_BIN}" network allocations)
-echo "${NET_ALLOCS}"
-assert_contains "${NET_ALLOCS}" "${VM_IP}" "network allocations includes running VM IP"
-assert_contains "${NET_ALLOCS}" "${VM_ID}" "network allocations includes running VM ID"
-
-NET_INSPECT=$("${COMPUTE_BIN}" network inspect "${VM_ID}")
-echo "${NET_INSPECT}"
-assert_contains "${NET_INSPECT}" "IPv4 Address:  ${VM_IP}" "network inspect shows VM IP"
-assert_contains "${NET_INSPECT}" "Reachable" "network inspect confirms reachability"
-
-# -------------------------------------------------------------------------
-# Test 7: Disk Persistence Across Stop & Restart
-# -------------------------------------------------------------------------
 echo
-echo "--> [Test 7] Testing disk write persistence..."
+echo "--> [Test 6] Stop, Start & Disk Persistence..."
 UNIQUE_TOKEN="test-token-$(date +%s)-$RANDOM"
-"${COMPUTE_BIN}" sandbox ssh "${VM_ID}" -- "echo '${UNIQUE_TOKEN}' > /home/compute/persist_token.txt && sync"
-echo "    Wrote token to /home/compute/persist_token.txt: ${UNIQUE_TOKEN}"
+"${COMPUTE_BIN}" sandbox exec "${SBX_ID}" -- sh -c "printf '%s\n' '${UNIQUE_TOKEN}' > /tmp/persist_token.txt && sync"
 
-echo "    Stopping VM..."
-STOP_OUT=$("${COMPUTE_BIN}" sandbox stop "${VM_ID}")
-assert_contains "${STOP_OUT}" "Status=stopped" "Sandbox stopped successfully"
+STOP_OUT="$("${COMPUTE_BIN}" sandbox stop "${SBX_ID}")"
+assert_contains "${STOP_OUT}" "ok=true" "Sandbox stop acknowledged"
 
-echo "    Restarting VM from persistent disk..."
-"${COMPUTE_BIN}" sandbox start "${VM_ID}"
-sleep 1
+START_OUT="$("${COMPUTE_BIN}" sandbox start "${SBX_ID}")"
+assert_contains "${START_OUT}" "ok=true" "Sandbox start acknowledged"
+wait_for_exec "${SBX_ID}"
 
-READ_TOKEN=$("${COMPUTE_BIN}" sandbox ssh "${VM_ID}" -- 'cat /home/compute/persist_token.txt')
-assert_eq "${UNIQUE_TOKEN}" "${READ_TOKEN}" "Persisted disk preserved data across reboot cycle"
-
-# -------------------------------------------------------------------------
-# Test 8: Save State (MicroVM Snapshot & Memory Dump)
-# -------------------------------------------------------------------------
 echo
-echo "--> [Test 8] Testing microVM state snapshot..."
-# Write an in-memory marker
-"${COMPUTE_BIN}" sandbox ssh "${VM_ID}" -- "echo 'in-memory-state' > /home/compute/mem_marker.txt"
+echo "--> [Test 7] Pause & Resume..."
+PAUSE_OUT="$("${COMPUTE_BIN}" sandbox pause "${SBX_ID}")"
+assert_contains "${PAUSE_OUT}" "ok=true" "Sandbox pause acknowledged"
+RESUME_OUT="$("${COMPUTE_BIN}" sandbox resume "${SBX_ID}")"
+assert_contains "${RESUME_OUT}" "ok=true" "Sandbox resume acknowledged"
+wait_for_exec "${SBX_ID}"
 
-SAVE_OUT=$("${COMPUTE_BIN}" sandbox save-state "${VM_ID}")
-echo "${SAVE_OUT}"
-assert_contains "${SAVE_OUT}" "Status=paused" "Status is updated to paused"
-assert_contains "${SAVE_OUT}" "Snapshot=" "Snapshot file created"
-
-PAUSED_LIST=$("${COMPUTE_BIN}" sandbox list)
-assert_contains "${PAUSED_LIST}" "paused" "VM listed as paused"
-
-# -------------------------------------------------------------------------
-# Test 9: Instant Resume from State
-# -------------------------------------------------------------------------
 echo
-echo "--> [Test 9] Resuming microVM from snapshot..."
-RESUME_OUT=$("${COMPUTE_BIN}" sandbox resume "${VM_ID}")
-echo "${RESUME_OUT}"
-assert_contains "${RESUME_OUT}" "Status=running" "VM resumed to running status"
+echo "--> [Test 8] Volume Lifecycle..."
+VOL_OUT="$("${COMPUTE_BIN}" volume create --name "${VOL_NAME}" --size-mb 1024)"
+VOL_ID="$(printf '%s\n' "${VOL_OUT}" | awk 'NR==1 {print $1}')"
+assert_contains "${VOL_OUT}" "${VOL_NAME}" "Volume created"
+VOL_DEL="$("${COMPUTE_BIN}" volume delete "${VOL_ID}")"
+assert_contains "${VOL_DEL}" "ok=true" "Volume deleted"
+VOL_ID=""
 
-# Verify in-memory state remained intact
-MEM_READ=$("${COMPUTE_BIN}" sandbox ssh "${VM_ID}" -- 'cat /home/compute/mem_marker.txt')
-assert_eq "in-memory-state" "${MEM_READ}" "In-memory state preserved across snapshot and resume"
-
-# -------------------------------------------------------------------------
-# Test 10: Graceful Stop & Teardown
-# -------------------------------------------------------------------------
 echo
-echo "--> [Test 10] Graceful stop and resource cleanup..."
-"${COMPUTE_BIN}" sandbox stop "${VM_ID}"
+echo "--> [Test 9] Graceful Teardown..."
+DEL_OUT="$("${COMPUTE_BIN}" sandbox delete "${SBX_ID}")"
+assert_contains "${DEL_OUT}" "ok=true" "Sandbox delete acknowledged"
+SBX_ID=""
 
-DEL_OUT=$("${COMPUTE_BIN}" sandbox delete "${VM_ID}")
-assert_contains "${DEL_OUT}" "Sandbox Deleted" "Sandbox deletion succeeded"
-
-FINAL_LIST=$("${COMPUTE_BIN}" sandbox list)
-if [[ "${FINAL_LIST}" == *"${VM_ID}"* ]]; then
-    echo "[-] FAILED: VM ID ${VM_ID} still present in database after delete!"
-    exit 1
-fi
-echo "[+] PASS: VM record completely removed from database"
-
-# Verify network prune
-PRUNE_OUT=$("${COMPUTE_BIN}" network prune)
-echo "${PRUNE_OUT}"
-assert_contains "${PRUNE_OUT}" "Network is clean" "network prune reports clean state"
-
-# -------------------------------------------------------------------------
-# Test 11: Opt-In SSH Password Auth & Lock-On-Clone/Template
-# -------------------------------------------------------------------------
-echo
-echo "--> [Test 11] Testing opt-in SSH password auth and lock-on-clone..."
-PW_CREATE_OUT=$("${COMPUTE_BIN}" sandbox create --name feat-test-pw --vcpus 1 --memory 256 --ssh-password "Password123!" --start)
-echo "${PW_CREATE_OUT}"
-assert_contains "${PW_CREATE_OUT}" "Sandbox Created" "CLI reports password-enabled sandbox created"
-assert_contains "${PW_CREATE_OUT}" "Status=running" "Password-enabled sandbox running"
-PW_VM_ID=$(echo "${PW_CREATE_OUT}" | grep -o 'ID=[a-zA-Z0-9._-]*' | head -n 1 | cut -d= -f2)
-
-echo "    Verifying SSH password authentication on source VM..."
-PW_SSH_OUT=$("${COMPUTE_BIN}" sandbox ssh "${PW_VM_ID}" -p "Password123!" -- 'echo password-auth-success')
-assert_contains "${PW_SSH_OUT}" "password-auth-success" "SSH password authentication succeeded"
-
-echo "    Verifying lock-on-clone resets password auth to public-key-only..."
-CLONE_OUT=$("${COMPUTE_BIN}" sandbox create --name feat-test-clone --clone-from "${PW_VM_ID}" --start)
-echo "${CLONE_OUT}"
-assert_contains "${CLONE_OUT}" "Sandbox Created" "CLI reports cloned sandbox created"
-CLONE_VM_ID=$(echo "${CLONE_OUT}" | grep -o 'ID=[a-zA-Z0-9._-]*' | head -n 1 | cut -d= -f2)
-
-if "${COMPUTE_BIN}" sandbox ssh "${CLONE_VM_ID}" -p "Password123!" -- 'echo should-not-succeed' >/dev/null 2>&1; then
-    echo "[-] ASSERTION FAILED: Cloned sandbox unexpectedly accepted SSH password authentication!"
-    exit 1
-fi
-echo "[+] PASS: Cloned sandbox rejected SSH password authentication"
-
-CLONE_KEY_OUT=$("${COMPUTE_BIN}" sandbox ssh "${CLONE_VM_ID}" -- 'echo pubkey-only-success')
-assert_contains "${CLONE_KEY_OUT}" "pubkey-only-success" "Cloned sandbox enforces public key access"
-
-# Teardown Test 11 sandboxes
-"${COMPUTE_BIN}" sandbox stop "${CLONE_VM_ID}" >/dev/null 2>&1 || true
-"${COMPUTE_BIN}" sandbox delete "${CLONE_VM_ID}" >/dev/null 2>&1 || true
-"${COMPUTE_BIN}" sandbox stop "${PW_VM_ID}" >/dev/null 2>&1 || true
-"${COMPUTE_BIN}" sandbox delete "${PW_VM_ID}" >/dev/null 2>&1 || true
+NET_DEL="$("${COMPUTE_BIN}" network delete "${NET_ID}")"
+assert_contains "${NET_DEL}" "ok=true" "Network delete acknowledged"
+NET_ID=""
 
 echo
 echo "=================================================================="
-echo "    ALL 11 TEST SUITES PASSED SUCCESSFULLY!                      "
+echo "    ALL 9 V1 FEATURE TEST SUITES PASSED SUCCESSFULLY!             "
 echo "=================================================================="

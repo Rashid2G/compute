@@ -1,87 +1,146 @@
-# Compute Architecture & Engineering Decisions
+# Compute Architecture
 
-Compute (`on-demand-vms`) is a lightweight, zero-external-dependency platform for running hardware-isolated **Firecracker microVM sandboxes** and **distributed compute jobs**. Everything builds to static Go binaries and minimal Docker containers with embedded SQLite (WAL) persistence—requiring no Kubernetes, RabbitMQ, Consul, or external Postgres.
+Compute uses a clean-slate, Kubernetes-inspired modular architecture built for **owned infrastructure**. It runs with zero external services (static Go binaries + embedded SQLite WAL), starts effortlessly on a single personal machine, and scales horizontally to spare laptops, homelab boxes, and cloud servers over LAN, NAT, or Tailscale.
+
+> For the original design RFC, see [docs/rfc/0001-modular-architecture.md](rfc/0001-modular-architecture.md).
 
 ---
 
-## 1. Deployment Modes & System Topology
+## Executables & System Map
 
-Compute supports two deployment topologies from the same `computed` and `compute-worker` binaries:
+Compute ships six focused Go binaries:
 
-1. **All-in-One (`COMPUTE_MODE=all-in-one`, default)**: A single `computed` container runs the control plane, embedded Web UI, SQLite database, and local Firecracker/KVM runtime on host networking (`docker-compose.yml`). Remote workers can still join optionally.
-2. **Decoupled Master + Worker (`COMPUTE_MODE=master` + `compute-worker`)**:
-   - **`compute-master`** (`docker-compose.master.yml`, `Dockerfile.master`): Runs `computed --mode master` as a non-root UID 1000 user in a standard bridged container (`cap_drop: ["ALL"]`, `no-new-privileges:true`), with **no `/dev/kvm`**, **no `privileged: true`**, and **no `network_mode: host`**.
-   - **`compute-worker`** (`docker-compose.worker.yml`, `Dockerfile.worker`): Runs on each KVM compute host with `/dev/kvm`, `network_mode: host`, `cgroup: host`, and Firecracker + Jailer. Workers connect **outbound** to the master over WebSocket (`/api/v1/worker/connect`)—requiring **zero inbound firewall ports** on worker hosts.
+| Binary | Responsibility |
+| --- | --- |
+| **`compute`** | Primary CLI (Linux, macOS, Windows). Interacts with `computed` over REST/WebSocket to manage clusters, sandboxes, nodes, networks, volumes, jobs, artifacts, migrations, ingress routes, port-forwards, auth, and host diagnostics. |
+| **`computed`** | Control-plane daemon + embedded Web GUI (`:8080`). Modes: `--mode all-in-one` (default; embeds the uniform `nodeagent` via an in-process `PipeTransport`) or `--mode control-plane` (zero KVM/host privileges). Serves REST/WS APIs, Prometheus `/metrics`, `/api/v1/nodelink`, `/api/v1/join/install.sh`, and `/api/v1/downloads/*`. |
+| **`compute-worker`** | Standalone worker node daemon. Runs the exact same `nodeagent` engine + CRI (`firecracker`, `qemu`, `podman`) + CNI (`netlink`/`nftables`/WireGuard/bridge DNS) + CSI (`ArtifactCache` + `local-ext4`) + `HostJanitor`. Connects outbound over `yamux`-over-WebSocket using a join token (zero inbound worker ports). |
+| **`compute-agent`** | Static in-guest Linux agent (`virtio-vsock` port `1024`, optional TCP fallback). Powers `exec`, binary streaming, PTY `console` + resize, user credential drop, PID 1 zombie reaping, and graceful shutdown inside Firecracker and QEMU VMs. |
+| **`compute-bench`** | Concurrent sandbox lifecycle benchmark tool. |
+| **`compute-typegen`** | Build-time Go-to-TypeScript schema generator producing `web/src/lib/types.generated.ts` from `pkg/model` and `pkg/api`. |
+
+---
+
+## System Diagram
 
 ```mermaid
-flowchart LR
-  User["User / CLI / SDK / Browser"] -->|"HTTPS / WSS :18080"| Master["compute-master (computed --mode master, unprivileged)"]
-  subgraph MasterState["Master State (SQLite WAL)"]
-    DB["state.db (VMs, Users, Auth, Tokens, Pools, Jobs, Routes)"]
-    Key["master.key + ssh/id_ed25519"]
+flowchart TB
+  Clients["compute CLI / Web GUI (:8080) / SDK"] -->|"REST / WS"| APIServer
+
+  subgraph ControlPlane["Control Plane (computed)"]
+    APIServer["internal/apiserver\nAuthN/AuthZ, Quotas, Rate Limits, REST/WS"]
+    Store["internal/store\nSQLite WAL, OCC ResourceVersion, WatchBroker"]
+    Scheduler["internal/scheduler\nAllocated Ledger, DRR Fair Queue, Filter/Score/Bind"]
+    Controllers["internal/controller\nnode, job, network, volume, artifact, migration, ingress"]
+    ArtifactSvc["internal/artifact\nContent-Addressed Blob & Chunk Server"]
+    Ingress["internal/ingress\nWatch-Driven L7 Reverse Proxy & Edge DNS"]
+    NodeLinkHub["internal/nodelink\nIn-Process Pipe OR yamux-over-WS Hub"]
+
+    APIServer --> Store
+    Scheduler <--> Store
+    Controllers <--> Store
+    Ingress <--> Store
+    NodeLinkHub <--> Store
+    ArtifactSvc <--> Store
   end
-  Master --- MasterState
-  Worker1["compute-worker #1 (KVM + Firecracker + Jailer)"] -->|"Outbound WebSocket RPC & TCP Tunnel"| Master
-  Worker2["compute-worker #N (KVM + Firecracker + Jailer)"] -->|"Outbound WebSocket RPC & TCP Tunnel"| Master
-  subgraph Worker1Host["Worker #1 Host Resources"]
-    WDB1["worker.db + vms/ + images/"]
-    VM1["MicroVMs (mft3br0 NAT + cgroups v2)"]
+
+  subgraph UniformNode["Uniform Node Engine (embedded in all-in-one OR standalone compute-worker)"]
+    NodeAgent["internal/nodeagent\nScoped Watch Cache, Reconciler, Lease Renewer"]
+    CRI["internal/cri\nfirecracker | qemu | podman + isolation"]
+    CNI["internal/cni\nnetlink + atomic nftables + WireGuard + bridge DNS"]
+    CSI["internal/csi\nArtifactCache + local-ext4 VolumeDriver"]
+    Janitor["internal/janitor\nOrphan TAP/veth/cgroup/staging GC"]
+
+    NodeAgent --> CRI
+    NodeAgent --> CNI
+    NodeAgent --> CSI
+    NodeAgent --> Janitor
   end
-  Worker1 --- Worker1Host
+
+  NodeLinkHub <==>|"In-Process PipeTransport (all-in-one)\nOR Outbound yamux/WS /api/v1/nodelink (worker)"| NodeAgent
+  CSI -.->|"SHA-256 Pull/Push"| ArtifactSvc
+  Ingress -.->|"Raw Binary Tunnel Stream"| NodeAgent
 ```
 
----
+### One Code Path for Local and Remote Nodes
 
-## 2. Module Boundaries
+There is no special-case "local host" runtime path:
 
-| Package / Binary | Responsibility | Runs On |
-| --- | --- | --- |
-| `cmd/computed` | HTTP REST/WebSocket API, RBAC/JWT/API-key auth, scheduler, embedded GUI (`internal/gui`), ingress reverse proxy (`serve`), `NodeExecutor` routing | Master / All-in-One |
-| `cmd/computed/executor.go` | `NodeExecutor` interface unifying `localNodeExecutor` (direct `vm.Manager`) and `remoteNodeExecutor` (WS RPC + tunnel), plus `reconcileWorkerState` | Master / All-in-One |
-| `cmd/compute-worker` | Standalone worker daemon (`run`, `check`, `init-images`, `version`) and `/healthz` + `/readyz` HTTP probe server (`127.0.0.1:18081` default) | Worker / All-in-One |
-| `cmd/compute` | End-user CLI + standalone GUI proxy | Client / Operator |
-| `cmd/compute-agent` | In-guest agent embedded inside guest rootfs | Inside Firecracker Guest |
-| `internal/config` & `internal/doctor` | Layered config (`Default -> JSON -> COMPUTE_* env -> CLI flags`), `ModeAllInOne` vs `ModeMaster` normalization, and role-aware readiness checks | All |
-| `internal/scheduler` | `WorkerRegistry` (live WS sessions, heartbeats, status), pool/node placement (`least_loaded`, `round_robin`, `bin_pack`, `spread`), hard/soft limits | Master / All-in-One |
-| `internal/worker` | Worker WS client (`Client`), capability/Firecracker version detection, exponential backoff reconnect, `worker.drain`/`worker.undrain`, RPC handlers, SSRF-hardened TCP tunnel (`validateTunnelTarget`) | Worker |
-| `internal/vm`, `internal/network`, `internal/storage`, `internal/firecracker` | MicroVM lifecycle, Firecracker API client, Jailer chroot, cgroups v2, bridge/TAP/NAT/egress firewall, ext4 COW & snapshot state | Worker / All-in-One |
-| `internal/store`, `internal/db`, `internal/master/audit` | Unified SQLite WAL schema with Goose migrations, AES secret encryption (`master.key`), and tamper-evident audit logging | Master & Worker (`worker.db`) |
+- **`computed --mode all-in-one`** (default) creates an in-memory `nodelink.PipeTransport()` pair and attaches an embedded `nodeagent` to the control plane's `nodelink.Hub`.
+- **`computed --mode control-plane`** runs only the control plane with zero KVM or host networking privileges.
+- **`compute-worker`** runs the exact same `nodeagent` and dials outbound to `ws(s)://<control-plane>:8080/api/v1/nodelink` using a join token. Sleeping laptops, Wi-Fi IP changes, and NAT/CGNAT traversal are handled automatically by `NodeLease`, `Watch(since_rv)`, and WireGuard endpoint roaming.
 
 ---
 
-## 3. State Ownership & Recovery
+## Declarative Resource Model (`pkg/model`)
 
-### Master Control-Plane State
-- **Primary database**: `<COMPUTE_DATA_DIR>/data/state.db` (override with `COMPUTE_DB_PATH`). Legacy single-node `compute.db` / `auth.db` files are automatically migrated idempotently by `internal/store/legacy_migrate.go`.
-- **Cryptographic keys**: `<db_dir>/master.key` (`0600`) encrypts stored credentials/secrets; in master mode, `<db_dir>/ssh/id_ed25519` (`COMPUTE_SSH_KEY_PATH` overrides) stores the master's internal SSH identity whose public key is injected automatically during remote `vm.create` and SSH reconciliation RPCs.
-- **Zero local runtime (`vmMgr == nil`)**: When running with `COMPUTE_MODE=master`, `NewMasterServer` skips host bridge setup, local Firecracker detection, and KVM cgroup probes. Host-local-only endpoints (raw local block volume mutations, local chroot image/template builds, and local bridge `network prune`) fail cleanly with HTTP `501 Not Implemented` while all worker-backed sandbox, job, serve/ingress, SSH/exec, webhook, and auth endpoints operate normally.
+Every first-class resource embeds `ObjectMeta` with strict `Spec` / `Binding` / `Status` separation and Optimistic Concurrency Control (`ResourceVersion`):
 
-### Worker-Local State
-- **Worker SQLite database**: `<COMPUTE_WORKER_STATE_DIR>/worker.db` (default `/var/lib/compute-worker/worker.db`). Workers never share or mount the master's SQLite file.
-- **Process adoption & shutdown safety**: On worker startup, `newMicroVMSupervisor` runs `vmMgr.ReconcileAndPrune` to re-adopt running Firecracker PIDs (on bare metal) or prune dead sockets after a container reboot, calls `vmMgr.StartDesiredVMs` for VMs marked `desired_running=true`, and starts `vmMgr.StartStatusMonitor`. On `SIGTERM`, `FlushGuestFilesystems` syncs running guest disks before exit.
-- **Reconciliation on reconnect & API trigger**: Whenever a worker finishes its WebSocket handshake (and on `POST /api/v1/workers/:id/reconcile` or `/api/v1/workers/reconcile-all`), the master sends `vm.list` to reconcile master DB VM state, guest IPs, and capacity counters against actual hypervisor state on the worker. When a worker disconnects without being `cordoned`, the master marks its persisted status `offline`.
+- **`ObjectMeta`**: `ID`, `Name`, `TenantID`, `Labels`, `Annotations`, `Generation` (bumped only on `Spec` changes), `ResourceVersion` (monotonic SQLite sequence), `Finalizers`, `DeletionTime`, `CreatedAt`, `UpdatedAt`.
+- **`ResourceVector`**: `MilliVCPU` (`1000` = 1 vCPU), `MemoryMB`, `DiskMB`, `IOPS`, `NetMbps`, `GPUs`.
+- **`Condition`**: `Type`, `Status` (`True` | `False` | `Unknown`), `Reason`, `Message`, `ObservedGeneration`, `LastTransitionTime`.
 
----
+### Core Resource Kinds
 
-## 4. Communication & Control/Data Flows
-
-1. **Control-plane -> Worker RPC (`worker.rpc.req` / `worker.rpc.resp`)**:
-   Single persistent WebSocket per worker carries JSON-RPC envelopes for synchronous & lifecycle calls (`vm.create`, `vm.start`, `vm.stop`, `vm.delete`, `vm.clone`, `vm.update_config`, `vm.save_state`, `vm.resume`, `vm.list`, `vm.sync_ssh_keys`, `vm.exec`, `vm.file.*`) alongside job control messages (`worker.assignment`, `worker.cancel`, `worker.drain`, `worker.undrain`).
-2. **Double-boot prevention**: Remote `vm.create` creates the rootfs disk and DB record on the worker with `auto_start: false`; the control plane (`bulk_queue.go`) calls `s.startVM` once via `NodeExecutor` so networking, environments, port forwards, and startup scripts attach deterministically.
-3. **Byte-stream tunneling (`worker.tunnel.*`)**: Interactive SSH sessions (`compute sandbox ssh`), Web UI terminals, SFTP/SCP transfers, and HTTP preview ingress (`compute sandbox expose` / `serve`) dial guest `ip:22` or HTTP ports through `s.dialVMAddress`, opening a multiplexed TCP tunnel over the worker's WebSocket without exposing the worker host on any LAN port.
-
----
-
-## 5. Security & Isolation Design
-
-- **Least-privilege control plane**: `compute-master` requires no kernel modules, no KVM device, no `nftables`/firewall capabilities, and runs non-root (`UID 1000`).
-- **Bootstrap secret hygiene**: `master` refuses startup on non-loopback addresses (`0.0.0.0:18080`) if the default `admin` password is unchanged; enrollment token creation audits record only `token_prefix`, never the raw bearer token; unnamed tokens bind to the first enrolled worker name and allow deterministic reconnects after restart.
-- **Tunnel SSRF defense**: `validateTunnelTarget` on `compute-worker` validates every `worker.tunnel.open` destination before dialing, rejecting invalid ports and non-unicast addresses (unspecified `0.0.0.0/::`, multicast, and link-local ranges including cloud metadata `169.254.169.254`).
-- **Hypervisor containment (worker host)**: Optional Firecracker Jailer chroot (`COMPUTE_JAILER_ENABLED=true`), per-VM cgroup v2 CPU/memory/PID enforcement (`COMPUTE_CGROUP_ENFORCE`), ARP anti-spoofing (`arptables`/`ebtables`), and configurable guest egress firewall blocking private/link-local CIDRs by default.
+| Resource | Purpose |
+| --- | --- |
+| **`Node`** & **`NodeLease`** | Represents a host's pool, labels, taints, unschedulable state, capacities, runtimes, and WireGuard endpoint. `NodeLease` tracks node liveness. |
+| **`Sandbox`** | Core compute unit specifying runtime (`firecracker`, `qemu`, `podman`), image ref, resource requests/limits, networks, volumes, placement, and `DesiredState` (`Running`, `Stopped`, `Suspended`). Hypervisor handles (`PID`, `VsockPath`, `QMPPath`, `ContainerID`, `TAP`) stay node-local in `<stateDir>/sandboxes/<id>/handle.json`. |
+| **`Job`** | Runs a command to completion by creating ephemeral `Sandbox` objects, inheriting scheduling, fair queueing, networking, artifacts, and cleanup automatically. |
+| **`Network`** & **`NetworkEndpoint`** | Control-plane IPAM (`Isolated`, `Shared`, `Overlay`) with CIDR, gateway, VNI, DNS zone, and egress policy (`AllowInternet`, `AllowLAN`, `AllowIMDS`). |
+| **`Volume`**, **`VolumeAttachment`**, **`VolumeSnapshot`** | Persistent storage with `StorageClass` (`local-ext4`), node affinity, resize, and finalizer-guarded cleanup. |
+| **`Artifact`** | Content-addressed (`Digest` SHA-256) rootfs, QCOW2, OCI tar, kernel, or snapshot artifact. |
+| **`Migration`** | Cold or PreCopy sandbox migration across nodes with dual capacity claims, delta disk transfer, atomic `Binding` update, and source cleanup. |
+| **`IngressRoute`** & **`PortForward`** | Declarative L7 HTTP/HTTPS routing and L4 TCP/UDP DNAT forwarding rules. |
 
 ---
 
-## 6. Key Engineering Trade-offs & Scope
+## Key Subsystem Invariants
 
-- **SQLite WAL over external RDBMS**: Chosen to uphold Goal #4 (zero external dependencies, single Docker compose deployment). Master control-plane state stays single-primary on fast local storage, while compute capacity scales horizontally across unlimited `compute-worker` nodes. Multi-master HA with active-active database replication is intentionally out of scope.
-- **Role-explicit image & volume handling**: Because remote workers maintain independent `vms/` and ext4 COW overlays, local-only raw volume disk operations and host-chroot `image build` endpoints return HTTP `501` in `master` mode rather than silently corrupting or faking remote disk state.
+1. **Single Authoritative Store (`internal/store`)**: Embedded SQLite in WAL mode with `UPDATE ... WHERE id=? AND resource_version=?` OCC and a transactional event outbox powering the in-memory `WatchBroker` (`Watch(kind, filter, sinceRV)`). HTTP handlers never run raw SQL; `GET` endpoints never mutate state.
+2. **Authoritative Scheduler (`internal/scheduler`)**: `Allocatable` is probed from the host (`Statfs` on `stateDir`). `Allocated` is computed strictly from committed `Binding`s in `Store`, never overwritten by telemetry heartbeats. A per-tenant **Deficit Round-Robin (DRR)** fair queue prevents bulk workloads from starving other tenants.
+3. **Uniform `nodeagent` (`internal/nodeagent`) & Binary `nodelink` (`internal/nodelink`)**: The control plane never pushes imperative `vm.create` or `vm.start` RPCs. `nodeagent` watches its scoped desired objects, reconciles idempotently, reports `Status`/`Conditions`/`ObservedGeneration`, and clears finalizers only after teardown completes. Interactive `ExecStream`, `Console`, `Tunnel`, and `DiskTransfer` run over raw binary `yamux` streams (no base64 JSON).
+4. **Unified CRI (`internal/cri`)**: Firecracker, QEMU, and Podman all implement `cri.Runtime`. Shared `internal/cri/isolation` manages cgroup v2 (`cpu.max`, `cpu.weight`, `memory.max`, `pids.max`, `io.max`), Firecracker rate limiters, CPU templates, and XFS `pquota` probing. See [docs/runtimes.md](runtimes.md).
+5. **Atomic CNI (`internal/cni`)**: Pure `netlink` bridge/TAP/veth management and atomic `nftables` transactions across all three runtimes (MAC/IP anti-spoof, peer isolation, default egress firewall blocking IMDS/LAN, NAT, and DNAT port-forwards), WireGuard mesh with endpoint roaming, and scoped per-bridge DNS on `<gateway-ip>:53`.
+6. **CSI (`internal/csi`) & Artifact Service (`internal/artifact`)**: Single-flight SHA-256 `ArtifactCache` with disk-scanned refcounts and LRU eviction, plus `local-ext4` `VolumeDriver`.
+7. **Deterministic Janitor (`internal/janitor`)**: Prunes orphaned TAP/veth interfaces, cgroups, sandbox directories, and staging files without touching active workloads or unrelated host rules (such as Docker or Tailscale).
+8. **Observability (`internal/telemetry`)**: Structured `log/slog` logging and Prometheus metrics at `/metrics`.
+
+---
+
+## Package Layout
+
+```text
+cmd/
+  computed/          # Control-plane daemon + optional embedded nodeagent
+  compute-worker/    # Standalone worker daemon
+  compute/           # Primary CLI
+  compute-agent/     # In-guest virtio-vsock agent
+  compute-bench/     # Concurrent lifecycle benchmarks
+  compute-typegen/   # Go -> TypeScript schema generator
+pkg/
+  model/             # ObjectMeta, Spec/Binding/Status, Conditions, ResourceVector
+  api/               # Unified REST/WS request & response contracts
+  client/            # Typed Go client + Watch helpers
+  version/           # Build version metadata
+internal/
+  apiserver/         # HTTP/WS router, auth, quotas, rate limits, handlers
+  artifact/          # Content-addressed blob & chunk server
+  bootstrap/         # Default kernel (vmlinux), ext4 rootfs, and QCOW2 provisioning
+  cni/               # netlink, atomic nftables, WireGuard mesh, scoped bridge DNS
+  config/            # Layered JSON + env config and host probes
+  controller/        # Level-triggered controllers (node, job, network, volume, artifact, migration, ingress)
+  cri/               # Runtime interface + firecracker/, qemu/, podman/, isolation/
+  csi/               # ArtifactCache + VolumeDrivers (local-ext4)
+  doctor/            # Host readiness diagnostics
+  firecracker/       # Firecracker HTTP-over-UDS client
+  gui/               # Embedded static assets built from web/
+  ingress/           # Watch-driven L7 reverse proxy and edge DNS
+  janitor/           # Deterministic orphan resource cleanup
+  nodeagent/         # Uniform node reconciler & lease renewer
+  nodelink/          # In-process PipeTransport + yamux-over-WS hub/client
+  scheduler/         # Capacity ledger, DRR fair queue, placement framework
+  store/             # SQLite WAL store, OCC, WatchBroker, WorkQueue
+  telemetry/         # slog + Prometheus /metrics
+  typegen/           # TypeScript typegen engine
+```

@@ -1,18 +1,25 @@
 [Unit]
 Description=Compute Worker Agent
+Documentation=https://github.com/Rashid2G/compute
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
+User=root
 WorkingDirectory=/var/lib/compute-worker
-# Optional environment overrides (e.g. COMPUTE_CA_CERT, COMPUTE_RUNTIMES, COMPUTE_ALLOW_UNREADY_STARTUP).
-EnvironmentFile=-/etc/compute-worker/compute-worker.env
-ExecStart=/usr/local/bin/compute-worker run --creds-file /etc/compute-worker/credentials.json
-Restart=always
-RestartSec=5
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# Worker enrollment and runtime settings live in a mode-0600 file:
+#   COMPUTE_SERVER_URL=ws://<control-plane>:8080/api/v1/nodelink
+#   COMPUTE_NODE_TOKEN=<enrollment-token>
+EnvironmentFile=-/etc/compute/worker.env
+ExecStart=/usr/local/bin/compute-worker --state-dir /var/lib/compute-worker
 KillMode=process
+Restart=always
+RestartSec=3s
+TimeoutStopSec=30s
 LimitNOFILE=65536
+TasksMax=infinity
 
 [Install]
 WantedBy=multi-user.target

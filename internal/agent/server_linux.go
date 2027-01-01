@@ -5,52 +5,107 @@ package agent
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
 
 func openPTY(rows, cols uint16) (*os.File, *os.File, error) {
-	master, err := os.OpenFile("/dev/ptmx", os.O_RDWR|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
+	master, err := os.OpenFile("/dev/ptmx", os.O_RDWR|unix.O_NOCTTY|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, nil, fmt.Errorf("open /dev/ptmx: %w", err)
 	}
 
-	// Unlock slave
-	var unlock int = 0
-	if err := unix.IoctlSetPointerInt(int(master.Fd()), unix.TIOCSPTLCK, unlock); err != nil {
-		master.Close()
-		return nil, nil, fmt.Errorf("ioctl TIOCSPTLCK: %w", err)
+	rawConn, err := master.SyscallConn()
+	if err != nil {
+		_ = master.Close()
+		return nil, nil, fmt.Errorf("pty syscall conn: %w", err)
 	}
 
-	// Get slave pty number
-	ptn, err := unix.IoctlGetInt(int(master.Fd()), unix.TIOCGPTN)
-	if err != nil {
-		master.Close()
-		return nil, nil, fmt.Errorf("ioctl TIOCGPTN: %w", err)
+	var ptn int
+	var ctlErr error
+	if err := rawConn.Control(func(fd uintptr) {
+		if e := unix.IoctlSetPointerInt(int(fd), unix.TIOCSPTLCK, 0); e != nil {
+			ctlErr = fmt.Errorf("ioctl TIOCSPTLCK: %w", e)
+			return
+		}
+		n, e := unix.IoctlGetInt(int(fd), unix.TIOCGPTN)
+		if e != nil {
+			ctlErr = fmt.Errorf("ioctl TIOCGPTN: %w", e)
+			return
+		}
+		ptn = n
+		if rows > 0 && cols > 0 {
+			ws := &unix.Winsize{Row: rows, Col: cols}
+			_ = unix.IoctlSetWinsize(int(fd), unix.TIOCSWINSZ, ws)
+		}
+	}); err != nil {
+		_ = master.Close()
+		return nil, nil, fmt.Errorf("pty control: %w", err)
+	}
+	if ctlErr != nil {
+		_ = master.Close()
+		return nil, nil, ctlErr
 	}
 
 	slavePath := fmt.Sprintf("/dev/pts/%d", ptn)
-	slave, err := os.OpenFile(slavePath, os.O_RDWR|unix.O_NOCTTY, 0)
+	slave, err := os.OpenFile(slavePath, os.O_RDWR|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
 	if err != nil {
-		master.Close()
+		_ = master.Close()
 		return nil, nil, fmt.Errorf("open %s: %w", slavePath, err)
-	}
-
-	if rows > 0 && cols > 0 {
-		ws := &unix.Winsize{Row: rows, Col: cols}
-		_ = unix.IoctlSetWinsize(int(master.Fd()), unix.TIOCSWINSZ, ws)
 	}
 
 	return master, slave, nil
 }
 
+func chownPTYSlave(slave *os.File, cred *syscall.Credential) {
+	if slave == nil || cred == nil {
+		return
+	}
+	rawConn, err := slave.SyscallConn()
+	if err != nil {
+		return
+	}
+	_ = rawConn.Control(func(fd uintptr) {
+		_ = unix.Fchown(int(fd), int(cred.Uid), int(cred.Gid))
+	})
+}
+
 func setPTYSize(fd int, rows, cols uint16) error {
 	ws := &unix.Winsize{Row: rows, Col: cols}
 	return unix.IoctlSetWinsize(fd, unix.TIOCSWINSZ, ws)
+}
+
+func getPTYSize(fd int) (rows, cols uint16, err error) {
+	ws, err := unix.IoctlGetWinsize(fd, unix.TIOCGWINSZ)
+	if err != nil {
+		return 0, 0, err
+	}
+	return ws.Row, ws.Col, nil
+}
+
+// ResizePTY updates the window size of a PTY master file descriptor safely via
+// SyscallConn().Control so concurrent Close() cannot trigger FD-reuse races.
+func ResizePTY(f *os.File, rows, cols uint16) error {
+	if f == nil {
+		return fmt.Errorf("nil pty file")
+	}
+	rawConn, err := f.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var ioctlErr error
+	if err := rawConn.Control(func(fd uintptr) {
+		ioctlErr = setPTYSize(int(fd), rows, cols)
+	}); err != nil {
+		return err
+	}
+	return ioctlErr
 }
 
 func setClock(unixNano int64) error {
@@ -64,11 +119,14 @@ func setClock(unixNano int64) error {
 }
 
 func mountDev(dev, target, fstype string, readOnly bool) error {
-	if fstype == "" {
-		fstype = "ext4"
+	requestedFS := strings.TrimSpace(fstype)
+	if requestedFS == "" {
+		requestedFS = "ext4"
 	}
-	// Check if already formatted
-	if !isDeviceFormatted(dev) {
+	// Never format when readOnly is requested, when a non-ext4 filesystem is
+	// requested, or when the device already contains non-zero data / another
+	// filesystem signature (prevents destroying xfs/btrfs/vfat/read-only data).
+	if shouldAutoFormatExt4(dev, requestedFS, readOnly) {
 		out, err := exec.Command("mkfs.ext4", "-F", dev).CombinedOutput()
 		if err != nil {
 			return fmt.Errorf("mkfs.ext4 %s failed: %w (out: %s)", dev, err, string(out))
@@ -78,7 +136,23 @@ func mountDev(dev, target, fstype string, readOnly bool) error {
 	if readOnly {
 		flags |= unix.MS_RDONLY
 	}
-	return unix.Mount(dev, target, fstype, flags, "")
+	return unix.Mount(dev, target, requestedFS, flags, "")
+}
+
+// shouldAutoFormatExt4 returns true ONLY when readOnly is false, fstype is ext4
+// (or unspecified), the device does not already have an ext superblock, AND the
+// leading 128 KiB of the device is provably all zero bytes (blank volume).
+func shouldAutoFormatExt4(dev, fstype string, readOnly bool) bool {
+	if readOnly {
+		return false
+	}
+	if fstype != "" && !strings.EqualFold(fstype, "ext4") {
+		return false
+	}
+	if isDeviceFormatted(dev) {
+		return false
+	}
+	return isDeviceBlank(dev)
 }
 
 func unmountDev(target string) error {
@@ -92,12 +166,38 @@ func isDeviceFormatted(dev string) bool {
 	}
 	defer f.Close()
 	buf := make([]byte, 2048)
-	n, err := f.Read(buf)
-	if err != nil || n < 1082 {
+	n, err := io.ReadFull(f, buf)
+	if err != nil && n < 1082 {
 		return false
 	}
 	// ext superblock magic 0xEF53 at offset 1080 (little-endian)
 	return buf[1080] == 0x53 && buf[1081] == 0xEF
+}
+
+// isDeviceBlank checks whether the first 128 KiB of dev (covering MBR, GPT,
+// XFS, ext2/3/4, swap, ISO9660, btrfs at 64 KiB, LUKS, FAT, NTFS, etc.) are
+// entirely zero bytes. Returns false on any non-zero byte or I/O error.
+func isDeviceBlank(dev string) bool {
+	f, err := os.Open(dev)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	const probeSize = 128 * 1024
+	buf := make([]byte, probeSize)
+	n, err := io.ReadFull(f, buf)
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return false
+	}
+	if n < 4096 {
+		return false
+	}
+	for _, b := range buf[:n] {
+		if b != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func syncAndReboot() error {

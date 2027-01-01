@@ -3,11 +3,13 @@ package firecracker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestFirecrackerClientMock(t *testing.T) {
@@ -244,5 +246,70 @@ func TestLoadSnapshotWithOptionsFallbackOnLegacyFirecracker(t *testing.T) {
 	}
 	if len(lastParams.NetworkOverrides) != 0 || lastParams.VsockOverride != nil {
 		t.Fatalf("expected fallback request to omit overrides, got %+v", lastParams)
+	}
+}
+
+func TestWaitForSocketContextCancelAndEarlyExit(t *testing.T) {
+	missingSock := filepath.Join(t.TempDir(), "missing.sock")
+
+	// timeout <= 0 must return immediately without looping.
+	start := time.Now()
+	if err := WaitForSocketContext(context.Background(), missingSock, 0, nil); err == nil {
+		t.Fatalf("expected error for timeout <= 0")
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("WaitForSocketContext(timeout=0) took too long: %v", time.Since(start))
+	}
+
+	// Context cancellation must abort wait promptly.
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+	}()
+	start = time.Now()
+	if err := WaitForSocketContext(ctx, missingSock, 5*time.Second, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("WaitForSocketContext did not respect cancel promptly: %v", time.Since(start))
+	}
+
+	// checkAlive returning early-exit error aborts immediately.
+	earlyErr := errors.New("child exited")
+	if err := WaitForSocketContext(context.Background(), missingSock, 5*time.Second, func() error {
+		return earlyErr
+	}); !errors.Is(err, earlyErr) {
+		t.Fatalf("expected earlyErr, got %v", err)
+	}
+}
+
+func TestLaunchProcessClosesParentLogFD(t *testing.T) {
+	tmpDir := t.TempDir()
+	logPath := filepath.Join(tmpDir, "fc.log")
+	sockPath := filepath.Join(tmpDir, "fc.sock")
+
+	countLogFDs := func() int {
+		entries, err := os.ReadDir("/proc/self/fd")
+		if err != nil {
+			return -1
+		}
+		n := 0
+		for _, e := range entries {
+			if target, err := os.Readlink(filepath.Join("/proc/self/fd", e.Name())); err == nil && target == logPath {
+				n++
+			}
+		}
+		return n
+	}
+
+	cmd, err := LaunchProcess("/bin/true", sockPath, "vm-fd-test", logPath)
+	if err != nil {
+		t.Fatalf("LaunchProcess: %v", err)
+	}
+	_ = cmd.Wait()
+
+	if fds := countLogFDs(); fds > 0 {
+		t.Fatalf("LaunchProcess leaked %d open parent FD(s) to %s", fds, logPath)
 	}
 }
