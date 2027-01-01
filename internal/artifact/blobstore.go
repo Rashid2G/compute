@@ -32,6 +32,12 @@ var (
 
 	// ErrNotImplemented is returned by optional backend hooks that have not been wired.
 	ErrNotImplemented = errors.New("artifact: blob store backend not implemented")
+
+	// ErrValidation is returned when an artifact manifest or request fails validation.
+	ErrValidation = errors.New("artifact: validation error")
+
+	// ErrPayloadTooLarge is returned when a chunk or manifest exceeds the configured size limit.
+	ErrPayloadTooLarge = errors.New("artifact: payload too large")
 )
 
 // BlobStore stores and retrieves content-addressed binary chunks keyed by SHA-256 hex digest.
@@ -82,7 +88,20 @@ func NewLocalBlobStore(dir string) (*LocalBlobStore, error) {
 	if err := os.MkdirAll(filepath.Join(abs, "blobs", "sha256"), 0o750); err != nil {
 		return nil, fmt.Errorf("artifact: create blob dir: %w", err)
 	}
+	sweepTempFiles(filepath.Join(abs, "blobs", "sha256"))
 	return &LocalBlobStore{rootDir: abs}, nil
+}
+
+func sweepTempFiles(blobsRoot string) {
+	_ = filepath.WalkDir(blobsRoot, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d == nil || d.IsDir() {
+			return nil
+		}
+		if strings.HasPrefix(d.Name(), ".tmp-") {
+			_ = os.Remove(path)
+		}
+		return nil
+	})
 }
 
 // RootDir returns the root directory of the LocalBlobStore.
@@ -163,6 +182,10 @@ func (l *LocalBlobStore) PutChunk(ctx context.Context, sha256Hex string, r io.Re
 
 	if err := os.Rename(tmpPath, dst); err != nil {
 		return fmt.Errorf("artifact: rename blob into place: %w", err)
+	}
+	if dirF, err := os.Open(shardDir); err == nil {
+		_ = dirF.Sync()
+		_ = dirF.Close()
 	}
 	cleanup = false
 	return nil

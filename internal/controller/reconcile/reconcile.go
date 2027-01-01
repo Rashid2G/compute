@@ -3,13 +3,30 @@ package reconcile
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"runtime/debug"
+	"sync"
 	"time"
 
 	"github.com/Rashid2G/compute/internal/store"
 	"github.com/Rashid2G/compute/internal/telemetry"
 	"github.com/Rashid2G/compute/pkg/model"
 )
+
+const (
+	defaultReconcileWorkers = 4
+	conflictRequeueDelay    = 25 * time.Millisecond
+)
+
+// IsContextDone reports whether ctx has been cancelled/expired or err wraps a context
+// cancellation/deadline error, indicating graceful shutdown rather than a controller fault.
+func IsContextDone(ctx context.Context, err error) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return true
+	}
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
 
 // Controller is implemented by every level-triggered Compute controller.
 type Controller interface {
@@ -69,7 +86,8 @@ func (d Deps) RecordOCCConflict(kind model.ObjectKind) {
 	}
 }
 
-// ReconcileLoop drains keys from queue and invokes fn with metrics and retry backoff.
+// ReconcileLoop drains keys from queue across a bounded worker pool (WorkQueue
+// serializes per key) and invokes fn with panic recovery, metrics, and retry backoff.
 // It returns nil when ctx is cancelled or the queue is shut down.
 func ReconcileLoop(
 	ctx context.Context,
@@ -78,44 +96,89 @@ func ReconcileLoop(
 	queue *store.WorkQueue[string],
 	fn func(ctx context.Context, key string) error,
 ) error {
-	for {
-		key, ok := queue.Get(ctx)
-		if !ok {
-			return nil
-		}
-		start := deps.NowTime()
-		err := fn(ctx, key)
-		dur := time.Since(start)
-		if deps.Now != nil {
-			dur = deps.NowTime().Sub(start)
-			if dur < 0 {
-				dur = 0
-			}
-		}
-		deps.RecordReconcile(name, dur, err)
-		if err != nil {
-			if ctx.Err() != nil {
-				queue.Done(key)
-				return nil
-			}
-			if errors.Is(err, store.ErrConflict) {
-				deps.Log().Debug("reconcile OCC conflict, requeueing",
-					"controller", name, "key", key)
-				queue.Add(key)
-			} else {
-				deps.Log().Warn("reconcile failed, scheduling retry",
-					"controller", name, "key", key, "error", err)
-				queue.AddRateLimited(key)
-			}
-		} else {
-			queue.Forget(key)
-		}
-		queue.Done(key)
+	return ReconcileLoopWorkers(ctx, deps, name, queue, defaultReconcileWorkers, fn)
+}
+
+// ReconcileLoopWorkers runs workers concurrent goroutines draining queue.
+func ReconcileLoopWorkers(
+	ctx context.Context,
+	deps Deps,
+	name string,
+	queue *store.WorkQueue[string],
+	workers int,
+	fn func(ctx context.Context, key string) error,
+) error {
+	if workers <= 0 {
+		workers = 1
 	}
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				key, ok := queue.Get(ctx)
+				if !ok {
+					return
+				}
+				start := deps.NowTime()
+				err := invokeWithRecovery(ctx, deps, name, key, fn)
+				dur := time.Since(start)
+				if deps.Now != nil {
+					dur = deps.NowTime().Sub(start)
+					if dur < 0 {
+						dur = 0
+					}
+				}
+				deps.RecordReconcile(name, dur, err)
+				if err != nil {
+					if ctx.Err() != nil {
+						queue.Done(key)
+						return
+					}
+					if errors.Is(err, store.ErrConflict) {
+						deps.Log().Debug("reconcile OCC conflict, requeueing",
+							"controller", name, "key", key)
+						queue.AddAfter(key, conflictRequeueDelay)
+					} else {
+						deps.Log().Warn("reconcile failed, scheduling retry",
+							"controller", name, "key", key, "error", err)
+						queue.AddRateLimited(key)
+					}
+				} else {
+					queue.Forget(key)
+				}
+				queue.Done(key)
+			}
+		}()
+	}
+	wg.Wait()
+	return nil
+}
+
+func invokeWithRecovery(
+	ctx context.Context,
+	deps Deps,
+	name, key string,
+	fn func(ctx context.Context, key string) error,
+) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			deps.Log().Error("controller reconcile panicked (recovered)",
+				"controller", name,
+				"key", key,
+				"panic", r,
+				"stack", string(debug.Stack()),
+			)
+			err = fmt.Errorf("panic in %s reconcile(%q): %v", name, key, r)
+		}
+	}()
+	return fn(ctx, key)
 }
 
 // WatchKind streams watch events for kind starting after sinceRV until ctx is cancelled.
-// If the stream is evicted by the broker, it automatically re-establishes the watch.
+// If the stream is closed or evicted by the broker while ctx is still active, it
+// automatically resyncs and re-establishes the watch with backoff.
 func WatchKind(
 	ctx context.Context,
 	deps Deps,
@@ -125,21 +188,30 @@ func WatchKind(
 	onResync func(ctx context.Context) (int64, error),
 ) error {
 	rv := sinceRV
+	backoff := 100 * time.Millisecond
 	for {
 		if ctx.Err() != nil {
 			return nil
 		}
 		ch, err := deps.Store.Watch(ctx, store.WatchFilter{Kind: kind}, rv)
 		if err != nil {
-			if ctx.Err() != nil || errors.Is(err, store.ErrWatchClosed) || errors.Is(err, store.ErrStoreClosed) {
+			if IsContextDone(ctx, err) || errors.Is(err, store.ErrWatchClosed) || errors.Is(err, store.ErrStoreClosed) {
 				return nil
 			}
-			return err
+			deps.Log().Warn("watch subscribe failed, retrying", "kind", kind, "error", err)
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(backoff):
+				if backoff < 2*time.Second {
+					backoff *= 2
+				}
+			}
+			continue
 		}
-		closedByBroker := false
+		backoff = 100 * time.Millisecond
 		for ev := range ch {
 			if ev.Type == store.WatchEventClosed {
-				closedByBroker = true
 				break
 			}
 			if ev.ResourceVersion > rv {
@@ -150,17 +222,31 @@ func WatchKind(
 		if ctx.Err() != nil {
 			return nil
 		}
-		if closedByBroker && onResync != nil {
+		// Any watch channel closure while ctx is still active triggers a full resync + reconnect
+		// so a dropped WatchEventClosed can never silently kill a controller watch.
+		if onResync != nil {
 			newRV, err := onResync(ctx)
 			if err != nil {
-				if ctx.Err() != nil {
+				if IsContextDone(ctx, err) || errors.Is(err, store.ErrStoreClosed) {
 					return nil
 				}
-				return err
+				deps.Log().Warn("watch resync failed, retrying", "kind", kind, "error", err)
+				select {
+				case <-ctx.Done():
+					return nil
+				case <-time.After(backoff):
+					if backoff < 2*time.Second {
+						backoff *= 2
+					}
+				}
+				continue
 			}
 			rv = newRV
-			continue
 		}
-		return nil
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(50 * time.Millisecond):
+		}
 	}
 }

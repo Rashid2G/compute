@@ -11,7 +11,7 @@ export type ArtifactKind = "rootfs-ext4" | "qcow2" | "oci-tar" | "kernel" | "sna
 export type ObjectKind = "Node" | "NodeLease" | "Sandbox" | "Job" | "Network" | "NetworkEndpoint" | "Volume" | "VolumeAttachment" | "VolumeSnapshot" | "Artifact" | "Migration" | "IngressRoute" | "PortForward" | "Tenant" | "User" | "APIKey" | "NodeToken" | "AuditEvent";
 
 // WatchEventType classifies events emitted by the store WatchBroker.
-export type WatchEventType = "ADDED" | "MODIFIED" | "DELETED" | "BOOKMARK";
+export type WatchEventType = "ADDED" | "MODIFIED" | "DELETED" | "BOOKMARK" | "CLOSED";
 
 // Source: pkg/model/migration.go
 

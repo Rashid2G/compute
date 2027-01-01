@@ -16,8 +16,7 @@
 set -euo pipefail
 
 DEST_DIR="${1:-/var/lib/compute/images}"
-OUT="${DEST_DIR}/ubuntu-24.04-cloudimg.img"
-OUT_QCOW2="${DEST_DIR}/ubuntu-24.04-cloudimg.qcow2"
+OUT="${DEST_DIR}/qemu.qcow2"
 FORCE_REBUILD="${FORCE_REBUILD:-0}"
 
 case "$(uname -m)" in
@@ -44,41 +43,45 @@ require() {
         exit 1
     fi
 }
-require install
 require mktemp
+require sha256sum
+require od
 
 file_sha256() {
     sha256sum "$1" | awk '{print $1}'
 }
 
-is_valid_image() {
-    [ -f "$1" ] && [ -s "$1" ]
+is_qcow2() {
+    [ -f "$1" ] || return 1
+    local magic
+    magic="$(od -An -tx1 -N 4 "$1" 2>/dev/null | tr -d ' \n' || true)"
+    [ "${magic}" = "514649fb" ]
 }
 
 mkdir -p "${DEST_DIR}"
 
-if [ "${FORCE_REBUILD}" != "1" ]; then
-    if is_valid_image "${OUT}"; then
-        if [ -z "${SHA256}" ] || [ "$(file_sha256 "${OUT}")" = "${SHA256}" ]; then
-            echo "==> QEMU cloud image already present: ${OUT}"
-            exit 0
-        fi
-    elif is_valid_image "${OUT_QCOW2}" && [ -z "${COMPUTE_CLOUDIMG_SRC:-}" ]; then
-        echo "==> QEMU cloud image already present: ${OUT_QCOW2}"
+if [ "${FORCE_REBUILD}" != "1" ] && is_qcow2 "${OUT}"; then
+    if [ -z "${SHA256}" ] || [ "$(file_sha256 "${OUT}")" = "${SHA256}" ]; then
+        ln -sf qemu.qcow2 "${DEST_DIR}/ubuntu-24.04-cloudimg.qcow2"
+        ln -sf qemu.qcow2 "${DEST_DIR}/ubuntu-24.04-cloudimg.img"
+        echo "==> QEMU image already present and verified: ${OUT}"
         exit 0
     fi
 fi
 
-tmp="$(mktemp "${DEST_DIR}/.ubuntu-24.04-cloudimg.XXXXXX")"
+tmp="$(mktemp "${DEST_DIR}/.qemu.qcow2.XXXXXX")"
 trap 'rm -f "${tmp:-}"' EXIT
 
 if [ -n "${COMPUTE_CLOUDIMG_SRC:-}" ]; then
-    echo "==> Installing QEMU cloud image from ${COMPUTE_CLOUDIMG_SRC}..."
+    echo "==> Installing QEMU image from ${COMPUTE_CLOUDIMG_SRC}..."
     if [ ! -f "${COMPUTE_CLOUDIMG_SRC}" ]; then
         echo "COMPUTE_CLOUDIMG_SRC does not exist: ${COMPUTE_CLOUDIMG_SRC}" >&2
         exit 1
     fi
-    install -m 0644 "${COMPUTE_CLOUDIMG_SRC}" "${tmp}"
+    cp "${COMPUTE_CLOUDIMG_SRC}" "${tmp}"
+elif [ -f "${DEST_DIR}/rootfs.ext4" ] && [ -z "${COMPUTE_CLOUDIMG_URL:-}" ] && command -v qemu-img >/dev/null 2>&1; then
+    echo "==> Converting ${DEST_DIR}/rootfs.ext4 (with compute-agent) to ${OUT}..."
+    qemu-img convert -f raw -O qcow2 "${DEST_DIR}/rootfs.ext4" "${tmp}"
 else
     require curl
     echo "==> Downloading Ubuntu 24.04 QEMU cloud image (${IMG_ARCH})..."
@@ -87,23 +90,36 @@ else
 fi
 
 if [ ! -s "${tmp}" ]; then
-    echo "downloaded QEMU cloud image is empty: ${tmp}" >&2
+    echo "QEMU image is empty: ${tmp}" >&2
     exit 1
 fi
 
 if [ -n "${SHA256}" ]; then
-    require sha256sum
     got="$(file_sha256 "${tmp}")"
     if [ "${got}" != "${SHA256}" ]; then
-        echo "QEMU cloud image checksum mismatch" >&2
+        echo "QEMU image checksum mismatch" >&2
         echo "  expected ${SHA256}" >&2
         echo "  got      ${got}" >&2
         exit 1
     fi
 fi
 
-install -m 0644 "${tmp}" "${OUT}"
-rm -f "${tmp}"
+if ! is_qcow2 "${tmp}"; then
+    if command -v qemu-img >/dev/null 2>&1; then
+        tmp_conv="$(mktemp "${DEST_DIR}/.qemu.qcow2.conv.XXXXXX")"
+        qemu-img convert -f raw -O qcow2 "${tmp}" "${tmp_conv}"
+        mv -f "${tmp_conv}" "${tmp}"
+    else
+        echo "QEMU image is not in QCOW2 format and qemu-img is unavailable" >&2
+        exit 1
+    fi
+fi
+
+chmod 0644 "${tmp}"
+mv -f "${tmp}" "${OUT}"
 trap - EXIT
 
-echo "==> QEMU cloud image installed: ${OUT}"
+ln -sf qemu.qcow2 "${DEST_DIR}/ubuntu-24.04-cloudimg.qcow2"
+ln -sf qemu.qcow2 "${DEST_DIR}/ubuntu-24.04-cloudimg.img"
+
+echo "==> QEMU image installed: ${OUT}"

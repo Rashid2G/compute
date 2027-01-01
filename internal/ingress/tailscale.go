@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Rashid2G/compute/pkg/model"
@@ -83,6 +84,7 @@ type TailscaleState struct {
 // TailscaleManager reconciles optional `tailscale serve` exposure (private tailnet only,
 // never `funnel`) for IngressRoutes where Spec.TailscaleServe == true.
 type TailscaleManager struct {
+	mu         sync.Mutex
 	runner     CommandRunner
 	listenAddr string
 	tlsEnabled bool
@@ -123,6 +125,9 @@ type tsServeConfigJSON struct {
 // Sync reconciles host `tailscale serve` state to match routes where Spec.TailscaleServe == true.
 // It never modifies serve entries belonging to other services.
 func (m *TailscaleManager) Sync(ctx context.Context, routes []model.IngressRoute) (TailscaleState, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	if m.servePort < 1 || m.servePort > 65535 {
 		return TailscaleState{}, ErrTailscaleInvalidPort
 	}
@@ -260,7 +265,7 @@ func LocalTargetFromListenAddr(listenAddr string, tlsEnabled bool) (string, erro
 	hostPort := strings.TrimPrefix(addr, "tcp://")
 	_, portStr, err := net.SplitHostPort(hostPort)
 	if err != nil || strings.TrimSpace(portStr) == "" {
-		portStr = "18080"
+		return "", fmt.Errorf("ingress: invalid listen address %q", listenAddr)
 	}
 	portNum, err := strconv.Atoi(strings.TrimSpace(portStr))
 	if err != nil || portNum < 1 || portNum > 65535 {
@@ -288,7 +293,11 @@ func populateServeState(st *TailscaleState, cfg *tsServeConfigJSON, preferredPor
 	if cfg == nil {
 		return
 	}
-	portTargets := make(map[int]string)
+	type handlerBinding struct {
+		mount string
+		proxy string
+	}
+	portBindings := make(map[int][]handlerBinding)
 	for hostPort, webCfg := range cfg.Web {
 		_, pStr, err := net.SplitHostPort(hostPort)
 		if err != nil {
@@ -298,26 +307,57 @@ func populateServeState(st *TailscaleState, cfg *tsServeConfigJSON, preferredPor
 		if err != nil || p < 1 || p > 65535 {
 			continue
 		}
-		if root, ok := webCfg.Handlers["/"]; ok && strings.TrimSpace(root.Proxy) != "" {
-			portTargets[p] = strings.TrimSpace(root.Proxy)
+		mounts := make([]string, 0, len(webCfg.Handlers))
+		for mount := range webCfg.Handlers {
+			mounts = append(mounts, mount)
+		}
+		sort.Strings(mounts)
+		for _, mount := range mounts {
+			proxy := strings.TrimSpace(webCfg.Handlers[mount].Proxy)
+			if proxy != "" {
+				portBindings[p] = append(portBindings[p], handlerBinding{mount: mount, proxy: proxy})
+			}
 		}
 	}
-	if proxy, ok := portTargets[preferredPort]; ok {
-		if targetsMatch(proxy, expectedTarget) {
+	if bindings, ok := portBindings[preferredPort]; ok && len(bindings) > 0 {
+		var conflict string
+		matchedRoot := false
+		for _, b := range bindings {
+			if b.mount == "/" && targetsMatch(b.proxy, expectedTarget) {
+				matchedRoot = true
+				continue
+			}
+			if !targetsMatch(b.proxy, expectedTarget) {
+				conflict = fmt.Sprintf("HTTPS port %d (%s) is already serving %s", preferredPort, b.mount, b.proxy)
+			}
+		}
+		if matchedRoot && conflict == "" {
 			st.Active = true
 			st.Port = preferredPort
 			st.URL = BuildServeURL(st.DNSName, preferredPort)
 			return
 		}
-		st.Conflict = fmt.Sprintf("HTTPS port %d is already serving %s", preferredPort, proxy)
+		if conflict != "" {
+			st.Conflict = conflict
+		}
 	}
-	ports := make([]int, 0, len(portTargets))
-	for p := range portTargets {
+	ports := make([]int, 0, len(portBindings))
+	for p := range portBindings {
 		ports = append(ports, p)
 	}
 	sort.Ints(ports)
 	for _, p := range ports {
-		if targetsMatch(portTargets[p], expectedTarget) {
+		bindings := portBindings[p]
+		matchedRoot := false
+		hasForeign := false
+		for _, b := range bindings {
+			if b.mount == "/" && targetsMatch(b.proxy, expectedTarget) {
+				matchedRoot = true
+			} else if !targetsMatch(b.proxy, expectedTarget) {
+				hasForeign = true
+			}
+		}
+		if matchedRoot && !hasForeign {
 			st.Active = true
 			st.Port = p
 			st.URL = BuildServeURL(st.DNSName, p)
@@ -354,7 +394,7 @@ func normalizeProxyTarget(raw string) string {
 		host = u.Host
 	}
 	host = strings.ToLower(strings.Trim(host, "[]"))
-	if host == "localhost" || host == "::1" || host == "0.0.0.0" {
+	if host == "localhost" || host == "::1" || host == "0.0.0.0" || host == "::" {
 		host = "127.0.0.1"
 	}
 	if port == "" {

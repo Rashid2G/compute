@@ -58,12 +58,15 @@ func cloneFileCOW(srcPath, dstPath string) error {
 		}
 	}
 
-	dstFile, err := os.OpenFile(dstPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o644)
+	dstFile, err := os.OpenFile(dstPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o640)
 	if err != nil {
 		return fmt.Errorf("csi: create destination %s: %w", dstPath, err)
 	}
 
 	cloneErr := ioctlFileClone(int(dstFile.Fd()), int(srcFile.Fd()))
+	if cloneErr == nil {
+		_ = dstFile.Sync()
+	}
 	_ = dstFile.Close()
 	if cloneErr == nil {
 		return nil
@@ -71,8 +74,9 @@ func cloneFileCOW(srcPath, dstPath string) error {
 
 	_ = os.Remove(dstPath)
 	if cpBin, err := exec.LookPath("cp"); err == nil {
-		cmd := exec.Command(cpBin, "--reflink=auto", "--sparse=always", srcPath, dstPath)
+		cmd := exec.Command(cpBin, "--reflink=auto", "--sparse=always", "--", srcPath, dstPath)
 		if err := cmd.Run(); err == nil {
+			_ = os.Chmod(dstPath, 0o640)
 			return nil
 		}
 		_ = os.Remove(dstPath)
@@ -88,7 +92,7 @@ func copySparseFileFast(srcPath, dstPath string, size int64) error {
 	}
 	defer src.Close()
 
-	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o644)
+	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o640)
 	if err != nil {
 		return err
 	}
@@ -98,7 +102,10 @@ func copySparseFileFast(srcPath, dstPath string, size int64) error {
 		return fmt.Errorf("csi: truncate destination: %w", err)
 	}
 
-	return copySparseDataHole(src, dst, size)
+	if err := copySparseDataHole(src, dst, size); err != nil {
+		return err
+	}
+	return dst.Sync()
 }
 
 func fallbackChunkCopy(src, dst *os.File, size int64) error {

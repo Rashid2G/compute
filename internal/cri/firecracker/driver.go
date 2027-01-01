@@ -8,10 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -86,11 +88,32 @@ type Config struct {
 
 // Driver implements cri.Runtime for Firecracker microVMs.
 type Driver struct {
-	cfg     Config
-	cgroups *isolation.CgroupManager
+	cfg                 Config
+	cgroups             *isolation.CgroupManager
+	customWaitForSocket bool
+	customProcessAlive  bool
 
-	mu    sync.Mutex
-	procs map[string]*exec.Cmd
+	mu      sync.Mutex
+	procs   map[string]*trackedProc
+	sbLocks map[string]*sync.Mutex
+}
+
+type trackedProc struct {
+	cmd     *exec.Cmd
+	done    chan struct{}
+	exitErr error
+}
+
+func (tp *trackedProc) exited() bool {
+	if tp == nil || tp.done == nil {
+		return false
+	}
+	select {
+	case <-tp.done:
+		return true
+	default:
+		return false
+	}
 }
 
 var _ cri.Runtime = (*Driver)(nil)
@@ -125,9 +148,11 @@ func NewDriver(cfg Config) *Driver {
 	if cfg.LaunchProcess == nil {
 		cfg.LaunchProcess = fcclient.LaunchProcess
 	}
+	customWait := cfg.WaitForSocket != nil
 	if cfg.WaitForSocket == nil {
 		cfg.WaitForSocket = fcclient.WaitForSocket
 	}
+	customAlive := cfg.ProcessAlive != nil
 	if cfg.ProcessAlive == nil {
 		cfg.ProcessAlive = defaultProcessAlive
 	}
@@ -139,10 +164,25 @@ func NewDriver(cfg Config) *Driver {
 	}
 
 	return &Driver{
-		cfg:     cfg,
-		cgroups: isolation.NewCgroupManager(cfg.CgroupRoot),
-		procs:   make(map[string]*exec.Cmd),
+		cfg:                 cfg,
+		cgroups:             isolation.NewCgroupManager(cfg.CgroupRoot),
+		customWaitForSocket: customWait,
+		customProcessAlive:  customAlive,
+		procs:               make(map[string]*trackedProc),
+		sbLocks:             make(map[string]*sync.Mutex),
 	}
+}
+
+func (d *Driver) lockSandbox(sandboxID string) func() {
+	d.mu.Lock()
+	m, ok := d.sbLocks[sandboxID]
+	if !ok {
+		m = &sync.Mutex{}
+		d.sbLocks[sandboxID] = m
+	}
+	d.mu.Unlock()
+	m.Lock()
+	return m.Unlock
 }
 
 // Kind returns model.RuntimeFirecracker.
@@ -200,7 +240,10 @@ func (d *Driver) Create(ctx context.Context, cfg cri.SandboxConfig) (*cri.Handle
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	stateDir := d.resolveStateDir(cfg.StateDir)
+	stateDir, err := d.checkedStateDir(cfg.StateDir)
+	if err != nil {
+		return nil, err
+	}
 	if strings.TrimSpace(cfg.KernelPath) == "" {
 		cfg.KernelPath = bootstrap.ResolveKernelPath(stateDir, "")
 	}
@@ -211,24 +254,53 @@ func (d *Driver) Create(ctx context.Context, cfg cri.SandboxConfig) (*cri.Handle
 		return nil, err
 	}
 
+	unlock := d.lockSandbox(cfg.ID)
+	defer unlock()
+
+	if _, err := cri.LoadHandle(stateDir, cfg.ID); err == nil {
+		return nil, fmt.Errorf("%w: %s", cri.ErrAlreadyExists, cfg.ID)
+	} else if !errors.Is(err, cri.ErrNotFound) {
+		return nil, err
+	}
+
 	sbDir, err := cri.SandboxDir(stateDir, cfg.ID)
 	if err != nil {
 		return nil, err
 	}
+	_, statDirErr := os.Stat(sbDir)
+	createdDir := errors.Is(statDirErr, os.ErrNotExist)
 	if err := os.MkdirAll(sbDir, 0o750); err != nil {
 		return nil, fmt.Errorf("firecracker: create sandbox dir %s: %w", sbDir, err)
 	}
 
+	cleanupOnErr := true
+	copiedRootfs := false
+	sandboxRootfs := filepath.Join(sbDir, "rootfs.ext4")
+	defer func() {
+		if !cleanupOnErr {
+			return
+		}
+		if createdDir {
+			_ = os.RemoveAll(sbDir)
+			return
+		}
+		if copiedRootfs {
+			_ = os.Remove(sandboxRootfs)
+		}
+		_ = os.Remove(filepath.Join(sbDir, "launch.json"))
+		_ = cri.DeleteHandle(stateDir, cfg.ID)
+	}()
+
 	// Create a per-sandbox writable rootfs copy so concurrent VMs never clobber the base image.
 	// If a pre-staged/migrated rootfs.ext4 already exists in sbDir, reuse it without overwriting.
-	sandboxRootfs := filepath.Join(sbDir, "rootfs.ext4")
 	if existing, err := os.Stat(sandboxRootfs); err == nil && !existing.IsDir() && existing.Size() > 0 {
 		cfg.RootfsPath = sandboxRootfs
 	} else if fi, statErr := os.Stat(cfg.RootfsPath); statErr == nil && !fi.IsDir() &&
 		filepath.Clean(cfg.RootfsPath) != filepath.Clean(sandboxRootfs) {
-		if err := cloneFile(cfg.RootfsPath, sandboxRootfs); err != nil {
+		if err := cloneFile(ctx, cfg.RootfsPath, sandboxRootfs); err != nil {
 			return nil, fmt.Errorf("firecracker: copy rootfs for sandbox %s: %w", cfg.ID, err)
 		}
+		copiedRootfs = true
 		cfg.RootfsPath = sandboxRootfs
 	}
 
@@ -238,6 +310,25 @@ func (d *Driver) Create(ctx context.Context, cfg cri.SandboxConfig) (*cri.Handle
 		cfg.VsockCID = cid
 	}
 	cfg.StateDir = stateDir
+
+	// Preserve/resolve kernel and rootfs paths so subsequent Stop->Start cycles
+	// after a Restore always have valid boot assets in launch.json.
+	if prevCfg, prevErr := cri.LoadSandboxConfig(stateDir, cfg.ID); prevErr == nil {
+		if strings.TrimSpace(cfg.KernelPath) == "" {
+			cfg.KernelPath = prevCfg.KernelPath
+		}
+		if strings.TrimSpace(cfg.RootfsPath) == "" {
+			cfg.RootfsPath = prevCfg.RootfsPath
+		}
+	}
+	if strings.TrimSpace(cfg.KernelPath) == "" {
+		cfg.KernelPath = bootstrap.ResolveKernelPath(stateDir, "")
+	}
+	if _, statErr := os.Stat(sandboxRootfs); statErr == nil {
+		cfg.RootfsPath = sandboxRootfs
+	} else if strings.TrimSpace(cfg.RootfsPath) == "" {
+		cfg.RootfsPath = bootstrap.ResolveFirecrackerRootfs(stateDir, "")
+	}
 
 	if err := cri.SaveSandboxConfig(stateDir, cfg); err != nil {
 		return nil, err
@@ -258,6 +349,7 @@ func (d *Driver) Create(ctx context.Context, cfg cri.SandboxConfig) (*cri.Handle
 	if err := cri.SaveHandle(stateDir, handle); err != nil {
 		return nil, err
 	}
+	cleanupOnErr = false
 	return handle, nil
 }
 
@@ -267,14 +359,38 @@ func (d *Driver) Start(ctx context.Context, sandboxID string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := cri.ValidateSandboxID(sandboxID); err != nil {
+		return err
+	}
+	unlock := d.lockSandbox(sandboxID)
+	defer unlock()
+
 	stateDir := d.resolveStateDir("")
 	cfg, err := cri.LoadSandboxConfig(stateDir, sandboxID)
 	if err != nil {
 		return err
 	}
+	if strings.TrimSpace(cfg.KernelPath) == "" {
+		cfg.KernelPath = bootstrap.ResolveKernelPath(stateDir, "")
+	}
+	if strings.TrimSpace(cfg.RootfsPath) == "" {
+		if sbDir, dirErr := cri.SandboxDir(stateDir, sandboxID); dirErr == nil {
+			candidate := filepath.Join(sbDir, "rootfs.ext4")
+			if fi, fiErr := os.Stat(candidate); fiErr == nil && !fi.IsDir() {
+				cfg.RootfsPath = candidate
+			}
+		}
+		if strings.TrimSpace(cfg.RootfsPath) == "" {
+			cfg.RootfsPath = bootstrap.ResolveFirecrackerRootfs(stateDir, "")
+		}
+	}
 	handle, err := cri.LoadHandle(stateDir, sandboxID)
 	if err != nil {
 		return err
+	}
+
+	if d.isSandboxRunning(sandboxID, handle.PID) {
+		return fmt.Errorf("%w: firecracker sandbox %s is already running (pid %d)", cri.ErrAlreadyExists, sandboxID, handle.PID)
 	}
 
 	sbDir, err := cri.SandboxDir(stateDir, sandboxID)
@@ -303,18 +419,19 @@ func (d *Driver) Start(ctx context.Context, sandboxID string) error {
 	if err != nil {
 		return fmt.Errorf("firecracker: launch process: %w", err)
 	}
+	tp := d.trackProcess(sandboxID, cmd)
 
 	cleanupOnErr := true
 	defer func() {
 		if cleanupOnErr {
-			d.killAndReap(sandboxID, cmd)
+			d.killAndReap(sandboxID, tp)
 			_ = d.cgroups.Teardown(sandboxID)
 			_ = os.Remove(apiSock)
 			_ = os.Remove(vsockPath)
 		}
 	}()
 
-	if err := d.cfg.WaitForSocket(apiSock, d.cfg.SocketWaitTimeout); err != nil {
+	if err := d.waitForAPISocket(ctx, apiSock, tp); err != nil {
 		return fmt.Errorf("firecracker: wait for api socket: %w", err)
 	}
 
@@ -327,11 +444,18 @@ func (d *Driver) Start(ctx context.Context, sandboxID string) error {
 	if cgPath, cgErr := d.cgroups.Setup(sandboxID, cgLimits); cgErr == nil {
 		handle.CgroupPath = cgPath
 		if cmd.Process != nil {
-			_ = d.cgroups.Assign(sandboxID, cmd.Process.Pid)
+			if aErr := d.cgroups.Assign(sandboxID, cmd.Process.Pid); aErr != nil {
+				slog.Warn("firecracker: cgroup assign failed", "sandbox_id", sandboxID, "pid", cmd.Process.Pid, "err", aErr)
+			}
 		}
+	} else {
+		slog.Warn("firecracker: cgroup setup failed", "sandbox_id", sandboxID, "err", cgErr)
 	}
 
 	client := d.cfg.APIClientFactory(apiSock)
+	if closer, ok := client.(interface{ Close() }); ok {
+		defer closer.Close()
+	}
 
 	vcpus := milliVCPUToCount(cfg.Resources.MilliVCPU)
 	memMB := int(cfg.Resources.MemoryMB)
@@ -380,9 +504,12 @@ func (d *Driver) Start(ctx context.Context, sandboxID string) error {
 	}
 	driveRL := isolation.DriveRateLimiter(cfg.Resources.IOPS, driveBW)
 
+	// Pass relative rootfs/vsock paths when located inside sbDir (cmd.Dir) so
+	// snapshots remain portable across sandbox IDs and worker hosts.
+	rootfsDrivePath := relativeIfInDir(sbDir, cfg.RootfsPath)
 	if err := client.AttachDrive(ctx, fcclient.Drive{
 		DriveID:      "rootfs",
-		PathOnHost:   cfg.RootfsPath,
+		PathOnHost:   rootfsDrivePath,
 		IsRootDevice: true,
 		IsReadOnly:   false,
 		RateLimiter:  driveRL,
@@ -394,6 +521,9 @@ func (d *Driver) Start(ctx context.Context, sandboxID string) error {
 		driveID := strings.TrimSpace(vol.ID)
 		if driveID == "" {
 			driveID = fmt.Sprintf("vol%d", i)
+		}
+		if driveID == "rootfs" {
+			return fmt.Errorf("%w: volume ID %q conflicts with rootfs drive", cri.ErrInvalidConfig, driveID)
 		}
 		if err := client.AttachDrive(ctx, fcclient.Drive{
 			DriveID:      driveID,
@@ -427,7 +557,7 @@ func (d *Driver) Start(ctx context.Context, sandboxID string) error {
 	if err := client.SetVsock(ctx, fcclient.VsockConfig{
 		VsockID:  "vsock0",
 		GuestCID: cid,
-		UdsPath:  vsockPath,
+		UdsPath:  relativeIfInDir(sbDir, vsockPath),
 	}); err != nil {
 		return fmt.Errorf("firecracker: set vsock: %w", err)
 	}
@@ -450,10 +580,6 @@ func (d *Driver) Start(ctx context.Context, sandboxID string) error {
 		return fmt.Errorf("firecracker: start instance: %w", err)
 	}
 
-	d.mu.Lock()
-	d.procs[sandboxID] = cmd
-	d.mu.Unlock()
-
 	if cmd.Process != nil {
 		handle.PID = cmd.Process.Pid
 	}
@@ -465,16 +591,27 @@ func (d *Driver) Start(ctx context.Context, sandboxID string) error {
 		return err
 	}
 
-	cleanupOnErr = false
-	d.watchProcess(sandboxID, cmd)
 	if !d.cfg.DisableAgentWait && d.cfg.AgentReadyTimeout > 0 {
-		_ = d.waitForAgent(ctx, vsockPath, d.cfg.AgentReadyTimeout)
+		if err := d.waitForAgent(ctx, vsockPath, d.cfg.AgentReadyTimeout, tp); err != nil {
+			if ctx.Err() != nil || tp.exited() {
+				return fmt.Errorf("firecracker: agent failed during boot: %w", err)
+			}
+			slog.Warn("firecracker: guest agent not ready before timeout", "sandbox_id", sandboxID, "err", err)
+		}
 	}
+
+	cleanupOnErr = false
 	return nil
 }
 
 // Stop gracefully stops the microVM via agent Shutdown / CtrlAltDel, escalating to SIGTERM/SIGKILL.
 func (d *Driver) Stop(ctx context.Context, sandboxID string, timeout time.Duration) error {
+	if err := cri.ValidateSandboxID(sandboxID); err != nil {
+		return err
+	}
+	unlock := d.lockSandbox(sandboxID)
+	defer unlock()
+
 	if timeout <= 0 {
 		timeout = d.cfg.StopTimeout
 	}
@@ -490,13 +627,17 @@ func (d *Driver) Stop(ctx context.Context, sandboxID string, timeout time.Durati
 			_ = d.cfg.AgentClientFactory(handle.VsockPath, d.cfg.VsockPort).Shutdown(shutCtx)
 			cancel()
 		}
-		if handle.APISockPath != "" {
+		if handle.APISockPath != "" && d.cfg.ProcessAlive(handle.PID) {
 			ctrlCtx, cancel := context.WithTimeout(ctx, minDuration(timeout/2, 2*time.Second))
-			_ = d.cfg.APIClientFactory(handle.APISockPath).SendCtrlAltDel(ctrlCtx)
+			fc := d.cfg.APIClientFactory(handle.APISockPath)
+			_ = fc.SendCtrlAltDel(ctrlCtx)
+			if closer, ok := fc.(interface{ Close() }); ok {
+				closer.Close()
+			}
 			cancel()
 		}
 
-		d.waitOrKill(sandboxID, handle.PID, timeout)
+		d.waitOrKill(ctx, sandboxID, handle.PID, timeout, true)
 	}
 
 	_ = d.cgroups.Teardown(sandboxID)
@@ -514,6 +655,12 @@ func (d *Driver) Stop(ctx context.Context, sandboxID string, timeout time.Durati
 
 // Pause suspends vCPU execution in-place while keeping guest RAM resident.
 func (d *Driver) Pause(ctx context.Context, sandboxID string) error {
+	if err := cri.ValidateSandboxID(sandboxID); err != nil {
+		return err
+	}
+	unlock := d.lockSandbox(sandboxID)
+	defer unlock()
+
 	stateDir := d.resolveStateDir("")
 	handle, err := cri.LoadHandle(stateDir, sandboxID)
 	if err != nil {
@@ -522,7 +669,11 @@ func (d *Driver) Pause(ctx context.Context, sandboxID string) error {
 	if handle.APISockPath == "" {
 		return fmt.Errorf("%w: missing API socket for %s", cri.ErrInvalidConfig, sandboxID)
 	}
-	if err := d.cfg.APIClientFactory(handle.APISockPath).Pause(ctx); err != nil {
+	fc := d.cfg.APIClientFactory(handle.APISockPath)
+	if closer, ok := fc.(interface{ Close() }); ok {
+		defer closer.Close()
+	}
+	if err := fc.Pause(ctx); err != nil {
 		return fmt.Errorf("firecracker: pause %s: %w", sandboxID, err)
 	}
 	handle.State = string(cri.StatePaused)
@@ -531,6 +682,12 @@ func (d *Driver) Pause(ctx context.Context, sandboxID string) error {
 
 // Resume resumes a paused microVM.
 func (d *Driver) Resume(ctx context.Context, sandboxID string) error {
+	if err := cri.ValidateSandboxID(sandboxID); err != nil {
+		return err
+	}
+	unlock := d.lockSandbox(sandboxID)
+	defer unlock()
+
 	stateDir := d.resolveStateDir("")
 	handle, err := cri.LoadHandle(stateDir, sandboxID)
 	if err != nil {
@@ -539,7 +696,11 @@ func (d *Driver) Resume(ctx context.Context, sandboxID string) error {
 	if handle.APISockPath == "" {
 		return fmt.Errorf("%w: missing API socket for %s", cri.ErrInvalidConfig, sandboxID)
 	}
-	if err := d.cfg.APIClientFactory(handle.APISockPath).Resume(ctx); err != nil {
+	fc := d.cfg.APIClientFactory(handle.APISockPath)
+	if closer, ok := fc.(interface{ Close() }); ok {
+		defer closer.Close()
+	}
+	if err := fc.Resume(ctx); err != nil {
 		return fmt.Errorf("firecracker: resume %s: %w", sandboxID, err)
 	}
 	handle.State = string(cri.StateRunning)
@@ -548,19 +709,31 @@ func (d *Driver) Resume(ctx context.Context, sandboxID string) error {
 
 // Hibernate pauses the microVM, writes vm.snap and mem.snap into snapshotDir, and stops the process.
 func (d *Driver) Hibernate(ctx context.Context, sandboxID string, snapshotDir string) error {
+	if err := cri.ValidateSandboxID(sandboxID); err != nil {
+		return err
+	}
 	if strings.TrimSpace(snapshotDir) == "" {
 		return fmt.Errorf("%w: snapshotDir is required", cri.ErrInvalidConfig)
 	}
+	unlock := d.lockSandbox(sandboxID)
+	defer unlock()
+
 	stateDir := d.resolveStateDir("")
 	handle, err := cri.LoadHandle(stateDir, sandboxID)
 	if err != nil {
 		return err
+	}
+	if handle.APISockPath == "" {
+		return fmt.Errorf("%w: missing API socket for %s", cri.ErrInvalidConfig, sandboxID)
 	}
 	if err := os.MkdirAll(snapshotDir, 0o750); err != nil {
 		return fmt.Errorf("firecracker: create snapshot dir: %w", err)
 	}
 
 	client := d.cfg.APIClientFactory(handle.APISockPath)
+	if closer, ok := client.(interface{ Close() }); ok {
+		defer closer.Close()
+	}
 	if err := client.Pause(ctx); err != nil {
 		return fmt.Errorf("firecracker: pause before hibernate: %w", err)
 	}
@@ -568,12 +741,17 @@ func (d *Driver) Hibernate(ctx context.Context, sandboxID string, snapshotDir st
 	snapPath := filepath.Join(snapshotDir, "vm.snap")
 	memPath := filepath.Join(snapshotDir, "mem.snap")
 	if err := client.CreateSnapshot(ctx, snapPath, memPath); err != nil {
-		_ = client.Resume(ctx)
+		// Use a fresh context so rollback still executes even if caller's ctx expired.
+		rbCtx, rbCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = client.Resume(rbCtx)
+		rbCancel()
+		_ = os.Remove(snapPath)
+		_ = os.Remove(memPath)
 		return fmt.Errorf("firecracker: create snapshot: %w", err)
 	}
 
 	if handle.PID > 0 {
-		d.waitOrKill(sandboxID, handle.PID, 2*time.Second)
+		d.waitOrKill(ctx, sandboxID, handle.PID, 2*time.Second, false)
 	}
 	_ = d.cgroups.Teardown(sandboxID)
 	_ = os.Remove(handle.APISockPath)
@@ -593,7 +771,19 @@ func (d *Driver) Restore(ctx context.Context, cfg cri.SandboxConfig, snapshotDir
 		return nil, fmt.Errorf("%w: snapshotDir is required", cri.ErrInvalidConfig)
 	}
 
-	stateDir := d.resolveStateDir(cfg.StateDir)
+	stateDir, err := d.checkedStateDir(cfg.StateDir)
+	if err != nil {
+		return nil, err
+	}
+	unlock := d.lockSandbox(cfg.ID)
+	defer unlock()
+
+	if existing, loadErr := cri.LoadHandle(stateDir, cfg.ID); loadErr == nil {
+		if d.isSandboxRunning(cfg.ID, existing.PID) {
+			return nil, fmt.Errorf("%w: firecracker sandbox %s is already running (pid %d)", cri.ErrAlreadyExists, cfg.ID, existing.PID)
+		}
+	}
+
 	cfg.StateDir = stateDir
 	sbDir, err := cri.SandboxDir(stateDir, cfg.ID)
 	if err != nil {
@@ -602,6 +792,39 @@ func (d *Driver) Restore(ctx context.Context, cfg cri.SandboxConfig, snapshotDir
 	if err := os.MkdirAll(sbDir, 0o750); err != nil {
 		return nil, fmt.Errorf("firecracker: create sandbox dir: %w", err)
 	}
+
+	// Ensure per-sandbox rootfs.ext4 is present when restoring into a new sandbox ID.
+	sandboxRootfs := filepath.Join(sbDir, "rootfs.ext4")
+	if _, statErr := os.Stat(sandboxRootfs); errors.Is(statErr, os.ErrNotExist) {
+		if src := strings.TrimSpace(cfg.RootfsPath); src != "" && filepath.Clean(src) != filepath.Clean(sandboxRootfs) {
+			if fi, fiErr := os.Stat(src); fiErr == nil && !fi.IsDir() {
+				if err := cloneFile(ctx, src, sandboxRootfs); err != nil {
+					return nil, fmt.Errorf("firecracker: stage rootfs for restore %s: %w", cfg.ID, err)
+				}
+				cfg.RootfsPath = sandboxRootfs
+			}
+		}
+	}
+
+	// Preserve/resolve kernel and rootfs paths so subsequent Stop->Start cycles
+	// after a Restore always have valid boot assets in launch.json.
+	if prevCfg, prevErr := cri.LoadSandboxConfig(stateDir, cfg.ID); prevErr == nil {
+		if strings.TrimSpace(cfg.KernelPath) == "" {
+			cfg.KernelPath = prevCfg.KernelPath
+		}
+		if strings.TrimSpace(cfg.RootfsPath) == "" {
+			cfg.RootfsPath = prevCfg.RootfsPath
+		}
+	}
+	if strings.TrimSpace(cfg.KernelPath) == "" {
+		cfg.KernelPath = bootstrap.ResolveKernelPath(stateDir, "")
+	}
+	if _, statErr := os.Stat(sandboxRootfs); statErr == nil {
+		cfg.RootfsPath = sandboxRootfs
+	} else if strings.TrimSpace(cfg.RootfsPath) == "" {
+		cfg.RootfsPath = bootstrap.ResolveFirecrackerRootfs(stateDir, "")
+	}
+
 	if err := cri.SaveSandboxConfig(stateDir, cfg); err != nil {
 		return nil, err
 	}
@@ -621,18 +844,19 @@ func (d *Driver) Restore(ctx context.Context, cfg cri.SandboxConfig, snapshotDir
 	if err != nil {
 		return nil, fmt.Errorf("firecracker: launch restore process: %w", err)
 	}
+	tp := d.trackProcess(cfg.ID, cmd)
 
 	cleanupOnErr := true
 	defer func() {
 		if cleanupOnErr {
-			d.killAndReap(cfg.ID, cmd)
+			d.killAndReap(cfg.ID, tp)
 			_ = d.cgroups.Teardown(cfg.ID)
 			_ = os.Remove(apiSock)
 			_ = os.Remove(vsockPath)
 		}
 	}()
 
-	if err := d.cfg.WaitForSocket(apiSock, d.cfg.SocketWaitTimeout); err != nil {
+	if err := d.waitForAPISocket(ctx, apiSock, tp); err != nil {
 		return nil, fmt.Errorf("firecracker: wait for restore socket: %w", err)
 	}
 
@@ -644,15 +868,19 @@ func (d *Driver) Restore(ctx context.Context, cfg cri.SandboxConfig, snapshotDir
 	}); cgErr == nil {
 		cgPath = p
 		if cmd.Process != nil {
-			_ = d.cgroups.Assign(cfg.ID, cmd.Process.Pid)
+			if aErr := d.cgroups.Assign(cfg.ID, cmd.Process.Pid); aErr != nil {
+				slog.Warn("firecracker: restore cgroup assign failed", "sandbox_id", cfg.ID, "pid", cmd.Process.Pid, "err", aErr)
+			}
 		}
+	} else {
+		slog.Warn("firecracker: restore cgroup setup failed", "sandbox_id", cfg.ID, "err", cgErr)
 	}
 
 	params := fcclient.SnapshotLoadParams{
 		SnapshotPath:  filepath.Join(snapshotDir, "vm.snap"),
 		MemFilePath:   filepath.Join(snapshotDir, "mem.snap"),
 		ResumeVM:      true,
-		VsockOverride: &fcclient.VsockOverride{UdsPath: vsockPath},
+		VsockOverride: &fcclient.VsockOverride{UdsPath: relativeIfInDir(sbDir, vsockPath)},
 	}
 	if strings.TrimSpace(cfg.Network.TapName) != "" {
 		params.NetworkOverrides = []fcclient.NetworkOverride{
@@ -661,13 +889,12 @@ func (d *Driver) Restore(ctx context.Context, cfg cri.SandboxConfig, snapshotDir
 	}
 
 	client := d.cfg.APIClientFactory(apiSock)
+	if closer, ok := client.(interface{ Close() }); ok {
+		defer closer.Close()
+	}
 	if err := client.LoadSnapshotWithOptions(ctx, params); err != nil {
 		return nil, fmt.Errorf("firecracker: load snapshot: %w", err)
 	}
-
-	d.mu.Lock()
-	d.procs[cfg.ID] = cmd
-	d.mu.Unlock()
 
 	pid := 0
 	if cmd.Process != nil {
@@ -694,20 +921,41 @@ func (d *Driver) Restore(ctx context.Context, cfg cri.SandboxConfig, snapshotDir
 		return nil, err
 	}
 
-	cleanupOnErr = false
-	d.watchProcess(cfg.ID, cmd)
 	if !d.cfg.DisableAgentWait && d.cfg.AgentReadyTimeout > 0 {
-		_ = d.waitForAgent(ctx, vsockPath, d.cfg.AgentReadyTimeout)
+		if err := d.waitForAgent(ctx, vsockPath, d.cfg.AgentReadyTimeout, tp); err != nil {
+			if ctx.Err() != nil || tp.exited() {
+				return nil, fmt.Errorf("firecracker: agent failed during restore: %w", err)
+			}
+			slog.Warn("firecracker: restored guest agent not ready before timeout", "sandbox_id", cfg.ID, "err", err)
+		} else {
+			// Resync guest clock after snapshot restore so TLS/JWT/timers match host wall time.
+			ag := d.cfg.AgentClientFactory(vsockPath, d.cfg.VsockPort)
+			if cs, ok := ag.(interface {
+				ClockSync(context.Context, int64) error
+			}); ok {
+				syncCtx, syncCancel := context.WithTimeout(ctx, 2*time.Second)
+				_ = cs.ClockSync(syncCtx, time.Now().UnixNano())
+				syncCancel()
+			}
+		}
 	}
+
+	cleanupOnErr = false
 	return handle, nil
 }
 
 // Delete stops any running process, tears down cgroups, and removes node-local sandbox state.
 func (d *Driver) Delete(ctx context.Context, sandboxID string) error {
+	if err := cri.ValidateSandboxID(sandboxID); err != nil {
+		return err
+	}
+	unlock := d.lockSandbox(sandboxID)
+	defer unlock()
+
 	stateDir := d.resolveStateDir("")
 	if handle, err := cri.LoadHandle(stateDir, sandboxID); err == nil {
 		if handle.PID > 0 && d.cfg.ProcessAlive(handle.PID) {
-			d.waitOrKill(sandboxID, handle.PID, 2*time.Second)
+			d.waitOrKill(ctx, sandboxID, handle.PID, 2*time.Second, false)
 		}
 		if handle.APISockPath != "" {
 			_ = os.Remove(handle.APISockPath)
@@ -780,6 +1028,10 @@ func (d *Driver) Exec(ctx context.Context, sandboxID string, req cri.ExecSpec) (
 	}
 
 	start := time.Now()
+	timeoutSec := 0
+	if req.Timeout > 0 {
+		timeoutSec = int((req.Timeout + time.Second - 1) / time.Second)
+	}
 	agentReq := agent.Request{
 		Cmd:        req.Cmd,
 		Command:    req.Command,
@@ -788,7 +1040,7 @@ func (d *Driver) Exec(ctx context.Context, sandboxID string, req cri.ExecSpec) (
 		Env:        req.Env,
 		StdinBytes: req.Stdin,
 		Binary:     true,
-		TimeoutSec: int(req.Timeout.Seconds()),
+		TimeoutSec: timeoutSec,
 	}
 	res, err := d.execWithRetry(ctx, handle.VsockPath, agentReq)
 	if err != nil {
@@ -820,6 +1072,9 @@ func (d *Driver) ExecStream(ctx context.Context, sandboxID string, req cri.ExecS
 	handle, err := cri.LoadHandle(stateDir, sandboxID)
 	if err != nil {
 		return err
+	}
+	if handle.VsockPath == "" {
+		return fmt.Errorf("%w: missing vsock path for %s", cri.ErrInvalidConfig, sandboxID)
 	}
 	agentReq := agent.Request{
 		Cmd:     req.Cmd,
@@ -855,6 +1110,10 @@ func (d *Driver) Console(ctx context.Context, sandboxID string, rows, cols uint1
 	}, stream)
 }
 
+// bridgeBinarySession pumps bytes between stream and sess until the guest
+// sends BinFrameExit / BinFrameError / EOF, a fatal transport error occurs, or
+// ctx is cancelled. Callers retain ownership of closing stream (closing stream
+// after bridgeBinarySession returns unblocks any pending stdin read).
 func bridgeBinarySession(ctx context.Context, sess *agent.BinaryStreamSession, stream io.ReadWriteCloser) error {
 	if rs, ok := stream.(cri.ResizeHandlerSetter); ok {
 		rs.SetResizeHandler(func(rows, cols uint16) {
@@ -862,26 +1121,29 @@ func bridgeBinarySession(ctx context.Context, sess *agent.BinaryStreamSession, s
 		})
 		defer rs.SetResizeHandler(nil)
 	}
-	errCh := make(chan error, 2)
 
-	// stream -> guest stdin
+	guestDone := make(chan error, 1)
+	stdinErr := make(chan error, 1)
+
+	// stream -> guest stdin. Half-closing stdin (io.EOF) sends BinFrameEOF and
+	// stops reading stdin WITHOUT tearing down the session so guest stdout/stderr
+	// and BinFrameExit drain to completion.
 	go func() {
 		buf := make([]byte, 32*1024)
 		for {
 			n, err := stream.Read(buf)
 			if n > 0 {
 				if wErr := sess.SendStdin(buf[:n]); wErr != nil {
-					errCh <- wErr
+					stdinErr <- wErr
 					return
 				}
 			}
 			if err != nil {
 				if errors.Is(err, io.EOF) {
 					_ = sess.SendEOF()
-					errCh <- nil
 					return
 				}
-				errCh <- err
+				stdinErr <- err
 				return
 			}
 		}
@@ -893,25 +1155,25 @@ func bridgeBinarySession(ctx context.Context, sess *agent.BinaryStreamSession, s
 			frame, err := sess.ReadFrame()
 			if err != nil {
 				if errors.Is(err, io.EOF) {
-					errCh <- nil
+					guestDone <- nil
 					return
 				}
-				errCh <- err
+				guestDone <- err
 				return
 			}
 			switch frame.Type {
 			case agent.BinFrameStdout, agent.BinFrameStderr:
 				if len(frame.Data) > 0 {
 					if _, wErr := stream.Write(frame.Data); wErr != nil {
-						errCh <- wErr
+						guestDone <- wErr
 						return
 					}
 				}
 			case agent.BinFrameExit:
-				errCh <- nil
+				guestDone <- nil
 				return
 			case agent.BinFrameError:
-				errCh <- errors.New(string(frame.Data))
+				guestDone <- errors.New(string(frame.Data))
 				return
 			}
 		}
@@ -921,8 +1183,19 @@ func bridgeBinarySession(ctx context.Context, sess *agent.BinaryStreamSession, s
 	case <-ctx.Done():
 		_ = sess.Close()
 		return ctx.Err()
-	case err := <-errCh:
+	case err := <-guestDone:
+		_ = sess.Close()
 		return err
+	case err := <-stdinErr:
+		// If the guest already finished simultaneously, prefer the guest result.
+		select {
+		case gErr := <-guestDone:
+			_ = sess.Close()
+			return gErr
+		default:
+			_ = sess.Close()
+			return err
+		}
 	}
 }
 
@@ -960,57 +1233,187 @@ func (d *Driver) resolveStateDir(override string) string {
 	return "/var/lib/compute"
 }
 
-func (d *Driver) killAndReap(sandboxID string, cmd *exec.Cmd) {
-	if cmd == nil || cmd.Process == nil {
-		return
+func (d *Driver) checkedStateDir(override string) (string, error) {
+	ov := strings.TrimSpace(override)
+	drv := strings.TrimSpace(d.cfg.StateDir)
+	if ov != "" && drv != "" && filepath.Clean(ov) != filepath.Clean(drv) {
+		return "", fmt.Errorf("%w: sandbox state_dir %q does not match driver state_dir %q", cri.ErrInvalidConfig, ov, drv)
 	}
-	_ = cmd.Process.Kill()
-	_ = cmd.Wait()
-	d.mu.Lock()
-	delete(d.procs, sandboxID)
-	d.mu.Unlock()
+	return d.resolveStateDir(ov), nil
 }
 
-func (d *Driver) waitOrKill(sandboxID string, pid int, timeout time.Duration) {
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if !d.cfg.ProcessAlive(pid) {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
+func relativeIfInDir(dir, target string) string {
+	if strings.TrimSpace(dir) == "" || strings.TrimSpace(target) == "" {
+		return target
 	}
-	if d.cfg.ProcessAlive(pid) {
-		_ = syscall.Kill(pid, syscall.SIGTERM)
-		termDeadline := time.Now().Add(time.Second)
-		for time.Now().Before(termDeadline) {
-			if !d.cfg.ProcessAlive(pid) {
-				break
-			}
-			time.Sleep(50 * time.Millisecond)
-		}
+	if filepath.Clean(filepath.Dir(target)) == filepath.Clean(dir) {
+		return filepath.Base(target)
 	}
-	if d.cfg.ProcessAlive(pid) {
-		_ = syscall.Kill(pid, syscall.SIGKILL)
-	}
-	d.mu.Lock()
-	delete(d.procs, sandboxID)
-	d.mu.Unlock()
+	return target
 }
 
-// watchProcess spawns a background reaper goroutine so terminated Firecracker
-// child processes are always waited on and never linger as <defunct> zombies.
-func (d *Driver) watchProcess(sandboxID string, cmd *exec.Cmd) {
-	if cmd == nil || cmd.Process == nil {
-		return
+func (d *Driver) isSandboxRunning(sandboxID string, handlePID int) bool {
+	d.mu.Lock()
+	tp := d.procs[sandboxID]
+	d.mu.Unlock()
+	if tp != nil && tp.cmd != nil && tp.cmd.Process != nil && !tp.exited() {
+		if d.cfg.ProcessAlive(tp.cmd.Process.Pid) {
+			return true
+		}
 	}
+	if handlePID > 0 && d.cfg.ProcessAlive(handlePID) && d.pidMatchesFirecracker(sandboxID, handlePID) {
+		return true
+	}
+	return false
+}
+
+func (d *Driver) pidMatchesFirecracker(sandboxID string, pid int) bool {
+	d.mu.Lock()
+	tp := d.procs[sandboxID]
+	d.mu.Unlock()
+	if tp != nil && tp.cmd != nil && tp.cmd.Process != nil && tp.cmd.Process.Pid == pid {
+		return true
+	}
+	if d.customProcessAlive {
+		return true
+	}
+	return procCmdlineContains(pid, "firecracker")
+}
+
+func procCmdlineContains(pid int, needle string) bool {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	if err != nil {
+		return false
+	}
+	cmdline := strings.ToLower(strings.ReplaceAll(string(data), "\x00", " "))
+	return strings.Contains(cmdline, strings.ToLower(needle))
+}
+
+// trackProcess registers cmd and starts a single reaper goroutine that closes
+// tp.done once cmd.Wait() returns.
+func (d *Driver) trackProcess(sandboxID string, cmd *exec.Cmd) *trackedProc {
+	if cmd == nil || cmd.Process == nil {
+		return &trackedProc{cmd: cmd}
+	}
+	tp := &trackedProc{
+		cmd:  cmd,
+		done: make(chan struct{}),
+	}
+	d.mu.Lock()
+	d.procs[sandboxID] = tp
+	d.mu.Unlock()
+
 	go func() {
-		_ = cmd.Wait()
+		tp.exitErr = cmd.Wait()
+		close(tp.done)
 		d.mu.Lock()
-		if d.procs[sandboxID] == cmd {
+		if d.procs[sandboxID] == tp {
 			delete(d.procs, sandboxID)
 		}
 		d.mu.Unlock()
 	}()
+	return tp
+}
+
+func (d *Driver) waitForAPISocket(ctx context.Context, apiSock string, tp *trackedProc) error {
+	if d.customWaitForSocket {
+		return d.cfg.WaitForSocket(apiSock, d.cfg.SocketWaitTimeout)
+	}
+	checkAlive := func() error {
+		if tp != nil && tp.exited() {
+			if tp.exitErr != nil {
+				return fmt.Errorf("firecracker process exited prematurely: %w", tp.exitErr)
+			}
+			return errors.New("firecracker process exited prematurely")
+		}
+		return nil
+	}
+	return fcclient.WaitForSocketContext(ctx, apiSock, d.cfg.SocketWaitTimeout, checkAlive)
+}
+
+func (d *Driver) killAndReap(sandboxID string, tp *trackedProc) {
+	if tp == nil || tp.cmd == nil || tp.cmd.Process == nil {
+		return
+	}
+	_ = tp.cmd.Process.Kill()
+	if tp.done != nil {
+		select {
+		case <-tp.done:
+		case <-time.After(2 * time.Second):
+		}
+	}
+	d.mu.Lock()
+	if d.procs[sandboxID] == tp {
+		delete(d.procs, sandboxID)
+	}
+	d.mu.Unlock()
+}
+
+func (d *Driver) waitOrKill(ctx context.Context, sandboxID string, pid int, timeout time.Duration, waitBeforeTerm bool) {
+	sleepCtx := func(dur time.Duration) bool {
+		if ctx == nil {
+			time.Sleep(dur)
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(dur):
+			return true
+		}
+	}
+
+	d.mu.Lock()
+	tp := d.procs[sandboxID]
+	d.mu.Unlock()
+
+	if waitBeforeTerm && timeout > 0 {
+		deadline := time.Now().Add(timeout)
+		for time.Now().Before(deadline) {
+			if !d.cfg.ProcessAlive(pid) {
+				break
+			}
+			if !sleepCtx(50 * time.Millisecond) {
+				break
+			}
+		}
+	}
+
+	if d.cfg.ProcessAlive(pid) && d.pidMatchesFirecracker(sandboxID, pid) {
+		_ = syscall.Kill(pid, syscall.SIGTERM)
+		termWait := time.Second
+		if !waitBeforeTerm && timeout > 0 {
+			termWait = timeout
+		}
+		termDeadline := time.Now().Add(termWait)
+		for time.Now().Before(termDeadline) {
+			if !d.cfg.ProcessAlive(pid) {
+				break
+			}
+			if !sleepCtx(50 * time.Millisecond) {
+				break
+			}
+		}
+	}
+	if d.cfg.ProcessAlive(pid) && d.pidMatchesFirecracker(sandboxID, pid) {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+		killDeadline := time.Now().Add(500 * time.Millisecond)
+		for time.Now().Before(killDeadline) {
+			if !d.cfg.ProcessAlive(pid) {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+	}
+	if tp != nil && tp.done != nil {
+		select {
+		case <-tp.done:
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+	d.mu.Lock()
+	delete(d.procs, sandboxID)
+	d.mu.Unlock()
 }
 
 func validateConfig(cfg cri.SandboxConfig) error {
@@ -1051,17 +1454,37 @@ func defaultProcessAlive(pid int) bool {
 	if pid <= 0 {
 		return false
 	}
-	err := syscall.Kill(pid, 0)
-	return err == nil || errors.Is(err, syscall.EPERM)
+	if err := syscall.Kill(pid, 0); err != nil && !errors.Is(err, syscall.EPERM) {
+		return false
+	}
+	// Exclude zombie processes (<defunct>) which still respond to kill(pid, 0).
+	if data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat"); err == nil {
+		if idx := strings.LastIndexByte(string(data), ')'); idx >= 0 && idx+2 < len(data) {
+			if data[idx+2] == 'Z' {
+				return false
+			}
+		}
+	}
+	return true
 }
 
-func (d *Driver) waitForAgent(ctx context.Context, vsockPath string, timeout time.Duration) error {
+func (d *Driver) waitForAgent(ctx context.Context, vsockPath string, timeout time.Duration, tp *trackedProc) error {
 	deadline := time.Now().Add(timeout)
 	client := d.cfg.AgentClientFactory(vsockPath, d.cfg.VsockPort)
 	var lastErr error
+	var doneCh <-chan struct{}
+	if tp != nil {
+		doneCh = tp.done
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if tp != nil && tp.exited() {
+			if tp.exitErr != nil {
+				return fmt.Errorf("firecracker process exited: %w", tp.exitErr)
+			}
+			return errors.New("firecracker process exited")
 		}
 		pingCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 		err := client.Ping(pingCtx)
@@ -1076,6 +1499,11 @@ func (d *Driver) waitForAgent(ctx context.Context, vsockPath string, timeout tim
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-doneCh:
+			if tp.exitErr != nil {
+				return fmt.Errorf("firecracker process exited: %w", tp.exitErr)
+			}
+			return errors.New("firecracker process exited")
 		case <-time.After(150 * time.Millisecond):
 		}
 	}
@@ -1159,16 +1587,36 @@ func (d *Driver) resolveBinary() (string, error) {
 	return ResolveFirecrackerBinary(d.cfg.BinaryPath, d.cfg.LookPath, d.cfg.Stat)
 }
 
-func cloneFile(src, dst string) error {
-	tmp := dst + ".tmp"
-	_ = os.Remove(tmp)
+func cloneFile(ctx context.Context, src, dst string) error {
+	dir := filepath.Dir(dst)
+	tmpFile, err := os.CreateTemp(dir, ".clone-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := tmpFile.Name()
+	_ = tmpFile.Close()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+
 	if cpBin, err := exec.LookPath("cp"); err == nil {
-		if err := exec.Command(cpBin, "--reflink=auto", "--sparse=auto", "-f", src, tmp).Run(); err == nil {
+		if err := exec.CommandContext(ctx, cpBin, "--reflink=auto", "--sparse=auto", "-f", src, tmp).Run(); err == nil {
+			if f, oErr := os.OpenFile(tmp, os.O_WRONLY, 0o644); oErr == nil {
+				_ = f.Sync()
+				_ = f.Close()
+			}
 			if err := os.Rename(tmp, dst); err == nil {
+				cleanup = false
 				return nil
 			}
 		}
-		_ = os.Remove(tmp)
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	in, err := os.Open(src)
@@ -1183,16 +1631,18 @@ func cloneFile(src, dst string) error {
 	}
 	if _, err := io.Copy(out, in); err != nil {
 		_ = out.Close()
-		_ = os.Remove(tmp)
+		return err
+	}
+	if err := out.Sync(); err != nil {
+		_ = out.Close()
 		return err
 	}
 	if err := out.Close(); err != nil {
-		_ = os.Remove(tmp)
 		return err
 	}
 	if err := os.Rename(tmp, dst); err != nil {
-		_ = os.Remove(tmp)
 		return err
 	}
+	cleanup = false
 	return nil
 }

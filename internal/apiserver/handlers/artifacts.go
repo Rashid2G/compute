@@ -10,11 +10,26 @@ import (
 )
 
 // ListArtifacts handles GET /api/v1/artifacts.
+// Non-admins see their own tenant's artifacts plus artifacts with visibility == "public".
 func (d *Deps) ListArtifacts(w http.ResponseWriter, r *http.Request) {
-	items, rv, err := store.ListTyped[model.Artifact](r.Context(), d.Store, model.KindArtifact, d.ListFilterFor(r))
+	p := d.PrincipalFrom(r)
+	filter := d.ListFilterFor(r)
+	if p != nil && !p.IsAdmin() {
+		filter.TenantID = ""
+	}
+	items, rv, err := store.ListTyped[model.Artifact](r.Context(), d.Store, model.KindArtifact, filter)
 	if err != nil {
 		WriteError(w, r, err)
 		return
+	}
+	if p != nil && !p.IsAdmin() {
+		visible := make([]model.Artifact, 0, len(items))
+		for i := range items {
+			if items[i].TenantID == p.TenantID || items[i].Spec.Visibility == "public" {
+				visible = append(visible, items[i])
+			}
+		}
+		items = visible
 	}
 	WriteJSON(w, http.StatusOK, api.ArtifactList{Items: items, ResourceVersion: rv, Total: len(items)})
 }
@@ -34,6 +49,10 @@ func (d *Deps) CreateArtifact(w http.ResponseWriter, r *http.Request) {
 		WriteJSON(w, http.StatusBadRequest, api.NewAPIError(api.ErrCodeBadRequest, "spec.kind is required", TraceID(r)))
 		return
 	}
+	if strings.EqualFold(strings.TrimSpace(req.Spec.Visibility), "public") && !p.IsAdmin() {
+		WriteJSON(w, http.StatusForbidden, api.NewAPIError(api.ErrCodePermissionDenied, "admin role required to publish public artifacts", TraceID(r)))
+		return
+	}
 	art := model.Artifact{
 		ObjectMeta: model.ObjectMeta{
 			ID:          store.NewArtifactID(),
@@ -41,6 +60,7 @@ func (d *Deps) CreateArtifact(w http.ResponseWriter, r *http.Request) {
 			TenantID:    p.TenantID,
 			Labels:      req.Labels,
 			Annotations: req.Annotations,
+			Finalizers:  []string{model.FinalizerArtifactCleanup},
 		},
 		Spec: req.Spec,
 		Status: model.ArtifactStatus{
@@ -79,11 +99,15 @@ func (d *Deps) DeleteArtifact(w http.ResponseWriter, r *http.Request) {
 	if !d.RequireTenantAccess(w, r, art.TenantID) {
 		return
 	}
-	rv, err := d.Store.Delete(r.Context(), model.KindArtifact, id)
+	deleted, rv, err := d.RequestDelete(r.Context(), model.KindArtifact, id, &art.ObjectMeta)
 	if err != nil {
 		WriteError(w, r, err)
 		return
 	}
+	action := "terminating"
+	if deleted {
+		action = "delete"
+	}
 	d.RecordAudit(r, "artifact.delete", model.KindArtifact, id, "ok", nil)
-	WriteJSON(w, http.StatusOK, api.ActionResponse{OK: true, Action: "delete", ResourceID: id, ResourceVersion: rv})
+	WriteJSON(w, http.StatusOK, api.ActionResponse{OK: true, Action: action, ResourceID: id, ResourceVersion: rv})
 }

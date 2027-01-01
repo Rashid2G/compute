@@ -17,7 +17,33 @@ func ProbeXFSPQuota(storageDir string) bool {
 	if err != nil {
 		return false
 	}
-	return ParseXFSPQuotaFromMounts(string(data), storageDir)
+	resolved := resolvePathForMountCheck(storageDir)
+	return ParseXFSPQuotaFromMounts(string(data), resolved)
+}
+
+func resolvePathForMountCheck(p string) string {
+	clean := filepath.Clean(strings.TrimSpace(p))
+	if clean == "" || clean == "." {
+		clean = defaultPodmanStorageDir
+	}
+	if eval, err := filepath.EvalSymlinks(clean); err == nil {
+		return eval
+	}
+	// Walk up to nearest existing ancestor so symlinked parent directories still resolve.
+	var tail []string
+	cur := clean
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return clean
+		}
+		tail = append([]string{filepath.Base(cur)}, tail...)
+		cur = parent
+		if eval, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := append([]string{eval}, tail...)
+			return filepath.Join(parts...)
+		}
+	}
 }
 
 // ParseXFSPQuotaFromMounts parses /proc/mounts content and checks the deepest
@@ -42,7 +68,7 @@ func ParseXFSPQuotaFromMounts(mountsContent, targetPath string) bool {
 		if !pathMatchesMount(cleanTarget, mountPoint) {
 			continue
 		}
-		if len(mountPoint) > bestLen {
+		if len(mountPoint) >= bestLen {
 			bestLen = len(mountPoint)
 			bestFSType = fields[2]
 			bestOpts = fields[3]

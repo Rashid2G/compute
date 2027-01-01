@@ -2,6 +2,9 @@ package handlers
 
 import (
 	"net/http"
+	"runtime"
+	"sort"
+	"time"
 
 	"github.com/Rashid2G/compute/internal/store"
 	"github.com/Rashid2G/compute/pkg/api"
@@ -11,49 +14,68 @@ import (
 
 // Health handles GET /api/v1/health.
 func (d *Deps) Health(w http.ResponseWriter, r *http.Request) {
-	WriteJSON(w, http.StatusOK, map[string]any{
-		"status": "ok",
+	WriteJSON(w, http.StatusOK, api.HealthResponse{
+		Status:    "ok",
+		Timestamp: time.Now().UTC(),
 	})
 }
 
 // Ready handles GET /api/v1/ready.
 func (d *Deps) Ready(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	if d.Store == nil {
 		WriteJSON(w, http.StatusServiceUnavailable, api.NewAPIError(api.ErrCodeServiceUnavailable, "store not initialized", TraceID(r)))
 		return
 	}
-	rv, err := d.Store.LatestResourceVersion(r.Context())
-	if err != nil {
-		WriteJSON(w, http.StatusServiceUnavailable, api.NewAPIError(api.ErrCodeServiceUnavailable, err.Error(), TraceID(r)))
+	if _, err := d.Store.LatestResourceVersion(r.Context()); err != nil {
+		WriteJSON(w, http.StatusServiceUnavailable, api.NewAPIError(api.ErrCodeServiceUnavailable, "store unavailable", TraceID(r)))
 		return
 	}
-	WriteJSON(w, http.StatusOK, map[string]any{
-		"ready":            true,
-		"status":           "ready",
-		"resource_version": rv,
+	WriteJSON(w, http.StatusOK, api.ReadyResponse{
+		Ready:  true,
+		Status: "ready",
+		Checks: []api.ReadyCheck{
+			{
+				Name:      "store",
+				OK:        true,
+				LatencyMs: time.Since(start).Milliseconds(),
+			},
+		},
+		Timestamp: time.Now().UTC(),
 	})
 }
 
 // Version handles GET /api/v1/version.
 func (d *Deps) Version(w http.ResponseWriter, r *http.Request) {
-	WriteJSON(w, http.StatusOK, struct {
-		version.Info
-		APIVersion string `json:"api_version"`
-	}{
-		Info:       version.Get("computed", "Compute Daemon"),
+	info := version.Get("computed", "Compute Daemon")
+	WriteJSON(w, http.StatusOK, api.VersionInfo{
+		Version:    info.Version,
+		GitCommit:  info.GitCommit,
+		BuildDate:  info.BuildDate,
+		GoVersion:  info.GoVersion,
+		Platform:   runtime.GOOS + "/" + runtime.GOARCH,
 		APIVersion: api.APIVersion,
 	})
 }
 
 // Capabilities handles GET /api/v1/capabilities.
 func (d *Deps) Capabilities(w http.ResponseWriter, r *http.Request) {
+	p := d.PrincipalFrom(r)
 	runtimes := make(map[model.RuntimeKind]model.RuntimeCapability)
-	nodes, rv, err := store.ListTyped[model.Node](r.Context(), d.Store, model.KindNode, store.ListFilter{})
+	nodes, _, err := store.ListTyped[model.Node](r.Context(), d.Store, model.KindNode, store.ListFilter{})
 	if err != nil {
 		WriteError(w, r, err)
 		return
 	}
+	nodesReady := 0
+	supportsWG := false
 	for i := range nodes {
+		if nodes[i].Status.Phase == "Ready" {
+			nodesReady++
+		}
+		if nodes[i].Status.WireGuardPubKey != "" {
+			supportsWG = true
+		}
 		for _, rc := range nodes[i].Status.Runtimes {
 			existing, ok := runtimes[rc.Name]
 			if !ok || (rc.Available && !existing.Available) {
@@ -65,23 +87,44 @@ func (d *Deps) Capabilities(w http.ResponseWriter, r *http.Request) {
 	for _, rc := range runtimes {
 		list = append(list, rc)
 	}
-	WriteJSON(w, http.StatusOK, map[string]any{
-		"api_version":      api.APIVersion,
-		"runtimes":         list,
-		"nodes_total":      len(nodes),
-		"resource_version": rv,
-	})
+	sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
+
+	resp := api.ClusterCapabilitiesResponse{
+		Runtimes:          list,
+		SupportsWireGuard: supportsWG,
+		SupportsOverlay:   supportsWG,
+		Features:          []string{"watch", "volumes", "artifacts", "ingress", "jobs"},
+	}
+	if p != nil && p.IsAdmin() {
+		resp.NodesTotal = len(nodes)
+		resp.NodesReady = nodesReady
+	}
+	WriteJSON(w, http.StatusOK, resp)
 }
 
 // Overview handles GET /api/v1/overview (pure read computing api.ClusterOverview).
+// Cluster-wide node counts and capacity vectors are gated on admin role.
 func (d *Deps) Overview(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	p := d.PrincipalFrom(r)
+	isAdmin := p != nil && p.IsAdmin()
 	filter := d.ListFilterFor(r)
 
-	nodes, rv, err := store.ListTyped[model.Node](ctx, d.Store, model.KindNode, store.ListFilter{})
-	if err != nil {
-		WriteError(w, r, err)
-		return
+	var nodes []model.Node
+	var rv int64
+	var err error
+	if isAdmin {
+		nodes, rv, err = store.ListTyped[model.Node](ctx, d.Store, model.KindNode, store.ListFilter{})
+		if err != nil {
+			WriteError(w, r, err)
+			return
+		}
+	} else {
+		rv, err = d.Store.LatestResourceVersion(ctx)
+		if err != nil {
+			WriteError(w, r, err)
+			return
+		}
 	}
 	sandboxes, _, err := store.ListTyped[model.Sandbox](ctx, d.Store, model.KindSandbox, filter)
 	if err != nil {
@@ -103,10 +146,23 @@ func (d *Deps) Overview(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, r, err)
 		return
 	}
-	artifacts, _, err := store.ListTyped[model.Artifact](ctx, d.Store, model.KindArtifact, filter)
+	artFilter := filter
+	if !isAdmin {
+		artFilter.TenantID = ""
+	}
+	artifacts, _, err := store.ListTyped[model.Artifact](ctx, d.Store, model.KindArtifact, artFilter)
 	if err != nil {
 		WriteError(w, r, err)
 		return
+	}
+	if !isAdmin && p != nil {
+		visible := artifacts[:0]
+		for i := range artifacts {
+			if artifacts[i].TenantID == p.TenantID || artifacts[i].Spec.Visibility == "public" {
+				visible = append(visible, artifacts[i])
+			}
+		}
+		artifacts = visible
 	}
 	migrations, _, err := store.ListTyped[model.Migration](ctx, d.Store, model.KindMigration, filter)
 	if err != nil {
@@ -115,7 +171,6 @@ func (d *Deps) Overview(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ov := api.ClusterOverview{
-		NodesTotal:      len(nodes),
 		SandboxesTotal:  len(sandboxes),
 		NetworksTotal:   len(networks),
 		VolumesTotal:    len(volumes),
@@ -123,15 +178,18 @@ func (d *Deps) Overview(w http.ResponseWriter, r *http.Request) {
 		ResourceVersion: rv,
 	}
 
-	for i := range nodes {
-		n := &nodes[i]
-		if n.Status.Phase == "Ready" {
-			ov.NodesReady++
+	if isAdmin {
+		ov.NodesTotal = len(nodes)
+		for i := range nodes {
+			n := &nodes[i]
+			if n.Status.Phase == "Ready" {
+				ov.NodesReady++
+			}
+			ov.Capacity = ov.Capacity.Add(n.Status.Capacity)
+			ov.Allocatable = ov.Allocatable.Add(n.Status.Allocatable)
+			ov.Allocated = ov.Allocated.Add(n.Status.Allocated)
+			ov.ActualUsage = ov.ActualUsage.Add(n.Status.ActualUsage)
 		}
-		ov.Capacity = ov.Capacity.Add(n.Status.Capacity)
-		ov.Allocatable = ov.Allocatable.Add(n.Status.Allocatable)
-		ov.Allocated = ov.Allocated.Add(n.Status.Allocated)
-		ov.ActualUsage = ov.ActualUsage.Add(n.Status.ActualUsage)
 	}
 	for i := range sandboxes {
 		if sandboxes[i].Status.Phase == "Running" {

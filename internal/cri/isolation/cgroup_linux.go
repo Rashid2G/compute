@@ -3,13 +3,25 @@
 package isolation
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
+
+const cgroup2SuperMagic = 0x63677270
+
+func isCgroupFS(path string) bool {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(path, &st); err != nil {
+		return false
+	}
+	return st.Type == cgroup2SuperMagic
+}
 
 // IsCgroupV2Supported reports whether the host has unified cgroups v2 mounted.
 func IsCgroupV2Supported() bool {
@@ -18,34 +30,56 @@ func IsCgroupV2Supported() bool {
 }
 
 func (cm *CgroupManager) ensureControllers(limits CgroupLimits) error {
-	data, err := os.ReadFile(filepath.Join(cm.rootPath, "cgroup.controllers"))
-	if err != nil {
-		// Non-cgroupfs temp directories used in unit tests won't have cgroup.controllers.
-		return nil
-	}
-	avail := make(map[string]bool)
-	for _, c := range strings.Fields(string(data)) {
-		avail[c] = true
-	}
-
 	required := []string{"cpu", "memory", "pids"}
 	if strings.TrimSpace(limits.IOMax) != "" {
 		required = append(required, "io")
 	}
 
-	var enable []string
-	for _, c := range required {
-		if avail[c] {
-			enable = append(enable, "+"+c)
+	// Build ancestry chain from cgroup mount root down to cm.rootPath so parent
+	// slices delegate controllers before child subtree_control is written.
+	cleanRoot := filepath.Clean(cm.rootPath)
+	dirs := []string{cleanRoot}
+	const cgroupMount = "/sys/fs/cgroup"
+	if strings.HasPrefix(cleanRoot, cgroupMount+"/") {
+		rel := strings.TrimPrefix(cleanRoot, cgroupMount+"/")
+		parts := strings.Split(rel, string(filepath.Separator))
+		dirs = make([]string, 0, len(parts)+1)
+		cur := cgroupMount
+		dirs = append(dirs, cur)
+		for _, p := range parts {
+			if p == "" {
+				continue
+			}
+			cur = filepath.Join(cur, p)
+			dirs = append(dirs, cur)
 		}
 	}
-	if len(enable) == 0 {
-		return nil
-	}
 
-	subtreeControl := filepath.Join(cm.rootPath, "cgroup.subtree_control")
-	if err := os.WriteFile(subtreeControl, []byte(strings.Join(enable, " ")+"\n"), 0o644); err != nil {
-		return fmt.Errorf("isolation: enable cgroup controllers (%s) in %s: %w", strings.Join(enable, " "), cm.rootPath, err)
+	for _, dir := range dirs {
+		data, err := os.ReadFile(filepath.Join(dir, "cgroup.controllers"))
+		if err != nil {
+			// Non-cgroupfs temp directories used in unit tests won't have cgroup.controllers.
+			continue
+		}
+		avail := make(map[string]bool)
+		for _, c := range strings.Fields(string(data)) {
+			avail[c] = true
+		}
+
+		var enable []string
+		for _, c := range required {
+			if avail[c] {
+				enable = append(enable, "+"+c)
+			}
+		}
+		if len(enable) == 0 {
+			continue
+		}
+
+		subtreeControl := filepath.Join(dir, "cgroup.subtree_control")
+		if err := os.WriteFile(subtreeControl, []byte(strings.Join(enable, " ")+"\n"), 0o644); err != nil {
+			return fmt.Errorf("isolation: enable cgroup controllers (%s) in %s: %w", strings.Join(enable, " "), dir, err)
+		}
 	}
 	return nil
 }
@@ -70,6 +104,17 @@ func (cm *CgroupManager) Setup(sandboxID string, limits CgroupLimits) (string, e
 	if fi, err := os.Lstat(scopePath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
 		return "", fmt.Errorf("isolation: cgroup scope %s is a symlink", scopePath)
 	}
+
+	cleanupScope := true
+	defer func() {
+		if cleanupScope {
+			if isCgroupFS(scopePath) {
+				_ = os.Remove(scopePath)
+			} else {
+				_ = os.RemoveAll(scopePath)
+			}
+		}
+	}()
 
 	safetyBuf := limits.MemorySafetyBufferMB
 	if safetyBuf <= 0 {
@@ -102,6 +147,7 @@ func (cm *CgroupManager) Setup(sandboxID string, limits CgroupLimits) (string, e
 		}
 	}
 
+	cleanupScope = false
 	return scopePath, nil
 }
 
@@ -121,8 +167,9 @@ func (cm *CgroupManager) Assign(sandboxID string, pid int) error {
 	return nil
 }
 
-// Teardown kills any remaining processes in the scope (via cgroup.kill if present)
-// and removes the scope directory.
+// Teardown kills any remaining processes in the scope (via cgroup.kill if present,
+// falling back to signaling PIDs in cgroup.procs on kernels < 5.14) and removes
+// the scope directory.
 func (cm *CgroupManager) Teardown(sandboxID string) error {
 	scopePath, err := cm.ScopePath(sandboxID)
 	if err != nil {
@@ -132,18 +179,44 @@ func (cm *CgroupManager) Teardown(sandboxID string) error {
 		return nil
 	}
 
-	killFile := filepath.Join(scopePath, "cgroup.kill")
-	if _, err := os.Stat(killFile); err == nil {
-		_ = os.WriteFile(killFile, []byte("1\n"), 0o644)
-		time.Sleep(20 * time.Millisecond)
+	onCgroupFS := isCgroupFS(scopePath)
+
+	killScopeProcs := func() {
+		killFile := filepath.Join(scopePath, "cgroup.kill")
+		if _, err := os.Stat(killFile); err == nil {
+			_ = os.WriteFile(killFile, []byte("1\n"), 0o644)
+			return
+		}
+		// Fallback for kernels < 5.14 without cgroup.kill: signal PIDs in cgroup.procs.
+		data, err := os.ReadFile(filepath.Join(scopePath, "cgroup.procs"))
+		if err != nil {
+			return
+		}
+		selfPID := os.Getpid()
+		for _, field := range strings.Fields(string(data)) {
+			pid, pErr := strconv.Atoi(field)
+			if pErr != nil || pid <= 1 || pid == selfPID {
+				continue
+			}
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
 	}
+
+	killScopeProcs()
+	time.Sleep(20 * time.Millisecond)
 
 	var removeErr error
 	for i := 0; i < 5; i++ {
-		removeErr = os.RemoveAll(scopePath)
-		if removeErr == nil || os.IsNotExist(removeErr) {
+		if onCgroupFS {
+			// On cgroupfs, control files cannot be unlinked (EPERM); use rmdir directly.
+			removeErr = os.Remove(scopePath)
+		} else {
+			removeErr = os.RemoveAll(scopePath)
+		}
+		if removeErr == nil || errors.Is(removeErr, os.ErrNotExist) {
 			return nil
 		}
+		killScopeProcs()
 		time.Sleep(20 * time.Millisecond)
 	}
 	return fmt.Errorf("isolation: remove cgroup scope %s: %w", scopePath, removeErr)
@@ -153,6 +226,9 @@ func (cm *CgroupManager) Teardown(sandboxID string) error {
 func (cm *CgroupManager) Stats(sandboxID string) (*CgroupStats, error) {
 	scopePath, err := cm.ScopePath(sandboxID)
 	if err != nil {
+		return nil, err
+	}
+	if _, err := os.Stat(scopePath); err != nil {
 		return nil, err
 	}
 	stats := &CgroupStats{}

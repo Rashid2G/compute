@@ -21,7 +21,6 @@ func (d *Deps) ListMigrations(w http.ResponseWriter, r *http.Request) {
 
 // CreateMigration handles POST /api/v1/migrations.
 func (d *Deps) CreateMigration(w http.ResponseWriter, r *http.Request) {
-	p := d.PrincipalFrom(r)
 	var req api.CreateMigrationRequest
 	if !DecodeJSON(w, r, &req) {
 		return
@@ -45,15 +44,43 @@ func (d *Deps) CreateMigration(w http.ResponseWriter, r *http.Request) {
 	if req.Spec.Strategy == "" {
 		req.Spec.Strategy = model.MigrationStrategyCold
 	}
+	switch req.Spec.Strategy {
+	case model.MigrationStrategyCold, model.MigrationStrategyPreCopy:
+	default:
+		WriteJSON(w, http.StatusBadRequest, api.NewAPIError(api.ErrCodeBadRequest, "invalid spec.strategy", TraceID(r)))
+		return
+	}
 	sourceNode := ""
 	if sbx.Binding != nil {
 		sourceNode = sbx.Binding.NodeID
 	}
+	if sourceNode != "" && req.Spec.TargetNodeID != "" && sourceNode == req.Spec.TargetNodeID {
+		WriteJSON(w, http.StatusBadRequest, api.NewAPIError(api.ErrCodeBadRequest, "target_node_id must differ from source node", TraceID(r)))
+		return
+	}
+
+	// Prevent duplicate concurrent active migrations for the same sandbox.
+	existingMigs, _, err := store.ListTyped[model.Migration](r.Context(), d.Store, model.KindMigration, store.ListFilter{TenantID: sbx.TenantID})
+	if err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	for i := range existingMigs {
+		em := &existingMigs[i]
+		if em.IsDeleting() || em.Spec.SandboxID != req.Spec.SandboxID {
+			continue
+		}
+		if em.Status.Phase != "Completed" && em.Status.Phase != "Succeeded" && em.Status.Phase != "Failed" {
+			WriteJSON(w, http.StatusConflict, api.NewAPIError(api.ErrCodeConflict, "an active migration already exists for sandbox "+req.Spec.SandboxID, TraceID(r)))
+			return
+		}
+	}
+
 	mig := model.Migration{
 		ObjectMeta: model.ObjectMeta{
 			ID:          store.NewMigrationID(),
 			Name:        name,
-			TenantID:    p.TenantID,
+			TenantID:    sbx.TenantID,
 			Labels:      req.Labels,
 			Annotations: req.Annotations,
 			Finalizers:  []string{model.FinalizerMigrationSource},

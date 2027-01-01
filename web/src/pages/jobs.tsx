@@ -179,8 +179,8 @@ function CreateJobDialog({
 }) {
   const [name, setName] = useState('');
   const [runtime, setRuntime] = useState<RuntimeKind>('firecracker');
-  const [imageRef, setImageRef] = useState('ubuntu:24.04');
-  const [command, setCommand] = useState('/bin/sh -c "echo hello"');
+  const [imageRef, setImageRef] = useState('ubuntu-24.04');
+  const [command, setCommand] = useState('echo hello');
   const [retries, setRetries] = useState('1');
   const [submitting, setSubmitting] = useState(false);
 
@@ -190,6 +190,7 @@ function CreateJobDialog({
     setSubmitting(true);
     try {
       const args = command.trim() ? ['/bin/sh', '-c', command.trim()] : undefined;
+      const defaultImage = runtime === 'podman' ? 'ubuntu:24.04' : 'ubuntu-24.04';
       await api.createJob({
         name: name.trim(),
         spec: {
@@ -198,7 +199,7 @@ function CreateJobDialog({
           template: {
             desired_state: 'Running',
             runtime,
-            image_ref: imageRef.trim() || 'ubuntu:24.04',
+            image_ref: imageRef.trim() || defaultImage,
             resources: {
               requests: { milli_vcpu: 1000, memory_mb: 512, disk_mb: 2048 },
               limits: { milli_vcpu: 1000, memory_mb: 512, disk_mb: 2048 },
@@ -242,7 +243,15 @@ function CreateJobDialog({
               <Label htmlFor="job-runtime">Runtime</Label>
               <Select
                 value={runtime}
-                onValueChange={(v) => setRuntime(v as RuntimeKind)}
+                onValueChange={(v) => {
+                  const next = v as RuntimeKind;
+                  setRuntime(next);
+                  if (next === 'podman' && imageRef === 'ubuntu-24.04') {
+                    setImageRef('ubuntu:24.04');
+                  } else if (next !== 'podman' && imageRef === 'ubuntu:24.04') {
+                    setImageRef('ubuntu-24.04');
+                  }
+                }}
               >
                 <SelectTrigger id="job-runtime">
                   <SelectValue />

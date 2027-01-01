@@ -144,6 +144,11 @@ func (d *Deps) CreateNodeToken(w http.ResponseWriter, r *http.Request) {
 	if name == "" {
 		name = "node-token"
 	}
+	const maxNodeTokenTTLSeconds = 365 * 24 * 3600
+	if req.TTLSeconds < 0 || req.TTLSeconds > maxNodeTokenTTLSeconds {
+		WriteJSON(w, http.StatusBadRequest, api.NewAPIError(api.ErrCodeBadRequest, "ttl_seconds must be between 0 and 31536000", TraceID(r)))
+		return
+	}
 	ttl := 24 * time.Hour
 	if req.TTLSeconds > 0 {
 		ttl = time.Duration(req.TTLSeconds) * time.Second

@@ -83,7 +83,8 @@ if [ -n "${COMPUTE_KERNEL_SRC:-}" ]; then
     tmp="$(mktemp "${DEST_DIR}/.vmlinux.XXXXXX")"
     trap 'rm -f "${tmp:-}"' EXIT
     install -m 0644 "${COMPUTE_KERNEL_SRC}" "${tmp}"
-    if [ -n "${COMPUTE_KERNEL_SHA256:-}" ] && [ "$(file_sha256 "${tmp}")" != "${COMPUTE_KERNEL_SHA256}" ]; then
+    got="$(file_sha256 "${tmp}")"
+    if [ -n "${COMPUTE_KERNEL_SHA256:-}" ] && [ "${got}" != "${COMPUTE_KERNEL_SHA256}" ]; then
         echo "kernel checksum mismatch: ${COMPUTE_KERNEL_SRC} does not match COMPUTE_KERNEL_SHA256" >&2
         exit 1
     fi
@@ -113,9 +114,13 @@ if ! is_elf "${tmp}"; then
     exit 1
 fi
 
-install -m 0644 "${tmp}" "${OUT}"
-rm -f "${tmp}"
+chmod 0644 "${tmp}"
+mv -f "${tmp}" "${OUT}"
 trap - EXIT
 
 echo "==> Kernel installed: ${OUT}"
-echo "    version ${KERNEL_VERSION} (${CI_ARCH}), sha256 ${SHA256}"
+if [ -n "${COMPUTE_KERNEL_SRC:-}" ]; then
+    echo "    source ${COMPUTE_KERNEL_SRC} (${CI_ARCH}), sha256 ${got}"
+else
+    echo "    version ${KERNEL_VERSION} (${CI_ARCH}), sha256 ${got}"
+fi

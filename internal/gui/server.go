@@ -32,14 +32,6 @@ func NewStaticAssetHandler() (http.Handler, error) {
 	fileServer := http.FileServer(http.FS(subFS))
 	mux := http.NewServeMux()
 
-	mux.HandleFunc("/api/gui/info", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]string{
-			"daemon_url": "self",
-			"version":    version.Version,
-		})
-	})
-
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		// Never serve SPA index.html for unmatched API routes
 		if strings.HasPrefix(r.URL.Path, "/api/") {
@@ -130,16 +122,17 @@ func NewHandler(daemonURL string) (http.Handler, error) {
 		r.Header.Set("X-Compute-Proxy-Loop", "1")
 		r.Host = targetURL.Host
 
-		// Forward configured admin secret / API key if browser request lacks authentication
-		if r.Header.Get("Authorization") == "" && r.Header.Get("X-API-Key") == "" {
-			if cookie, err := r.Cookie("compute_session"); err != nil || cookie.Value == "" {
-				fallbackKey := os.Getenv("COMPUTE_ADMIN_SECRET")
-				if fallbackKey == "" {
-					fallbackKey = os.Getenv("COMPUTE_API_KEY")
-				}
-				if fallbackKey != "" {
-					r.Header.Set("Authorization", "Bearer "+fallbackKey)
-				}
+		// Forward configured API token/key if browser request lacks authentication
+		// (including WebSocket ?token= query auth).
+		if r.Header.Get("Authorization") == "" &&
+			r.Header.Get("X-API-Key") == "" &&
+			r.URL.Query().Get("token") == "" {
+			fallbackKey := os.Getenv("COMPUTE_API_TOKEN")
+			if fallbackKey == "" {
+				fallbackKey = os.Getenv("COMPUTE_API_KEY")
+			}
+			if fallbackKey != "" {
+				r.Header.Set("Authorization", "Bearer "+fallbackKey)
 			}
 		}
 

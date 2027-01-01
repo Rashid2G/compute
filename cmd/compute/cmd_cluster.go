@@ -1073,8 +1073,11 @@ func installAndStartSystemdUnit(name, workDir, envFile string, envUpdates map[st
 	if out, err := exec.Command("systemctl", "daemon-reload").CombinedOutput(); err != nil {
 		return fmt.Errorf("systemctl daemon-reload: %w: %s", err, strings.TrimSpace(string(out)))
 	}
-	if out, err := exec.Command("systemctl", "enable", "--now", name+".service").CombinedOutput(); err != nil {
-		return fmt.Errorf("systemctl enable --now %s: %w: %s", name, err, strings.TrimSpace(string(out)))
+	if out, err := exec.Command("systemctl", "enable", name+".service").CombinedOutput(); err != nil {
+		return fmt.Errorf("systemctl enable %s: %w: %s", name, err, strings.TrimSpace(string(out)))
+	}
+	if out, err := exec.Command("systemctl", "restart", name+".service").CombinedOutput(); err != nil {
+		return fmt.Errorf("systemctl restart %s: %w: %s", name, err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }

@@ -2,8 +2,10 @@ package nodelink
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"net"
 	"time"
@@ -39,4 +41,14 @@ func defaultYamuxConfig() *yamux.Config {
 func HashToken(plaintext string) string {
 	sum := sha256.Sum256([]byte(plaintext))
 	return hex.EncodeToString(sum[:])
+}
+
+// GenerateToken generates a random node bearer token and its SHA-256 hash.
+func GenerateToken() (plaintext string, hash string, err error) {
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", "", fmt.Errorf("generate node token: %w", err)
+	}
+	plaintext = "ntk_" + hex.EncodeToString(raw[:])
+	return plaintext, HashToken(plaintext), nil
 }

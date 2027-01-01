@@ -178,7 +178,30 @@ func TestJobController_SpawnRetryAndOutputArtifact(t *testing.T) {
 	ctx := context.Background()
 	s := openTestStore(t)
 	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
-	ctrl := job.New(newTestDeps(s, func() time.Time { return now }))
+	ctrl := job.New(newTestDeps(s, func() time.Time { return now }), job.Options{
+		ExportArtifactFunc: func(ctx context.Context, j *model.Job, _ *model.Sandbox) (*model.Artifact, error) {
+			art := &model.Artifact{
+				ObjectMeta: model.ObjectMeta{
+					Name:     j.Spec.OutputArtifact.Name,
+					TenantID: j.TenantID,
+				},
+				Spec: model.ArtifactSpec{
+					Kind:       j.Spec.OutputArtifact.Kind,
+					Arch:       j.Spec.OutputArtifact.Arch,
+					Digest:     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+					SizeBytes:  1024,
+					BuildJobID: j.ID,
+				},
+				Status: model.ArtifactStatus{
+					Phase: "Ready",
+				},
+			}
+			if err := s.Create(ctx, model.KindArtifact, art); err != nil {
+				return nil, err
+			}
+			return art, nil
+		},
+	})
 
 	j := &model.Job{
 		ObjectMeta: model.ObjectMeta{Name: "build-img", TenantID: "tnt_1"},

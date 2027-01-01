@@ -13,7 +13,15 @@ import (
 	"github.com/Rashid2G/compute/pkg/model"
 )
 
-const flatSpecSentinel = "__flat__"
+const (
+	flatSpecSentinel = "__flat__"
+	// Fixed-width UTC RFC3339 with 9 fractional digits so SQLite TEXT ORDER BY is chronological.
+	storeTimeFormat = "2006-01-02T15:04:05.000000000Z"
+)
+
+func formatStoreTime(t time.Time) string {
+	return t.UTC().Format(storeTimeFormat)
+}
 
 // ListFilter filters resources returned by Store.List and ListTyped.
 type ListFilter struct {
@@ -92,7 +100,7 @@ func (tx *Tx) Create(ctx context.Context, kind model.ObjectKind, obj any) error 
 		return err
 	}
 	row.ResourceVersion = rv
-	nowStr := now.Format(time.RFC3339Nano)
+	nowStr := formatStoreTime(now)
 	row.CreatedAt = nowStr
 	row.UpdatedAt = nowStr
 
@@ -148,9 +156,14 @@ func (tx *Tx) Create(ctx context.Context, kind model.ObjectKind, obj any) error 
 		return err
 	}
 
-	// Populate caller's pointer in-place with assigned ID, RV, Generation, timestamps.
+	// Populate caller's pointer in-place with assigned ID, RV, Generation, timestamps
+	// only after the SQLite transaction commits.
 	if isNonNilPointer(obj) {
-		_ = json.Unmarshal(payload, obj)
+		payloadCopy := make(json.RawMessage, len(payload))
+		copy(payloadCopy, payload)
+		tx.postCommit = append(tx.postCommit, func() {
+			_ = json.Unmarshal(payloadCopy, obj)
+		})
 	}
 	return nil
 }
@@ -175,6 +188,9 @@ func (s *Store) Get(ctx context.Context, kind model.ObjectKind, id string, out a
 func (s *Store) GetByName(ctx context.Context, kind model.ObjectKind, tenantID, name string, out any) error {
 	if err := s.checkOpen(); err != nil {
 		return err
+	}
+	if name == "" {
+		return ErrNotFound
 	}
 	row, err := scanResourceRow(s.readerDB.QueryRowContext(ctx,
 		selectResourceColumns+` WHERE kind = ? AND tenant_id = ? AND name = ? AND deletion_time IS NULL`,
@@ -321,13 +337,14 @@ func (tx *Tx) UpdateSpec(ctx context.Context, kind model.ObjectKind, id string, 
 	row.SpecJSON = string(specBytes)
 	row.Generation++
 	row.ResourceVersion = newRV
-	row.UpdatedAt = now.Format(time.RFC3339Nano)
+	row.UpdatedAt = formatStoreTime(now)
+	prevNodeID := row.NodeID
 	if !row.BindingJSON.Valid || row.BindingJSON.String == "" {
-		if nodeID := extractJSONStringField(specBytes, "node_id"); nodeID != "" {
-			row.NodeID = nodeID
-		} else if kind == model.KindNode {
-			row.NodeID = row.ID
+		nodeID := extractJSONStringField(specBytes, "node_id")
+		if nodeID == "" && kind == model.KindNode {
+			nodeID = row.ID
 		}
+		row.NodeID = nodeID
 	}
 
 	res, err := tx.tx.ExecContext(ctx, `
@@ -355,7 +372,7 @@ func (tx *Tx) UpdateSpec(ctx context.Context, kind model.ObjectKind, id string, 
 		TenantID:        row.TenantID,
 		NodeID:          row.NodeID,
 	}
-	if err := tx.appendEvent(ctx, ev, now); err != nil {
+	if err := tx.appendEventWithPrevNode(ctx, ev, prevNodeID, now); err != nil {
 		return 0, err
 	}
 	return newRV, nil
@@ -382,6 +399,7 @@ func (tx *Tx) UpdateBinding(ctx context.Context, kind model.ObjectKind, id strin
 		return 0, ErrConflict
 	}
 
+	prevNodeID := row.NodeID
 	if binding == nil || (reflect.ValueOf(binding).Kind() == reflect.Ptr && reflect.ValueOf(binding).IsNil()) {
 		row.BindingJSON = sql.NullString{}
 		row.NodeID = extractJSONStringField([]byte(row.SpecJSON), "node_id")
@@ -394,9 +412,14 @@ func (tx *Tx) UpdateBinding(ctx context.Context, kind model.ObjectKind, id strin
 			return 0, fmt.Errorf("marshal binding: %w", err)
 		}
 		row.BindingJSON = sql.NullString{String: string(bBytes), Valid: true}
-		if nodeID := extractJSONStringField(bBytes, "node_id"); nodeID != "" {
-			row.NodeID = nodeID
+		nodeID := extractJSONStringField(bBytes, "node_id")
+		if nodeID == "" {
+			nodeID = extractJSONStringField([]byte(row.SpecJSON), "node_id")
 		}
+		if nodeID == "" && kind == model.KindNode {
+			nodeID = row.ID
+		}
+		row.NodeID = nodeID
 	}
 
 	now := time.Now().UTC()
@@ -405,7 +428,7 @@ func (tx *Tx) UpdateBinding(ctx context.Context, kind model.ObjectKind, id strin
 		return 0, err
 	}
 	row.ResourceVersion = newRV
-	row.UpdatedAt = now.Format(time.RFC3339Nano)
+	row.UpdatedAt = formatStoreTime(now)
 
 	res, err := tx.tx.ExecContext(ctx, `
 		UPDATE resources
@@ -432,7 +455,7 @@ func (tx *Tx) UpdateBinding(ctx context.Context, kind model.ObjectKind, id strin
 		TenantID:        row.TenantID,
 		NodeID:          row.NodeID,
 	}
-	if err := tx.appendEvent(ctx, ev, now); err != nil {
+	if err := tx.appendEventWithPrevNode(ctx, ev, prevNodeID, now); err != nil {
 		return 0, err
 	}
 	return newRV, nil
@@ -480,7 +503,7 @@ func (tx *Tx) UpdateStatus(ctx context.Context, kind model.ObjectKind, id string
 	row.StatusJSON = string(statusBytes)
 	row.Phase = phase
 	row.ResourceVersion = newRV
-	row.UpdatedAt = now.Format(time.RFC3339Nano)
+	row.UpdatedAt = formatStoreTime(now)
 
 	res, err := tx.tx.ExecContext(ctx, `
 		UPDATE resources
@@ -567,12 +590,12 @@ func (tx *Tx) UpdateMeta(ctx context.Context, kind model.ObjectKind, id string, 
 	row.AnnotationsJSON = string(annBytes)
 	row.FinalizersJSON = string(finBytes)
 	if meta.DeletionTime != nil && !meta.DeletionTime.IsZero() {
-		row.DeletionTime = sql.NullString{String: meta.DeletionTime.UTC().Format(time.RFC3339Nano), Valid: true}
+		row.DeletionTime = sql.NullString{String: formatStoreTime(*meta.DeletionTime), Valid: true}
 	} else {
 		row.DeletionTime = sql.NullString{}
 	}
 	row.ResourceVersion = newRV
-	row.UpdatedAt = now.Format(time.RFC3339Nano)
+	row.UpdatedAt = formatStoreTime(now)
 
 	// Hard-delete when DeletionTime is set and all finalizers have been removed.
 	if row.DeletionTime.Valid && len(meta.Finalizers) == 0 {
@@ -666,7 +689,9 @@ func (tx *Tx) Delete(ctx context.Context, kind model.ObjectKind, id string) (int
 
 	var finalizers []string
 	if row.FinalizersJSON != "" {
-		_ = json.Unmarshal([]byte(row.FinalizersJSON), &finalizers)
+		if err := json.Unmarshal([]byte(row.FinalizersJSON), &finalizers); err != nil {
+			return 0, fmt.Errorf("decode finalizers for %s %s: %w", kind, id, err)
+		}
 	}
 
 	now := time.Now().UTC()
@@ -681,7 +706,7 @@ func (tx *Tx) Delete(ctx context.Context, kind model.ObjectKind, id string) (int
 		if err != nil {
 			return 0, err
 		}
-		nowStr := now.Format(time.RFC3339Nano)
+		nowStr := formatStoreTime(now)
 		row.DeletionTime = sql.NullString{String: nowStr, Valid: true}
 		row.ResourceVersion = newRV
 		row.UpdatedAt = nowStr
@@ -732,7 +757,7 @@ func (tx *Tx) Delete(ctx context.Context, kind model.ObjectKind, id string) (int
 	}
 
 	row.ResourceVersion = newRV
-	row.UpdatedAt = now.Format(time.RFC3339Nano)
+	row.UpdatedAt = formatStoreTime(now)
 	payload, err := assembleObject(row)
 	if err != nil {
 		return 0, err
@@ -792,7 +817,7 @@ func (tx *Tx) AppendAuditEvent(ctx context.Context, ev *model.AuditEvent) error 
 		ev.Result,
 		detailsJSON,
 		ev.RemoteAddr,
-		ev.CreatedAt.UTC().Format(time.RFC3339Nano),
+		formatStoreTime(ev.CreatedAt),
 	)
 	if err != nil {
 		return fmt.Errorf("insert audit event: %w", err)
@@ -940,7 +965,7 @@ func disassembleObject(kind model.ObjectKind, obj any) (*resourceRow, error) {
 		StatusJSON:      "{}",
 	}
 	if meta.DeletionTime != nil && !meta.DeletionTime.IsZero() {
-		row.DeletionTime = sql.NullString{String: meta.DeletionTime.UTC().Format(time.RFC3339Nano), Valid: true}
+		row.DeletionTime = sql.NullString{String: formatStoreTime(*meta.DeletionTime), Valid: true}
 	}
 
 	if specRaw, ok := top["spec"]; ok && len(specRaw) > 0 && string(specRaw) != "null" {
@@ -1028,6 +1053,12 @@ func assembleObject(row *resourceRow) (json.RawMessage, error) {
 		var fields map[string]json.RawMessage
 		if err := json.Unmarshal(cleanSpec, &fields); err == nil {
 			for k, v := range fields {
+				if _, isMeta := metaJSONKeys[k]; isMeta {
+					continue
+				}
+				if k == "spec" || k == "binding" || k == "status" {
+					continue
+				}
 				out[k] = v
 			}
 		}
@@ -1058,13 +1089,19 @@ func rowToObjectMeta(row *resourceRow) (model.ObjectMeta, error) {
 		ResourceVersion: row.ResourceVersion,
 	}
 	if row.LabelsJSON != "" && row.LabelsJSON != "{}" {
-		_ = json.Unmarshal([]byte(row.LabelsJSON), &meta.Labels)
+		if err := json.Unmarshal([]byte(row.LabelsJSON), &meta.Labels); err != nil {
+			return model.ObjectMeta{}, fmt.Errorf("decode labels for %s %s: %w", row.Kind, row.ID, err)
+		}
 	}
 	if row.AnnotationsJSON != "" && row.AnnotationsJSON != "{}" {
-		_ = json.Unmarshal([]byte(row.AnnotationsJSON), &meta.Annotations)
+		if err := json.Unmarshal([]byte(row.AnnotationsJSON), &meta.Annotations); err != nil {
+			return model.ObjectMeta{}, fmt.Errorf("decode annotations for %s %s: %w", row.Kind, row.ID, err)
+		}
 	}
 	if row.FinalizersJSON != "" && row.FinalizersJSON != "[]" {
-		_ = json.Unmarshal([]byte(row.FinalizersJSON), &meta.Finalizers)
+		if err := json.Unmarshal([]byte(row.FinalizersJSON), &meta.Finalizers); err != nil {
+			return model.ObjectMeta{}, fmt.Errorf("decode finalizers for %s %s: %w", row.Kind, row.ID, err)
+		}
 	}
 	if row.DeletionTime.Valid && row.DeletionTime.String != "" {
 		if t, err := time.Parse(time.RFC3339Nano, row.DeletionTime.String); err == nil {
@@ -1110,6 +1147,12 @@ func wrapFlatSpec(specBytes []byte) ([]byte, error) {
 	if m == nil {
 		m = make(map[string]json.RawMessage)
 	}
+	for k := range metaJSONKeys {
+		delete(m, k)
+	}
+	delete(m, "spec")
+	delete(m, "binding")
+	delete(m, "status")
 	m[flatSpecSentinel] = json.RawMessage("true")
 	return json.Marshal(m)
 }

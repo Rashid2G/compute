@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
-import { api, errorMessage, openWatchWebSocket } from '@/lib/api';
+import { api, APIRequestError, errorMessage, openWatchWebSocket } from '@/lib/api';
 import type {
   Artifact,
   ClusterOverview,
@@ -9,6 +9,7 @@ import type {
   Migration,
   Network,
   Node,
+  NodeList,
   ObjectKind,
   PortForward,
   Sandbox,
@@ -50,7 +51,15 @@ function removeByID<T extends { id: string }>(list: T[], id: string): T[] {
 
 const POLL_INTERVAL_MS = 15_000;
 
-export function useCluster({ enabled }: { enabled: boolean }): ClusterState {
+const EMPTY_NODE_LIST: NodeList = { items: [], resource_version: 0, total: 0 };
+
+export function useCluster({
+  enabled,
+  isAdmin = true,
+}: {
+  enabled: boolean;
+  isAdmin?: boolean;
+}): ClusterState {
   const [overview, setOverview] = useState<ClusterOverview | null>(null);
   const [nodes, setNodes] = useState<Node[]>([]);
   const [sandboxes, setSandboxes] = useState<Sandbox[]>([]);
@@ -88,7 +97,14 @@ export function useCluster({ enabled }: { enabled: boolean }): ClusterState {
           pfList,
         ] = await Promise.all([
           api.overview(),
-          api.listNodes(),
+          isAdmin
+            ? api.listNodes().catch((err) => {
+                if (err instanceof APIRequestError && err.status === 403) {
+                  return EMPTY_NODE_LIST;
+                }
+                throw err;
+              })
+            : Promise.resolve(EMPTY_NODE_LIST),
           api.listSandboxes(),
           api.listNetworks(),
           api.listVolumes(),
@@ -132,7 +148,7 @@ export function useCluster({ enabled }: { enabled: boolean }): ClusterState {
         setLoading(false);
       }
     },
-    [enabled],
+    [enabled, isAdmin],
   );
 
   const scheduleOverviewRefresh = useCallback(() => {

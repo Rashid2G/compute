@@ -22,6 +22,7 @@ _SIGNAL_RE = re.compile(r"^[A-Za-z0-9]+$")
 def _resolve_host(host: Optional[str]) -> str:
     resolved = (
         host
+        or os.getenv("COMPUTE_API_URL")
         or os.getenv("COMPUTE_HOST")
         or os.getenv("COMPUTE_DAEMON")
         or DEFAULT_HOST
@@ -32,7 +33,12 @@ def _resolve_host(host: Optional[str]) -> str:
 
 
 def _resolve_api_key(api_key: Optional[str]) -> Optional[str]:
-    return (api_key or os.getenv("COMPUTE_API_KEY") or "").strip() or None
+    return (
+        api_key
+        or os.getenv("COMPUTE_API_TOKEN")
+        or os.getenv("COMPUTE_API_KEY")
+        or ""
+    ).strip() or None
 
 
 def _decode_b64_text(value: Optional[str]) -> str:
@@ -80,9 +86,10 @@ class Commands:
             command = [str(part) for part in cmd]
             display_cmd = " ".join(shlex.quote(part) for part in command)
 
+        timeout_sec = int(timeout) if timeout and timeout > 0 else 60
         payload: Dict[str, Any] = {
             "command": command,
-            "timeout_sec": int(timeout) if timeout and timeout > 0 else 60,
+            "timeout_sec": timeout_sec,
         }
         if user:
             payload["user"] = user
@@ -95,7 +102,10 @@ class Commands:
             payload["stdin"] = base64.b64encode(raw).decode("ascii")
 
         resp = self._sandbox._request(
-            "POST", f"/api/v1/sandboxes/{self._sandbox.id}/exec", json=payload
+            "POST",
+            f"/api/v1/sandboxes/{self._sandbox.id}/exec",
+            json=payload,
+            timeout=timeout_sec + 15,
         )
         data = resp.json()
         exit_code = data.get("exit_code", 0)
@@ -104,9 +114,13 @@ class Commands:
         duration_ms = data.get("duration_ms", 0)
         timed_out = bool(data.get("timed_out", False))
 
-        if check and exit_code != 0:
+        if check and (timed_out or exit_code != 0):
+            if timed_out:
+                msg = f"Command '{display_cmd}' timed out after {timeout_sec}s: {stderr}"
+            else:
+                msg = f"Command '{display_cmd}' exited with code {exit_code}: {stderr}"
             raise CommandExecutionError(
-                f"Command '{display_cmd}' exited with code {exit_code}: {stderr}",
+                msg,
                 exit_code=exit_code,
                 stdout=stdout,
                 stderr=stderr,
@@ -397,6 +411,8 @@ class Sandbox:
                 )
                 if poll_resp.status_code == 401:
                     raise AuthenticationError("Unauthorized: please provide a valid API key.")
+                if poll_resp.status_code == 404:
+                    raise SandboxNotFoundError(f"Sandbox {sb_id} not found.")
                 if poll_resp.status_code >= 400:
                     raise ComputeError(f"Failed polling sandbox {sb_id}: {poll_resp.text}")
                 data = poll_resp.json()
@@ -529,12 +545,19 @@ class Sandbox:
         if resp.status_code == 401:
             raise AuthenticationError("Unauthorized: please provide a valid API key.")
         if resp.status_code == 404:
-            is_sandbox_root = path.rstrip("/") == f"/api/v1/sandboxes/{self.id}"
-            if (
-                is_sandbox_root
-                or "sandbox not found" in resp.text.lower()
-                or "vm not found" in resp.text.lower()
-            ):
+            sandbox_prefix = f"/api/v1/sandboxes/{self.id}"
+            clean_path = path.rstrip("/")
+            is_sandbox_path = clean_path == sandbox_prefix or clean_path.startswith(
+                sandbox_prefix + "/"
+            )
+            api_code = ""
+            try:
+                body = resp.json()
+                if isinstance(body, dict):
+                    api_code = str(body.get("code", "")).lower()
+            except ValueError:
+                pass
+            if is_sandbox_path or api_code == "not_found":
                 raise SandboxNotFoundError(f"Sandbox {self.id} not found.")
             raise ComputeError(f"Compute API error (404): {resp.text}")
         if resp.status_code >= 400:

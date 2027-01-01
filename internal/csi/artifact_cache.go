@@ -24,6 +24,8 @@ import (
 
 const (
 	defaultPressureRatio = 0.85
+	// defaultMaxPullBytes caps unbounded artifact downloads when Spec.SizeBytes is unset (64 GiB).
+	defaultMaxPullBytes int64 = 64 * 1024 * 1024 * 1024
 )
 
 var (
@@ -32,6 +34,9 @@ var (
 
 	// ErrArtifactNotFound is returned when an artifact digest is not present in the local cache.
 	ErrArtifactNotFound = errors.New("csi: artifact not found in cache")
+
+	// ErrArtifactSizeExceeded is returned when streamed bytes exceed the expected artifact size cap.
+	ErrArtifactSizeExceeded = errors.New("csi: artifact download exceeded maximum allowed size")
 )
 
 // ChunkFetcher retrieves a content-addressed chunk for an artifact.
@@ -102,9 +107,11 @@ type cacheEntry struct {
 }
 
 type inflightCall struct {
-	done chan struct{}
-	path string
-	err  error
+	done    chan struct{}
+	path    string
+	err     error
+	waiters int
+	cancel  context.CancelFunc
 }
 
 // ArtifactCache manages a content-addressed SHA-256 cache rooted at <stateDir>/artifacts/.
@@ -119,11 +126,12 @@ type ArtifactCache struct {
 	now           func() time.Time
 	logger        *slog.Logger
 
-	mu       sync.Mutex
-	seq      uint64
-	entries  map[string]*cacheEntry
-	refs     map[string]int
-	inflight map[string]*inflightCall
+	mu        sync.Mutex
+	seq       uint64
+	entries   map[string]*cacheEntry
+	refs      map[string]int
+	ownerRefs map[string]map[string]struct{}
+	inflight  map[string]*inflightCall
 }
 
 // NewArtifactCache creates and initializes an ArtifactCache rooted at <stateDir>/artifacts/.
@@ -155,6 +163,7 @@ func NewArtifactCache(stateDir string, opts ...ArtifactCacheOption) (*ArtifactCa
 		logger:        slog.Default(),
 		entries:       make(map[string]*cacheEntry),
 		refs:          make(map[string]int),
+		ownerRefs:     make(map[string]map[string]struct{}),
 		inflight:      make(map[string]*inflightCall),
 	}
 	for _, opt := range opts {
@@ -163,10 +172,28 @@ func NewArtifactCache(stateDir string, opts ...ArtifactCacheOption) (*ArtifactCa
 		}
 	}
 
+	c.sweepOrphanTempFiles()
 	if err := c.indexExisting(); err != nil {
 		return nil, err
 	}
 	return c, nil
+}
+
+// sweepOrphanTempFiles deletes leftover .pull-*.tmp files from prior crashed runs.
+func (c *ArtifactCache) sweepOrphanTempFiles() {
+	entries, err := os.ReadDir(c.tmpDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if strings.HasPrefix(name, ".pull-") && strings.HasSuffix(name, ".tmp") {
+			_ = os.Remove(filepath.Join(c.tmpDir, name))
+		}
+	}
 }
 
 // RootDir returns <stateDir>/artifacts.
@@ -224,8 +251,36 @@ func (c *ArtifactCache) indexExisting() error {
 
 // Ensure returns the verified local path for art, pulling and verifying missing
 // artifacts using fetcher. Concurrent calls for the same digest deduplicate into
-// a single download.
+// a single download whose cancellation is isolated from any single caller.
 func (c *ArtifactCache) Ensure(ctx context.Context, art model.Artifact, fetcher ChunkFetcher) (string, error) {
+	return c.ensureInternal(ctx, "", art, fetcher)
+}
+
+// EnsureAndAcquire atomically ensures art is present in the cache AND acquires a
+// refcount for ownerID under the cache lock so concurrent eviction cannot race between
+// Ensure and Acquire. Calling EnsureAndAcquire repeatedly for the same (ownerID, digest)
+// is idempotent.
+func (c *ArtifactCache) EnsureAndAcquire(ctx context.Context, ownerID string, art model.Artifact, fetcher ChunkFetcher) (string, error) {
+	return c.ensureInternal(ctx, ownerID, art, fetcher)
+}
+
+func (c *ArtifactCache) acquireOwnerLocked(ownerID, digest string) {
+	if ownerID == "" {
+		return
+	}
+	owners := c.ownerRefs[digest]
+	if owners == nil {
+		owners = make(map[string]struct{})
+		c.ownerRefs[digest] = owners
+	}
+	owners[ownerID] = struct{}{}
+}
+
+func (c *ArtifactCache) refCountLocked(digest string) int {
+	return c.refs[digest] + len(c.ownerRefs[digest])
+}
+
+func (c *ArtifactCache) ensureInternal(ctx context.Context, ownerID string, art model.Artifact, fetcher ChunkFetcher) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -246,6 +301,7 @@ func (c *ArtifactCache) Ensure(ctx context.Context, art model.Artifact, fetcher 
 			entry.lastUsed = c.now()
 			entry.lastSeq = c.seq
 			entry.sizeBytes = info.Size()
+			c.acquireOwnerLocked(ownerID, digest)
 			c.mu.Unlock()
 			return entry.path, nil
 		}
@@ -253,17 +309,9 @@ func (c *ArtifactCache) Ensure(ctx context.Context, art model.Artifact, fetcher 
 	}
 
 	if call, ok := c.inflight[digest]; ok {
+		call.waiters++
 		c.mu.Unlock()
-		select {
-		case <-call.done:
-			if call.err != nil {
-				return "", call.err
-			}
-			c.touch(digest)
-			return call.path, nil
-		case <-ctx.Done():
-			return "", ctx.Err()
-		}
+		return c.waitInflight(ctx, call, ownerID, digest)
 	}
 
 	if fetcher == nil {
@@ -271,34 +319,67 @@ func (c *ArtifactCache) Ensure(ctx context.Context, art model.Artifact, fetcher 
 		return "", errors.New("csi: chunk fetcher is required to pull missing artifact")
 	}
 
-	call := &inflightCall{done: make(chan struct{})}
+	pullCtx, pullCancel := context.WithCancel(context.Background())
+	call := &inflightCall{
+		done:    make(chan struct{}),
+		waiters: 1,
+		cancel:  pullCancel,
+	}
 	c.inflight[digest] = call
 	c.mu.Unlock()
 
-	sizeBytes, fetchErr := c.pullAndCommit(ctx, art, digest, dstPath, fetcher)
+	go func() {
+		defer pullCancel()
+		sizeBytes, fetchErr := c.pullAndCommit(pullCtx, art, digest, dstPath, fetcher)
 
-	c.mu.Lock()
-	delete(c.inflight, digest)
-	if fetchErr == nil {
-		c.seq++
-		c.entries[digest] = &cacheEntry{
-			digest:    digest,
-			path:      dstPath,
-			sizeBytes: sizeBytes,
-			lastUsed:  c.now(),
-			lastSeq:   c.seq,
+		c.mu.Lock()
+		delete(c.inflight, digest)
+		if fetchErr == nil {
+			c.seq++
+			c.entries[digest] = &cacheEntry{
+				digest:    digest,
+				path:      dstPath,
+				sizeBytes: sizeBytes,
+				lastUsed:  c.now(),
+				lastSeq:   c.seq,
+			}
+			call.path = dstPath
+		} else {
+			call.err = fetchErr
 		}
-		call.path = dstPath
-	} else {
-		call.err = fetchErr
-	}
-	close(call.done)
-	c.mu.Unlock()
+		close(call.done)
+		c.mu.Unlock()
+	}()
 
-	if fetchErr != nil {
-		return "", fetchErr
+	return c.waitInflight(ctx, call, ownerID, digest)
+}
+
+func (c *ArtifactCache) waitInflight(ctx context.Context, call *inflightCall, ownerID, digest string) (string, error) {
+	select {
+	case <-call.done:
+		c.mu.Lock()
+		if call.err != nil {
+			c.mu.Unlock()
+			return "", call.err
+		}
+		if entry, ok := c.entries[digest]; ok {
+			c.seq++
+			entry.lastUsed = c.now()
+			entry.lastSeq = c.seq
+		}
+		c.acquireOwnerLocked(ownerID, digest)
+		path := call.path
+		c.mu.Unlock()
+		return path, nil
+	case <-ctx.Done():
+		c.mu.Lock()
+		call.waiters--
+		if call.waiters <= 0 && call.cancel != nil {
+			call.cancel()
+		}
+		c.mu.Unlock()
+		return "", ctx.Err()
 	}
-	return dstPath, nil
 }
 
 func (c *ArtifactCache) pullAndCommit(ctx context.Context, art model.Artifact, digest, dstPath string, fetcher ChunkFetcher) (int64, error) {
@@ -329,6 +410,10 @@ func (c *ArtifactCache) pullAndCommit(ctx context.Context, art model.Artifact, d
 
 	fullHasher := sha256.New()
 	var totalWritten int64
+	maxBytes := defaultMaxPullBytes
+	if art.Spec.SizeBytes > 0 {
+		maxBytes = art.Spec.SizeBytes
+	}
 
 	for _, chunkHash := range chunks {
 		if err := ctx.Err(); err != nil {
@@ -342,15 +427,26 @@ func (c *ArtifactCache) pullAndCommit(ctx context.Context, art model.Artifact, d
 			return 0, fmt.Errorf("csi: fetch chunk %s for artifact %s: %w", chunkHash, digest, err)
 		}
 
+		remaining := maxBytes - totalWritten
+		if remaining < 0 {
+			_ = rc.Close()
+			_ = tmpFile.Close()
+			return 0, fmt.Errorf("%w: limit %d bytes", ErrArtifactSizeExceeded, maxBytes)
+		}
+		limited := io.LimitReader(&ctxReader{ctx: ctx, r: rc}, remaining+1)
 		chunkHasher := sha256.New()
 		mw := io.MultiWriter(tmpFile, fullHasher, chunkHasher)
-		n, copyErr := io.Copy(mw, &ctxReader{ctx: ctx, r: rc})
+		n, copyErr := io.Copy(mw, limited)
 		_ = rc.Close()
 		if copyErr != nil {
 			_ = tmpFile.Close()
 			return 0, fmt.Errorf("csi: read chunk %s: %w", chunkHash, copyErr)
 		}
 		totalWritten += n
+		if totalWritten > maxBytes {
+			_ = tmpFile.Close()
+			return 0, fmt.Errorf("%w: read > %d bytes", ErrArtifactSizeExceeded, maxBytes)
+		}
 
 		actualChunk := hex.EncodeToString(chunkHasher.Sum(nil))
 		if actualChunk != chunkHash {
@@ -380,6 +476,7 @@ func (c *ArtifactCache) pullAndCommit(ctx context.Context, art model.Artifact, d
 	if err := os.Rename(tmpPath, dstPath); err != nil {
 		return 0, fmt.Errorf("csi: commit artifact %s: %w", digest, err)
 	}
+	syncDir(c.blobsDir)
 	cleanup = false
 	return totalWritten, nil
 }
@@ -431,6 +528,73 @@ func (c *ArtifactCache) Release(digest string) {
 	}
 }
 
+// AcquireOwner idempotently records ownerID as holding a reference to digest.
+func (c *ArtifactCache) AcquireOwner(ownerID, digest string) error {
+	if ownerID == "" {
+		return c.Acquire(digest)
+	}
+	norm, err := artifact.ValidateSHA256Hex(digest)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.acquireOwnerLocked(ownerID, norm)
+	if entry, ok := c.entries[norm]; ok {
+		c.seq++
+		entry.lastUsed = c.now()
+		entry.lastSeq = c.seq
+	}
+	return nil
+}
+
+// ReleaseOwner removes ownerID's reference to digest (idempotent).
+func (c *ArtifactCache) ReleaseOwner(ownerID, digest string) {
+	if ownerID == "" {
+		c.Release(digest)
+		return
+	}
+	norm, err := artifact.ValidateSHA256Hex(digest)
+	if err != nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if owners := c.ownerRefs[norm]; owners != nil {
+		delete(owners, ownerID)
+		if len(owners) == 0 {
+			delete(c.ownerRefs, norm)
+		}
+	}
+	if entry, ok := c.entries[norm]; ok {
+		c.seq++
+		entry.lastUsed = c.now()
+		entry.lastSeq = c.seq
+	}
+}
+
+// ReleaseAllForOwner removes all digest references held by ownerID.
+func (c *ArtifactCache) ReleaseAllForOwner(ownerID string) {
+	if ownerID == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for digest, owners := range c.ownerRefs {
+		if _, ok := owners[ownerID]; ok {
+			delete(owners, ownerID)
+			if len(owners) == 0 {
+				delete(c.ownerRefs, digest)
+			}
+			if entry, exists := c.entries[digest]; exists {
+				c.seq++
+				entry.lastUsed = c.now()
+				entry.lastSeq = c.seq
+			}
+		}
+	}
+}
+
 // RefCount returns the current reference count for digest.
 func (c *ArtifactCache) RefCount(digest string) int {
 	norm, err := artifact.ValidateSHA256Hex(digest)
@@ -439,7 +603,7 @@ func (c *ArtifactCache) RefCount(digest string) int {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.refs[norm]
+	return c.refCountLocked(norm)
 }
 
 // TotalBytes returns the total size of all indexed artifacts in the cache.
@@ -453,29 +617,50 @@ func (c *ArtifactCache) TotalBytes() int64 {
 	return total
 }
 
-// ScanRefs scans sandboxesDir on startup to reconstruct refcounts from:
+// ScanRefs scans sandboxesDir on startup to reconstruct owner-tracked refcounts from:
 //   - symlinks pointing into the artifact cache
 //   - QCOW2 backing file headers
-//   - JSON metadata manifests (manifest.json, metadata.json, sandbox.json, artifact.json)
+//   - JSON metadata manifests (manifest.json, metadata.json, sandbox.json, artifact.json, launch.json, handle.json)
 //
-// This guarantees that in-use base images survive node restarts without eviction.
+// This guarantees that in-use base images survive node restarts without eviction,
+// and makes subsequent AcquireOwner/ReleaseOwner calls idempotent without double-counting.
 func (c *ArtifactCache) ScanRefs(sandboxesDir string) (map[string]int, error) {
 	if err := c.indexExisting(); err != nil {
 		return nil, err
 	}
 
 	scanned := make(map[string]int)
+	scannedOwners := make(map[string]map[string]struct{})
 	if strings.TrimSpace(sandboxesDir) == "" {
 		return scanned, nil
 	}
-	if _, err := os.Stat(sandboxesDir); errors.Is(err, os.ErrNotExist) {
+	cleanSandboxesDir := filepath.Clean(sandboxesDir)
+	if _, err := os.Stat(cleanSandboxesDir); errors.Is(err, os.ErrNotExist) {
 		c.mu.Lock()
 		c.refs = make(map[string]int)
+		c.ownerRefs = make(map[string]map[string]struct{})
 		c.mu.Unlock()
 		return scanned, nil
 	}
 
-	walkErr := filepath.WalkDir(sandboxesDir, func(path string, d fs.DirEntry, err error) error {
+	recordRef := func(filePath, digest string) {
+		rel, err := filepath.Rel(cleanSandboxesDir, filePath)
+		ownerID := filePath
+		if err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
+			parts := strings.Split(rel, string(filepath.Separator))
+			if len(parts) > 0 && parts[0] != "" {
+				ownerID = parts[0]
+			}
+		}
+		owners := scannedOwners[digest]
+		if owners == nil {
+			owners = make(map[string]struct{})
+			scannedOwners[digest] = owners
+		}
+		owners[ownerID] = struct{}{}
+	}
+
+	walkErr := filepath.WalkDir(cleanSandboxesDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
@@ -488,7 +673,7 @@ func (c *ArtifactCache) ScanRefs(sandboxesDir string) (map[string]int, error) {
 					target = filepath.Join(filepath.Dir(path), target)
 				}
 				if digest, ok := c.extractDigestFromPath(target); ok {
-					scanned[digest]++
+					recordRef(path, digest)
 				}
 			}
 			return nil
@@ -499,11 +684,11 @@ func (c *ArtifactCache) ScanRefs(sandboxesDir string) (map[string]int, error) {
 		}
 
 		base := strings.ToLower(d.Name())
-		// 2. Check metadata manifest JSON files.
+		// 2. Check metadata manifest JSON files including CRI launch.json and handle.json.
 		switch base {
-		case "manifest.json", "metadata.json", "sandbox.json", "artifact.json":
-			for _, digest := range extractDigestsFromManifest(path) {
-				scanned[digest]++
+		case "manifest.json", "metadata.json", "sandbox.json", "artifact.json", "launch.json", "handle.json":
+			for _, digest := range c.extractDigestsFromManifest(path) {
+				recordRef(path, digest)
 			}
 			return nil
 		}
@@ -511,7 +696,7 @@ func (c *ArtifactCache) ScanRefs(sandboxesDir string) (map[string]int, error) {
 		// 3. Check QCOW2 backing file header.
 		if backing, ok := readQCOW2BackingFile(path); ok {
 			if digest, match := c.extractDigestFromPath(backing); match {
-				scanned[digest]++
+				recordRef(path, digest)
 			}
 		}
 
@@ -521,11 +706,13 @@ func (c *ArtifactCache) ScanRefs(sandboxesDir string) (map[string]int, error) {
 		return nil, fmt.Errorf("csi: scan refs in %s: %w", sandboxesDir, walkErr)
 	}
 
-	c.mu.Lock()
-	c.refs = make(map[string]int, len(scanned))
-	for k, v := range scanned {
-		c.refs[k] = v
+	for digest, owners := range scannedOwners {
+		scanned[digest] = len(owners)
 	}
+
+	c.mu.Lock()
+	c.refs = make(map[string]int)
+	c.ownerRefs = scannedOwners
 	c.mu.Unlock()
 
 	return scanned, nil
@@ -576,7 +763,7 @@ func readQCOW2BackingFile(path string) (string, bool) {
 	return string(buf), true
 }
 
-func extractDigestsFromManifest(path string) []string {
+func (c *ArtifactCache) extractDigestsFromManifest(path string) []string {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil
@@ -589,6 +776,9 @@ func extractDigestsFromManifest(path string) []string {
 		BackingDigest  string   `json:"backing_digest"`
 		BaseImage      string   `json:"base_image"`
 		ArtifactRef    string   `json:"artifact_ref"`
+		RootfsPath     string   `json:"rootfs_path"`
+		KernelPath     string   `json:"kernel_path"`
+		ImageRef       string   `json:"image_ref"`
 		Artifacts      []string `json:"artifacts"`
 	}
 	if err := json.Unmarshal(raw, &m); err != nil {
@@ -596,7 +786,8 @@ func extractDigestsFromManifest(path string) []string {
 	}
 
 	candidates := []string{
-		m.Digest, m.ImageDigest, m.ArtifactDigest, m.RootfsDigest, m.BackingDigest, m.BaseImage, m.ArtifactRef,
+		m.Digest, m.ImageDigest, m.ArtifactDigest, m.RootfsDigest, m.BackingDigest,
+		m.BaseImage, m.ArtifactRef, m.RootfsPath, m.KernelPath, m.ImageRef,
 	}
 	candidates = append(candidates, m.Artifacts...)
 
@@ -607,8 +798,12 @@ func extractDigestsFromManifest(path string) []string {
 		if cand == "" {
 			continue
 		}
-		norm, err := artifact.ValidateSHA256Hex(cand)
-		if err != nil {
+		var norm string
+		if d, err := artifact.ValidateSHA256Hex(cand); err == nil {
+			norm = d
+		} else if d, ok := c.extractDigestFromPath(cand); ok {
+			norm = d
+		} else {
 			continue
 		}
 		if _, dup := seen[norm]; dup {
@@ -632,7 +827,7 @@ func (c *ArtifactCache) EvictToTarget(maxBytes int64) (EvictionReport, error) {
 	evictable := make([]*cacheEntry, 0, len(c.entries))
 	for digest, entry := range c.entries {
 		total += entry.sizeBytes
-		if c.refs[digest] == 0 {
+		if c.refCountLocked(digest) == 0 {
 			evictable = append(evictable, entry)
 		}
 	}
@@ -649,28 +844,47 @@ func (c *ArtifactCache) EvictToTarget(maxBytes int64) (EvictionReport, error) {
 		return evictable[i].lastSeq < evictable[j].lastSeq
 	})
 
-	var report EvictionReport
-	var firstErr error
+	// Select victims under lock and remove from c.entries so unlink happens outside c.mu.
+	var victims []*cacheEntry
 	for _, entry := range evictable {
 		if total <= maxBytes {
 			break
 		}
-		if c.refs[entry.digest] > 0 {
-			continue
-		}
-		if err := os.Remove(entry.path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			if firstErr == nil {
-				firstErr = fmt.Errorf("csi: evict artifact %s: %w", entry.digest, err)
-			}
+		if c.refCountLocked(entry.digest) > 0 {
 			continue
 		}
 		delete(c.entries, entry.digest)
 		total -= entry.sizeBytes
+		victims = append(victims, entry)
+	}
+	c.mu.Unlock()
+
+	var report EvictionReport
+	var firstErr error
+	var restore []*cacheEntry
+	for _, entry := range victims {
+		if err := os.Remove(entry.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("csi: evict artifact %s: %w", entry.digest, err)
+			}
+			restore = append(restore, entry)
+			continue
+		}
 		report.EvictedDigests = append(report.EvictedDigests, entry.digest)
 		report.FreedBytes += entry.sizeBytes
 	}
+
+	if len(restore) > 0 {
+		c.mu.Lock()
+		for _, entry := range restore {
+			if _, exists := c.entries[entry.digest]; !exists {
+				c.entries[entry.digest] = entry
+				total += entry.sizeBytes
+			}
+		}
+		c.mu.Unlock()
+	}
 	report.RemainingBytes = total
-	c.mu.Unlock()
 
 	if len(report.EvictedDigests) > 0 {
 		c.logger.Info("artifact cache evicted entries",

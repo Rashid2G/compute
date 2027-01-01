@@ -5,12 +5,13 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
-	"io"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -74,7 +75,12 @@ func NewProxy(cfg ProxyConfig) *Proxy {
 	dialFn := cfg.DialContext
 	if dialFn == nil {
 		dialer := &net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}
-		dialFn = dialer.DialContext
+		dialFn = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if err := validateUpstreamTargetAddr(addr); err != nil {
+				return nil, err
+			}
+			return dialer.DialContext(ctx, network, addr)
+		}
 	}
 	validator := cfg.TokenValidator
 	if validator == nil {
@@ -87,6 +93,7 @@ func NewProxy(cfg ProxyConfig) *Proxy {
 		MaxIdleConnsPerHost:   16,
 		IdleConnTimeout:       60 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
 	return &Proxy{
@@ -106,27 +113,43 @@ func (p *Proxy) Start(ctx context.Context) error {
 	if p.store == nil {
 		return errors.New("ingress: proxy store is nil")
 	}
+	p.mu.Lock()
+	if p.started {
+		p.mu.Unlock()
+		return nil
+	}
+	p.started = true
+	p.mu.Unlock()
+
 	routeRV, err := p.syncRoutesSnapshot(ctx)
 	if err != nil {
+		p.mu.Lock()
+		p.started = false
+		p.mu.Unlock()
 		return err
 	}
 	sbxRV, err := p.syncSandboxesSnapshot(ctx)
 	if err != nil {
+		p.mu.Lock()
+		p.started = false
+		p.mu.Unlock()
 		return err
 	}
 
 	routeCh, err := p.store.Watch(ctx, store.WatchFilter{Kind: model.KindIngressRoute}, routeRV)
 	if err != nil {
+		p.mu.Lock()
+		p.started = false
+		p.mu.Unlock()
 		return err
 	}
 	sbxCh, err := p.store.Watch(ctx, store.WatchFilter{Kind: model.KindSandbox}, sbxRV)
 	if err != nil {
+		p.mu.Lock()
+		p.started = false
+		p.mu.Unlock()
 		return err
 	}
-
-	p.mu.Lock()
-	p.started = true
-	p.mu.Unlock()
 
 	go p.watchRoutes(ctx, routeCh)
 	go p.watchSandboxes(ctx, sbxCh)
@@ -278,13 +301,15 @@ func (p *Proxy) RouteCount() int {
 	return len(p.routes)
 }
 
-// Resolve matches host and path against active IngressRoutes (longest PathPrefix wins)
-// and resolves the target Sandbox OverlayIP:TargetPort address.
-func (p *Proxy) Resolve(host, path string) (route model.IngressRoute, targetAddr string, routeFound bool) {
+// Resolve matches host and path against Active IngressRoutes (longest PathPrefix wins)
+// and resolves the target Sandbox OverlayIP:TargetPort address, enforcing tenant ownership
+// and segment-boundary path normalization.
+func (p *Proxy) Resolve(host, reqPath string) (route model.IngressRoute, targetAddr string, routeFound bool) {
 	normHost := normalizeHost(host)
 	if normHost == "" {
 		return model.IngressRoute{}, "", false
 	}
+	cleanReqPath := normalizeRequestPath(reqPath)
 
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -292,17 +317,26 @@ func (p *Proxy) Resolve(host, path string) (route model.IngressRoute, targetAddr
 	var best model.IngressRoute
 	bestPrefixLen := -1
 	for _, r := range p.routes {
-		if r.IsDeleting() {
+		if r.IsDeleting() || r.Status.Phase != "Active" {
 			continue
 		}
 		if normalizeHost(r.Spec.Hostname) != normHost {
 			continue
 		}
-		prefix := r.Spec.PathPrefix
-		if prefix != "" && !strings.HasPrefix(path, prefix) {
+		// Reject cross-tenant routes before candidate selection so they can never
+		// shadow a legitimate route or expose another tenant's sandbox.
+		if sbx, ok := p.sandboxes[r.Spec.SandboxID]; ok {
+			if sbx.IsDeleting() {
+				continue
+			}
+			if r.TenantID != sbx.TenantID {
+				continue
+			}
+		}
+		plen, matched := matchPathPrefix(cleanReqPath, r.Spec.PathPrefix)
+		if !matched {
 			continue
 		}
-		plen := len(prefix)
 		if plen > bestPrefixLen || (plen == bestPrefixLen && r.ID < best.ID) {
 			best = r
 			bestPrefixLen = plen
@@ -316,6 +350,9 @@ func (p *Proxy) Resolve(host, path string) (route model.IngressRoute, targetAddr
 	sbx, ok := p.sandboxes[best.Spec.SandboxID]
 	if !ok || sbx.IsDeleting() {
 		return best, "", true
+	}
+	if best.TenantID != sbx.TenantID {
+		return model.IngressRoute{}, "", false
 	}
 	ip := strings.TrimSpace(sbx.Status.Endpoints.OverlayIP)
 	if ip == "" || best.Spec.TargetPort <= 0 || best.Spec.TargetPort > 65535 {
@@ -332,11 +369,19 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if strings.EqualFold(strings.TrimSpace(route.Spec.AuthMode), "token") {
+	authMode := strings.ToLower(strings.TrimSpace(route.Spec.AuthMode))
+	switch authMode {
+	case "", "none":
+		// Public/unauthenticated route.
+	case "token":
 		if !p.tokenValidator(r.Context(), &route, r) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
+	default:
+		// Fail closed on unrecognized auth_mode values.
+		http.Error(w, "forbidden: unsupported auth mode", http.StatusForbidden)
+		return
 	}
 
 	if targetAddr == "" {
@@ -344,29 +389,26 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if isWebSocketUpgrade(r) {
-		p.serveWebSocket(w, r, targetAddr)
-		return
-	}
-
 	targetURL := &url.URL{
 		Scheme: "http",
 		Host:   targetAddr,
 	}
+	// Use httputil.ReverseProxy with Rewrite:
+	// - Strips untrusted client X-Forwarded-*, X-Real-IP, Forwarded, and X-Compute-Serve-Token headers.
+	// - Natively handles WebSocket 101 Switching Protocols upgrades while safely rejecting
+	//   non-101 upstream responses without exposing a raw TCP tunnel.
 	rp := &httputil.ReverseProxy{
 		Transport: p.transport,
-		Director: func(req *http.Request) {
-			origHost := req.Host
-			req.URL.Scheme = targetURL.Scheme
-			req.URL.Host = targetURL.Host
-			req.Header.Set("X-Forwarded-Host", origHost)
-			if req.Header.Get("X-Forwarded-Proto") == "" {
-				if req.TLS != nil {
-					req.Header.Set("X-Forwarded-Proto", "https")
-				} else {
-					req.Header.Set("X-Forwarded-Proto", "http")
-				}
-			}
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.Out.Header.Del("X-Forwarded-For")
+			pr.Out.Header.Del("X-Forwarded-Host")
+			pr.Out.Header.Del("X-Forwarded-Proto")
+			pr.Out.Header.Del("X-Real-IP")
+			pr.Out.Header.Del("Forwarded")
+			pr.Out.Header.Del(HeaderServeToken)
+			pr.SetURL(targetURL)
+			pr.Out.Host = pr.In.Host
+			pr.SetXForwarded()
 		},
 		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, err error) {
 			p.logger.Warn("ingress upstream error",
@@ -380,43 +422,45 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rp.ServeHTTP(w, r)
 }
 
-func (p *Proxy) serveWebSocket(w http.ResponseWriter, r *http.Request, targetAddr string) {
-	hj, ok := w.(http.Hijacker)
-	if !ok {
-		http.Error(w, "websocket hijack unsupported", http.StatusInternalServerError)
-		return
+func normalizeRequestPath(raw string) string {
+	if raw == "" {
+		return "/"
 	}
+	cleaned := path.Clean("/" + raw)
+	if !strings.HasPrefix(cleaned, "/") {
+		return "/" + cleaned
+	}
+	return cleaned
+}
 
-	upstream, err := p.dialContext(r.Context(), "tcp", targetAddr)
+func matchPathPrefix(cleanReqPath, rawPrefix string) (int, bool) {
+	trimmed := strings.TrimSpace(rawPrefix)
+	if trimmed == "" {
+		return 0, true
+	}
+	cleanPrefix := path.Clean("/" + trimmed)
+	if cleanPrefix == "/" {
+		return 1, true
+	}
+	if cleanReqPath == cleanPrefix || strings.HasPrefix(cleanReqPath, cleanPrefix+"/") {
+		return len(cleanPrefix), true
+	}
+	return 0, false
+}
+
+func validateUpstreamTargetAddr(addr string) error {
+	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
-		p.logger.Warn("ingress websocket dial failed", slog.String("target", targetAddr), slog.String("error", err.Error()))
-		http.Error(w, "bad gateway", http.StatusBadGateway)
-		return
+		return fmt.Errorf("ingress: invalid upstream target %q: %w", addr, err)
 	}
-	defer func() { _ = upstream.Close() }()
-
-	clientConn, clientRW, err := hj.Hijack()
-	if err != nil {
-		p.logger.Warn("ingress websocket hijack failed", slog.String("error", err.Error()))
-		http.Error(w, "hijack failed", http.StatusInternalServerError)
-		return
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	if ip == nil {
+		return fmt.Errorf("ingress: upstream target %q must be an IP address", addr)
 	}
-	defer func() { _ = clientConn.Close() }()
-
-	if err := r.Write(upstream); err != nil {
-		return
+	if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+		return fmt.Errorf("ingress: refusing dial to restricted IP %s", ip)
 	}
-
-	errCh := make(chan error, 2)
-	go func() {
-		_, cpErr := io.Copy(upstream, clientRW)
-		errCh <- cpErr
-	}()
-	go func() {
-		_, cpErr := io.Copy(clientConn, upstream)
-		errCh <- cpErr
-	}()
-	<-errCh
+	return nil
 }
 
 func isWebSocketUpgrade(r *http.Request) bool {

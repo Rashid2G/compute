@@ -151,10 +151,12 @@ func (a *app) cmdJob(ctx context.Context, args []string) error {
 
 func (a *app) cmdArtifact(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return errUsage("usage: compute artifact <list|create|get|delete>")
+		return errUsage("usage: compute artifact <list|create|push|get|delete>")
 	}
 	sub, rest := args[0], args[1:]
 	switch sub {
+	case "push":
+		return a.cmdArtifactPush(ctx, rest)
 	case "list", "ls":
 		fs := a.newFlagSet("artifact list")
 		if err := fs.Parse(rest); err != nil {
@@ -190,8 +192,8 @@ func (a *app) cmdArtifact(ctx context.Context, args []string) error {
 		if err := fs.Parse(rest); err != nil {
 			return err
 		}
-		if strings.TrimSpace(*name) == "" || strings.TrimSpace(*digest) == "" {
-			return errUsage("--name and --digest are required")
+		if strings.TrimSpace(*name) == "" || (strings.TrimSpace(*digest) == "" && strings.TrimSpace(*sourceURL) == "") {
+			return errUsage("--name and either --digest or --source-url are required")
 		}
 		c, err := a.ensureClient()
 		if err != nil {

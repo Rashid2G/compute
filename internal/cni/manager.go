@@ -2,6 +2,7 @@ package cni
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"path/filepath"
@@ -133,8 +134,10 @@ func (m *Manager) Reconcile(ctx context.Context, desired DesiredState) error {
 
 	netByID := make(map[string]model.Network, len(desired.Networks))
 	desiredVNIs := make(map[uint32]struct{}, len(desired.Networks))
+	desiredBridgeNames := make(map[string]struct{}, len(desired.Networks))
 	netPolicies := make([]NetworkPolicy, 0, len(desired.Networks))
 	dnsDesired := make([]BridgeDNSDesired, 0, len(desired.Networks))
+	var errs []error
 
 	// 1. Ensure bridges for all desired networks.
 	for _, nw := range desired.Networks {
@@ -146,13 +149,16 @@ func (m *Manager) Reconcile(ctx context.Context, desired DesiredState) error {
 
 		gwIP, gwCIDR, err := deriveGateway(nw.Spec.CIDR, nw.Spec.Gateway)
 		if err != nil {
-			return fmt.Errorf("cni: network %s gateway: %w", nw.ID, err)
+			errs = append(errs, fmt.Errorf("cni: network %s gateway: %w", nw.ID, err))
+			continue
 		}
 		brName, err := m.netlink.EnsureBridge(nw.Spec.VNI, gwCIDR, nw.Spec.MTU)
 		if err != nil {
-			return fmt.Errorf("cni: ensure bridge for network %s: %w", nw.ID, err)
+			errs = append(errs, fmt.Errorf("cni: ensure bridge for network %s: %w", nw.ID, err))
+			continue
 		}
 		m.managedBridges[nw.Spec.VNI] = brName
+		desiredBridgeNames[brName] = struct{}{}
 
 		netPolicies = append(netPolicies, NetworkPolicy{
 			NetworkID:    nw.ID,
@@ -177,12 +183,15 @@ func (m *Manager) Reconcile(ctx context.Context, desired DesiredState) error {
 	}
 
 	// 2. Ensure local TAP / veth interfaces for local sandbox attachments.
+	// Collect per-endpoint errors rather than aborting before firewall.Apply() so
+	// successfully attached interfaces are NEVER left unprotected.
 	endpointBySandbox := make(map[string]model.NetworkEndpoint, len(desired.Endpoints))
 	for _, ep := range desired.Endpoints {
 		endpointBySandbox[ep.Spec.SandboxID] = ep
 	}
 
 	desiredLocalSandboxes := make(map[string]struct{}, len(desired.LocalEndpoints))
+	desiredIfaces := make(map[string]struct{}, len(desired.LocalEndpoints))
 	epPolicies := make([]EndpointPolicy, 0, len(desired.LocalEndpoints))
 
 	for _, att := range desired.LocalEndpoints {
@@ -191,9 +200,14 @@ func (m *Manager) Reconcile(ctx context.Context, desired DesiredState) error {
 		}
 		nw, ok := netByID[att.NetworkID]
 		if !ok {
-			return fmt.Errorf("cni: local endpoint sandbox %s references unknown network %s", att.SandboxID, att.NetworkID)
+			errs = append(errs, fmt.Errorf("cni: local endpoint sandbox %s references unknown network %s", att.SandboxID, att.NetworkID))
+			continue
 		}
-		brName := m.managedBridges[nw.Spec.VNI]
+		brName, ok := m.managedBridges[nw.Spec.VNI]
+		if !ok || brName == "" {
+			errs = append(errs, fmt.Errorf("cni: bridge for network %s not ready", att.NetworkID))
+			continue
+		}
 		mtu := att.MTU
 		if mtu <= 0 {
 			mtu = nw.Spec.MTU
@@ -218,9 +232,11 @@ func (m *Manager) Reconcile(ctx context.Context, desired DesiredState) error {
 			hostIf, err = m.netlink.EnsureTAP(att.SandboxID, brName, mtu)
 		}
 		if err != nil {
-			return fmt.Errorf("cni: attach sandbox %s (%s): %w", att.SandboxID, att.Runtime, err)
+			errs = append(errs, fmt.Errorf("cni: attach sandbox %s (%s): %w", att.SandboxID, att.Runtime, err))
+			continue
 		}
 		desiredLocalSandboxes[att.SandboxID] = struct{}{}
+		desiredIfaces[hostIf] = struct{}{}
 		m.managedIfaces[att.SandboxID] = hostIf
 
 		epPolicies = append(epPolicies, EndpointPolicy{
@@ -234,13 +250,15 @@ func (m *Manager) Reconcile(ctx context.Context, desired DesiredState) error {
 		})
 	}
 
-	// Prune stale local sandbox interfaces no longer in desired state.
+	// Prune stale local sandbox interfaces no longer in desired state (both tracked and
+	// orphaned from before a daemon restart).
 	for sbID, iface := range m.managedIfaces {
 		if _, keep := desiredLocalSandboxes[sbID]; !keep {
 			if err := m.netlink.DeleteInterface(iface); err != nil {
-				return fmt.Errorf("cni: remove stale interface %s: %w", iface, err)
+				errs = append(errs, fmt.Errorf("cni: remove stale interface %s: %w", iface, err))
+			} else {
+				delete(m.managedIfaces, sbID)
 			}
-			delete(m.managedIfaces, sbID)
 		}
 	}
 
@@ -248,29 +266,58 @@ func (m *Manager) Reconcile(ctx context.Context, desired DesiredState) error {
 	for vni := range m.managedBridges {
 		if _, keep := desiredVNIs[vni]; !keep {
 			if err := m.netlink.DeleteBridge(vni); err != nil {
-				return fmt.Errorf("cni: remove stale bridge for VNI %d: %w", vni, err)
+				errs = append(errs, fmt.Errorf("cni: remove stale bridge for VNI %d: %w", vni, err))
+			} else {
+				delete(m.managedBridges, vni)
 			}
-			delete(m.managedBridges, vni)
 		}
 	}
 
-	// 3. Reconcile WireGuard mesh if configured (bring up wg-compute even with 0 peers).
+	// Reconcile against live kernel Compute interfaces to prune ghosts from prior daemon runs.
+	if liveIfaces, listErr := m.netlink.ListComputeInterfaces(); listErr == nil {
+		// Delete stale TAPs/veths first, then stale bridges.
+		var staleBridges []string
+		for _, iface := range liveIfaces {
+			if strings.HasPrefix(iface, BridgePrefix) {
+				if _, keep := desiredBridgeNames[iface]; !keep {
+					staleBridges = append(staleBridges, iface)
+				}
+				continue
+			}
+			if _, keep := desiredIfaces[iface]; !keep {
+				if err := m.netlink.DeleteInterface(iface); err != nil {
+					errs = append(errs, fmt.Errorf("cni: prune orphan interface %s: %w", iface, err))
+				}
+			}
+		}
+		for _, br := range staleBridges {
+			if err := m.netlink.DeleteInterface(br); err != nil {
+				errs = append(errs, fmt.Errorf("cni: prune orphan bridge %s: %w", br, err))
+			}
+		}
+	}
+
+	// 3. Compile & apply atomic nftables PolicyState BEFORE WireGuard (fail-closed!).
+	// Even if WireGuard or an individual endpoint fails, all active bridges and TAPs/veths
+	// MUST receive anti-spoofing, IMDS blocking, and host-input isolation rules.
 	wgIface := WireGuardInterfaceName
 	if m.wireguard != nil {
 		wgIface = m.wireguard.InterfaceName()
-		if err := m.wireguard.EnsureInterface(); err != nil {
-			return err
-		}
-		if err := m.wireguard.ReconcilePeers(desired.WireGuardPeers); err != nil {
-			return err
-		}
 	}
 
-	// 4. Compile & apply atomic nftables PolicyState.
 	pfPolicies := make([]PortForwardPolicy, 0, len(desired.PortForwards))
 	for _, pf := range desired.PortForwards {
+		if pf.IsDeleting() {
+			continue
+		}
+		if pf.Status.Phase != "" && pf.Status.Phase != "Active" {
+			continue
+		}
 		ep, ok := endpointBySandbox[pf.Spec.SandboxID]
 		if !ok || strings.TrimSpace(ep.Spec.IP) == "" {
+			continue
+		}
+		if pf.TenantID != "" && ep.TenantID != "" && pf.TenantID != ep.TenantID {
 			continue
 		}
 		pfPolicies = append(pfPolicies, PortForwardPolicy{
@@ -291,17 +338,26 @@ func (m *Manager) Reconcile(ctx context.Context, desired DesiredState) error {
 		WireGuardIface:  wgIface,
 	}
 	if err := m.firewall.Apply(policyState); err != nil {
-		return err
+		errs = append(errs, err)
+	}
+
+	// 4. Reconcile WireGuard mesh if configured (never blocks firewall application).
+	if m.wireguard != nil {
+		if err := m.wireguard.EnsureInterface(); err != nil {
+			errs = append(errs, err)
+		} else if err := m.wireguard.ReconcilePeers(desired.WireGuardPeers); err != nil {
+			errs = append(errs, err)
+		}
 	}
 
 	// 5. Reconcile scoped per-bridge DNS servers.
 	if !m.disableDNS && m.bridgeDNS != nil {
 		if err := m.bridgeDNS.Reconcile(dnsDesired); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
 
-	return nil
+	return errors.Join(errs...)
 }
 
 // HostInterface returns the reconciled host interface name (cmptap-* or cmpveth-*)
@@ -366,11 +422,17 @@ func deriveGateway(cidr, explicitGW string) (gwIP, gwCIDR string, err error) {
 	if err != nil {
 		return "", "", fmt.Errorf("invalid CIDR %q: %w", cidr, err)
 	}
-	ones, _ := ipNet.Mask.Size()
+	ones, bits := ipNet.Mask.Size()
+	if bits != 32 || ones > 30 {
+		return "", "", fmt.Errorf("CIDR %q must be an IPv4 subnet with prefix <= /30", cidr)
+	}
 	if explicitGW != "" {
 		ip4 := net.ParseIP(explicitGW).To4()
 		if ip4 == nil {
 			return "", "", fmt.Errorf("invalid gateway IPv4 %q", explicitGW)
+		}
+		if !ipNet.Contains(ip4) {
+			return "", "", fmt.Errorf("gateway %q is outside CIDR %q", explicitGW, cidr)
 		}
 		return ip4.String(), fmt.Sprintf("%s/%d", ip4.String(), ones), nil
 	}

@@ -71,7 +71,7 @@ func Open(dbPath string, opts ...OpenOptions) (*Store, error) {
 			}
 		}
 		escaped := (&url.URL{Path: dbPath}).EscapedPath()
-		writerDSN = fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)", escaped)
+		writerDSN = fmt.Sprintf("file:%s?_txlock=immediate&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)", escaped)
 		readerDSN = fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)&_pragma=query_only(ON)", escaped)
 	}
 
@@ -154,6 +154,10 @@ func (s *Store) Close() error {
 		s.broker.Close()
 	}
 
+	// Wait for any in-flight WithTx to finish before closing writerDB.
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
 	var firstErr error
 	if s.readerDB != nil {
 		if err := s.readerDB.Close(); err != nil && firstErr == nil {
@@ -200,12 +204,17 @@ func (s *Store) PruneEvents(ctx context.Context, keepLastN int) error {
 			_, err := tx.tx.ExecContext(ctx, `DELETE FROM resource_events`)
 			return err
 		}
-		_, err := tx.tx.ExecContext(ctx, `
-			DELETE FROM resource_events
-			WHERE rv NOT IN (
-				SELECT rv FROM resource_events ORDER BY rv DESC LIMIT ?
-			)
-		`, keepLastN)
+		var cutoffRV int64
+		err := tx.tx.QueryRowContext(ctx, `
+			SELECT rv FROM resource_events ORDER BY rv DESC LIMIT 1 OFFSET ?
+		`, keepLastN-1).Scan(&cutoffRV)
+		if err != nil {
+			if err == sql.ErrNoRows {
+				return nil
+			}
+			return err
+		}
+		_, err = tx.tx.ExecContext(ctx, `DELETE FROM resource_events WHERE rv < ?`, cutoffRV)
 		return err
 	})
 }

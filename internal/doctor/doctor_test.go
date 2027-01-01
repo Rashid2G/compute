@@ -227,3 +227,57 @@ func TestRunWithFirecrackerUsrLocalBinFallback(t *testing.T) {
 	}
 	t.Fatal("missing firecracker check in report")
 }
+
+func TestDoctorCriticalFailuresAndLegacyIPTablesCoverage(t *testing.T) {
+	// Zero runtimes + low disk space must set Report.OK = false.
+	p := Probes{
+		GOOS:       "linux",
+		GOARCH:     "amd64",
+		OpenKVM:    func() error { return errors.New("no kvm") },
+		ReadFile:   func(string) ([]byte, error) { return []byte("1\n"), nil },
+		Stat:       func(string) (os.FileInfo, error) { return nil, os.ErrNotExist },
+		LookPath:   func(string) (string, error) { return "", errors.New("not found") },
+		ExecOutput: func(string, ...string) ([]byte, error) { return []byte(""), nil },
+		DiskStats: func(stateDir string) (csi.FSStats, error) {
+			return csi.FSStats{Path: stateDir, AvailableBytes: 100 * 1024 * 1024}, nil
+		},
+		ProbeXFSPQuota: func(string) bool { return false },
+	}
+	rep := RunWith(Options{StateDir: "/tmp/state", MinFreeDiskMB: 512}, p)
+	if rep.OK {
+		t.Fatal("expected Report.OK == false when critical checks (runtimes, disk_space) fail")
+	}
+
+	// Empty `ip link show type wireguard` output must NOT report wireguard OK when /sys/module/wireguard is absent.
+	for _, c := range rep.Checks {
+		if c.Name == "wireguard" && c.OK {
+			t.Fatalf("expected wireguard check to fail when module absent and ip link empty, got %+v", c)
+		}
+	}
+
+	// Legacy iptables check detects OUTPUT (COMPUTE_ISO_OUT) and nat table rules,
+	// and preserves findings even when ip6tables fails.
+	pLegacy := p
+	pLegacy.ExecOutput = func(name string, args ...string) ([]byte, error) {
+		if name == "ip6tables" {
+			return nil, errors.New("ip6tables unavailable")
+		}
+		if name == "iptables" && len(args) >= 3 && args[2] == "OUTPUT" {
+			return []byte("-A OUTPUT -j COMPUTE_ISO_OUT\n"), nil
+		}
+		if name == "iptables" && len(args) >= 3 && args[1] == "-t" && args[2] == "nat" {
+			return []byte("-N COMPUTE_NAT\n"), nil
+		}
+		return []byte(""), nil
+	}
+	repLegacy := RunWith(Options{StateDir: "/tmp/state", MinFreeDiskMB: 64}, pLegacy)
+	for _, c := range repLegacy.Checks {
+		if c.Name == "legacy_iptables" {
+			if c.OK {
+				t.Fatalf("expected legacy_iptables to detect OUTPUT/nat stale rules, got OK: %+v", c)
+			}
+			return
+		}
+	}
+	t.Fatal("missing legacy_iptables check")
+}

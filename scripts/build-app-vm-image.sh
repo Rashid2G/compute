@@ -16,16 +16,31 @@ SUITE="${UBUNTU_SUITE:-noble}"
 MIRROR="${UBUNTU_MIRROR:-http://archive.ubuntu.com/ubuntu}"
 KEYRING="/usr/share/keyrings/ubuntu-archive-keyring.gpg"
 MNT="$(mktemp -d /tmp/compute-appvm-mnt-XXXXXX)"
+TMP_IMG=""
 BIN_SRC="${REPO_ROOT}/bin"
+
+case "$(uname -m)" in
+    x86_64 | amd64) DEB_ARCH="amd64" ;;
+    aarch64 | arm64) DEB_ARCH="arm64" ;;
+    *)
+        echo "unsupported architecture: $(uname -m) (expected x86_64 or aarch64)" >&2
+        exit 2
+        ;;
+esac
 
 log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 
 cleanup() {
     for d in dev/pts dev proc sys; do
-        mountpoint -q "${MNT}/${d}" && umount -l "${MNT}/${d}" || true
+        mountpoint -q "${MNT}/${d}" && (umount "${MNT}/${d}" 2>/dev/null || umount -l "${MNT}/${d}") || true
     done
-    mountpoint -q "${MNT}" && umount -l "${MNT}" || true
-    rmdir "${MNT}" 2>/dev/null || true
+    mountpoint -q "${MNT}" && (umount "${MNT}" 2>/dev/null || umount -l "${MNT}") || true
+    if ! mountpoint -q "${MNT}" 2>/dev/null; then
+        rmdir "${MNT}" 2>/dev/null || true
+    fi
+    if [[ -n "${TMP_IMG}" && -f "${TMP_IMG}" ]]; then
+        rm -f "${TMP_IMG}" 2>/dev/null || true
+    fi
 }
 trap cleanup EXIT
 
@@ -34,7 +49,7 @@ if [[ $EUID -ne 0 ]]; then
     exit 1
 fi
 
-for b in "${BIN_SRC}/compute" "${BIN_SRC}/computed" "${BIN_SRC}/compute-worker"; do
+for b in "${BIN_SRC}/compute" "${BIN_SRC}/computed" "${BIN_SRC}/compute-worker" "${BIN_SRC}/compute-agent"; do
     if [[ ! -x "$b" ]]; then
         echo "Missing binary: $b. Run 'make build' first." >&2
         exit 1
@@ -43,17 +58,17 @@ done
 
 [[ -f "${KEYRING}" ]] || { echo "missing keyring ${KEYRING}" >&2; exit 1; }
 
-log "Creating ${SIZE_MB}MB ext4 image at ${OUT_IMG}"
+log "Creating ${SIZE_MB}MB ext4 image at ${OUT_IMG} (${DEB_ARCH})"
 mkdir -p "$(dirname "${OUT_IMG}")"
-rm -f "${OUT_IMG}"
-truncate -s "${SIZE_MB}M" "${OUT_IMG}"
-mkfs.ext4 -F -q -L compute-app "${OUT_IMG}"
+TMP_IMG="$(mktemp "$(dirname "${OUT_IMG}")/.$(basename "${OUT_IMG}").part.XXXXXX")"
+truncate -s "${SIZE_MB}M" "${TMP_IMG}"
+mkfs.ext4 -F -q -L compute-app "${TMP_IMG}"
 
 log "Mounting image"
-mount -o loop "${OUT_IMG}" "${MNT}"
+mount -o loop "${TMP_IMG}" "${MNT}"
 
-log "Bootstrapping Ubuntu ${SUITE} (minbase)"
-debootstrap --variant=minbase --arch=amd64 --keyring="${KEYRING}" "${SUITE}" "${MNT}" "${MIRROR}" >/tmp/debootstrap-appvm.log 2>&1
+log "Bootstrapping Ubuntu ${SUITE} (minbase, ${DEB_ARCH})"
+debootstrap --variant=minbase --arch="${DEB_ARCH}" --keyring="${KEYRING}" "${SUITE}" "${MNT}" "${MIRROR}" >/tmp/debootstrap-appvm.log 2>&1
 mount -t proc proc "${MNT}/proc"
 mount -t sysfs sysfs "${MNT}/sys"
 mount --bind /dev "${MNT}/dev"
@@ -89,73 +104,25 @@ chroot "${MNT}" /bin/bash -c '
 '
 
 log "Installing Compute binaries, config, and startup init"
-install -d "${MNT}/opt/compute/bin" "${MNT}/etc/compute"
+install -d "${MNT}/opt/compute/bin" "${MNT}/usr/local/bin" "${MNT}/etc/compute"
 install -m0755 "${BIN_SRC}/compute" "${MNT}/opt/compute/bin/compute"
 install -m0755 "${BIN_SRC}/computed" "${MNT}/opt/compute/bin/computed"
 install -m0755 "${BIN_SRC}/compute-worker" "${MNT}/opt/compute/bin/compute-worker"
+install -m0755 "${BIN_SRC}/compute-agent" "${MNT}/usr/local/bin/compute-agent"
 install -m0755 "${BIN_SRC}/compute-bench" "${MNT}/opt/compute/bin/compute-bench" 2>/dev/null || true
-
-cat >"${MNT}/etc/compute/daemon.json" <<'JSON'
-{
-  "server": {
-    "listen": "0.0.0.0:18080",
-    "db_path": "/var/lib/compute/data/compute.db",
-    "firecracker_bin": "/opt/compute/bin/firecracker"
-  },
-  "network": {
-    "mode": "nat",
-    "bridge_name": "compute0",
-    "bridge_ip": "10.20.0.1/16",
-    "subnet": "10.20.0.0/16",
-    "gateway_ip": "10.20.0.1"
-  },
-  "defaults": {
-    "vcpus": 1,
-    "memory_mb": 512,
-    "disk_size_mb": 4096,
-    "image": "ubuntu-24"
-  },
-  "images": {
-    "images_dir": "/var/lib/compute/images",
-    "vms_dir": "/var/lib/compute/vms",
-    "default_kernel": "vmlinux",
-    "default_rootfs": "ubuntu-24.04.ext4",
-    "ssh_key_path": "/var/lib/compute/images/ssh/id_ed25519",
-    "available": [
-      {
-        "name": "ubuntu-24",
-        "kernel": "vmlinux",
-        "rootfs": "ubuntu-24.04.ext4",
-        "description": "Ubuntu 24.04 LTS (Noble Numbat) with SSH and Compute tooling"
-      }
-    ]
-  },
-  "resources": {
-    "max_running_vms": 0,
-    "max_total_vcpus": 0,
-    "max_total_memory_mb": 0,
-    "max_total_disk_mb": 0,
-    "min_free_disk_space_mb": 256
-  },
-  "jobs": {
-    "local_execution": true,
-    "max_concurrent": 2,
-    "boot_timeout_seconds": 90
-  }
-}
-JSON
 
 cat >"${MNT}/sbin/init" <<'INIT'
 #!/bin/bash
 # Compute app VM init: mounts pseudo filesystems, configures networking from
-# the kernel ip= argument, then starts sshd, the daemon, and the Web GUI.
+# compute.* (or legacy ip=) bootargs, starts sshd and computed (with embedded
+# Web GUI), and execs compute-agent as PID 1.
 export PATH=/opt/compute/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 mount -t proc proc /proc 2>/dev/null || true
 mount -t sysfs sysfs /sys 2>/dev/null || true
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
 mkdir -p /dev/pts /dev/shm /run /var/log/compute /var/lib/compute/data /var/lib/compute/images /var/lib/compute/vms
 mount -t devpts devpts /dev/pts -o mode=620,ptmxmode=666,gid=5 2>/dev/null || true
-mount -t tmpfs tmpfs /dev/shm 2>/dev/null || true
+mount -t tmpfs tmpfs /dev/shm -o mode=1777 2>/dev/null || true
 mount -t tmpfs tmpfs /run 2>/dev/null || true
 mount -t tmpfs tmpfs /tmp -o mode=1777 2>/dev/null || true
 mkdir -p /run/sshd /run/lock
@@ -163,40 +130,78 @@ mkdir -p /run/sshd /run/lock
 ip link set lo up 2>/dev/null || true
 ip link set eth0 up 2>/dev/null || true
 
-IP_SPEC=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^ip=//p' | head -n1)
-if [ -n "$IP_SPEC" ] && [ "$IP_SPEC" != "dhcp" ]; then
-    CIP=$(echo "$IP_SPEC" | cut -d: -f1)
-    GW=$(echo "$IP_SPEC" | cut -d: -f3)
-    MASK=$(echo "$IP_SPEC" | cut -d: -f4)
-    KHST=$(echo "$IP_SPEC" | cut -d: -f5)
-    DEV=$(echo "$IP_SPEC" | cut -d: -f6)
-    [ -z "$DEV" ] && DEV="eth0"
-    PREFIX=24
-    case "$MASK" in
-        255.255.255.255) PREFIX=32 ;;
-        255.255.255.0)   PREFIX=24 ;;
-        255.255.0.0)     PREFIX=16 ;;
-        255.0.0.0)       PREFIX=8 ;;
-        [0-9]*)          PREFIX="$MASK" ;;
-    esac
-    ip addr flush dev "$DEV" 2>/dev/null || true
-    ip addr add "${CIP}/${PREFIX}" dev "$DEV" 2>/dev/null || true
-    [ -n "$GW" ] && ip route add default via "$GW" dev "$DEV" 2>/dev/null || true
-    if [ -n "$KHST" ]; then
-        hostname "$KHST" 2>/dev/null || true
-        echo "127.0.0.1 localhost $KHST" > /etc/hosts
+GUEST_HOST=""
+GUEST_IP=""
+GUEST_GW=""
+GUEST_DNS=""
+if [ -r /proc/cmdline ]; then
+    for arg in $(cat /proc/cmdline); do
+        case "$arg" in
+            compute.hostname=*) GUEST_HOST="${arg#compute.hostname=}" ;;
+            compute.ip=*)       GUEST_IP="${arg#compute.ip=}" ;;
+            compute.gw=*)       GUEST_GW="${arg#compute.gw=}" ;;
+            compute.dns=*)      GUEST_DNS="${arg#compute.dns=}" ;;
+        esac
+    done
+fi
+
+if [ -n "$GUEST_HOST" ]; then
+    hostname "$GUEST_HOST" 2>/dev/null || true
+    printf '127.0.0.1 localhost %s\n' "$GUEST_HOST" > /etc/hosts
+fi
+
+if [ -n "$GUEST_IP" ]; then
+    case "$GUEST_IP" in */*) ;; *) GUEST_IP="${GUEST_IP}/24" ;; esac
+    ip addr flush dev eth0 2>/dev/null || true
+    ip addr add "$GUEST_IP" dev eth0 2>/dev/null || true
+    [ -n "$GUEST_GW" ] && (ip route replace default via "$GUEST_GW" dev eth0 2>/dev/null || ip route add default via "$GUEST_GW" dev eth0 2>/dev/null || true)
+else
+    IP_SPEC=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^ip=//p' | head -n1)
+    if [ -n "$IP_SPEC" ] && [ "$IP_SPEC" != "dhcp" ]; then
+        CIP=$(echo "$IP_SPEC" | cut -d: -f1)
+        GW=$(echo "$IP_SPEC" | cut -d: -f3)
+        MASK=$(echo "$IP_SPEC" | cut -d: -f4)
+        KHST=$(echo "$IP_SPEC" | cut -d: -f5)
+        DEV=$(echo "$IP_SPEC" | cut -d: -f6)
+        [ -z "$DEV" ] && DEV="eth0"
+        PREFIX=24
+        case "$MASK" in
+            255.255.255.255) PREFIX=32 ;;
+            255.255.255.0)   PREFIX=24 ;;
+            255.255.0.0)     PREFIX=16 ;;
+            255.0.0.0)       PREFIX=8 ;;
+            [0-9]*)          PREFIX="$MASK" ;;
+        esac
+        ip addr flush dev "$DEV" 2>/dev/null || true
+        ip addr add "${CIP}/${PREFIX}" dev "$DEV" 2>/dev/null || true
+        [ -n "$GW" ] && (ip route replace default via "$GW" dev "$DEV" 2>/dev/null || ip route add default via "$GW" dev "$DEV" 2>/dev/null || true)
+        if [ -n "$KHST" ]; then
+            hostname "$KHST" 2>/dev/null || true
+            printf '127.0.0.1 localhost %s\n' "$KHST" > /etc/hosts
+        fi
     fi
 fi
-printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > /etc/resolv.conf
+
+if [ -n "$GUEST_DNS" ]; then
+    : > /etc/resolv.conf
+    OLD_IFS="$IFS"; IFS=','
+    for ns in $GUEST_DNS; do [ -n "$ns" ] && echo "nameserver $ns" >> /etc/resolv.conf; done
+    IFS="$OLD_IFS"
+else
+    printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > /etc/resolv.conf
+fi
 
 /usr/sbin/sshd 2>/dev/null || true
 
 cd /opt/compute
-./bin/computed -config /etc/compute/daemon.json >>/var/log/compute/computed.log 2>&1 &
-sleep 2
-./bin/compute gui --addr 0.0.0.0 --port 8080 --daemon http://127.0.0.1:18080 >>/var/log/compute/gui.log 2>&1 &
+COMPUTE_LISTEN_ADDR="${COMPUTE_LISTEN_ADDR:-0.0.0.0:18080}" \
+COMPUTE_STATE_DIR="${COMPUTE_STATE_DIR:-/var/lib/compute}" \
+./bin/computed >>/var/log/compute/computed.log 2>&1 &
 
-# Keep PID 1 alive and reap children.
+# Exec compute-agent as PID 1 to serve vsock and reap orphaned children.
+if [ -x /usr/local/bin/compute-agent ]; then
+    exec /usr/local/bin/compute-agent -port 1024
+fi
 while true; do sleep 60; done
 INIT
 chmod +x "${MNT}/sbin/init"
@@ -243,6 +248,13 @@ fi
 log "Cleaning up and unmounting"
 rm -rf "${MNT}/var/cache/apt/archives/"*.deb 2>/dev/null || true
 sync
+for d in dev/pts dev proc sys; do
+    mountpoint -q "${MNT}/${d}" && umount "${MNT}/${d}" || true
+done
+mountpoint -q "${MNT}" && umount "${MNT}"
+chmod 0644 "${TMP_IMG}"
+mv -f "${TMP_IMG}" "${OUT_IMG}"
+TMP_IMG=""
 cleanup
 trap - EXIT
 

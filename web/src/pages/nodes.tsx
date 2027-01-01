@@ -330,8 +330,9 @@ function GenerateJoinTokenDialog({
   const kubeadmJoinCommand = result
     ? `sudo compute cluster join ${serverOrigin} --token ${result.secret}`
     : '';
+  const wsOrigin = serverOrigin.replace(/^http/, 'ws');
   const joinCommand = result
-    ? `compute-worker --server ${serverOrigin} --token ${result.secret}`
+    ? `compute-worker --server ${wsOrigin}/api/v1/nodelink --token ${result.secret}`
     : '';
 
   async function handleSubmit(e: FormEvent) {

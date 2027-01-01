@@ -7,9 +7,11 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"time"
 
+	"github.com/Rashid2G/compute/internal/agent"
 	"github.com/Rashid2G/compute/internal/cni"
 	"github.com/Rashid2G/compute/internal/cri"
 	"github.com/Rashid2G/compute/internal/cri/podman"
@@ -40,6 +42,8 @@ func (a *Agent) reconcileKey(ctx context.Context, key reconcileKey) error {
 		return a.reconcileVolume(ctx, key.id)
 	case keyVolumeSnapshot:
 		return a.reconcileVolumeSnapshot(ctx, key.id)
+	case keyVolumeAttachment:
+		return a.reconcileVolumeAttachment(ctx, key.id)
 	case keyArtifact:
 		return a.reconcileArtifact(ctx, key.id)
 	default:
@@ -70,6 +74,9 @@ func (a *Agent) reconcileSandbox(ctx context.Context, sandboxID string) error {
 			}
 		}
 		a.releaseSandboxArtifact(sbx.ID)
+		a.localMu.Lock()
+		delete(a.startupScriptDone, sbx.ID)
+		a.localMu.Unlock()
 		if a.CNI != nil {
 			if err := a.reconcileNetwork(ctx); err != nil {
 				return fmt.Errorf("clean CNI for deleting sandbox %s: %w", sbx.ID, err)
@@ -124,6 +131,15 @@ func (a *Agent) reconcileSandbox(ctx context.Context, sandboxID string) error {
 }
 
 func (a *Agent) convergeSandboxRunning(ctx context.Context, sbx model.Sandbox, rt cri.Runtime) error {
+	// Respect RestartPolicy=Never: if the sandbox already exited at this generation,
+	// do not restart it on subsequent reconciles.
+	if strings.EqualFold(strings.TrimSpace(sbx.Spec.RestartPolicy), "never") &&
+		sbx.Status.Phase == "Failed" &&
+		sbx.Status.Reason == "Exited" &&
+		sbx.Status.ObservedGeneration == sbx.Generation {
+		return nil
+	}
+
 	status := sbx.Status
 	gen := sbx.Generation
 
@@ -172,6 +188,22 @@ func (a *Agent) convergeSandboxRunning(ctx context.Context, sbx model.Sandbox, r
 	})
 
 	// Step C: Reconcile CNI networking (NetworkReady).
+	// Wait for the NetworkEndpoint to exist in our cache BEFORE calling reconcileNetwork
+	// so reconcileNetwork is guaranteed to see the endpoint and create its host TAP/veth.
+	_, _, hasEPPre := a.buildSandboxNetworkAttachment(sbx.ID)
+	if len(sbx.Spec.Networks) > 0 && !hasEPPre {
+		model.SetCondition(&status.Conditions, model.Condition{
+			Type:               condNetworkReady,
+			Status:             model.ConditionFalse,
+			Reason:             "WaitingForEndpoint",
+			Message:            "waiting for network endpoint allocation",
+			ObservedGeneration: gen,
+		})
+		status.Reason = "WaitingForEndpoint"
+		status.Message = "waiting for network endpoint allocation"
+		_ = a.reportSandboxStatus(ctx, sbx, status)
+		return fmt.Errorf("waiting for network endpoint allocation for sandbox %s", sbx.ID)
+	}
 	if a.CNI != nil {
 		if netErr := a.reconcileNetwork(ctx); netErr != nil {
 			model.SetCondition(&status.Conditions, model.Condition{
@@ -200,6 +232,19 @@ func (a *Agent) convergeSandboxRunning(ctx context.Context, sbx model.Sandbox, r
 		status.Message = "waiting for network endpoint allocation"
 		_ = a.reportSandboxStatus(ctx, sbx, status)
 		return fmt.Errorf("waiting for network endpoint allocation for sandbox %s", sbx.ID)
+	}
+	if a.CNI != nil && hasEP && sbx.Spec.Runtime != model.RuntimePodman && strings.TrimSpace(netAttach.TapName) == "" {
+		model.SetCondition(&status.Conditions, model.Condition{
+			Type:               condNetworkReady,
+			Status:             model.ConditionFalse,
+			Reason:             "WaitingForHostInterface",
+			Message:            "waiting for CNI host TAP interface",
+			ObservedGeneration: gen,
+		})
+		status.Reason = "WaitingForHostInterface"
+		status.Message = "waiting for CNI host TAP interface"
+		_ = a.reportSandboxStatus(ctx, sbx, status)
+		return fmt.Errorf("waiting for CNI host TAP interface for sandbox %s", sbx.ID)
 	}
 	status.Endpoints = endpoints
 	model.SetCondition(&status.Conditions, model.Condition{
@@ -247,18 +292,63 @@ func (a *Agent) convergeSandboxRunning(ctx context.Context, sbx model.Sandbox, r
 			// Already running.
 		case cri.StatePaused:
 			if err := rt.Resume(ctx, sbx.ID); err != nil {
+				model.SetCondition(&status.Conditions, model.Condition{
+					Type:               condRuntimeReady,
+					Status:             model.ConditionFalse,
+					Reason:             "ResumeFailed",
+					Message:            err.Error(),
+					ObservedGeneration: gen,
+				})
+				status.Reason = "ResumeFailed"
+				status.Message = err.Error()
+				_ = a.reportSandboxStatus(ctx, sbx, status)
 				return fmt.Errorf("cri resume %s: %w", sbx.ID, err)
 			}
 		case cri.StateHibernated:
 			snapDir := filepath.Join(a.Config.StateDir, "sandboxes", sbx.ID, "snapshot")
 			if _, err := rt.Restore(ctx, cfg, snapDir); err != nil {
+				model.SetCondition(&status.Conditions, model.Condition{
+					Type:               condRuntimeReady,
+					Status:             model.ConditionFalse,
+					Reason:             "RestoreFailed",
+					Message:            err.Error(),
+					ObservedGeneration: gen,
+				})
+				status.Reason = "RestoreFailed"
+				status.Message = err.Error()
+				_ = a.reportSandboxStatus(ctx, sbx, status)
 				return fmt.Errorf("cri restore %s: %w", sbx.ID, err)
 			}
 		default:
 			if err := rt.Start(ctx, sbx.ID); err != nil {
+				model.SetCondition(&status.Conditions, model.Condition{
+					Type:               condRuntimeReady,
+					Status:             model.ConditionFalse,
+					Reason:             "StartFailed",
+					Message:            err.Error(),
+					ObservedGeneration: gen,
+				})
+				status.Reason = "StartFailed"
+				status.Message = err.Error()
+				_ = a.reportSandboxStatus(ctx, sbx, status)
 				return fmt.Errorf("cri start %s: %w", sbx.ID, err)
 			}
 		}
+	}
+
+	// For Firecracker/QEMU sandboxes, mount attached virtio block volumes inside
+	// the guest via agent.Client.VolumeMount so MountPath is actually populated.
+	if (sbx.Spec.Runtime == model.RuntimeFirecracker || sbx.Spec.Runtime == model.RuntimeQEMU) && len(mounts) > 0 {
+		if mErr := a.mountSandboxVolumesInGuest(ctx, sbx, mounts); mErr != nil {
+			a.Logger.Warn("nodeagent guest volume mount failed",
+				"sandbox_id", sbx.ID,
+				"error", mErr.Error(),
+			)
+		} else {
+			a.markSandboxVolumeAttachments(ctx, sbx.ID, true)
+		}
+	} else if len(mounts) > 0 {
+		a.markSandboxVolumeAttachments(ctx, sbx.ID, true)
 	}
 
 	// For Podman sandboxes, container netns PID only exists after CRI Start;
@@ -473,16 +563,41 @@ func (a *Agent) ensureSandboxArtifact(ctx context.Context, sbx model.Sandbox) (s
 	ref := strings.TrimSpace(sbx.Spec.ImageRef)
 	a.cacheMu.RLock()
 	var matched *model.Artifact
+	isAuthorized := func(art model.Artifact) bool {
+		if art.TenantID == sbx.TenantID {
+			return true
+		}
+		return strings.EqualFold(strings.TrimSpace(art.Spec.Visibility), "public")
+	}
 	if art, ok := a.artifacts[ref]; ok {
-		cp := art
-		matched = &cp
+		if isAuthorized(art) {
+			cp := art
+			matched = &cp
+		} else {
+			a.cacheMu.RUnlock()
+			return "", fmt.Errorf("artifact %s is not accessible to tenant %s", art.ID, sbx.TenantID)
+		}
 	} else {
+		var tenantMatches []model.Artifact
+		var publicMatches []model.Artifact
 		for _, art := range a.artifacts {
-			if art.Name == ref || art.Spec.Digest == ref {
-				cp := art
-				matched = &cp
-				break
+			if art.Name != ref && art.Spec.Digest != ref {
+				continue
 			}
+			if art.TenantID == sbx.TenantID {
+				tenantMatches = append(tenantMatches, art)
+			} else if strings.EqualFold(strings.TrimSpace(art.Spec.Visibility), "public") {
+				publicMatches = append(publicMatches, art)
+			}
+		}
+		sort.Slice(tenantMatches, func(i, j int) bool { return tenantMatches[i].ID < tenantMatches[j].ID })
+		sort.Slice(publicMatches, func(i, j int) bool { return publicMatches[i].ID < publicMatches[j].ID })
+		if len(tenantMatches) > 0 {
+			cp := tenantMatches[0]
+			matched = &cp
+		} else if len(publicMatches) > 0 {
+			cp := publicMatches[0]
+			matched = &cp
 		}
 	}
 	a.cacheMu.RUnlock()
@@ -491,33 +606,66 @@ func (a *Agent) ensureSandboxArtifact(ctx context.Context, sbx model.Sandbox) (s
 		return "", nil
 	}
 
-	path, err := a.Artifacts.Ensure(ctx, *matched, a.chunkFetcher())
+	path, err := a.Artifacts.EnsureAndAcquire(ctx, sbx.ID, *matched, a.chunkFetcher())
 	if err != nil {
 		return "", err
 	}
-	a.acquireSandboxArtifact(sbx.ID, matched.Spec.Digest)
+	a.localMu.Lock()
+	a.acquiredArtifacts[sbx.ID] = matched.Spec.Digest
+	a.localMu.Unlock()
 	return path, nil
 }
 
 func (a *Agent) ensureSandboxVolumes(ctx context.Context, sbx model.Sandbox) ([]cri.VolumeMount, error) {
-	if len(sbx.Spec.Volumes) == 0 {
+	// Combine static Spec.Volumes with any dynamic VolumeAttachments bound to this sandbox.
+	seen := make(map[string]struct{}, len(sbx.Spec.Volumes))
+	refs := make([]model.SandboxVolumeRef, 0, len(sbx.Spec.Volumes))
+	for _, ref := range sbx.Spec.Volumes {
+		seen[ref.VolumeID] = struct{}{}
+		refs = append(refs, ref)
+	}
+	a.cacheMu.RLock()
+	var dynAtts []model.VolumeAttachment
+	for _, att := range a.attachments {
+		if att.IsDeleting() || att.Spec.SandboxID != sbx.ID || att.Spec.NodeID != a.Config.NodeID {
+			continue
+		}
+		if _, exists := seen[att.Spec.VolumeID]; !exists {
+			dynAtts = append(dynAtts, att)
+		}
+	}
+	a.cacheMu.RUnlock()
+	sort.Slice(dynAtts, func(i, j int) bool { return dynAtts[i].ID < dynAtts[j].ID })
+	for _, att := range dynAtts {
+		refs = append(refs, model.SandboxVolumeRef{
+			VolumeID:  att.Spec.VolumeID,
+			MountPath: att.Spec.MountPath,
+			ReadOnly:  att.Spec.ReadOnly,
+		})
+	}
+
+	if len(refs) == 0 {
 		return nil, nil
 	}
 
-	mounts := make([]cri.VolumeMount, 0, len(sbx.Spec.Volumes))
-	for _, ref := range sbx.Spec.Volumes {
+	mounts := make([]cri.VolumeMount, 0, len(refs))
+	for _, ref := range refs {
 		hostPath := ""
 		if a.Volumes != nil {
 			a.cacheMu.RLock()
 			vol, hasVol := a.volumes[ref.VolumeID]
 			a.cacheMu.RUnlock()
-			if hasVol {
-				p, err := a.ensureVolumeLocal(ctx, vol)
-				if err != nil {
-					return nil, err
-				}
-				hostPath = p
+			if !hasVol {
+				return nil, fmt.Errorf("volume %s not yet synced on node %s", ref.VolumeID, a.Config.NodeID)
 			}
+			if vol.Binding != nil && vol.Binding.NodeID != "" && vol.Binding.NodeID != a.Config.NodeID {
+				return nil, fmt.Errorf("volume %s is bound to node %s, not %s", vol.ID, vol.Binding.NodeID, a.Config.NodeID)
+			}
+			p, err := a.ensureVolumeLocal(ctx, vol)
+			if err != nil {
+				return nil, err
+			}
+			hostPath = p
 		}
 		mounts = append(mounts, cri.VolumeMount{
 			ID:        ref.VolumeID,
@@ -531,14 +679,17 @@ func (a *Agent) ensureSandboxVolumes(ctx context.Context, sbx model.Sandbox) ([]
 
 func (a *Agent) buildSandboxNetworkAttachment(sandboxID string) (cri.NetworkAttachment, model.SandboxEndpoints, bool) {
 	a.cacheMu.RLock()
-	var ep model.NetworkEndpoint
-	var hasEP bool
+	var matches []model.NetworkEndpoint
 	for _, candidate := range a.endpoints {
 		if candidate.Spec.SandboxID == sandboxID && candidate.Spec.NodeID == a.Config.NodeID && !candidate.IsDeleting() {
-			ep = candidate
-			hasEP = true
-			break
+			matches = append(matches, candidate)
 		}
+	}
+	sort.Slice(matches, func(i, j int) bool { return matches[i].ID < matches[j].ID })
+	var ep model.NetworkEndpoint
+	hasEP := len(matches) > 0
+	if hasEP {
+		ep = matches[0]
 	}
 	var nw model.Network
 	var hasNW bool
@@ -809,6 +960,10 @@ func (a *Agent) reconcileVolume(ctx context.Context, volumeID string) error {
 	}
 
 	if vol.IsDeleting() {
+		// Do not delete backing storage while volume.Controller still marks it in use.
+		if vol.HasFinalizer(model.FinalizerVolumeInUse) {
+			return nil
+		}
 		if err := drv.Delete(ctx, vol.ID); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("delete volume %s: %w", vol.ID, err)
 		}
@@ -835,11 +990,15 @@ func (a *Agent) reconcileVolume(ctx context.Context, volumeID string) error {
 		return err
 	}
 
+	// Preserve vol.Status.Phase (owned by volume.Controller: Available/InUse/Terminating)
+	// to avoid an infinite phase-overwrite loop between nodeagent and volume.Controller.
 	next := vol.Status
-	next.Phase = "Bound"
+	if next.Phase == "" {
+		next.Phase = "Available"
+	}
 	next.ActualSizeMB = vol.Spec.SizeMB
 	next.ObservedGeneration = vol.Generation
-	model.SetCondition(&next.Conditions, model.Condition{
+	condChanged := model.SetCondition(&next.Conditions, model.Condition{
 		Type:               condStorageReady,
 		Status:             model.ConditionTrue,
 		Reason:             "Provisioned",
@@ -848,7 +1007,8 @@ func (a *Agent) reconcileVolume(ctx context.Context, volumeID string) error {
 
 	if vol.Status.Phase == next.Phase &&
 		vol.Status.ActualSizeMB == next.ActualSizeMB &&
-		vol.Status.ObservedGeneration == next.ObservedGeneration {
+		vol.Status.ObservedGeneration == next.ObservedGeneration &&
+		!condChanged {
 		return nil
 	}
 
@@ -885,8 +1045,12 @@ func (a *Agent) ensureVolumeLocal(ctx context.Context, vol model.Volume) (string
 	}
 	path := drv.Path(vol.ID)
 	if path != "" {
-		if _, statErr := os.Stat(path); statErr == nil {
-			if vol.Status.ActualSizeMB > 0 && vol.Spec.SizeMB > vol.Status.ActualSizeMB {
+		if info, statErr := os.Stat(path); statErr == nil {
+			wantBytes := vol.Spec.SizeMB * 1024 * 1024
+			if vol.Spec.SizeMB > 0 && wantBytes > info.Size() {
+				if vol.HasFinalizer(model.FinalizerVolumeInUse) {
+					return "", fmt.Errorf("cannot resize volume %s while in use", vol.ID)
+				}
 				if err := drv.Resize(ctx, vol.ID, vol.Spec.SizeMB); err != nil {
 					return "", fmt.Errorf("resize volume %s: %w", vol.ID, err)
 				}
@@ -894,7 +1058,229 @@ func (a *Agent) ensureVolumeLocal(ctx context.Context, vol model.Volume) (string
 			return path, nil
 		}
 	}
+
+	// Wire VolumeSpec.SourceSnapshotID -> drv.RestoreFromSnapshot when creating a new volume.
+	if snapID := strings.TrimSpace(vol.Spec.SourceSnapshotID); snapID != "" {
+		restoredPath, err := drv.RestoreFromSnapshot(ctx, vol.ID, snapID)
+		if err != nil {
+			return "", fmt.Errorf("restore volume %s from snapshot %s: %w", vol.ID, snapID, err)
+		}
+		if info, statErr := os.Stat(restoredPath); statErr == nil && vol.Spec.SizeMB > 0 {
+			wantBytes := vol.Spec.SizeMB * 1024 * 1024
+			if wantBytes > info.Size() {
+				if err := drv.Resize(ctx, vol.ID, vol.Spec.SizeMB); err != nil {
+					return "", fmt.Errorf("resize restored volume %s: %w", vol.ID, err)
+				}
+			}
+		}
+		return restoredPath, nil
+	}
+
 	return drv.Create(ctx, vol.ID, vol.Spec.SizeMB)
+}
+
+func (a *Agent) mountSandboxVolumesInGuest(ctx context.Context, sbx model.Sandbox, mounts []cri.VolumeMount) error {
+	for i, m := range mounts {
+		if strings.TrimSpace(m.MountPath) == "" {
+			continue
+		}
+		// Rootfs is /dev/vda; attached volumes start at /dev/vdb, /dev/vdc, ...
+		dev := fmt.Sprintf("/dev/vd%c", 'b'+i)
+		if a.Config.GuestVolumeMounter != nil {
+			if err := a.Config.GuestVolumeMounter(ctx, sbx, dev, m.MountPath, "ext4", m.ReadOnly); err != nil {
+				return fmt.Errorf("mount volume %s at %s: %w", m.ID, m.MountPath, err)
+			}
+			continue
+		}
+		agClient, err := a.dialGuestAgentClient(sbx)
+		if err != nil {
+			return err
+		}
+		mountCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		err = agClient.VolumeMount(mountCtx, dev, m.MountPath, "ext4", m.ReadOnly)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("guest volume mount %s (%s -> %s): %w", m.ID, dev, m.MountPath, err)
+		}
+	}
+	return nil
+}
+
+func (a *Agent) unmountSandboxVolumeInGuest(ctx context.Context, sbx model.Sandbox, mountPath string) error {
+	if strings.TrimSpace(mountPath) == "" {
+		return nil
+	}
+	if a.Config.GuestVolumeUnmounter != nil {
+		return a.Config.GuestVolumeUnmounter(ctx, sbx, mountPath)
+	}
+	agClient, err := a.dialGuestAgentClient(sbx)
+	if err != nil {
+		return err
+	}
+	unmountCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	return agClient.VolumeUnmount(unmountCtx, mountPath)
+}
+
+func (a *Agent) dialGuestAgentClient(sbx model.Sandbox) (*agent.Client, error) {
+	handle, err := cri.LoadHandle(a.Config.StateDir, sbx.ID)
+	if err != nil {
+		return nil, fmt.Errorf("load handle for guest mount %s: %w", sbx.ID, err)
+	}
+	switch sbx.Spec.Runtime {
+	case model.RuntimeFirecracker:
+		if strings.TrimSpace(handle.VsockPath) == "" {
+			return nil, fmt.Errorf("firecracker sandbox %s has empty vsock_path", sbx.ID)
+		}
+		return agent.NewClient(handle.VsockPath, agent.DefaultVsockPort), nil
+	case model.RuntimeQEMU:
+		if handle.VsockCID == 0 {
+			return nil, fmt.Errorf("qemu sandbox %s has zero vsock_cid", sbx.ID)
+		}
+		d, err := newQEMUGuestDialer(handle.VsockCID)
+		if err != nil {
+			return nil, err
+		}
+		return agent.NewClientWithDialer(d), nil
+	default:
+		return nil, fmt.Errorf("guest agent volume mount not supported for runtime %s", sbx.Spec.Runtime)
+	}
+}
+
+func (a *Agent) markSandboxVolumeAttachments(ctx context.Context, sandboxID string, attached bool) {
+	a.cacheMu.RLock()
+	var toUpdate []model.VolumeAttachment
+	for _, att := range a.attachments {
+		if att.IsDeleting() || att.Spec.SandboxID != sandboxID || att.Spec.NodeID != a.Config.NodeID {
+			continue
+		}
+		if att.Status.Attached != attached {
+			toUpdate = append(toUpdate, att)
+		}
+	}
+	a.cacheMu.RUnlock()
+
+	for _, att := range toUpdate {
+		next := att.Status
+		next.Attached = attached
+		if newRV, err := a.client.ReportStatus(ctx, model.KindVolumeAttachment, att.ID, att.ResourceVersion, next, ""); err == nil {
+			a.cacheMu.Lock()
+			if cur, exists := a.attachments[att.ID]; exists && cur.ResourceVersion == att.ResourceVersion {
+				cur.ResourceVersion = newRV
+				cur.Status = next
+				a.attachments[att.ID] = cur
+			}
+			a.cacheMu.Unlock()
+		}
+	}
+}
+
+func (a *Agent) reconcileVolumeAttachment(ctx context.Context, attachmentID string) error {
+	a.cacheMu.RLock()
+	att, ok := a.attachments[attachmentID]
+	var sbx model.Sandbox
+	var hasSbx bool
+	if ok && att.Spec.SandboxID != "" {
+		sbx, hasSbx = a.sandboxes[att.Spec.SandboxID]
+	}
+	a.cacheMu.RUnlock()
+
+	if !ok || att.Spec.NodeID != a.Config.NodeID {
+		return nil
+	}
+	if !hasSbx {
+		return nil
+	}
+
+	if att.IsDeleting() {
+		if (sbx.Spec.Runtime == model.RuntimeFirecracker || sbx.Spec.Runtime == model.RuntimeQEMU) && att.Status.Attached {
+			if err := a.unmountSandboxVolumeInGuest(ctx, sbx, att.Spec.MountPath); err != nil {
+				a.Logger.Warn("nodeagent guest volume unmount failed",
+					"attachment_id", att.ID,
+					"sandbox_id", sbx.ID,
+					"error", err.Error(),
+				)
+			}
+		}
+		if att.Status.Attached {
+			next := att.Status
+			next.Attached = false
+			if newRV, err := a.client.ReportStatus(ctx, model.KindVolumeAttachment, att.ID, att.ResourceVersion, next, ""); err == nil {
+				a.cacheMu.Lock()
+				if cur, exists := a.attachments[att.ID]; exists && cur.ResourceVersion == att.ResourceVersion {
+					cur.ResourceVersion = newRV
+					cur.Status = next
+					a.attachments[att.ID] = cur
+				}
+				a.cacheMu.Unlock()
+			}
+		}
+		return nil
+	}
+
+	if sbx.Status.Phase != "Running" || att.Status.Attached {
+		return nil
+	}
+
+	// Ensure local volume exists and mount in guest if FC/QEMU.
+	if a.Volumes != nil {
+		a.cacheMu.RLock()
+		vol, hasVol := a.volumes[att.Spec.VolumeID]
+		a.cacheMu.RUnlock()
+		if !hasVol {
+			return fmt.Errorf("volume %s not yet synced for attachment %s", att.Spec.VolumeID, att.ID)
+		}
+		if _, err := a.ensureVolumeLocal(ctx, vol); err != nil {
+			return err
+		}
+	}
+
+	if sbx.Spec.Runtime == model.RuntimeFirecracker || sbx.Spec.Runtime == model.RuntimeQEMU {
+		devIdx := 0
+		for i, ref := range sbx.Spec.Volumes {
+			if ref.VolumeID == att.Spec.VolumeID {
+				devIdx = i
+				break
+			}
+		}
+		m := cri.VolumeMount{
+			ID:        att.Spec.VolumeID,
+			MountPath: att.Spec.MountPath,
+			ReadOnly:  att.Spec.ReadOnly,
+		}
+		dev := fmt.Sprintf("/dev/vd%c", 'b'+devIdx)
+		var mErr error
+		if a.Config.GuestVolumeMounter != nil {
+			mErr = a.Config.GuestVolumeMounter(ctx, sbx, dev, m.MountPath, "ext4", m.ReadOnly)
+		} else if agClient, err := a.dialGuestAgentClient(sbx); err == nil {
+			mCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			mErr = agClient.VolumeMount(mCtx, dev, m.MountPath, "ext4", m.ReadOnly)
+			cancel()
+		} else {
+			mErr = err
+		}
+		if mErr != nil {
+			return fmt.Errorf("mount volume attachment %s: %w", att.ID, mErr)
+		}
+	}
+
+	next := att.Status
+	next.Attached = true
+	newRV, err := a.client.ReportStatus(ctx, model.KindVolumeAttachment, att.ID, att.ResourceVersion, next, "")
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		return fmt.Errorf("report volume attachment %s status: %w", att.ID, err)
+	}
+	a.cacheMu.Lock()
+	if cur, exists := a.attachments[att.ID]; exists && cur.ResourceVersion == att.ResourceVersion {
+		cur.ResourceVersion = newRV
+		cur.Status = next
+		a.attachments[att.ID] = cur
+	}
+	a.cacheMu.Unlock()
+	return nil
 }
 
 func (a *Agent) reconcileVolumeSnapshot(ctx context.Context, snapID string) error {

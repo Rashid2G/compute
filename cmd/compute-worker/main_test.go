@@ -58,3 +58,41 @@ func TestParseFlagsRequiresServer(t *testing.T) {
 		t.Fatal("expected error when --server is missing")
 	}
 }
+
+func TestNormalizeServerURLAndPersistentNodeID(t *testing.T) {
+	tmp := t.TempDir()
+	cfg, err := parseFlags([]string{
+		"--server", "https://cp.example.com:8443",
+		"--token", "ntk_test",
+		"--state-dir", tmp,
+	}, true)
+	if err != nil {
+		t.Fatalf("parseFlags: %v", err)
+	}
+	if cfg.ServerURL != "wss://cp.example.com:8443/api/v1/nodelink" {
+		t.Fatalf("normalized ServerURL = %q, want wss://cp.example.com:8443/api/v1/nodelink", cfg.ServerURL)
+	}
+
+	// Reject unexpected positional arguments.
+	if _, err := parseFlags([]string{"unexpected-arg", "--server", "http://127.0.0.1:8080"}, true); err == nil {
+		t.Fatal("expected parseFlags to reject unexpected positional argument")
+	}
+
+	logger := telemetry.NewLogger(telemetry.LogConfig{Level: "error"})
+	metrics := telemetry.NewComputeMetrics(telemetry.NewRegistry())
+	ag1, err := buildAgent(cfg, logger, metrics)
+	if err != nil {
+		t.Fatalf("buildAgent 1: %v", err)
+	}
+	if ag1.Config.ArtifactBaseURL != "https://cp.example.com:8443" {
+		t.Fatalf("ArtifactBaseURL = %q, want https://cp.example.com:8443", ag1.Config.ArtifactBaseURL)
+	}
+	// Second buildAgent must reload the exact same persisted node_id.
+	ag2, err := buildAgent(cfg, logger, metrics)
+	if err != nil {
+		t.Fatalf("buildAgent 2: %v", err)
+	}
+	if ag1.Config.NodeID == "" || ag1.Config.NodeID != ag2.Config.NodeID {
+		t.Fatalf("node_id not persisted across restarts: %q vs %q", ag1.Config.NodeID, ag2.Config.NodeID)
+	}
+}

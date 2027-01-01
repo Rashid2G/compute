@@ -308,3 +308,46 @@ func TestRegistryCapabilityAggregation(t *testing.T) {
 		t.Errorf("podman Hibernate err = %v, want ErrNotSupported", err)
 	}
 }
+
+func TestValidateSandboxIDRejectsWhitespace(t *testing.T) {
+	for _, bad := range []string{"", " ", " sb-1", "sb-1 ", "\tsb-1\n", "../escape", "a..b"} {
+		if err := cri.ValidateSandboxID(bad); !errors.Is(err, cri.ErrInvalidConfig) {
+			t.Errorf("ValidateSandboxID(%q) = %v, want ErrInvalidConfig", bad, err)
+		}
+	}
+	if err := cri.ValidateSandboxID("sb-valid_1.0"); err != nil {
+		t.Errorf("ValidateSandboxID(valid) = %v", err)
+	}
+}
+
+func TestConcurrentAtomicSaveHandleAndConfig(t *testing.T) {
+	stateDir := t.TempDir()
+	errCh := make(chan error, 16)
+	for i := 0; i < 8; i++ {
+		i := i
+		go func() {
+			errCh <- cri.SaveHandle(stateDir, &cri.Handle{
+				SandboxID: "sb-race",
+				Runtime:   model.RuntimeFirecracker,
+				PID:       1000 + i,
+			})
+		}()
+		go func() {
+			errCh <- cri.SaveSandboxConfig(stateDir, cri.SandboxConfig{
+				ID:       "sb-race",
+				StateDir: stateDir,
+			})
+		}()
+	}
+	for i := 0; i < 16; i++ {
+		if err := <-errCh; err != nil {
+			t.Fatalf("concurrent save failed: %v", err)
+		}
+	}
+	if _, err := cri.LoadHandle(stateDir, "sb-race"); err != nil {
+		t.Fatalf("LoadHandle after concurrent writes: %v", err)
+	}
+	if _, err := cri.LoadSandboxConfig(stateDir, "sb-race"); err != nil {
+		t.Fatalf("LoadSandboxConfig after concurrent writes: %v", err)
+	}
+}

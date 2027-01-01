@@ -48,9 +48,18 @@ if [ -z "${COMPUTE_API_TOKEN:-}" ]; then
     fi
     if [ -n "${ADMIN_PASS}" ]; then
         ADMIN_USER="${COMPUTE_ADMIN_USERNAME:-admin}"
+        if command -v jq >/dev/null 2>&1; then
+            LOGIN_PAYLOAD="$(jq -nc --arg u "${ADMIN_USER}" --arg p "${ADMIN_PASS}" '{username:$u,password:$p}')"
+        else
+            ESC_USER="${ADMIN_USER//\\/\\\\}"
+            ESC_USER="${ESC_USER//\"/\\\"}"
+            ESC_PASS="${ADMIN_PASS//\\/\\\\}"
+            ESC_PASS="${ESC_PASS//\"/\\\"}"
+            LOGIN_PAYLOAD="{\"username\":\"${ESC_USER}\",\"password\":\"${ESC_PASS}\"}"
+        fi
         LOGIN_RESP="$(curl -fsS -X POST "${BASE_URL}/api/v1/auth/login" \
             -H "Content-Type: application/json" \
-            -d "{\"username\":\"${ADMIN_USER}\",\"password\":\"${ADMIN_PASS}\"}" 2>/dev/null || true)"
+            -d "${LOGIN_PAYLOAD}" 2>/dev/null || true)"
         if [ -n "${LOGIN_RESP}" ]; then
             TOKEN="$(printf '%s' "${LOGIN_RESP}" | sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
             if [ -n "${TOKEN}" ]; then

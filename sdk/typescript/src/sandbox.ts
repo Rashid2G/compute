@@ -15,7 +15,9 @@ const SIGNAL_RE = /^[A-Za-z0-9]+$/;
 function resolveHost(host?: string): string {
   const raw = (
     host ||
-    (typeof process !== 'undefined' ? process.env.COMPUTE_HOST || process.env.COMPUTE_DAEMON : '') ||
+    (typeof process !== 'undefined'
+      ? process.env.COMPUTE_API_URL || process.env.COMPUTE_HOST || process.env.COMPUTE_DAEMON
+      : '') ||
     DEFAULT_HOST
   ).trim();
   const normalized = raw.startsWith('http://') || raw.startsWith('https://') ? raw : `http://${raw}`;
@@ -24,8 +26,13 @@ function resolveHost(host?: string): string {
 
 function resolveApiKey(apiKey?: string): string | undefined {
   return (
-    (apiKey || (typeof process !== 'undefined' ? process.env.COMPUTE_API_KEY : undefined) || '').trim() ||
-    undefined
+    (
+      apiKey ||
+      (typeof process !== 'undefined'
+        ? process.env.COMPUTE_API_TOKEN || process.env.COMPUTE_API_KEY
+        : undefined) ||
+      ''
+    ).trim() || undefined
   );
 }
 
@@ -78,9 +85,10 @@ export class Commands {
 
   async run(command: string | string[], options?: ExecOptions): Promise<ExecutionResult> {
     const cmdArray = Array.isArray(command) ? command.map(String) : ['/bin/sh', '-c', command];
+    const timeoutSec = options?.timeout && options.timeout > 0 ? options.timeout : 60;
     const payload: Record<string, unknown> = {
       command: cmdArray,
-      timeout_sec: options?.timeout ?? 60,
+      timeout_sec: timeoutSec,
     };
     if (options?.user) payload.user = options.user;
     if (options?.env) payload.env = options.env;
@@ -89,7 +97,12 @@ export class Commands {
       payload.stdin = encodeBase64(options.stdin);
     }
 
-    const res = await this.sandbox.request('POST', `/api/v1/sandboxes/${this.sandbox.id}/exec`, payload);
+    const res = await this.sandbox.request(
+      'POST',
+      `/api/v1/sandboxes/${this.sandbox.id}/exec`,
+      payload,
+      timeoutSec + 15
+    );
     const data = await res.json();
     return {
       stdout: decodeBase64ToText(data.stdout),
@@ -109,16 +122,24 @@ export class Filesystem {
     const qpath = shellQuote(path);
     const script = `mkdir -p -- "$(dirname -- ${qpath})" && base64 -d > ${qpath}`;
     const res = await this.sandbox.commands.run(script, { stdin: b64 });
-    if (res.exitCode !== 0) {
-      throw new Error(`Failed to write ${path} (exit ${res.exitCode}): ${res.stderr}`);
+    if (res.timedOut || res.exitCode !== 0) {
+      throw new Error(
+        res.timedOut
+          ? `Timed out writing ${path}: ${res.stderr}`
+          : `Failed to write ${path} (exit ${res.exitCode}): ${res.stderr}`
+      );
     }
   }
 
   async read(path: string, format: 'text' | 'base64' = 'text'): Promise<string> {
     const qpath = shellQuote(path);
     const res = await this.sandbox.commands.run(`base64 < ${qpath}`);
-    if (res.exitCode !== 0) {
-      throw new Error(`Failed to read ${path} (exit ${res.exitCode}): ${res.stderr}`);
+    if (res.timedOut || res.exitCode !== 0) {
+      throw new Error(
+        res.timedOut
+          ? `Timed out reading ${path}: ${res.stderr}`
+          : `Failed to read ${path} (exit ${res.exitCode}): ${res.stderr}`
+      );
     }
     const compact = res.stdout.replace(/\s+/g, '');
     return format === 'base64' ? compact : decodeBase64ToText(compact);
@@ -140,8 +161,12 @@ export class Filesystem {
     ].join(' ');
 
     const res = await this.sandbox.commands.run(script);
-    if (res.exitCode !== 0) {
-      throw new Error(`Failed to list ${path} (exit ${res.exitCode}): ${res.stderr}`);
+    if (res.timedOut || res.exitCode !== 0) {
+      throw new Error(
+        res.timedOut
+          ? `Timed out listing ${path}: ${res.stderr}`
+          : `Failed to list ${path} (exit ${res.exitCode}): ${res.stderr}`
+      );
     }
 
     const base = path.replace(/\/+$/, '') || '/';
@@ -166,15 +191,23 @@ export class Filesystem {
 
   async remove(path: string): Promise<void> {
     const res = await this.sandbox.commands.run(`rm -rf -- ${shellQuote(path)}`);
-    if (res.exitCode !== 0) {
-      throw new Error(`Failed to remove ${path} (exit ${res.exitCode}): ${res.stderr}`);
+    if (res.timedOut || res.exitCode !== 0) {
+      throw new Error(
+        res.timedOut
+          ? `Timed out removing ${path}: ${res.stderr}`
+          : `Failed to remove ${path} (exit ${res.exitCode}): ${res.stderr}`
+      );
     }
   }
 
   async mkdir(path: string): Promise<void> {
     const res = await this.sandbox.commands.run(`mkdir -p -- ${shellQuote(path)}`);
-    if (res.exitCode !== 0) {
-      throw new Error(`Failed to mkdir ${path} (exit ${res.exitCode}): ${res.stderr}`);
+    if (res.timedOut || res.exitCode !== 0) {
+      throw new Error(
+        res.timedOut
+          ? `Timed out creating directory ${path}: ${res.stderr}`
+          : `Failed to mkdir ${path} (exit ${res.exitCode}): ${res.stderr}`
+      );
     }
   }
 }
@@ -229,8 +262,12 @@ export class ProcessManager {
       cwd: options?.cwd,
       env: options?.env,
     });
-    if (res.exitCode !== 0) {
-      throw new Error(`Failed to start process (exit ${res.exitCode}): ${res.stderr}`);
+    if (res.timedOut || res.exitCode !== 0) {
+      throw new Error(
+        res.timedOut
+          ? `Timed out starting process: ${res.stderr}`
+          : `Failed to start process (exit ${res.exitCode}): ${res.stderr}`
+      );
     }
     const lines = res.stdout.trim().split(/\r?\n/);
     const last = lines[lines.length - 1] || '0';
@@ -243,8 +280,12 @@ export class ProcessManager {
       throw new Error(`Invalid signal: ${signal}`);
     }
     const res = await this.sandbox.commands.run(`kill -s ${sig} ${Math.trunc(pid)}`);
-    if (res.exitCode !== 0) {
-      throw new Error(`Failed to kill process ${pid} (exit ${res.exitCode}): ${res.stderr}`);
+    if (res.timedOut || res.exitCode !== 0) {
+      throw new Error(
+        res.timedOut
+          ? `Timed out killing process ${pid}: ${res.stderr}`
+          : `Failed to kill process ${pid} (exit ${res.exitCode}): ${res.stderr}`
+      );
     }
   }
 }
@@ -462,7 +503,7 @@ export class Sandbox {
     await this.request('DELETE', `/api/v1/sandboxes/${this.id}`);
   }
 
-  async request(method: string, path: string, body?: any): Promise<Response> {
+  async request(method: string, path: string, body?: any, timeoutSec?: number): Promise<Response> {
     const headers: Record<string, string> = {};
     if (this.apiKey) {
       headers['Authorization'] = `Bearer ${this.apiKey}`;
@@ -472,9 +513,13 @@ export class Sandbox {
       headers['Content-Type'] = 'application/json';
     }
 
+    const effectiveTimeout = timeoutSec !== undefined ? timeoutSec : this.timeout;
     const signal =
-      this.timeout && this.timeout > 0 && typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
-        ? AbortSignal.timeout(this.timeout * 1000)
+      effectiveTimeout &&
+      effectiveTimeout > 0 &&
+      typeof AbortSignal !== 'undefined' &&
+      typeof AbortSignal.timeout === 'function'
+        ? AbortSignal.timeout(effectiveTimeout * 1000)
         : undefined;
 
     const res = await fetch(`${this.host}${path}`, {

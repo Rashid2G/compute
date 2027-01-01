@@ -138,6 +138,7 @@ func TestProxyWatchDynamicRoutingAuthAndWebSocket(t *testing.T) {
 			PathPrefix: "/",
 			TargetPort: 8080,
 		},
+		Status: model.IngressRouteStatus{Phase: "Active"},
 	}
 	if err := st.Create(ctx, model.KindIngressRoute, route); err != nil {
 		t.Fatalf("create route: %v", err)
@@ -182,6 +183,7 @@ func TestProxyWatchDynamicRoutingAuthAndWebSocket(t *testing.T) {
 			TargetPort: 9090,
 			AuthMode:   "token",
 		},
+		Status: model.IngressRouteStatus{Phase: "Active"},
 	}
 	if err := st.Create(ctx, model.KindIngressRoute, apiRoute); err != nil {
 		t.Fatalf("create api route: %v", err)
@@ -499,5 +501,285 @@ func TestTailscaleManagerSyncEnableIdempotentDisableAndConflict(t *testing.T) {
 	var raw map[string]any
 	if err := json.Unmarshal([]byte(runner.serveJSON), &raw); err != nil {
 		t.Fatalf("unmarshal serveJSON: %v", err)
+	}
+
+	// Non-root handler conflict on port 443 must also be detected.
+	runner.serveJSON = `{"Web":{"box.tail.ts.net:443":{"Handlers":{"/app":{"Proxy":"http://127.0.0.1:7777"}}}}}`
+	_, err = mgr.Sync(ctx, []model.IngressRoute{route})
+	if !errors.Is(err, ErrTailscalePortConflict) {
+		t.Fatalf("expected ErrTailscalePortConflict for /app handler, got %v", err)
+	}
+
+	// Malformed listen address must return an error instead of falling back to 18080.
+	if _, err := LocalTargetFromListenAddr("not-a-host-port", false); err == nil {
+		t.Fatal("expected error for malformed listenAddr")
+	}
+
+	// Concurrent Sync() calls under -race must be synchronized safely.
+	runner.serveJSON = `{}`
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = mgr.Sync(ctx, []model.IngressRoute{route})
+		}()
+	}
+	wg.Wait()
+}
+
+func TestProxySecurityHardening(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var lastHeaders http.Header
+	var hdrMu sync.Mutex
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hdrMu.Lock()
+		lastHeaders = r.Header.Clone()
+		hdrMu.Unlock()
+		if r.URL.Path == "/ws-deny" {
+			// Upstream refuses WebSocket upgrade with 403 (non-101).
+			http.Error(w, "upgrade denied", http.StatusForbidden)
+			return
+		}
+		_, _ = fmt.Fprintf(w, "ok:%s", r.URL.Path)
+	}))
+	defer backend.Close()
+
+	proxy := NewProxy(ProxyConfig{
+		Store: st,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, strings.TrimPrefix(backend.URL, "http://"))
+		},
+	})
+	if err := proxy.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	edge := httptest.NewServer(proxy)
+	defer edge.Close()
+
+	sbxA := &model.Sandbox{
+		ObjectMeta: model.ObjectMeta{Name: "sbx-a", TenantID: "tnt_a"},
+		Spec:       model.SandboxSpec{Runtime: model.RuntimeFirecracker},
+		Status:     model.SandboxStatus{Endpoints: model.SandboxEndpoints{OverlayIP: "10.10.0.10"}},
+	}
+	if err := st.Create(ctx, model.KindSandbox, sbxA); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Pending / Invalid / cross-tenant routes must NOT resolve.
+	for _, r := range []*model.IngressRoute{
+		{ObjectMeta: model.ObjectMeta{Name: "r-pending", TenantID: "tnt_a"}, Spec: model.IngressRouteSpec{SandboxID: sbxA.ID, Hostname: "pending.test", TargetPort: 8080}, Status: model.IngressRouteStatus{Phase: "Pending"}},
+		{ObjectMeta: model.ObjectMeta{Name: "r-invalid", TenantID: "tnt_a"}, Spec: model.IngressRouteSpec{SandboxID: sbxA.ID, Hostname: "invalid.test", TargetPort: 8080}, Status: model.IngressRouteStatus{Phase: "Invalid"}},
+		{ObjectMeta: model.ObjectMeta{Name: "r-xtenant", TenantID: "tnt_b"}, Spec: model.IngressRouteSpec{SandboxID: sbxA.ID, Hostname: "xtenant.test", TargetPort: 8080}, Status: model.IngressRouteStatus{Phase: "Active"}},
+	} {
+		if err := st.Create(ctx, model.KindIngressRoute, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 2. Active routes: /api (token auth), / (no auth), /unknown-auth (unsupported auth_mode).
+	apiRoute := &model.IngressRoute{
+		ObjectMeta: model.ObjectMeta{Name: "r-api", TenantID: "tnt_a", Annotations: map[string]string{AnnotationServeToken: "topsecret"}},
+		Spec:       model.IngressRouteSpec{SandboxID: sbxA.ID, Hostname: "sec.test", PathPrefix: "/api", TargetPort: 8080, AuthMode: "token"},
+		Status:     model.IngressRouteStatus{Phase: "Active"},
+	}
+	rootRoute := &model.IngressRoute{
+		ObjectMeta: model.ObjectMeta{Name: "r-root", TenantID: "tnt_a"},
+		Spec:       model.IngressRouteSpec{SandboxID: sbxA.ID, Hostname: "sec.test", PathPrefix: "/", TargetPort: 8080},
+		Status:     model.IngressRouteStatus{Phase: "Active"},
+	}
+	badAuthRoute := &model.IngressRoute{
+		ObjectMeta: model.ObjectMeta{Name: "r-badauth", TenantID: "tnt_a"},
+		Spec:       model.IngressRouteSpec{SandboxID: sbxA.ID, Hostname: "badauth.test", PathPrefix: "/", TargetPort: 8080, AuthMode: "kerberos"},
+		Status:     model.IngressRouteStatus{Phase: "Active"},
+	}
+	for _, r := range []*model.IngressRoute{apiRoute, rootRoute, badAuthRoute} {
+		if err := st.Create(ctx, model.KindIngressRoute, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	waitUntil(t, 2*time.Second, func() bool {
+		_, _, ok := proxy.Resolve("badauth.test", "/")
+		return ok
+	}, "active routes loaded")
+
+	if _, _, ok := proxy.Resolve("pending.test", "/"); ok {
+		t.Fatal("Pending route must not resolve")
+	}
+	if _, _, ok := proxy.Resolve("invalid.test", "/"); ok {
+		t.Fatal("Invalid route must not resolve")
+	}
+	if _, _, ok := proxy.Resolve("xtenant.test", "/"); ok {
+		t.Fatal("cross-tenant route must not resolve")
+	}
+
+	// Segment boundary: /api-public must match rootRoute ("/"), NOT apiRoute ("/api").
+	matched, _, ok := proxy.Resolve("sec.test", "/api-public")
+	if !ok || matched.ID != rootRoute.ID {
+		t.Fatalf("expected /api-public to match root route, got %q (ok=%v)", matched.ID, ok)
+	}
+	// Path traversal / double slash must normalize to /api/v1 and hit apiRoute (enforcing token auth).
+	for _, sneaky := range []string{"//api/v1", "/x/../api/v1"} {
+		matched, _, ok := proxy.Resolve("sec.test", sneaky)
+		if !ok || matched.ID != apiRoute.ID {
+			t.Fatalf("expected %q to match apiRoute, got %q (ok=%v)", sneaky, matched.ID, ok)
+		}
+	}
+
+	// Unrecognized AuthMode fails closed with 403.
+	req, _ := http.NewRequest(http.MethodGet, edge.URL+"/", nil)
+	req.Host = "badauth.test"
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on unknown auth_mode, got %d", resp.StatusCode)
+	}
+
+	// Spoofed X-Forwarded-* and X-Compute-Serve-Token must be stripped before reaching upstream.
+	req, _ = http.NewRequest(http.MethodGet, edge.URL+"/api/hello", nil)
+	req.Host = "sec.test"
+	req.Header.Set(HeaderServeToken, "topsecret")
+	req.Header.Set("X-Forwarded-For", "1.2.3.4")
+	req.Header.Set("X-Forwarded-Proto", "https")
+	req.Header.Set("X-Real-IP", "5.6.7.8")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 with valid serve token, got %d", resp.StatusCode)
+	}
+	hdrMu.Lock()
+	if got := lastHeaders.Get(HeaderServeToken); got != "" {
+		t.Errorf("X-Compute-Serve-Token leaked upstream: %q", got)
+	}
+	if got := lastHeaders.Get("X-Forwarded-Proto"); got != "http" {
+		t.Errorf("spoofed X-Forwarded-Proto not overwritten: got %q want http", got)
+	}
+	if got := lastHeaders.Get("X-Real-IP"); got != "" {
+		t.Errorf("spoofed X-Real-IP not stripped: got %q", got)
+	}
+	if strings.Contains(lastHeaders.Get("X-Forwarded-For"), "1.2.3.4") {
+		t.Errorf("spoofed X-Forwarded-For preserved: %q", lastHeaders.Get("X-Forwarded-For"))
+	}
+	hdrMu.Unlock()
+
+	// WebSocket upgrade rejected with 403 by upstream must return 403 (NOT hijack into a raw tunnel).
+	wsReq, _ := http.NewRequest(http.MethodGet, edge.URL+"/ws-deny", nil)
+	wsReq.Host = "sec.test"
+	wsReq.Header.Set("Upgrade", "websocket")
+	wsReq.Header.Set("Connection", "Upgrade")
+	wsResp, err := http.DefaultClient.Do(wsReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = wsResp.Body.Close()
+	if wsResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 relayed for non-101 websocket upstream, got %d", wsResp.StatusCode)
+	}
+}
+
+func TestEdgeDNSSecurityProtocolAndShutdownRace(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dnsSrv := NewEdgeDNS(EdgeDNSConfig{
+		Store:       st,
+		BaseDomains: []string{"compute.local"},
+		IngressIP:   net.ParseIP("192.0.2.10"),
+	})
+	if err := dnsSrv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	sbxA := &model.Sandbox{
+		ObjectMeta: model.ObjectMeta{Name: "app", TenantID: "tnt-a"},
+		Spec:       model.SandboxSpec{Runtime: model.RuntimeFirecracker},
+		Status:     model.SandboxStatus{Endpoints: model.SandboxEndpoints{OverlayIP: "10.20.0.11"}},
+	}
+	if err := st.Create(ctx, model.KindSandbox, sbxA); err != nil {
+		t.Fatal(err)
+	}
+	// Inactive and cross-tenant routes must be ignored by EdgeDNS.
+	for _, r := range []*model.IngressRoute{
+		{ObjectMeta: model.ObjectMeta{Name: "r-pending", TenantID: "tnt-a"}, Spec: model.IngressRouteSpec{SandboxID: sbxA.ID, Hostname: "pend.compute.local", TargetPort: 80}, Status: model.IngressRouteStatus{Phase: "Pending"}},
+		{ObjectMeta: model.ObjectMeta{Name: "r-xtenant", TenantID: "tnt-b"}, Spec: model.IngressRouteSpec{SandboxID: sbxA.ID, Hostname: "hijack.compute.local", TargetPort: 80}, Status: model.IngressRouteStatus{Phase: "Active"}},
+	} {
+		if err := st.Create(ctx, model.KindIngressRoute, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	waitUntil(t, 2*time.Second, func() bool {
+		ips, ok := dnsSrv.ResolveA("app.tnt-a.compute.local")
+		return ok && len(ips) == 1 && ips[0].String() == "10.20.0.11"
+	}, "sbxA visible")
+
+	if _, ok := dnsSrv.ResolveA("pend.compute.local"); ok {
+		t.Fatal("Pending route must not resolve in EdgeDNS")
+	}
+	if _, ok := dnsSrv.ResolveA("hijack.compute.local"); ok {
+		t.Fatal("cross-tenant route must not resolve in EdgeDNS")
+	}
+	if _, ok := SplitZoneLabels(".compute.local", "compute.local"); ok {
+		t.Fatal("leading empty label .compute.local must not match zone")
+	}
+
+	udpConn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = dnsSrv.ServeUDP(udpConn) }()
+	defer dnsSrv.Shutdown()
+
+	// Out-of-zone TXT query must return REFUSED (not NOERROR).
+	refused := queryUDP(t, udpConn.LocalAddr().String(), "outside.example.com.", dnsmessage.TypeTXT)
+	if refused.RCode != dnsmessage.RCodeRefused {
+		t.Fatalf("out-of-zone TXT expected REFUSED, got %v", refused.RCode)
+	}
+
+	// In-zone nonexistent query must return authoritative NXDOMAIN (AA=true).
+	nx := queryUDP(t, udpConn.LocalAddr().String(), "NoSuCh.tnt-a.compute.local.", dnsmessage.TypeA)
+	if nx.RCode != dnsmessage.RCodeNameError || !nx.Header.Authoritative {
+		t.Fatalf("expected authoritative NXDOMAIN, got rcode=%v aa=%v", nx.RCode, nx.Header.Authoritative)
+	}
+	// 0x20 case preservation in question name.
+	if nx.Questions[0].Name.String() != "NoSuCh.tnt-a.compute.local." {
+		t.Fatalf("question name case not preserved: got %q", nx.Questions[0].Name.String())
+	}
+
+	// Shutdown-before-ServeUDP/ServeTCP race must return cleanly without hanging.
+	dns2 := NewEdgeDNS(EdgeDNSConfig{Store: st, BaseDomains: []string{"compute.local"}})
+	dns2.Shutdown()
+	c2, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dns2.ServeUDP(c2); err != nil {
+		t.Fatalf("ServeUDP after Shutdown returned error: %v", err)
+	}
+	l2, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dns2.ServeTCP(l2); err != nil {
+		t.Fatalf("ServeTCP after Shutdown returned error: %v", err)
 	}
 }

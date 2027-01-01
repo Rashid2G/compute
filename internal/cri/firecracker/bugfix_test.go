@@ -3,9 +3,15 @@ package firecracker
 import (
 	"bytes"
 	"context"
+	"errors"
+	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Rashid2G/compute/internal/agent"
 	"github.com/Rashid2G/compute/internal/cri"
@@ -120,5 +126,195 @@ func TestCreateReusesPreStagedRootfs(t *testing.T) {
 	}
 	if savedCfg.RootfsPath != stagedPath {
 		t.Fatalf("saved RootfsPath = %q, want %q", savedCfg.RootfsPath, stagedPath)
+	}
+}
+
+type eofThenCaptureStream struct {
+	stdin  *bytes.Reader
+	mu     sync.Mutex
+	stdout bytes.Buffer
+}
+
+func (s *eofThenCaptureStream) Read(p []byte) (int, error) {
+	return s.stdin.Read(p)
+}
+func (s *eofThenCaptureStream) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stdout.Write(p)
+}
+func (s *eofThenCaptureStream) Close() error { return nil }
+func (s *eofThenCaptureStream) Output() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stdout.String()
+}
+
+type pipeAgentDialer struct {
+	srv *agent.Server
+}
+
+func (p pipeAgentDialer) Dial(_ context.Context) (net.Conn, error) {
+	c, s := net.Pipe()
+	go p.srv.HandleConn(s)
+	return c, nil
+}
+
+func TestBridgeBinarySessionDrainsStdoutAfterStdinEOF(t *testing.T) {
+	// P0 #1: Half-closing stdin (io.EOF) must NOT abort the session before the
+	// guest flushes stdout and sends BinFrameExit.
+	srv := agent.NewServer()
+	agClient := agent.NewClientWithDialer(pipeAgentDialer{srv: srv})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Command sleeps briefly after reading stdin EOF before writing stdout.
+	sess, err := agClient.StartBinaryStreamSession(ctx, agent.Request{
+		Cmd: []string{"sh", "-c", "cat >/dev/null; sleep 0.1; printf 'drained-after-eof'"},
+	})
+	if err != nil {
+		t.Fatalf("StartBinaryStreamSession: %v", err)
+	}
+	defer sess.Close()
+
+	stream := &eofThenCaptureStream{stdin: bytes.NewReader([]byte("input"))}
+	if err := bridgeBinarySession(ctx, sess, stream); err != nil {
+		t.Fatalf("bridgeBinarySession: %v", err)
+	}
+	if got := stream.Output(); got != "drained-after-eof" {
+		t.Fatalf("stdout = %q, want %q", got, "drained-after-eof")
+	}
+}
+
+type hibernateFailAPI struct {
+	fakeAPIClient
+	resumeCalled atomic.Bool
+	resumeCtxErr error
+}
+
+func (h *hibernateFailAPI) CreateSnapshot(context.Context, string, string) error {
+	return errors.New("disk full")
+}
+func (h *hibernateFailAPI) Resume(ctx context.Context) error {
+	h.resumeCalled.Store(true)
+	h.resumeCtxErr = ctx.Err()
+	return ctx.Err()
+}
+
+func TestDuplicateCreateStartAndHibernateRollback(t *testing.T) {
+	stateDir := t.TempDir()
+	kernel := filepath.Join(stateDir, "vmlinux")
+	rootfs := filepath.Join(stateDir, "base.ext4")
+	_ = os.WriteFile(kernel, []byte("\x7fELFkernel"), 0o644)
+	_ = os.WriteFile(rootfs, []byte("base-rootfs"), 0o644)
+
+	api := &hibernateFailAPI{}
+	var alive atomic.Bool
+	drv := NewDriver(Config{
+		StateDir:         stateDir,
+		DisableAgentWait: true,
+		APIClientFactory: func(string) APIClient { return api },
+		LaunchProcess: func(string, string, string, string) (*exec.Cmd, error) {
+			alive.Store(true)
+			return &exec.Cmd{}, nil
+		},
+		WaitForSocket: func(string, time.Duration) error { return nil },
+		ProcessAlive:  func(int) bool { return alive.Load() },
+	})
+
+	ctx := context.Background()
+	// Mismatched cfg.StateDir must be rejected.
+	if _, err := drv.Create(ctx, cri.SandboxConfig{
+		ID:         "sb-bad-dir",
+		StateDir:   t.TempDir(),
+		KernelPath: kernel,
+		RootfsPath: rootfs,
+	}); !errors.Is(err, cri.ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig for mismatched StateDir, got %v", err)
+	}
+
+	if _, err := drv.Create(ctx, cri.SandboxConfig{
+		ID:         "sb-dup-fc",
+		KernelPath: kernel,
+		RootfsPath: rootfs,
+	}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	// Duplicate Create must return ErrAlreadyExists.
+	if _, err := drv.Create(ctx, cri.SandboxConfig{
+		ID:         "sb-dup-fc",
+		KernelPath: kernel,
+		RootfsPath: rootfs,
+	}); !errors.Is(err, cri.ErrAlreadyExists) {
+		t.Fatalf("duplicate Create err = %v, want ErrAlreadyExists", err)
+	}
+
+	// Start uses relative rootfs/vsock paths inside sbDir.
+	if err := drv.Start(ctx, "sb-dup-fc"); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if len(api.drives) == 0 || api.drives[0].PathOnHost != "rootfs.ext4" {
+		t.Fatalf("expected relative rootfs path 'rootfs.ext4', got %+v", api.drives)
+	}
+	if api.vsock.UdsPath != "vsock.sock" {
+		t.Fatalf("expected relative vsock path 'vsock.sock', got %q", api.vsock.UdsPath)
+	}
+
+	// Mark handle with live PID and verify double-Start is rejected.
+	h, _ := cri.LoadHandle(stateDir, "sb-dup-fc")
+	h.PID = 424242
+	_ = cri.SaveHandle(stateDir, h)
+	if err := drv.Start(ctx, "sb-dup-fc"); !errors.Is(err, cri.ErrAlreadyExists) {
+		t.Fatalf("double Start err = %v, want ErrAlreadyExists", err)
+	}
+
+	// Hibernate failure with cancelled ctx must still resume using a fresh context.
+	snapDir := filepath.Join(stateDir, "snap-fail")
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := drv.Hibernate(cancelledCtx, "sb-dup-fc", snapDir); err == nil {
+		t.Fatalf("expected Hibernate error on CreateSnapshot failure")
+	}
+	if !api.resumeCalled.Load() {
+		t.Fatalf("expected rollback Resume to be called")
+	}
+	if api.resumeCtxErr != nil {
+		t.Fatalf("rollback Resume received expired ctx: %v", api.resumeCtxErr)
+	}
+	if _, err := os.Stat(filepath.Join(snapDir, "vm.snap")); !os.IsNotExist(err) {
+		t.Fatalf("expected partial vm.snap cleaned up")
+	}
+}
+
+type clockSyncAgent struct {
+	fakeAgentClient
+	clockSynced atomic.Bool
+}
+
+func (c *clockSyncAgent) ClockSync(context.Context, int64) error {
+	c.clockSynced.Store(true)
+	return nil
+}
+
+func TestRestoreCallsClockSync(t *testing.T) {
+	stateDir := t.TempDir()
+	snapDir := filepath.Join(stateDir, "snap")
+	_ = os.MkdirAll(snapDir, 0o755)
+	ag := &clockSyncAgent{}
+	drv := NewDriver(Config{
+		StateDir:           stateDir,
+		AgentReadyTimeout:  time.Second,
+		APIClientFactory:   func(string) APIClient { return &fakeAPIClient{} },
+		AgentClientFactory: func(string, int) AgentClient { return ag },
+		LaunchProcess:      func(string, string, string, string) (*exec.Cmd, error) { return &exec.Cmd{}, nil },
+		WaitForSocket:      func(string, time.Duration) error { return nil },
+	})
+	if _, err := drv.Restore(context.Background(), cri.SandboxConfig{ID: "sb-restore-cs"}, snapDir); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	if !ag.clockSynced.Load() {
+		t.Fatalf("expected Restore to invoke ClockSync after agent readiness")
 	}
 }

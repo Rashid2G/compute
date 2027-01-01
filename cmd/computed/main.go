@@ -31,6 +31,7 @@ import (
 	"github.com/Rashid2G/compute/internal/cni"
 	"github.com/Rashid2G/compute/internal/config"
 	"github.com/Rashid2G/compute/internal/controller"
+	ctrlartifact "github.com/Rashid2G/compute/internal/controller/artifact"
 	"github.com/Rashid2G/compute/internal/controller/job"
 	"github.com/Rashid2G/compute/internal/controller/migration"
 	"github.com/Rashid2G/compute/internal/cri"
@@ -191,8 +192,19 @@ func run(ctx context.Context, cfg config.ControlPlaneConfig, onReady func(addr s
 
 	jwtSecret := []byte(cfg.JWTSecret)
 	if len(jwtSecret) == 0 {
-		jwtSecret = []byte(randomHex(32))
-		logger.Warn("COMPUTE_JWT_SECRET not set; using ephemeral in-memory signing key")
+		secretPath := filepath.Join(cfg.DataDir, "jwt.secret")
+		if raw, err := os.ReadFile(secretPath); err == nil && strings.TrimSpace(string(raw)) != "" {
+			jwtSecret = []byte(strings.TrimSpace(string(raw)))
+		} else {
+			gen := randomHex(32)
+			jwtSecret = []byte(gen)
+			if err := os.WriteFile(secretPath, []byte(gen+"\n"), 0o600); err != nil {
+				logger.Warn("COMPUTE_JWT_SECRET not set and failed to persist generated key; using ephemeral in-memory key",
+					slog.String("path", secretPath), slog.String("error", err.Error()))
+			} else {
+				logger.Info("COMPUTE_JWT_SECRET not set; persisted generated signing key", slog.String("path", secretPath))
+			}
+		}
 	}
 	tokenTTL, err := cfg.ParsedTokenTTL()
 	if err != nil {
@@ -218,6 +230,11 @@ func run(ctx context.Context, cfg config.ControlPlaneConfig, onReady func(addr s
 	})
 
 	ctrlMgr := controller.NewManager(st, metrics, logger, controller.ManagerOptions{
+		Artifact: ctrlartifact.Options{
+			OnDelete: func(ctx context.Context, art *model.Artifact) error {
+				return artSvc.DeleteUnreferencedChunks(ctx, art)
+			},
+		},
 		Job: job.Options{
 			ExecFunc: func(ctx context.Context, nodeID, sandboxID string, cmd []string, env map[string]string, timeout time.Duration) (int, []byte, []byte, error) {
 				execCtx := ctx
@@ -237,12 +254,21 @@ func run(ctx context.Context, cfg config.ControlPlaneConfig, onReady func(addr s
 				}
 				defer func() { _ = stream.Close() }()
 
+				// Ensure execCtx cancellation/timeout unblocks ReadFrame promptly.
+				stopCancel := context.AfterFunc(execCtx, func() {
+					_ = stream.Close()
+				})
+				defer stopCancel()
+
 				_ = nodelink.WriteFrame(stream, nodelink.FrameStdin, nil)
 
 				var stdout, stderr []byte
 				for {
 					typ, payload, err := nodelink.ReadFrame(stream)
 					if err != nil {
+						if execCtx.Err() != nil {
+							return 1, stdout, stderr, execCtx.Err()
+						}
 						if errors.Is(err, io.EOF) {
 							return 0, stdout, stderr, nil
 						}
@@ -267,9 +293,15 @@ func run(ctx context.Context, cfg config.ControlPlaneConfig, onReady func(addr s
 		},
 		Migration: migration.Options{
 			TransferFunc: func(ctx context.Context, mig *model.Migration, sbx *model.Sandbox) (int64, error) {
+				if sbx == nil || sbx.Binding == nil || sbx.Binding.NodeID == "" {
+					return 0, errors.New("migration source sandbox is not bound to a node")
+				}
 				targetNodeID := mig.Status.TargetNodeID
 				if targetNodeID == "" {
 					targetNodeID = mig.Spec.TargetNodeID
+				}
+				if targetNodeID == "" || targetNodeID == sbx.Binding.NodeID {
+					return 0, fmt.Errorf("invalid migration target node %q (source %q)", targetNodeID, sbx.Binding.NodeID)
 				}
 				srcStream, err := hub.OpenDiskTransfer(ctx, sbx.Binding.NodeID, nodelink.StreamHeader{
 					Type:        nodelink.StreamDiskTransfer,
@@ -286,14 +318,12 @@ func run(ctx context.Context, cfg config.ControlPlaneConfig, onReady func(addr s
 					return 0, fmt.Errorf("request disk pull from %s: %w", sbx.Binding.NodeID, err)
 				}
 
-				// Peek initial bytes: 0-byte clean EOF indicates an OCI/container sandbox with no rootfs.ext4.
-				firstBuf := make([]byte, 32*1024)
-				nFirst, readErr := srcStream.Read(firstBuf)
-				if nFirst == 0 && errors.Is(readErr, io.EOF) {
-					return 0, nil
+				pullStatus, err := nodeagent.ReadDiskTransferPullStatus(srcStream)
+				if err != nil {
+					return 0, fmt.Errorf("disk pull from %s: %w", sbx.Binding.NodeID, err)
 				}
-				if readErr != nil && !errors.Is(readErr, io.EOF) {
-					return 0, fmt.Errorf("read disk stream from %s: %w", sbx.Binding.NodeID, readErr)
+				if pullStatus == nodeagent.DiskTransferPullStatusNoDisk {
+					return 0, nil
 				}
 
 				dstStream, err := hub.OpenDiskTransfer(ctx, targetNodeID, nodelink.StreamHeader{
@@ -309,16 +339,9 @@ func run(ctx context.Context, cfg config.ControlPlaneConfig, onReady func(addr s
 				if _, err := dstStream.Write([]byte{nodeagent.DiskTransferModePush}); err != nil {
 					return 0, fmt.Errorf("write disk push mode to %s: %w", targetNodeID, err)
 				}
-				if _, err := dstStream.Write(firstBuf[:nFirst]); err != nil {
-					return 0, fmt.Errorf("relay disk preamble to %s: %w", targetNodeID, err)
-				}
-				total := int64(nFirst)
-				if !errors.Is(readErr, io.EOF) {
-					copied, err := io.Copy(dstStream, srcStream)
-					total += copied
-					if err != nil {
-						return total, fmt.Errorf("relay disk stream to %s: %w", targetNodeID, err)
-					}
+				total, err := io.Copy(dstStream, srcStream)
+				if err != nil {
+					return total, fmt.Errorf("relay disk stream to %s: %w", targetNodeID, err)
 				}
 				if err := nodeagent.ReadDiskTransferAck(dstStream); err != nil {
 					return total, fmt.Errorf("target %s disk transfer ack: %w", targetNodeID, err)
@@ -346,6 +369,24 @@ func run(ctx context.Context, cfg config.ControlPlaneConfig, onReady func(addr s
 					return fmt.Errorf("source %s cleanup ack: %w", mig.Status.SourceNodeID, err)
 				}
 				return nil
+			},
+			RollbackClaimFunc: func(ctx context.Context, mig *model.Migration) error {
+				if mig == nil {
+					return nil
+				}
+				// Best-effort cleanup of any staged disk on the target node if it differs from source.
+				if mig.Status.TargetNodeID != "" && mig.Status.TargetNodeID != mig.Status.SourceNodeID && mig.Spec.SandboxID != "" {
+					if stream, err := hub.OpenDiskTransfer(ctx, mig.Status.TargetNodeID, nodelink.StreamHeader{
+						Type:        nodelink.StreamDiskTransfer,
+						SandboxID:   mig.Spec.SandboxID,
+						MigrationID: mig.ID,
+					}); err == nil {
+						_, _ = stream.Write([]byte{nodeagent.DiskTransferModeCleanup})
+						_ = nodeagent.ReadDiskTransferAck(stream)
+						_ = stream.Close()
+					}
+				}
+				return sched.Ledger().SyncNodeAllocatedStatus(ctx)
 			},
 		},
 	})
@@ -399,12 +440,25 @@ func run(ctx context.Context, cfg config.ControlPlaneConfig, onReady func(addr s
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", cfg.ListenAddr, err)
 	}
+	lnClosed := false
+	defer func() {
+		if !lnClosed {
+			_ = ln.Close()
+		}
+	}()
 	httpSrv := &http.Server{
 		Handler:           apiSrv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	g, gctx := errgroup.WithContext(ctx)
+	// Auto-derive ArtifactBaseURL for the embedded all-in-one nodeagent when unset.
+	if strings.TrimSpace(cfg.Node.ArtifactBaseURL) == "" {
+		cfg.Node.ArtifactBaseURL = deriveLocalArtifactBaseURL(ln.Addr().String(), cfg.TLSCertFile != "" && cfg.TLSKeyFile != "")
+	}
+
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+	g, gctx := errgroup.WithContext(runCtx)
 
 	g.Go(func() error { return sched.Run(gctx) })
 	g.Go(func() error { return ctrlMgr.Run(gctx) })
@@ -417,6 +471,8 @@ func run(ctx context.Context, cfg config.ControlPlaneConfig, onReady func(addr s
 			Logger:      logger,
 		})
 		if err := edgeDNS.Start(gctx); err != nil {
+			cancelRun()
+			_ = g.Wait()
 			return fmt.Errorf("start edge DNS: %w", err)
 		}
 		g.Go(func() error {
@@ -463,12 +519,16 @@ func run(ctx context.Context, cfg config.ControlPlaneConfig, onReady func(addr s
 		if err := hub.AttachInProcess(gctx, localNodeID, hubConn); err != nil {
 			_ = hubConn.Close()
 			_ = nodeConn.Close()
+			cancelRun()
+			_ = g.Wait()
 			return fmt.Errorf("attach in-process node: %w", err)
 		}
 		agent, err := buildEmbeddedNodeAgent(cfg, localNodeID, nodeConn, logger, metrics)
 		if err != nil {
 			_ = hubConn.Close()
 			_ = nodeConn.Close()
+			cancelRun()
+			_ = g.Wait()
 			return fmt.Errorf("build embedded nodeagent: %w", err)
 		}
 		logger.Info("all-in-one mode: embedded nodeagent attached via PipeTransport",
@@ -499,8 +559,12 @@ func run(ctx context.Context, cfg config.ControlPlaneConfig, onReady func(addr s
 	})
 	g.Go(func() error {
 		<-gctx.Done()
+		// Close hub sessions first so WebSocket HTTP handlers unblock promptly
+		// before httpSrv.Shutdown drains connections.
+		_ = hub.Close()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
+		lnClosed = true
 		if err := httpSrv.Shutdown(shutCtx); err != nil {
 			_ = httpSrv.Close()
 			if !errors.Is(err, context.DeadlineExceeded) {
@@ -511,6 +575,21 @@ func run(ctx context.Context, cfg config.ControlPlaneConfig, onReady func(addr s
 	})
 
 	return g.Wait()
+}
+
+func deriveLocalArtifactBaseURL(listenAddr string, useTLS bool) string {
+	host, port, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		return ""
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	scheme := "http"
+	if useTLS {
+		scheme = "https"
+	}
+	return fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(host, port))
 }
 
 func buildEmbeddedNodeAgent(cfg config.ControlPlaneConfig, nodeID string, conn net.Conn, logger *slog.Logger, metrics *telemetry.ComputeMetrics) (*nodeagent.Agent, error) {
@@ -600,7 +679,7 @@ func lookupSandboxByIP(ctx context.Context, st *store.Store, ip string) (string,
 		return "", "", err
 	}
 	for _, s := range items {
-		if strings.TrimSpace(s.Status.Endpoints.OverlayIP) == ip && s.Binding.NodeID != "" {
+		if s.Binding != nil && strings.TrimSpace(s.Status.Endpoints.OverlayIP) == ip && s.Binding.NodeID != "" {
 			return s.Binding.NodeID, s.ID, nil
 		}
 	}

@@ -38,6 +38,7 @@ const (
 	FinalizerVolumeInUse     = "compute.io/volume-in-use"
 	FinalizerStorageCleanup  = "compute.io/storage-cleanup"
 	FinalizerMigrationSource = "compute.io/migration-source"
+	FinalizerArtifactCleanup = "compute.io/artifact-cleanup"
 )
 
 // ObjectMeta holds metadata common to every first-class Compute object.
@@ -129,8 +130,21 @@ func (r ResourceVector) Sub(other ResourceVector) ResourceVector {
 	}
 }
 
-// FitsIn reports whether every component of r is less than or equal to avail.
+// HasNegative reports whether any component of r is negative.
+func (r ResourceVector) HasNegative() bool {
+	return r.MilliVCPU < 0 ||
+		r.MemoryMB < 0 ||
+		r.DiskMB < 0 ||
+		r.IOPS < 0 ||
+		r.NetMbps < 0 ||
+		r.GPUs < 0
+}
+
+// FitsIn reports whether every component of r is non-negative and less than or equal to avail.
 func (r ResourceVector) FitsIn(avail ResourceVector) bool {
+	if r.HasNegative() || avail.HasNegative() {
+		return false
+	}
 	return r.MilliVCPU <= avail.MilliVCPU &&
 		r.MemoryMB <= avail.MemoryMB &&
 		r.DiskMB <= avail.DiskMB &&
@@ -193,7 +207,7 @@ type Condition struct {
 // LastTransitionTime is updated only when the condition is new or its Status changes.
 // It returns true if the condition list was modified.
 func SetCondition(conds *[]Condition, c Condition) bool {
-	if conds == nil {
+	if conds == nil || strings.TrimSpace(c.Type) == "" {
 		return false
 	}
 	now := c.LastTransitionTime
@@ -233,6 +247,7 @@ const (
 	WatchEventModified WatchEventType = "MODIFIED"
 	WatchEventDeleted  WatchEventType = "DELETED"
 	WatchEventBookmark WatchEventType = "BOOKMARK"
+	WatchEventClosed   WatchEventType = "CLOSED"
 )
 
 // WatchEvent represents a single versioned state transition for an object.

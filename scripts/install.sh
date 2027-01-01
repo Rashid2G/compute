@@ -1437,6 +1437,7 @@ configure_control_plane() {
         EFFECTIVE_ADMIN_PASSWORD="admin"
     fi
 
+    write_env_var_atomic "${COMPUTE_ENV_FILE}" "COMPUTE_ADMIN_USERNAME" "${ADMIN_USERNAME}"
     write_env_var_atomic "${COMPUTE_ENV_FILE}" "COMPUTE_ADMIN_PASSWORD" "${EFFECTIVE_ADMIN_PASSWORD}"
 
     local existing_jwt=""
@@ -1909,8 +1910,8 @@ else
             echo "  Start service:"
             echo "    sudo systemctl start computed"
         else
-            echo "  Start daemon manually (loads ${COMPUTE_ENV_FILE} without shell eval):"
-            echo "    sudo ${BIN_DIR}/computed --config ${DAEMON_CONFIG}"
+            echo "  Start daemon manually (sourcing ${COMPUTE_ENV_FILE}):"
+            echo "    sudo bash -c 'set -a && . ${COMPUTE_ENV_FILE} && set +a && exec ${BIN_DIR}/computed --config ${DAEMON_CONFIG}'"
         fi
     fi
 fi

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"golang.org/x/sync/errgroup"
 
@@ -16,6 +17,9 @@ import (
 const (
 	// ControllerName identifies the migration controller in logs and metrics.
 	ControllerName = "migration"
+
+	// DefaultMigrationTimeout bounds total migration duration before failing cleanly.
+	DefaultMigrationTimeout = 15 * time.Minute
 
 	// Migration state-machine phases.
 	PhasePending        = "Pending"
@@ -41,6 +45,7 @@ type Options struct {
 	TransferFunc      TransferFunc
 	CleanupSourceFunc CleanupSourceFunc
 	RollbackClaimFunc RollbackClaimFunc
+	Timeout           time.Duration
 }
 
 // Controller drives the Migration state machine:
@@ -69,6 +74,9 @@ func (c *Controller) Run(ctx context.Context) error {
 
 	rv, err := c.resync(ctx)
 	if err != nil {
+		if reconcile.IsContextDone(ctx, err) {
+			return nil
+		}
 		return err
 	}
 
@@ -117,19 +125,21 @@ func (c *Controller) Run(ctx context.Context) error {
 		return reconcile.ReconcileLoop(gctx, c.deps, ControllerName, c.queue, c.Reconcile)
 	})
 
-	if err := g.Wait(); err != nil && !errors.Is(err, context.Canceled) {
+	if err := g.Wait(); err != nil && !reconcile.IsContextDone(ctx, err) {
 		return err
 	}
 	return nil
 }
 
 func (c *Controller) resync(ctx context.Context) (int64, error) {
-	migs, rv, err := store.ListTyped[model.Migration](ctx, c.deps.Store, model.KindMigration, store.ListFilter{})
+	migs, rv, err := store.ListTyped[model.Migration](ctx, c.deps.Store, model.KindMigration, store.ListFilter{
+		IncludeDeleting: true,
+	})
 	if err != nil {
 		return 0, fmt.Errorf("list migrations: %w", err)
 	}
 	for _, m := range migs {
-		if m.Status.Phase != PhaseSucceeded && m.Status.Phase != PhaseFailed {
+		if m.IsDeleting() || (m.Status.Phase != PhaseSucceeded && m.Status.Phase != PhaseFailed) {
 			c.queue.Add(m.ID)
 		}
 	}
@@ -145,11 +155,23 @@ func (c *Controller) Reconcile(ctx context.Context, migrationID string) error {
 		}
 		return err
 	}
-	if mig.IsDeleting() || mig.Status.Phase == PhaseSucceeded || mig.Status.Phase == PhaseFailed {
+
+	if mig.IsDeleting() {
+		return c.reconcileDeleting(ctx, &mig)
+	}
+	if mig.Status.Phase == PhaseSucceeded || mig.Status.Phase == PhaseFailed {
 		return nil
 	}
 
 	now := c.deps.NowTime()
+
+	timeout := c.opts.Timeout
+	if timeout <= 0 {
+		timeout = DefaultMigrationTimeout
+	}
+	if mig.Status.StartedAt != nil && now.Sub(*mig.Status.StartedAt) > timeout {
+		return c.failMigration(ctx, &mig, "MigrationTimedOut", fmt.Sprintf("migration exceeded %s timeout", timeout))
+	}
 
 	var sbx model.Sandbox
 	if err := c.deps.Store.Get(ctx, model.KindSandbox, mig.Spec.SandboxID, &sbx); err != nil {
@@ -159,8 +181,47 @@ func (c *Controller) Reconcile(ctx context.Context, migrationID string) error {
 		return err
 	}
 
+	if sbx.IsDeleting() && mig.Status.Phase != PhaseCleaningSource {
+		return c.failMigration(ctx, &mig, "SandboxDeleting", fmt.Sprintf("sandbox %s is being deleted", sbx.ID))
+	}
+
+	// Guard against unbound sandbox before switchover.
+	if mig.Status.Phase != PhaseCleaningSource && (sbx.Binding == nil || sbx.Binding.NodeID == "") {
+		return c.failMigration(ctx, &mig, "SandboxUnbound", fmt.Sprintf("sandbox %s is not bound to any node", sbx.ID))
+	}
+
+	// Guard against self-migration (source == target), which would corrupt/delete live sandbox data.
+	srcNode := mig.Status.SourceNodeID
+	if srcNode == "" && sbx.Binding != nil {
+		srcNode = sbx.Binding.NodeID
+	}
+	if mig.Status.Phase != PhaseCleaningSource {
+		if (mig.Spec.TargetNodeID != "" && mig.Spec.TargetNodeID == srcNode) ||
+			(mig.Status.TargetNodeID != "" && mig.Status.TargetNodeID == srcNode) {
+			return c.failMigration(ctx, &mig, "SelfMigration", fmt.Sprintf("target node %s equals source node", srcNode))
+		}
+	}
+
 	switch mig.Status.Phase {
 	case "", PhasePending:
+		// Guard against local volumes that cannot be migrated across nodes.
+		if len(sbx.Spec.Volumes) > 0 {
+			return c.failMigration(ctx, &mig, "LocalVolumesAttached", "sandboxes with attached local volumes cannot be migrated across nodes")
+		}
+		// Guard against concurrent active migrations for the same sandbox.
+		allMigs, _, err := store.ListTyped[model.Migration](ctx, c.deps.Store, model.KindMigration, store.ListFilter{})
+		if err != nil {
+			return err
+		}
+		for _, other := range allMigs {
+			if other.ID == mig.ID || other.Spec.SandboxID != mig.Spec.SandboxID {
+				continue
+			}
+			if other.Status.Phase != PhaseSucceeded && other.Status.Phase != PhaseFailed {
+				return c.failMigration(ctx, &mig, "ConcurrentMigration", fmt.Sprintf("migration %s is already active for sandbox %s", other.ID, sbx.ID))
+			}
+		}
+
 		status := mig.Status
 		status.Phase = PhaseReserving
 		status.ObservedGeneration = mig.Generation
@@ -223,6 +284,42 @@ func (c *Controller) Reconcile(ctx context.Context, migrationID string) error {
 		return nil
 
 	case PhaseSyncing:
+		// For cold migrations, quiesce a running sandbox before transferring its rootfs disk
+		// so we never copy a live dirty writable ext4 filesystem.
+		if mig.Spec.Strategy != model.MigrationStrategyPreCopy {
+			if sbx.Spec.DesiredState == model.DesiredStateRunning && sbx.Status.Phase == "Running" {
+				if mig.Annotations["compute.io/migration-was-running"] != "true" {
+					if _, err := c.deps.Store.UpdateMeta(ctx, model.KindMigration, mig.ID, mig.ResourceVersion, func(meta *model.ObjectMeta) error {
+						if meta.Annotations == nil {
+							meta.Annotations = make(map[string]string)
+						}
+						meta.Annotations["compute.io/migration-was-running"] = "true"
+						return nil
+					}); err != nil {
+						if errors.Is(err, store.ErrConflict) {
+							c.deps.RecordOCCConflict(model.KindMigration)
+						}
+						return err
+					}
+				}
+				if _, err := c.deps.Store.UpdateSpec(ctx, model.KindSandbox, sbx.ID, sbx.ResourceVersion, func(cur json.RawMessage) (any, error) {
+					var sp model.SandboxSpec
+					if err := json.Unmarshal(cur, &sp); err != nil {
+						return nil, err
+					}
+					sp.DesiredState = model.DesiredStateStopped
+					return sp, nil
+				}); err != nil {
+					if errors.Is(err, store.ErrConflict) {
+						c.deps.RecordOCCConflict(model.KindSandbox)
+					}
+					return err
+				}
+				// Wait for source nodeagent to report Stopped before disk transfer.
+				return nil
+			}
+		}
+
 		var bytesTransferred int64
 		if c.opts.TransferFunc != nil {
 			n, err := c.opts.TransferFunc(ctx, &mig, &sbx)
@@ -280,8 +377,23 @@ func (c *Controller) Reconcile(ctx context.Context, migrationID string) error {
 				BoundAt: now,
 				Epoch:   nextEpoch,
 			}
-			if _, err := tx.UpdateBinding(ctx, model.KindSandbox, sbx.ID, sbxRV, newBinding); err != nil {
+			sbxRV, err = tx.UpdateBinding(ctx, model.KindSandbox, sbx.ID, sbxRV, newBinding)
+			if err != nil {
 				return err
+			}
+
+			// 2b. If the sandbox was running before cold migration quiesced it, restart it on the target node.
+			if mig.Annotations["compute.io/migration-was-running"] == "true" && sbx.Spec.DesiredState != model.DesiredStateRunning {
+				if _, err := tx.UpdateSpec(ctx, model.KindSandbox, sbx.ID, sbxRV, func(cur json.RawMessage) (any, error) {
+					var sp model.SandboxSpec
+					if err := json.Unmarshal(cur, &sp); err != nil {
+						return nil, err
+					}
+					sp.DesiredState = model.DesiredStateRunning
+					return sp, nil
+				}); err != nil {
+					return err
+				}
 			}
 
 			// 3. Update every NetworkEndpoint for this sandbox to point to TargetNodeID.
@@ -331,33 +443,36 @@ func (c *Controller) Reconcile(ctx context.Context, migrationID string) error {
 			}
 		}
 
-		// Remove FinalizerMigrationSource after source cleanup succeeds.
-		if sbx.HasFinalizer(model.FinalizerMigrationSource) {
-			if _, err := c.deps.Store.UpdateMeta(ctx, model.KindSandbox, sbx.ID, sbx.ResourceVersion, func(meta *model.ObjectMeta) error {
-				meta.RemoveFinalizer(model.FinalizerMigrationSource)
-				return nil
-			}); err != nil {
-				if errors.Is(err, store.ErrConflict) {
-					c.deps.RecordOCCConflict(model.KindSandbox)
+		// Atomically remove FinalizerMigrationSource from Sandbox and mark Migration Succeeded.
+		err := c.deps.Store.WithTx(ctx, func(tx *store.Tx) error {
+			if sbx.HasFinalizer(model.FinalizerMigrationSource) {
+				if _, err := tx.UpdateMeta(ctx, model.KindSandbox, sbx.ID, sbx.ResourceVersion, func(meta *model.ObjectMeta) error {
+					meta.RemoveFinalizer(model.FinalizerMigrationSource)
+					return nil
+				}); err != nil {
+					return err
 				}
+			}
+
+			status := mig.Status
+			status.Phase = PhaseSucceeded
+			status.ObservedGeneration = mig.Generation
+			t := now
+			status.FinishedAt = &t
+			model.SetCondition(&status.Conditions, model.Condition{
+				Type:               "Complete",
+				Status:             model.ConditionTrue,
+				Reason:             "Succeeded",
+				Message:            fmt.Sprintf("migrated from %s to %s", status.SourceNodeID, status.TargetNodeID),
+				ObservedGeneration: mig.Generation,
+				LastTransitionTime: now,
+			})
+			if _, err := tx.UpdateStatus(ctx, model.KindMigration, mig.ID, mig.ResourceVersion, status, status.Phase); err != nil {
 				return err
 			}
-		}
-
-		status := mig.Status
-		status.Phase = PhaseSucceeded
-		status.ObservedGeneration = mig.Generation
-		t := now
-		status.FinishedAt = &t
-		model.SetCondition(&status.Conditions, model.Condition{
-			Type:               "Complete",
-			Status:             model.ConditionTrue,
-			Reason:             "Succeeded",
-			Message:            fmt.Sprintf("migrated from %s to %s", status.SourceNodeID, status.TargetNodeID),
-			ObservedGeneration: mig.Generation,
-			LastTransitionTime: now,
+			return nil
 		})
-		if _, err := c.deps.Store.UpdateStatus(ctx, model.KindMigration, mig.ID, mig.ResourceVersion, status, status.Phase); err != nil {
+		if err != nil {
 			if errors.Is(err, store.ErrConflict) {
 				c.deps.RecordOCCConflict(model.KindMigration)
 			}
@@ -368,6 +483,46 @@ func (c *Controller) Reconcile(ctx context.Context, migrationID string) error {
 	default:
 		return nil
 	}
+}
+
+func (c *Controller) reconcileDeleting(ctx context.Context, mig *model.Migration) error {
+	// Roll back any active target capacity claim if migration did not complete switchover.
+	if mig.Status.TargetClaimID != "" && mig.Status.Phase != PhaseSucceeded && mig.Status.Phase != PhaseFailed && c.opts.RollbackClaimFunc != nil {
+		if err := c.opts.RollbackClaimFunc(ctx, mig); err != nil {
+			c.deps.Log().Warn("rollback claim during migration deletion failed",
+				"migration_id", mig.ID, "error", err)
+		}
+	}
+
+	// If sandbox still carries FinalizerMigrationSource, clean it up so the sandbox isn't stuck.
+	if mig.Spec.SandboxID != "" {
+		var sbx model.Sandbox
+		if err := c.deps.Store.Get(ctx, model.KindSandbox, mig.Spec.SandboxID, &sbx); err == nil && sbx.HasFinalizer(model.FinalizerMigrationSource) {
+			if mig.Status.Phase == PhaseCleaningSource && c.opts.CleanupSourceFunc != nil {
+				_ = c.opts.CleanupSourceFunc(ctx, mig, &sbx)
+			}
+			if _, err := c.deps.Store.UpdateMeta(ctx, model.KindSandbox, sbx.ID, sbx.ResourceVersion, func(meta *model.ObjectMeta) error {
+				meta.RemoveFinalizer(model.FinalizerMigrationSource)
+				return nil
+			}); err != nil && !errors.Is(err, store.ErrNotFound) {
+				return err
+			}
+		}
+	}
+
+	// Strip FinalizerMigrationSource from the Migration itself so deletion finishes cleanly.
+	if mig.HasFinalizer(model.FinalizerMigrationSource) {
+		if _, err := c.deps.Store.UpdateMeta(ctx, model.KindMigration, mig.ID, mig.ResourceVersion, func(meta *model.ObjectMeta) error {
+			meta.RemoveFinalizer(model.FinalizerMigrationSource)
+			return nil
+		}); err != nil {
+			if errors.Is(err, store.ErrConflict) {
+				c.deps.RecordOCCConflict(model.KindMigration)
+			}
+			return err
+		}
+	}
+	return nil
 }
 
 func (c *Controller) failMigration(ctx context.Context, mig *model.Migration, reason, message string) error {

@@ -3,6 +3,7 @@ package qemu
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -65,7 +66,7 @@ func GenerateSeedISO(outPath string, cfg CloudInitConfig) error {
 			isoName: "META_DAT.;1",
 			rrName:  "meta-data",
 			mode:    rrModeFile,
-			data:    []byte(fmt.Sprintf("instance-id: %s\nlocal-hostname: %s\n", instanceID, hostname)),
+			data:    []byte(fmt.Sprintf("instance-id: %s\nlocal-hostname: %s\n", yamlScalar(instanceID), yamlScalar(hostname))),
 		},
 		{
 			isoName: "USER_DAT.;1",
@@ -159,21 +160,73 @@ func GenerateSeedISO(outPath string, cfg CloudInitConfig) error {
 	if err := os.MkdirAll(filepath.Dir(outPath), 0o750); err != nil {
 		return err
 	}
-	return os.WriteFile(outPath, iso, 0o644)
+	return atomicWriteFile(outPath, iso, 0o600)
+}
+
+func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+// yamlScalar encodes s as a JSON string, which is always a valid YAML 1.2
+// double-quoted scalar and prevents newline/YAML-structure injection or Go-only
+// escape sequences (\xNN).
+func yamlScalar(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
 }
 
 func buildUserData(cfg CloudInitConfig, hostname string) string {
 	var b strings.Builder
 	b.WriteString("#cloud-config\n")
-	b.WriteString(fmt.Sprintf("hostname: %s\n", hostname))
+	b.WriteString(fmt.Sprintf("hostname: %s\n", yamlScalar(hostname)))
 	b.WriteString("manage_etc_hosts: true\n")
-	if key := strings.TrimSpace(cfg.SSHPublicKey); key != "" {
-		b.WriteString("ssh_authorized_keys:\n")
-		b.WriteString(fmt.Sprintf("  - %s\n", key))
+	if rawKeys := strings.TrimSpace(cfg.SSHPublicKey); rawKeys != "" {
+		var keys []string
+		for _, line := range strings.Split(rawKeys, "\n") {
+			if k := strings.TrimSpace(strings.TrimRight(line, "\r")); k != "" {
+				keys = append(keys, k)
+			}
+		}
+		if len(keys) > 0 {
+			b.WriteString("ssh_authorized_keys:\n")
+			for _, k := range keys {
+				b.WriteString(fmt.Sprintf("  - %s\n", yamlScalar(k)))
+			}
+		}
 	}
 	if script := strings.TrimSpace(cfg.StartupScript); script != "" {
 		b.WriteString("runcmd:\n")
-		b.WriteString("  - [\"/bin/sh\", \"-c\", " + fmt.Sprintf("%q", script) + "]\n")
+		b.WriteString("  - [\"/bin/sh\", \"-c\", " + yamlScalar(script) + "]\n")
 	}
 	return b.String()
 }
@@ -186,20 +239,24 @@ func buildNetworkConfig(cfg CloudInitConfig) string {
 	var b strings.Builder
 	b.WriteString("version: 2\nethernets:\n  eth0:\n")
 	if mac := strings.TrimSpace(cfg.MAC); mac != "" {
-		b.WriteString(fmt.Sprintf("    match:\n      macaddress: %q\n", strings.ToLower(mac)))
+		b.WriteString(fmt.Sprintf("    match:\n      macaddress: %s\n", yamlScalar(strings.ToLower(mac))))
 		b.WriteString("    set-name: eth0\n")
 	}
 	b.WriteString("    dhcp4: false\n")
-	b.WriteString(fmt.Sprintf("    addresses:\n      - %s\n", ip))
+	b.WriteString(fmt.Sprintf("    addresses:\n      - %s\n", yamlScalar(ip)))
 	if gw := strings.TrimSpace(cfg.Gateway); gw != "" {
-		b.WriteString(fmt.Sprintf("    routes:\n      - to: default\n        via: %s\n", gw))
+		b.WriteString(fmt.Sprintf("    routes:\n      - to: default\n        via: %s\n", yamlScalar(gw)))
 	}
-	if len(cfg.DNSServers) > 0 {
+	var dns []string
+	for _, srv := range cfg.DNSServers {
+		if s := strings.TrimSpace(srv); s != "" {
+			dns = append(dns, s)
+		}
+	}
+	if len(dns) > 0 {
 		b.WriteString("    nameservers:\n      addresses:\n")
-		for _, srv := range cfg.DNSServers {
-			if s := strings.TrimSpace(srv); s != "" {
-				b.WriteString(fmt.Sprintf("        - %s\n", s))
-			}
+		for _, s := range dns {
+			b.WriteString(fmt.Sprintf("        - %s\n", yamlScalar(s)))
 		}
 	}
 	return b.String()

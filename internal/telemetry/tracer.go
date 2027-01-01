@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"sync"
@@ -218,8 +219,9 @@ type OTLPExporterHook struct {
 	batchSize   int
 	client      *http.Client
 
-	mu    sync.Mutex
-	batch []otlpSpan
+	mu        sync.Mutex
+	batch     []otlpSpan
+	exportSem chan struct{}
 }
 
 // NewOTLPExporterHook returns an OTLPExporterHook configured from cfg.
@@ -249,6 +251,7 @@ func NewOTLPExporterHook(cfg OTLPConfig) *OTLPExporterHook {
 		headers:     headers,
 		batchSize:   batchSize,
 		client:      client,
+		exportSem:   make(chan struct{}, 4),
 	}
 }
 
@@ -312,7 +315,17 @@ func (h *OTLPExporterHook) enqueue(s otlpSpan) {
 	}
 	h.mu.Unlock()
 	if len(toSend) > 0 {
-		_ = h.send(context.Background(), toSend)
+		// Dispatch asynchronously with bounded concurrency so span.End() never
+		// blocks hot request paths if the OTLP collector stalls.
+		select {
+		case h.exportSem <- struct{}{}:
+			go func(spans []otlpSpan) {
+				defer func() { <-h.exportSem }()
+				_ = h.send(context.Background(), spans)
+			}(toSend)
+		default:
+			// Drop batch when export queue is saturated rather than blocking or growing unboundedly.
+		}
 	}
 }
 
@@ -351,7 +364,10 @@ func (h *OTLPExporterHook) send(ctx context.Context, spans []otlpSpan) error {
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("telemetry: OTLP export returned HTTP %d", resp.StatusCode)
 	}

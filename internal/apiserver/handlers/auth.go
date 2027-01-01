@@ -28,6 +28,10 @@ func (d *Deps) Login(w http.ResponseWriter, r *http.Request) {
 	if !DecodeJSON(w, r, &req) {
 		return
 	}
+	if d.LoginLimiter != nil && !d.LoginLimiter.AllowLogin(r.RemoteAddr, req.Username) {
+		WriteJSON(w, http.StatusTooManyRequests, api.NewAPIError(api.ErrCodeRateLimited, "too many login attempts; try again later", TraceID(r)))
+		return
+	}
 	user, err := d.Auth.AuthenticateUser(r.Context(), req.Username, req.Password)
 	if err != nil {
 		WriteJSON(w, http.StatusUnauthorized, api.NewAPIError(api.ErrCodeUnauthenticated, "invalid username or password", TraceID(r)))
@@ -38,7 +42,20 @@ func (d *Deps) Login(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, r, err)
 		return
 	}
-	d.RecordAudit(r, "auth.login", model.KindUser, user.ID, "ok", map[string]any{"username": user.Username})
+	if d.Store != nil {
+		_ = d.Store.AppendAuditEvent(r.Context(), &model.AuditEvent{
+			ID:           store.NewAuditID(),
+			TenantID:     user.TenantID,
+			ActorID:      user.ID,
+			Action:       "auth.login",
+			ResourceKind: model.KindUser,
+			ResourceID:   user.ID,
+			Result:       "ok",
+			Details:      map[string]any{"username": user.Username},
+			RemoteAddr:   r.RemoteAddr,
+			CreatedAt:    time.Now().UTC(),
+		})
+	}
 	WriteJSON(w, http.StatusOK, api.LoginResponse{
 		Token:     tok,
 		ExpiresAt: exp,
@@ -91,17 +108,48 @@ func (d *Deps) CreateUser(w http.ResponseWriter, r *http.Request) {
 		WriteJSON(w, http.StatusBadRequest, api.NewAPIError(api.ErrCodeBadRequest, "username and password are required", TraceID(r)))
 		return
 	}
+	if len(req.Password) > 72 {
+		WriteJSON(w, http.StatusBadRequest, api.NewAPIError(api.ErrCodeBadRequest, "password must not exceed 72 bytes", TraceID(r)))
+		return
+	}
 	role := strings.TrimSpace(req.Role)
 	if role == "" {
 		role = "member"
+	}
+	switch role {
+	case "admin", "member", "viewer":
+	default:
+		WriteJSON(w, http.StatusBadRequest, api.NewAPIError(api.ErrCodeBadRequest, "role must be one of admin, member, viewer", TraceID(r)))
+		return
 	}
 	tenantID := strings.TrimSpace(req.TenantID)
 	if tenantID == "" {
 		tenantID = "tnt_default"
 	}
-	hash, err := d.Auth.HashPassword(req.Password)
+	var tnt model.Tenant
+	if err := d.Store.Get(r.Context(), model.KindTenant, tenantID, &tnt); err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	existingUsers, _, err := store.ListTyped[model.User](r.Context(), d.Store, model.KindUser, store.ListFilter{})
 	if err != nil {
 		WriteError(w, r, err)
+		return
+	}
+	email := strings.TrimSpace(req.Email)
+	for i := range existingUsers {
+		if strings.EqualFold(existingUsers[i].Username, req.Username) {
+			WriteJSON(w, http.StatusConflict, api.NewAPIError(api.ErrCodeConflict, "username already exists", TraceID(r)))
+			return
+		}
+		if email != "" && strings.EqualFold(existingUsers[i].Email, email) {
+			WriteJSON(w, http.StatusConflict, api.NewAPIError(api.ErrCodeConflict, "email already exists", TraceID(r)))
+			return
+		}
+	}
+	hash, err := d.Auth.HashPassword(req.Password)
+	if err != nil {
+		WriteJSON(w, http.StatusBadRequest, api.NewAPIError(api.ErrCodeBadRequest, err.Error(), TraceID(r)))
 		return
 	}
 	name := strings.TrimSpace(req.Name)
@@ -160,16 +208,26 @@ func (d *Deps) DeleteUser(w http.ResponseWriter, r *http.Request) {
 }
 
 // ListAPIKeys handles GET /api/v1/api-keys.
+// Non-admins only see their own API keys (horizontal isolation).
 func (d *Deps) ListAPIKeys(w http.ResponseWriter, r *http.Request) {
+	p := d.PrincipalFrom(r)
+	if p == nil {
+		WriteJSON(w, http.StatusUnauthorized, api.NewAPIError(api.ErrCodeUnauthenticated, "authentication required", TraceID(r)))
+		return
+	}
 	items, rv, err := store.ListTyped[model.APIKey](r.Context(), d.Store, model.KindAPIKey, d.ListFilterFor(r))
 	if err != nil {
 		WriteError(w, r, err)
 		return
 	}
+	filtered := make([]model.APIKey, 0, len(items))
 	for i := range items {
-		items[i] = sanitizeAPIKey(items[i])
+		if !p.IsAdmin() && items[i].UserID != p.UserID {
+			continue
+		}
+		filtered = append(filtered, sanitizeAPIKey(items[i]))
 	}
-	WriteJSON(w, http.StatusOK, api.APIKeyList{Items: items, ResourceVersion: rv, Total: len(items)})
+	WriteJSON(w, http.StatusOK, api.APIKeyList{Items: filtered, ResourceVersion: rv, Total: len(filtered)})
 }
 
 // CreateAPIKey handles POST /api/v1/api-keys.
@@ -190,6 +248,11 @@ func (d *Deps) CreateAPIKey(w http.ResponseWriter, r *http.Request) {
 	plaintext, prefix, keyHash, err := d.Auth.GenerateAPIKey()
 	if err != nil {
 		WriteError(w, r, err)
+		return
+	}
+	const maxAPIKeyTTLSeconds = 10 * 365 * 24 * 3600
+	if req.TTLSeconds < 0 || req.TTLSeconds > maxAPIKeyTTLSeconds {
+		WriteJSON(w, http.StatusBadRequest, api.NewAPIError(api.ErrCodeBadRequest, "ttl_seconds must be between 0 and 315360000", TraceID(r)))
 		return
 	}
 	var expiresAt *time.Time
@@ -222,7 +285,13 @@ func (d *Deps) CreateAPIKey(w http.ResponseWriter, r *http.Request) {
 }
 
 // DeleteAPIKey handles DELETE /api/v1/api-keys/{id}.
+// Non-admins may only revoke their own API keys.
 func (d *Deps) DeleteAPIKey(w http.ResponseWriter, r *http.Request) {
+	p := d.PrincipalFrom(r)
+	if p == nil {
+		WriteJSON(w, http.StatusUnauthorized, api.NewAPIError(api.ErrCodeUnauthenticated, "authentication required", TraceID(r)))
+		return
+	}
 	id := r.PathValue("id")
 	var key model.APIKey
 	if err := d.Store.Get(r.Context(), model.KindAPIKey, id, &key); err != nil {
@@ -230,6 +299,10 @@ func (d *Deps) DeleteAPIKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !d.RequireTenantAccess(w, r, key.TenantID) {
+		return
+	}
+	if !p.IsAdmin() && key.UserID != p.UserID {
+		WriteJSON(w, http.StatusForbidden, api.NewAPIError(api.ErrCodePermissionDenied, "cannot delete another user's api key", TraceID(r)))
 		return
 	}
 	rv, err := d.Store.Delete(r.Context(), model.KindAPIKey, id)

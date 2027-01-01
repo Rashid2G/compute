@@ -15,11 +15,12 @@ import (
 type Tx struct {
 	store         *Store
 	tx            *sql.Tx
-	pendingEvents []model.WatchEvent
+	pendingEvents []brokerEntry
+	postCommit    []func()
 }
 
 // WithTx executes fn inside a serialized SQLite write transaction.
-// If fn returns an error or commit fails, the transaction is rolled back and
+// If fn returns an error, panics, or commit fails, the transaction is rolled back and
 // no WatchBroker events are published.
 func (s *Store) WithTx(ctx context.Context, fn func(tx *Tx) error) error {
 	if err := s.checkOpen(); err != nil {
@@ -38,22 +39,33 @@ func (s *Store) WithTx(ctx context.Context, fn func(tx *Tx) error) error {
 		return fmt.Errorf("begin write tx: %w", err)
 	}
 
+	committed := false
+	defer func() {
+		if !committed {
+			_ = sqlTx.Rollback()
+		}
+	}()
+
 	tx := &Tx{
 		store: s,
 		tx:    sqlTx,
 	}
 
 	if err := fn(tx); err != nil {
-		_ = sqlTx.Rollback()
 		return err
 	}
 
 	if err := sqlTx.Commit(); err != nil {
 		return fmt.Errorf("commit write tx: %w", err)
 	}
+	committed = true
+
+	for _, cb := range tx.postCommit {
+		cb()
+	}
 
 	if len(tx.pendingEvents) > 0 && s.broker != nil {
-		s.broker.Publish(tx.pendingEvents...)
+		s.broker.publishEntries(tx.pendingEvents...)
 	}
 	return nil
 }
@@ -70,13 +82,20 @@ func (tx *Tx) nextRV(ctx context.Context) (int64, error) {
 // appendEvent inserts the event into the transactional resource_events outbox
 // and queues it for post-commit publication to the WatchBroker.
 func (tx *Tx) appendEvent(ctx context.Context, ev model.WatchEvent, createdAt time.Time) error {
+	return tx.appendEventWithPrevNode(ctx, ev, "", createdAt)
+}
+
+func (tx *Tx) appendEventWithPrevNode(ctx context.Context, ev model.WatchEvent, prevNodeID string, createdAt time.Time) error {
 	payload := string(ev.Object)
 	if payload == "" {
 		payload = "{}"
 	}
+	if prevNodeID == ev.NodeID {
+		prevNodeID = ""
+	}
 	_, err := tx.tx.ExecContext(ctx, `
-		INSERT INTO resource_events (rv, event_type, kind, object_id, tenant_id, node_id, payload_json, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO resource_events (rv, event_type, kind, object_id, tenant_id, node_id, prev_node_id, payload_json, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		ev.ResourceVersion,
 		string(ev.Type),
@@ -84,12 +103,16 @@ func (tx *Tx) appendEvent(ctx context.Context, ev model.WatchEvent, createdAt ti
 		ev.ObjectID,
 		ev.TenantID,
 		ev.NodeID,
+		prevNodeID,
 		payload,
-		createdAt.UTC().Format(time.RFC3339Nano),
+		formatStoreTime(createdAt),
 	)
 	if err != nil {
 		return fmt.Errorf("insert resource event: %w", err)
 	}
-	tx.pendingEvents = append(tx.pendingEvents, ev)
+	tx.pendingEvents = append(tx.pendingEvents, brokerEntry{
+		ev:         ev,
+		prevNodeID: prevNodeID,
+	})
 	return nil
 }

@@ -39,9 +39,17 @@ const (
 	APIKeyPrefix = "cmp_"
 	// NodeTokenPrefix is the plaintext prefix for Compute node enrollment tokens.
 	NodeTokenPrefix = "cmpn_"
+	// DurableNodeTokenPrefix is the plaintext prefix for durable per-node credentials minted by nodelink.
+	DurableNodeTokenPrefix = "ntk_"
 
 	defaultTokenTTL = 24 * time.Hour
 )
+
+// IsNodeToken reports whether plaintext carries a recognized node token prefix.
+func IsNodeToken(plaintext string) bool {
+	p := strings.TrimSpace(plaintext)
+	return strings.HasPrefix(p, NodeTokenPrefix) || strings.HasPrefix(p, DurableNodeTokenPrefix)
+}
 
 // Principal identifies the authenticated caller for a request.
 type Principal struct {
@@ -61,6 +69,45 @@ func (p *Principal) IsAdmin() bool {
 // CanWrite reports whether p is permitted to perform mutating operations.
 func (p *Principal) CanWrite() bool {
 	return p != nil && (p.Role == RoleAdmin || p.Role == RoleMember)
+}
+
+// HasScope reports whether p is authorized for requiredScope (e.g. "sandboxes:read",
+// "sandboxes:write", "artifacts:write"). For non-API-key principals (JWT), scope
+// checks pass automatically and role checks govern access.
+func (p *Principal) HasScope(requiredScope string) bool {
+	if p == nil {
+		return false
+	}
+	if p.AuthMethod != "api_key" || strings.TrimSpace(requiredScope) == "" {
+		return true
+	}
+	if len(p.Scopes) == 0 {
+		// Unscoped API keys inherit the user's role privileges.
+		return true
+	}
+	req := strings.ToLower(strings.TrimSpace(requiredScope))
+	reqRes, reqAct, _ := strings.Cut(req, ":")
+	for _, raw := range p.Scopes {
+		s := strings.ToLower(strings.TrimSpace(raw))
+		if s == "" {
+			continue
+		}
+		if s == "*" || s == "admin" || s == req {
+			return true
+		}
+		if s == "write" && (reqAct == "read" || reqAct == "write") {
+			return true
+		}
+		if s == "read" && reqAct == "read" {
+			return true
+		}
+		if sRes, sAct, hasColon := strings.Cut(s, ":"); hasColon && sRes == reqRes {
+			if sAct == "*" || sAct == reqAct || (sAct == "write" && reqAct == "read") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 type principalContextKey struct{}
@@ -107,10 +154,17 @@ func RequireTenantAccess(p *Principal, tenantID string) error {
 	return nil
 }
 
+// dummyBcryptHash is compared against when a username does not exist during login
+// to prevent timing-based user enumeration.
+var dummyBcryptHash = "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"
+
 // HashPassword hashes plaintext using bcrypt.
 func HashPassword(password string) (string, error) {
 	if password == "" {
 		return "", errors.New("password must not be empty")
+	}
+	if len(password) > 72 {
+		return "", errors.New("password exceeds maximum length of 72 bytes")
 	}
 	b, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
@@ -230,7 +284,13 @@ func VerifyToken(secret []byte, tokenStr string) (*JWTClaims, error) {
 	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
 		return nil, errors.New("invalid jwt claims")
 	}
-	if claims.Exp > 0 && time.Now().Unix() >= claims.Exp {
+	if strings.TrimSpace(claims.Sub) == "" {
+		return nil, errors.New("jwt missing sub")
+	}
+	if claims.Exp <= 0 {
+		return nil, errors.New("jwt missing exp")
+	}
+	if time.Now().Unix() >= claims.Exp {
 		return nil, errors.New("jwt expired")
 	}
 	return &claims, nil
@@ -301,14 +361,60 @@ func (a *Authenticator) AuthenticateToken(ctx context.Context, rawToken string) 
 	if err != nil {
 		return nil, err
 	}
-	return &Principal{
+	principal := &Principal{
 		UserID:     claims.Sub,
 		Username:   claims.Username,
 		TenantID:   claims.TenantID,
 		Role:       claims.Role,
 		Scopes:     claims.Scopes,
 		AuthMethod: "jwt",
-	}, nil
+	}
+	if a.store != nil {
+		var user model.User
+		if err := a.store.Get(ctx, model.KindUser, claims.Sub, &user); err != nil {
+			return nil, errors.New("jwt subject user not found")
+		}
+		if user.Disabled || user.IsDeleting() {
+			return nil, errors.New("user disabled")
+		}
+		// Refresh live role/tenant/username so demotions and tenant changes take effect immediately.
+		principal.Role = user.Role
+		principal.TenantID = user.TenantID
+		principal.Username = user.Username
+	}
+	return principal, nil
+}
+
+// AuthenticateNodeToken validates a worker node enrollment token (cmpn_*) against Store.
+func (a *Authenticator) AuthenticateNodeToken(ctx context.Context, plaintext string) (*model.NodeToken, error) {
+	if a.store == nil {
+		return nil, errors.New("store unavailable")
+	}
+	plaintext = strings.TrimSpace(plaintext)
+	if !IsNodeToken(plaintext) {
+		return nil, errors.New("invalid node token format")
+	}
+	targetHash := HashSecret(plaintext)
+	tokens, _, err := store.ListTyped[model.NodeToken](ctx, a.store, model.KindNodeToken, store.ListFilter{})
+	if err != nil {
+		return nil, fmt.Errorf("lookup node tokens: %w", err)
+	}
+	now := time.Now().UTC()
+	for i := range tokens {
+		tok := &tokens[i]
+		if tok.TokenHash == "" {
+			continue
+		}
+		if !hmac.Equal([]byte(tok.TokenHash), []byte(targetHash)) {
+			continue
+		}
+		if !tok.ExpiresAt.IsZero() && now.After(tok.ExpiresAt) {
+			return nil, errors.New("node token expired")
+		}
+		cp := *tok
+		return &cp, nil
+	}
+	return nil, errors.New("invalid node token")
 }
 
 func (a *Authenticator) authenticateAPIKey(ctx context.Context, plaintext string) (*Principal, error) {
@@ -368,6 +474,7 @@ func (a *Authenticator) AuthenticateUser(ctx context.Context, username, password
 		u := &users[i]
 		if strings.EqualFold(u.Username, username) || strings.EqualFold(u.Email, username) {
 			if u.Disabled {
+				_ = VerifyPassword(dummyBcryptHash, password)
 				return nil, errors.New("user disabled")
 			}
 			if !VerifyPassword(u.PasswordHash, password) {
@@ -376,6 +483,8 @@ func (a *Authenticator) AuthenticateUser(ctx context.Context, username, password
 			return u, nil
 		}
 	}
+	// Constant-time mitigation against username enumeration.
+	_ = VerifyPassword(dummyBcryptHash, password)
 	return nil, errors.New("invalid credentials")
 }
 

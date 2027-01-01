@@ -47,7 +47,10 @@ export default function App() {
   const [authUser, setAuthUser] = useState<User | null>(null);
 
   const isAuthenticated = authChecked && authUser !== null;
-  const cluster = useCluster({ enabled: isAuthenticated });
+  const cluster = useCluster({
+    enabled: isAuthenticated,
+    isAdmin: authUser?.role === 'admin',
+  });
   const currentPage = PAGES.find((item) => item.id === page) ?? PAGES[0];
 
   useEffect(() => {

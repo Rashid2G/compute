@@ -58,6 +58,7 @@ type DRRQueue struct {
 	totalLen    int
 	closed      bool
 	notifyCh    chan struct{}
+	closeCh     chan struct{}
 	metrics     *telemetry.ComputeMetrics
 }
 
@@ -68,6 +69,7 @@ func NewDRRQueue(metrics *telemetry.ComputeMetrics) *DRRQueue {
 		weights:  make(map[string]int),
 		queued:   make(map[itemKey]struct{}),
 		notifyCh: make(chan struct{}, 1),
+		closeCh:  make(chan struct{}),
 		metrics:  metrics,
 	}
 }
@@ -162,6 +164,11 @@ func (q *DRRQueue) Pop(ctx context.Context) (SchedulableItem, error) {
 		select {
 		case <-ctx.Done():
 			return SchedulableItem{}, ctx.Err()
+		case <-q.closeCh:
+			if item, ok, _ := q.tryPopInternal(); ok {
+				return item, nil
+			}
+			return SchedulableItem{}, ErrQueueClosed
 		case <-q.notifyCh:
 		}
 	}
@@ -212,7 +219,11 @@ func (q *DRRQueue) tryPopInternal() (SchedulableItem, bool, bool) {
 	tid := q.activeOrder[bestIdx]
 	tq := q.tenants[tid]
 	item := tq.items[0]
+	tq.items[0] = SchedulableItem{}
 	tq.items = tq.items[1:]
+	if len(tq.items) == 0 && cap(tq.items) > 32 {
+		tq.items = nil
+	}
 	tq.vtime = bestVFT
 	if bestVFT > q.globalVTime {
 		q.globalVTime = bestVFT
@@ -259,7 +270,7 @@ func (q *DRRQueue) TenantLen(tenantID string) int {
 	return 0
 }
 
-// Close closes the queue and unblocks any waiting Pop calls.
+// Close closes the queue and unblocks all waiting Pop calls.
 func (q *DRRQueue) Close() {
 	q.mu.Lock()
 	if q.closed {
@@ -267,6 +278,7 @@ func (q *DRRQueue) Close() {
 		return
 	}
 	q.closed = true
+	close(q.closeCh)
 	q.mu.Unlock()
 
 	select {

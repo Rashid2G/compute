@@ -19,6 +19,9 @@ func (f *NodeReadyFilter) Filter(_ context.Context, _ *CycleState, req *Schedule
 	if ni == nil || ni.Node == nil {
 		return Reject("NodeMissing", "node info is nil")
 	}
+	if ni.Node.IsDeleting() {
+		return Reject("NodeDeleting", "node is being deleted")
+	}
 	if req != nil && req.ExcludeNodeID != "" && ni.Node.ID == req.ExcludeNodeID {
 		return Reject("SourceNodeExcluded", "cannot schedule migration onto source node")
 	}
@@ -134,19 +137,88 @@ func (f *NodeSelectorAndPoolFilter) Filter(_ context.Context, _ *CycleState, req
 	return Accept()
 }
 
+// VolumeLocalityFilter enforces hard node locality for any attached volume that is
+// already bound to a specific node, preventing split-brain placement on a node that
+// does not host the local volume.
+type VolumeLocalityFilter struct{}
+
+func (f *VolumeLocalityFilter) Name() string { return "VolumeLocality" }
+
+func (f *VolumeLocalityFilter) Filter(_ context.Context, state *CycleState, req *ScheduleRequest, ni *NodeInfo) *FilterResult {
+	if req == nil || len(req.VolumeIDs) == 0 {
+		return Accept()
+	}
+	if ni == nil || ni.Node == nil {
+		return Reject("NodeMissing", "node info is nil")
+	}
+	if state == nil {
+		return Accept()
+	}
+	raw, ok := state.Read(cycleKeyBoundVolumeNodes)
+	if !ok {
+		return Accept()
+	}
+	boundMap, ok := raw.(map[string]string)
+	if !ok {
+		return Accept()
+	}
+	for _, vid := range req.VolumeIDs {
+		if boundNode, isBound := boundMap[vid]; isBound && boundNode != "" && boundNode != ni.Node.ID {
+			return Reject("VolumeLocalityMismatch", fmt.Sprintf("volume %s is bound to node %s", vid, boundNode))
+		}
+	}
+	return Accept()
+}
+
+// ArchFilter ensures that if the requested artifact declares a CPU architecture,
+// the candidate node's Status.Arch matches it.
+type ArchFilter struct{}
+
+func (f *ArchFilter) Name() string { return "ArchMatch" }
+
+func (f *ArchFilter) Filter(_ context.Context, state *CycleState, req *ScheduleRequest, ni *NodeInfo) *FilterResult {
+	if req == nil || req.ImageRef == "" || state == nil {
+		return Accept()
+	}
+	if ni == nil || ni.Node == nil {
+		return Reject("NodeMissing", "node info is nil")
+	}
+	if ni.Node.Status.Arch == "" {
+		return Accept()
+	}
+	raw, ok := state.Read(cycleKeyArtifactArch)
+	if !ok {
+		return Accept()
+	}
+	archMap, ok := raw.(map[string]string)
+	if !ok {
+		return Accept()
+	}
+	if wantArch := archMap[req.ImageRef]; wantArch != "" && wantArch != ni.Node.Status.Arch {
+		return Reject("ArchMismatch", fmt.Sprintf("artifact requires arch %q, node is %q", wantArch, ni.Node.Status.Arch))
+	}
+	return Accept()
+}
+
 // ResourcesFitFilter checks that Available(node) fits req.RequiredResources.
 type ResourcesFitFilter struct{}
 
 func (f *ResourcesFitFilter) Name() string { return "ResourcesFit" }
 
 func (f *ResourcesFitFilter) Filter(_ context.Context, _ *CycleState, req *ScheduleRequest, ni *NodeInfo) *FilterResult {
-	if req == nil || req.RequiredResources.IsZero() {
+	if req == nil {
+		return Accept()
+	}
+	need := req.RequiredResources
+	if need.MilliVCPU < 0 || need.MemoryMB < 0 || need.DiskMB < 0 || need.IOPS < 0 || need.NetMbps < 0 || need.GPUs < 0 {
+		return Reject("InvalidResources", "negative resource request is not permitted")
+	}
+	if need.IsZero() {
 		return Accept()
 	}
 	if ni == nil {
 		return Reject("NodeMissing", "node info is nil")
 	}
-	need := req.RequiredResources
 	avail := ni.Available
 	if !need.FitsIn(avail) {
 		return Reject("InsufficientResources", fmt.Sprintf(
@@ -267,7 +339,7 @@ func postPlacementUtilization(req *ScheduleRequest, ni *NodeInfo) float64 {
 		addDim(postAlloc.GPUs, capVec.GPUs)
 	}
 	if dims == 0 {
-		return 0
+		return 1.0
 	}
 	return sum / float64(dims)
 }

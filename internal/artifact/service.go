@@ -12,18 +12,58 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/Rashid2G/compute/internal/store"
 	"github.com/Rashid2G/compute/internal/telemetry"
 	"github.com/Rashid2G/compute/pkg/model"
 )
 
+const (
+	// DefaultMaxChunkBytes bounds single chunk HTTP uploads (256 MiB).
+	DefaultMaxChunkBytes int64 = 256 << 20
+	// DefaultMaxManifestBytes bounds JSON manifest commit payloads (4 MiB).
+	DefaultMaxManifestBytes int64 = 4 << 20
+)
+
+// Caller describes an authenticated principal attached by API server middleware
+// when serving artifact blob and manifest HTTP endpoints.
+type Caller struct {
+	UserID      string
+	TenantID    string
+	IsAdmin     bool
+	CanWrite    bool
+	IsNodeToken bool
+}
+
+type callerContextKey struct{}
+
+// WithCaller attaches caller authorization context for Service.Handler().
+func WithCaller(ctx context.Context, c *Caller) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, callerContextKey{}, c)
+}
+
+// CallerFromContext extracts Caller from ctx, or nil if unset.
+func CallerFromContext(ctx context.Context) *Caller {
+	if ctx == nil {
+		return nil
+	}
+	c, _ := ctx.Value(callerContextKey{}).(*Caller)
+	return c
+}
+
 // Service manages content-addressed Artifact manifests in store.Store and binary
 // chunks in a BlobStore.
 type Service struct {
-	store  *store.Store
-	blobs  BlobStore
-	logger *slog.Logger
+	store            *store.Store
+	blobs            BlobStore
+	logger           *slog.Logger
+	maxChunkBytes    int64
+	maxManifestBytes int64
+	gcMu             sync.RWMutex
 }
 
 // NewService creates a new artifact Service.
@@ -32,9 +72,25 @@ func NewService(st *store.Store, blobs BlobStore, logger *slog.Logger) *Service 
 		logger = slog.Default()
 	}
 	return &Service{
-		store:  st,
-		blobs:  blobs,
-		logger: logger,
+		store:            st,
+		blobs:            blobs,
+		logger:           logger,
+		maxChunkBytes:    DefaultMaxChunkBytes,
+		maxManifestBytes: DefaultMaxManifestBytes,
+	}
+}
+
+// SetMaxChunkBytes overrides the maximum allowed HTTP chunk upload size in bytes.
+func (s *Service) SetMaxChunkBytes(n int64) {
+	if n > 0 {
+		s.maxChunkBytes = n
+	}
+}
+
+// SetMaxManifestBytes overrides the maximum allowed HTTP manifest JSON size in bytes.
+func (s *Service) SetMaxManifestBytes(n int64) {
+	if n > 0 {
+		s.maxManifestBytes = n
 	}
 }
 
@@ -71,21 +127,81 @@ func (s *Service) DeleteChunk(ctx context.Context, sha256Hex string) error {
 	if err != nil {
 		return err
 	}
+	s.gcMu.Lock()
+	defer s.gcMu.Unlock()
 	return s.blobs.DeleteChunk(ctx, hash)
 }
 
+// DeleteUnreferencedChunks removes chunks belonging to art that are no longer
+// referenced by any other Artifact manifest in store.Store.
+func (s *Service) DeleteUnreferencedChunks(ctx context.Context, art *model.Artifact) error {
+	if art == nil || s.blobs == nil {
+		return nil
+	}
+	s.gcMu.Lock()
+	defer s.gcMu.Unlock()
+
+	candidates := make(map[string]struct{})
+	for _, h := range art.Spec.ChunkHashes {
+		if norm, err := ValidateSHA256Hex(h); err == nil {
+			candidates[norm] = struct{}{}
+		}
+	}
+	if len(candidates) == 0 && art.Spec.Digest != "" {
+		if norm, err := ValidateSHA256Hex(art.Spec.Digest); err == nil {
+			candidates[norm] = struct{}{}
+		}
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+
+	if s.store != nil {
+		all, _, err := store.ListTyped[model.Artifact](ctx, s.store, model.KindArtifact, store.ListFilter{IncludeDeleting: true})
+		if err != nil {
+			return err
+		}
+		for i := range all {
+			other := &all[i]
+			if other.ID == art.ID {
+				continue
+			}
+			for _, h := range other.Spec.ChunkHashes {
+				if norm, err := ValidateSHA256Hex(h); err == nil {
+					delete(candidates, norm)
+				}
+			}
+			if norm, err := ValidateSHA256Hex(other.Spec.Digest); err == nil {
+				delete(candidates, norm)
+			}
+		}
+	}
+
+	var firstErr error
+	for h := range candidates {
+		if err := s.blobs.DeleteChunk(ctx, h); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
 // CommitArtifact verifies that all chunks referenced by art exist in the BlobStore,
-// normalizes digest metadata, marks the manifest Ready, and persists it in store.Store.
+// computes/verifies the artifact SHA-256 digest over the raw concatenated chunk bytes,
+// marks the manifest Ready, and persists it in store.Store.
 func (s *Service) CommitArtifact(ctx context.Context, art *model.Artifact) (*model.Artifact, error) {
 	if art == nil {
-		return nil, errors.New("artifact: manifest is nil")
+		return nil, fmt.Errorf("%w: manifest is nil", ErrValidation)
 	}
 	if s.store == nil {
 		return nil, errors.New("artifact: store is nil")
 	}
 	if art.Spec.Kind == "" {
-		return nil, errors.New("artifact: spec.kind is required")
+		return nil, fmt.Errorf("%w: spec.kind is required", ErrValidation)
 	}
+
+	s.gcMu.RLock()
+	defer s.gcMu.RUnlock()
 
 	normalizedChunks := make([]string, 0, len(art.Spec.ChunkHashes))
 	for _, raw := range art.Spec.ChunkHashes {
@@ -100,28 +216,77 @@ func (s *Service) CommitArtifact(ctx context.Context, art *model.Artifact) (*mod
 	}
 	art.Spec.ChunkHashes = normalizedChunks
 
-	if strings.TrimSpace(art.Spec.Digest) != "" {
+	var computedDigest string
+	var computedSize int64
+
+	if len(normalizedChunks) > 0 {
+		h := sha256.New()
+		for _, ch := range normalizedChunks {
+			rc, _, err := s.blobs.GetChunk(ctx, ch)
+			if err != nil {
+				if errors.Is(err, ErrBlobNotFound) {
+					return nil, fmt.Errorf("%w: %s", ErrMissingChunk, ch)
+				}
+				return nil, fmt.Errorf("artifact: open chunk %s: %w", ch, err)
+			}
+			n, copyErr := io.Copy(h, rc)
+			_ = rc.Close()
+			if copyErr != nil {
+				return nil, fmt.Errorf("artifact: read chunk %s: %w", ch, copyErr)
+			}
+			computedSize += n
+		}
+		computedDigest = hex.EncodeToString(h.Sum(nil))
+
+		if strings.TrimSpace(art.Spec.Digest) != "" {
+			declared, err := ValidateSHA256Hex(art.Spec.Digest)
+			if err != nil {
+				return nil, fmt.Errorf("artifact: spec.digest: %w", err)
+			}
+			if declared != computedDigest {
+				return nil, fmt.Errorf("%w: manifest digest %s does not match concatenated chunks %s", ErrHashMismatch, declared, computedDigest)
+			}
+			art.Spec.Digest = declared
+		} else {
+			art.Spec.Digest = computedDigest
+		}
+
+		if art.Spec.SizeBytes < 0 {
+			return nil, fmt.Errorf("%w: spec.size_bytes must be non-negative", ErrValidation)
+		}
+		if art.Spec.SizeBytes > 0 && art.Spec.SizeBytes != computedSize {
+			return nil, fmt.Errorf("%w: spec.size_bytes %d does not match actual chunk bytes %d", ErrValidation, art.Spec.SizeBytes, computedSize)
+		}
+		art.Spec.SizeBytes = computedSize
+	} else if strings.TrimSpace(art.Spec.Digest) != "" {
 		digest, err := ValidateSHA256Hex(art.Spec.Digest)
 		if err != nil {
 			return nil, fmt.Errorf("artifact: spec.digest: %w", err)
 		}
-		art.Spec.Digest = digest
-	} else if len(normalizedChunks) == 1 {
-		art.Spec.Digest = normalizedChunks[0]
-	} else if len(normalizedChunks) > 1 {
-		h := sha256.New()
-		for _, ch := range normalizedChunks {
-			_, _ = io.WriteString(h, ch)
-			_, _ = io.WriteString(h, "\n")
+		rc, size, err := s.blobs.GetChunk(ctx, digest)
+		if err != nil {
+			if errors.Is(err, ErrBlobNotFound) {
+				return nil, fmt.Errorf("%w: %s", ErrMissingChunk, digest)
+			}
+			return nil, err
 		}
-		art.Spec.Digest = hex.EncodeToString(h.Sum(nil))
+		_ = rc.Close()
+		art.Spec.Digest = digest
+		if art.Spec.SizeBytes < 0 {
+			return nil, fmt.Errorf("%w: spec.size_bytes must be non-negative", ErrValidation)
+		}
+		if art.Spec.SizeBytes > 0 && art.Spec.SizeBytes != size {
+			return nil, fmt.Errorf("%w: spec.size_bytes %d does not match actual blob size %d", ErrValidation, art.Spec.SizeBytes, size)
+		}
+		art.Spec.SizeBytes = size
 	} else {
-		return nil, errors.New("artifact: either spec.digest or spec.chunk_hashes is required")
+		return nil, fmt.Errorf("%w: either spec.digest or spec.chunk_hashes is required", ErrValidation)
 	}
 
 	if strings.TrimSpace(art.Name) == "" {
 		art.Name = string(art.Spec.Kind) + "-" + art.Spec.Digest[:12]
 	}
+	art.AddFinalizer(model.FinalizerArtifactCleanup)
 
 	art.Status.Phase = "Ready"
 	model.SetCondition(&art.Status.Conditions, model.Condition{
@@ -177,7 +342,18 @@ func (s *Service) Handler() http.Handler {
 }
 
 func (s *Service) handlePutChunk(w http.ResponseWriter, r *http.Request) {
+	if caller := CallerFromContext(r.Context()); caller != nil {
+		if caller.IsNodeToken || !caller.CanWrite {
+			writeJSONError(w, http.StatusForbidden, "write permission required to upload chunks")
+			return
+		}
+	}
 	hash := r.PathValue("hash")
+	limit := s.maxChunkBytes
+	if limit <= 0 {
+		limit = DefaultMaxChunkBytes
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	if err := s.PutChunk(r.Context(), hash, r.Body); err != nil {
 		writeArtifactError(w, err)
 		return
@@ -224,6 +400,12 @@ func (s *Service) handleHeadChunk(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleDeleteChunk(w http.ResponseWriter, r *http.Request) {
+	if caller := CallerFromContext(r.Context()); caller != nil {
+		if !caller.IsAdmin {
+			writeJSONError(w, http.StatusForbidden, "admin role required to delete chunks")
+			return
+		}
+	}
 	hash := r.PathValue("hash")
 	if err := s.DeleteChunk(r.Context(), hash); err != nil {
 		writeArtifactError(w, err)
@@ -233,11 +415,44 @@ func (s *Service) handleDeleteChunk(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleCommitManifest(w http.ResponseWriter, r *http.Request) {
+	caller := CallerFromContext(r.Context())
+	if caller != nil {
+		if caller.IsNodeToken || !caller.CanWrite {
+			writeJSONError(w, http.StatusForbidden, "write permission required to commit manifests")
+			return
+		}
+	}
+
+	limit := s.maxManifestBytes
+	if limit <= 0 {
+		limit = DefaultMaxManifestBytes
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
+
 	var art model.Artifact
 	if err := json.NewDecoder(r.Body).Decode(&art); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "manifest payload too large")
+			return
+		}
 		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
 		return
 	}
+
+	if caller != nil {
+		// Prevent caller-controlled ID, tenant spoofing, or status/finalizer injection.
+		art.ID = ""
+		art.Finalizers = nil
+		art.DeletionTime = nil
+		art.Status = model.ArtifactStatus{}
+		art.TenantID = caller.TenantID
+		if strings.EqualFold(strings.TrimSpace(art.Spec.Visibility), "public") && !caller.IsAdmin {
+			writeJSONError(w, http.StatusForbidden, "admin role required to publish public artifacts")
+			return
+		}
+	}
+
 	committed, err := s.CommitArtifact(r.Context(), &art)
 	if err != nil {
 		writeArtifactError(w, err)
@@ -255,14 +470,23 @@ func (s *Service) handleGetManifest(w http.ResponseWriter, r *http.Request) {
 		writeArtifactError(w, err)
 		return
 	}
+	if caller := CallerFromContext(r.Context()); caller != nil {
+		if !caller.IsAdmin && !caller.IsNodeToken && art.Spec.Visibility != "public" && art.TenantID != caller.TenantID {
+			writeJSONError(w, http.StatusForbidden, "access denied for artifact")
+			return
+		}
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(art)
 }
 
 func writeArtifactError(w http.ResponseWriter, err error) {
+	var maxErr *http.MaxBytesError
 	switch {
-	case errors.Is(err, ErrInvalidHash), errors.Is(err, ErrHashMismatch), errors.Is(err, ErrMissingChunk):
+	case errors.As(err, &maxErr), errors.Is(err, ErrPayloadTooLarge):
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "request body too large")
+	case errors.Is(err, ErrInvalidHash), errors.Is(err, ErrHashMismatch), errors.Is(err, ErrMissingChunk), errors.Is(err, ErrValidation):
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, ErrBlobNotFound), errors.Is(err, store.ErrNotFound):
 		writeJSONError(w, http.StatusNotFound, err.Error())

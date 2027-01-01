@@ -44,7 +44,7 @@ func (d KernelVsockDialer) Dial(ctx context.Context) (net.Conn, error) {
 
 	err = unix.Connect(fd, sa)
 	if err != nil {
-		if !errors.Is(err, unix.EINPROGRESS) && !errors.Is(err, unix.EALREADY) {
+		if !errors.Is(err, unix.EINPROGRESS) && !errors.Is(err, unix.EALREADY) && !errors.Is(err, unix.EINTR) {
 			_ = unix.Close(fd)
 			return nil, fmt.Errorf("%w (cid=%d port=%d): connect: %v", ErrVsockConnect, d.CID, port, err)
 		}

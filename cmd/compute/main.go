@@ -91,6 +91,10 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		err = a.cmdIngress(ctx, subArgs)
 	case "port", "ports":
 		err = a.cmdPort(ctx, subArgs)
+	case "api-key", "api-keys", "apikey":
+		err = a.cmdAPIKey(ctx, subArgs)
+	case "capabilities":
+		err = a.cmdCapabilities(ctx, subArgs)
 	default:
 		fmt.Fprintf(stderr, "unknown command: %s\n\n", cmd)
 		a.printUsage(stderr)
@@ -98,6 +102,9 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 
 	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
 		if a.jsonOut {
 			_ = a.printJSON(map[string]any{"error": err.Error()})
 		} else {
@@ -123,7 +130,11 @@ func (a *app) extractGlobalFlags(args []string) ([]string, bool, error) {
 		case arg == "--json":
 			a.jsonOut = true
 		case arg == "--help" || arg == "-h":
-			showHelp = true
+			if len(out) == 0 {
+				showHelp = true
+			} else {
+				out = append(out, arg)
+			}
 		case arg == "--server" || arg == "--token" || arg == "--profile" || arg == "--tenant" || arg == "--config":
 			if i+1 >= len(args) {
 				return nil, false, fmt.Errorf("flag %s requires a value", arg)
@@ -226,19 +237,21 @@ Global Flags:
   -h, --help          Show help
 
 Commands:
-  auth        login | whoami | token
-  cluster     init | join | doctor | images | token | reset  (alias: bootstrap)
-  sandbox     list | create | get | start | stop | pause | resume | hibernate | delete | exec | console | ssh | watch  (aliases: sbx, vm)
-  node        list | get | cordon | uncordon | delete | token create | token list
-  network     list | create | get | delete | endpoints  (alias: net)
-  volume      list | create | get | resize | delete | snapshot | attach | detach  (alias: vol)
-  job         list | create | get | delete
-  artifact    list | create | get | delete
-  migration   list | create | get | delete
-  ingress     list | create | delete
-  port        list | create | delete
-  status      Show cluster health, readiness, and overview
-  version     Show CLI and server version information
+  auth          login | whoami | token
+  api-key       list | create | delete  (aliases: api-keys, apikey)
+  capabilities  Show cluster runtime and feature capabilities
+  cluster       init | join | doctor | images | token | reset  (alias: bootstrap)
+  sandbox       list | create | get | update | start | stop | pause | resume | hibernate | delete | exec | console | ssh | watch  (aliases: sbx, vm)
+  node          list | get | cordon | uncordon | delete | token create | token list | token delete
+  network       list | create | get | delete | endpoints  (alias: net)
+  volume        list | create | get | resize | delete | snapshot | attach | detach  (alias: vol)
+  job           list | create | get | delete
+  artifact      list | create | push | get | delete
+  migration     list | create | get | delete
+  ingress       list | create | delete
+  port          list | create | delete
+  status        Show cluster health, readiness, and overview
+  version       Show CLI and server version information
 `)
 }
 

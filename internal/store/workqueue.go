@@ -85,6 +85,10 @@ func (q *WorkQueue[K]) AddAfter(key K, delay time.Duration) {
 
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	q.addAfterLocked(key, delay)
+}
+
+func (q *WorkQueue[K]) addAfterLocked(key K, delay time.Duration) {
 	if q.shuttingDown {
 		return
 	}
@@ -97,9 +101,12 @@ func (q *WorkQueue[K]) AddAfter(key K, delay time.Duration) {
 	t = time.AfterFunc(delay, func() {
 		q.mu.Lock()
 		defer q.mu.Unlock()
-		if current, ok := q.timers[key]; ok && current == t {
-			delete(q.timers, key)
+		current, ok := q.timers[key]
+		if !ok || current != t {
+			// Superseded by a newer timer or cancelled during shutdown.
+			return
 		}
+		delete(q.timers, key)
 		q.addLocked(key)
 	})
 	q.timers[key] = t
@@ -107,14 +114,23 @@ func (q *WorkQueue[K]) AddAfter(key K, delay time.Duration) {
 
 // AddRateLimited schedules key using exponential backoff starting at baseDelay up to maxDelay.
 func (q *WorkQueue[K]) AddRateLimited(key K) {
-	delay := q.nextBackoff(key)
-	q.AddAfter(key, delay)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	delay := q.nextBackoffLocked(key)
+	if delay <= 0 {
+		q.addLocked(key)
+		return
+	}
+	q.addAfterLocked(key, delay)
 }
 
 func (q *WorkQueue[K]) nextBackoff(key K) time.Duration {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	return q.nextBackoffLocked(key)
+}
 
+func (q *WorkQueue[K]) nextBackoffLocked(key K) time.Duration {
 	q.failures[key]++
 	exp := q.failures[key] - 1
 
@@ -148,6 +164,9 @@ func (q *WorkQueue[K]) Get(ctx context.Context) (K, bool) {
 			var zero K
 			q.queue[0] = zero
 			q.queue = q.queue[1:]
+			if len(q.queue) == 0 && cap(q.queue) > 64 {
+				q.queue = nil
+			}
 			q.processing[key] = struct{}{}
 			delete(q.dirty, key)
 			if len(q.queue) > 0 {
@@ -180,6 +199,9 @@ func (q *WorkQueue[K]) Done(key K) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
+	if _, inFlight := q.processing[key]; !inFlight {
+		return
+	}
 	delete(q.processing, key)
 	if _, isDirty := q.dirty[key]; isDirty {
 		q.queue = append(q.queue, key)

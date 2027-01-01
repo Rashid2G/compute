@@ -7,10 +7,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"os/user"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -319,5 +323,175 @@ func TestPTYResizeHelperAndStreamFraming(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "40 111") {
 		t.Fatalf("expected PTY `stty size` to report '40 111', got %q", out.String())
+	}
+}
+
+func TestShouldAutoFormatExt4Safety(t *testing.T) {
+	dir := t.TempDir()
+
+	// Blank zero-filled volume (128 KiB of zeroes).
+	blank := filepath.Join(dir, "blank.raw")
+	if err := os.WriteFile(blank, make([]byte, 128*1024), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !shouldAutoFormatExt4(blank, "ext4", false) {
+		t.Errorf("expected blank volume with readOnly=false, fstype=ext4 to allow auto-format")
+	}
+	// P0 #11: NEVER format readOnly volumes!
+	if shouldAutoFormatExt4(blank, "ext4", true) {
+		t.Errorf("readOnly=true must NEVER auto-format")
+	}
+	// P0 #11: NEVER format non-ext4 requested filesystems!
+	if shouldAutoFormatExt4(blank, "xfs", false) {
+		t.Errorf("fstype=xfs must NEVER auto-format with mkfs.ext4")
+	}
+
+	// Non-ext4 filesystem (e.g. XFS magic "XFSB" at offset 0).
+	xfsDev := filepath.Join(dir, "xfs.img")
+	xfsData := make([]byte, 128*1024)
+	copy(xfsData, "XFSB")
+	if err := os.WriteFile(xfsDev, xfsData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if shouldAutoFormatExt4(xfsDev, "ext4", false) {
+		t.Errorf("device with XFS signature must NEVER be formatted by mkfs.ext4")
+	}
+
+	// Already formatted ext4 device.
+	ext4Dev := filepath.Join(dir, "ext4.img")
+	ext4Data := make([]byte, 128*1024)
+	ext4Data[1080] = 0x53
+	ext4Data[1081] = 0xEF
+	if err := os.WriteFile(ext4Dev, ext4Data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if shouldAutoFormatExt4(ext4Dev, "ext4", false) {
+		t.Errorf("already-formatted ext4 device must not be re-formatted")
+	}
+}
+
+func TestHandleExecOutputCapAndProcessGroupTimeout(t *testing.T) {
+	// Test cappedBuffer directly.
+	cb := &cappedBuffer{limit: 16}
+	_, _ = cb.Write([]byte("0123456789abcdefEXTRA"))
+	if len(cb.Bytes()) != 16 {
+		t.Fatalf("cappedBuffer binary len = %d, want 16", len(cb.Bytes()))
+	}
+	if !strings.Contains(cb.String(), "[output truncated]") {
+		t.Fatalf("expected truncation marker in text mode, got %q", cb.String())
+	}
+
+	// P1 #32: Process group kill on timeout must kill grandchild holding stdout open.
+	srv := NewServer()
+	start := time.Now()
+	res := srv.Dispatch(Request{
+		Action:     ActionExec,
+		Cmd:        []string{"sh", "-c", "sleep 30 & wait"},
+		TimeoutSec: 1,
+	})
+	elapsed := time.Since(start)
+	if res.ExitCode == 0 {
+		t.Fatalf("expected non-zero exit code on timeout, got %+v", res)
+	}
+	if elapsed > 4*time.Second {
+		t.Fatalf("timed-out exec with background child hung for %v", elapsed)
+	}
+}
+
+func TestHandleProcKillRejectsPIDOneAndFileReadHardening(t *testing.T) {
+	srv := NewServer()
+
+	// P1 #39: Reject PID <= 1.
+	for _, pid := range []int{-5, 0, 1} {
+		res := srv.Dispatch(Request{Action: ActionProcKill, PID: pid, Signal: "SIGKILL"})
+		if res.Status != StatusError {
+			t.Errorf("handleProcKill(pid=%d) status = %s, want error", pid, res.Status)
+		}
+	}
+
+	// P1 #38: Reject /dev/zero (non-regular) and FIFO without hanging.
+	devZeroRes := srv.Dispatch(Request{Action: ActionFileRead, Path: "/dev/zero"})
+	if devZeroRes.Status != StatusError {
+		t.Errorf("handleFileRead(/dev/zero) status = %s, want error", devZeroRes.Status)
+	}
+
+	fifoPath := filepath.Join(t.TempDir(), "test.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err == nil {
+		done := make(chan Response, 1)
+		go func() {
+			done <- srv.Dispatch(Request{Action: ActionFileRead, Path: fifoPath})
+		}()
+		select {
+		case r := <-done:
+			if r.Status != StatusError {
+				t.Errorf("handleFileRead(FIFO) status = %s, want error", r.Status)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("handleFileRead(FIFO) hung!")
+		}
+	}
+
+	// Reject removing "/".
+	rmRoot := srv.Dispatch(Request{Action: ActionFileRemove, Path: "/", Recursive: true})
+	if rmRoot.Status != StatusError {
+		t.Errorf("handleFileRemove(/) status = %s, want error", rmRoot.Status)
+	}
+}
+
+type eofImmediatelyDialer struct{}
+
+func (eofImmediatelyDialer) Dial(context.Context) (net.Conn, error) {
+	c, s := net.Pipe()
+	go func() {
+		buf := make([]byte, 4096)
+		_, _ = s.Read(buf)
+		_ = s.Close()
+	}()
+	return c, nil
+}
+
+func TestStreamClientsReturnUnexpectedEOFBeforeExitFrame(t *testing.T) {
+	client := NewClientWithDialer(eofImmediatelyDialer{})
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	if _, err := client.ExecStream(ctx, Request{Cmd: []string{"echo"}}, nil); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("ExecStream unexpected EOF err = %v, want io.ErrUnexpectedEOF", err)
+	}
+	if _, err := client.ExecBinaryStream(ctx, Request{Cmd: []string{"echo"}}, nil); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("ExecBinaryStream unexpected EOF err = %v, want io.ErrUnexpectedEOF", err)
+	}
+}
+
+func TestStartBinaryStreamSessionClearsStartupDeadline(t *testing.T) {
+	srv := NewServer()
+	client := NewClientWithDialer(pipeDialer{srv: srv})
+
+	// Pass a short startup deadline; the session itself must outlive it.
+	startCtx, startCancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	sess, err := client.StartBinaryStreamSession(startCtx, Request{
+		Cmd: []string{"sh", "-c", "sleep 0.25; printf 'survived-deadline'"},
+	})
+	startCancel()
+	if err != nil {
+		t.Fatalf("StartBinaryStreamSession: %v", err)
+	}
+	defer sess.Close()
+
+	var out bytes.Buffer
+	for {
+		f, err := sess.ReadFrame()
+		if err != nil {
+			t.Fatalf("ReadFrame after startup deadline expired: %v", err)
+		}
+		if f.Type == BinFrameStdout {
+			out.Write(f.Data)
+		}
+		if f.Type == BinFrameExit {
+			break
+		}
+	}
+	if out.String() != "survived-deadline" {
+		t.Fatalf("stdout = %q, want survived-deadline", out.String())
 	}
 }

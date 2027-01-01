@@ -9,6 +9,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"debug/elf"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -20,6 +21,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -35,11 +37,32 @@ const (
 	defaultKernelSHA256Amd64 = "e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2"
 	defaultKernelSHA256Arm64 = "e3544b10603acbf3db492cb52e000d22ba202cb4b63b9add027565683e11c591"
 
-	defaultAlpineMajorMinor = "v3.20"
-	defaultAlpineVersion    = "3.20.3"
+	defaultAlpineMajorMinor  = "v3.20"
+	defaultAlpineVersion     = "3.20.3"
+	defaultAlpineSHA256Amd64 = "d4e6fd67dcf75e40c451560ac7265166c2b72a0f38ddc9aae756a7de3d1efa0c"
+	defaultAlpineSHA256Arm64 = "041fa34a81788242df9e78fa69b97ab45b8ec47ddbf88864755610414a7bf3de"
 )
 
-var elfMagic = []byte{0x7f, 'E', 'L', 'F'}
+var (
+	elfMagic   = []byte{0x7f, 'E', 'L', 'F'}
+	qcow2Magic = []byte{'Q', 'F', 'I', 0xfb}
+
+	dirLocksMu sync.Mutex
+	dirLocks   = make(map[string]*sync.Mutex)
+)
+
+func lockImagesDirInProcess(imagesDir string) func() {
+	clean := filepath.Clean(imagesDir)
+	dirLocksMu.Lock()
+	m, ok := dirLocks[clean]
+	if !ok {
+		m = &sync.Mutex{}
+		dirLocks[clean] = m
+	}
+	dirLocksMu.Unlock()
+	m.Lock()
+	return m.Unlock
+}
 
 // ImagePaths holds the resolved host paths for VM bootstrap artifacts.
 type ImagePaths struct {
@@ -56,7 +79,10 @@ type Options struct {
 	AgentBinPath      string
 	KernelURL         string
 	KernelSHA256      string
+	KernelSrcPath     string
 	RootfsURL         string
+	RootfsSHA256      string
+	RootfsSrcPath     string
 	RootfsSizeMB      int
 	HTTPClient        *http.Client
 	SkipQemu          bool
@@ -248,6 +274,16 @@ func EnsureImages(ctx context.Context, opts Options) (*ImagePaths, error) {
 		return nil, fmt.Errorf("bootstrap: create images dir %s: %w", imagesDir, err)
 	}
 
+	// Serialize concurrent EnsureImages invocations both within the same process
+	// and across host processes via advisory flock.
+	unlockMem := lockImagesDirInProcess(imagesDir)
+	defer unlockMem()
+	unlockFile, err := lockImagesDir(imagesDir)
+	if err != nil {
+		return nil, err
+	}
+	defer unlockFile()
+
 	arch, err := normalizeArch(opts.Arch)
 	if err != nil {
 		return nil, err
@@ -265,35 +301,44 @@ func EnsureImages(ctx context.Context, opts Options) (*ImagePaths, error) {
 
 	// 1. Ensure uncompressed ELF Linux kernel (vmlinux).
 	if !fileIsELF(paths.KernelPath) {
-		kURL, kSHA := defaultKernelURLAndSHA(arch)
-		if strings.TrimSpace(opts.KernelURL) != "" {
-			kURL = strings.TrimSpace(opts.KernelURL)
-			kSHA = strings.TrimSpace(opts.KernelSHA256)
-		} else if strings.TrimSpace(opts.KernelSHA256) != "" {
-			kSHA = strings.TrimSpace(opts.KernelSHA256)
-		}
-		if err := ensureKernel(ctx, httpClient, kURL, kSHA, paths.KernelPath); err != nil {
-			return nil, err
+		if src := strings.TrimSpace(opts.KernelSrcPath); src != "" {
+			if err := installLocalKernel(src, strings.TrimSpace(opts.KernelSHA256), paths.KernelPath); err != nil {
+				return nil, err
+			}
+		} else {
+			kURL, kSHA := defaultKernelURLAndSHA(arch)
+			if strings.TrimSpace(opts.KernelURL) != "" {
+				kURL = strings.TrimSpace(opts.KernelURL)
+				kSHA = strings.TrimSpace(opts.KernelSHA256)
+			} else if strings.TrimSpace(opts.KernelSHA256) != "" {
+				kSHA = strings.TrimSpace(opts.KernelSHA256)
+			}
+			if err := ensureKernel(ctx, httpClient, kURL, kSHA, paths.KernelPath); err != nil {
+				return nil, err
+			}
 		}
 	}
 
 	// 2. Ensure bootable ext4 rootfs with /sbin/init + compute-agent (zero root/loop mount).
-	if !fileNonEmpty(paths.FirecrackerRootfsPath) {
-		rURL := strings.TrimSpace(opts.RootfsURL)
-		if rURL == "" {
-			rURL = defaultAlpineURL(arch)
+	if !fileIsExt4(paths.FirecrackerRootfsPath) {
+		rURL, rSHA := defaultAlpineURLAndSHA(arch)
+		if strings.TrimSpace(opts.RootfsURL) != "" {
+			rURL = strings.TrimSpace(opts.RootfsURL)
+			rSHA = strings.TrimSpace(opts.RootfsSHA256)
+		} else if strings.TrimSpace(opts.RootfsSHA256) != "" {
+			rSHA = strings.TrimSpace(opts.RootfsSHA256)
 		}
 		sizeMB := opts.RootfsSizeMB
 		if sizeMB <= 0 {
 			sizeMB = DefaultRootfsSizeMB
 		}
-		if err := ensureRootfs(ctx, httpClient, rURL, paths.AgentBinPath, paths.FirecrackerRootfsPath, sizeMB, opts.AllowMissingAgent); err != nil {
+		if err := ensureRootfs(ctx, httpClient, rURL, rSHA, strings.TrimSpace(opts.RootfsSrcPath), paths.AgentBinPath, arch, paths.FirecrackerRootfsPath, sizeMB, opts.AllowMissingAgent); err != nil {
 			return nil, err
 		}
 	}
 
 	// 3. Ensure QEMU QCOW2 image converted from rootfs.ext4.
-	if !opts.SkipQemu && !fileNonEmpty(paths.QemuImagePath) {
+	if !opts.SkipQemu && !fileIsQCOW2(paths.QemuImagePath) {
 		if err := ensureQemuImage(ctx, paths.FirecrackerRootfsPath, paths.QemuImagePath); err != nil {
 			return nil, err
 		}
@@ -303,18 +348,20 @@ func EnsureImages(ctx context.Context, opts Options) (*ImagePaths, error) {
 }
 
 // InitScript returns the POSIX /sbin/init script installed into the ext4 rootfs.
-// It mounts virtual filesystems, parses compute.hostname/ip/gw/dns from /proc/cmdline,
-// configures networking, and runs compute-agent on vsock port 1024 in a respawn loop.
+// It mounts virtual filesystems (including /dev/shm), parses compute.hostname/ip/gw/dns
+// from /proc/cmdline, configures networking, and execs compute-agent as PID 1 so
+// orphaned grandchildren are reaped cleanly.
 func InitScript() string {
 	return `#!/bin/sh
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-mkdir -p /proc /sys /dev /dev/pts /run /tmp
+mkdir -p /proc /sys /dev /dev/pts /dev/shm /run /tmp
 mount -t proc proc /proc 2>/dev/null || true
 mount -t sysfs sysfs /sys 2>/dev/null || true
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
-mkdir -p /dev/pts
+mkdir -p /dev/pts /dev/shm
 mount -t devpts devpts /dev/pts -o gid=5,mode=620 2>/dev/null || true
+mount -t tmpfs tmpfs /dev/shm -o mode=1777 2>/dev/null || true
 mount -t tmpfs tmpfs /run -o mode=755 2>/dev/null || true
 mount -t tmpfs tmpfs /tmp -o mode=1777 2>/dev/null || true
 
@@ -366,10 +413,7 @@ elif [ ! -s /etc/resolv.conf ]; then
 fi
 
 if [ -x /usr/local/bin/compute-agent ]; then
-    while true; do
-        /usr/local/bin/compute-agent -port 1024
-        sleep 1
-    done
+    exec /usr/local/bin/compute-agent -port 1024
 fi
 
 exec /bin/sh
@@ -480,18 +524,47 @@ func defaultKernelURLAndSHA(arch string) (string, string) {
 		defaultKernelSHA256Amd64
 }
 
-func defaultAlpineURL(arch string) string {
-	alpineArch := "x86_64"
+func defaultAlpineURLAndSHA(arch string) (string, string) {
 	if arch == "arm64" {
-		alpineArch = "aarch64"
+		return fmt.Sprintf("https://dl-cdn.alpinelinux.org/alpine/%s/releases/aarch64/alpine-minirootfs-%s-aarch64.tar.gz",
+			defaultAlpineMajorMinor, defaultAlpineVersion), defaultAlpineSHA256Arm64
 	}
-	return fmt.Sprintf("https://dl-cdn.alpinelinux.org/alpine/%s/releases/%s/alpine-minirootfs-%s-%s.tar.gz",
-		defaultAlpineMajorMinor, alpineArch, defaultAlpineVersion, alpineArch)
+	return fmt.Sprintf("https://dl-cdn.alpinelinux.org/alpine/%s/releases/x86_64/alpine-minirootfs-%s-x86_64.tar.gz",
+		defaultAlpineMajorMinor, defaultAlpineVersion), defaultAlpineSHA256Amd64
+}
+
+func installLocalKernel(srcPath, expectedSHA, destPath string) error {
+	tmpFile, err := os.CreateTemp(filepath.Dir(destPath), ".vmlinux-*.tmp")
+	if err != nil {
+		return fmt.Errorf("bootstrap: create kernel temp file: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	_ = tmpFile.Close()
+	defer func() { _ = os.Remove(tmpPath) }()
+
+	gotSHA, err := copyFileWithSHA256(srcPath, tmpPath, 0o644)
+	if err != nil {
+		return fmt.Errorf("bootstrap: copy local kernel %s: %w", srcPath, err)
+	}
+	if !fileIsELF(tmpPath) {
+		return fmt.Errorf("bootstrap: local kernel %s is not a valid ELF binary", srcPath)
+	}
+	if expectedSHA != "" && !strings.EqualFold(gotSHA, expectedSHA) {
+		return fmt.Errorf("bootstrap: kernel sha256 mismatch: got %s, want %s", gotSHA, expectedSHA)
+	}
+	if err := os.Rename(tmpPath, destPath); err != nil {
+		return fmt.Errorf("bootstrap: install kernel %s: %w", destPath, err)
+	}
+	return nil
 }
 
 func ensureKernel(ctx context.Context, client *http.Client, url, expectedSHA, destPath string) error {
-	tmpPath := destPath + ".tmp"
-	_ = os.Remove(tmpPath)
+	tmpFile, err := os.CreateTemp(filepath.Dir(destPath), ".vmlinux-*.tmp")
+	if err != nil {
+		return fmt.Errorf("bootstrap: create kernel temp file: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	_ = tmpFile.Close()
 	defer func() { _ = os.Remove(tmpPath) }()
 
 	gotSHA, err := downloadFile(ctx, client, url, tmpPath)
@@ -513,9 +586,14 @@ func ensureKernel(ctx context.Context, client *http.Client, url, expectedSHA, de
 	return nil
 }
 
-func ensureRootfs(ctx context.Context, client *http.Client, url, agentBin, destPath string, sizeMB int, allowMissingAgent bool) error {
+func ensureRootfs(ctx context.Context, client *http.Client, url, expectedSHA, localTarPath, agentBin, targetArch, destPath string, sizeMB int, allowMissingAgent bool) error {
 	if strings.TrimSpace(agentBin) == "" && !allowMissingAgent {
 		return errors.New("bootstrap: compute-agent binary not found; install compute-agent into /usr/local/bin or next to compute")
+	}
+	if agentBin != "" {
+		if err := validateELFArch(agentBin, targetArch); err != nil {
+			return err
+		}
 	}
 	mke2fsBin, err := findMke2fs()
 	if err != nil {
@@ -528,12 +606,28 @@ func ensureRootfs(ctx context.Context, client *http.Client, url, agentBin, destP
 	}
 	defer func() { _ = os.RemoveAll(stagingDir) }()
 
-	tarPath := filepath.Join(filepath.Dir(destPath), ".alpine-minirootfs.tar.gz.tmp")
-	_ = os.Remove(tarPath)
+	tarFile, err := os.CreateTemp(filepath.Dir(destPath), ".alpine-minirootfs-*.tar.gz.tmp")
+	if err != nil {
+		return fmt.Errorf("bootstrap: create minirootfs temp file: %w", err)
+	}
+	tarPath := tarFile.Name()
+	_ = tarFile.Close()
 	defer func() { _ = os.Remove(tarPath) }()
 
-	if _, err := downloadFile(ctx, client, url, tarPath); err != nil {
-		return fmt.Errorf("bootstrap: download alpine minirootfs %s: %w", url, err)
+	var gotSHA string
+	if localTarPath != "" {
+		gotSHA, err = copyFileWithSHA256(localTarPath, tarPath, 0o644)
+		if err != nil {
+			return fmt.Errorf("bootstrap: copy local rootfs tarball %s: %w", localTarPath, err)
+		}
+	} else {
+		gotSHA, err = downloadFile(ctx, client, url, tarPath)
+		if err != nil {
+			return fmt.Errorf("bootstrap: download alpine minirootfs %s: %w", url, err)
+		}
+	}
+	if expectedSHA != "" && !strings.EqualFold(gotSHA, expectedSHA) {
+		return fmt.Errorf("bootstrap: rootfs sha256 mismatch: got %s, want %s", gotSHA, expectedSHA)
 	}
 
 	if err := extractTarGz(tarPath, stagingDir); err != nil {
@@ -565,14 +659,21 @@ func ensureRootfs(ctx context.Context, client *http.Client, url, agentBin, destP
 		_ = os.WriteFile(resolvDest, []byte("nameserver 1.1.1.1\nnameserver 8.8.8.8\n"), 0o644)
 	}
 
-	tmpOut := destPath + ".tmp"
-	_ = os.Remove(tmpOut)
+	tmpOutFile, err := os.CreateTemp(filepath.Dir(destPath), ".rootfs-*.ext4.tmp")
+	if err != nil {
+		return fmt.Errorf("bootstrap: create rootfs temp file: %w", err)
+	}
+	tmpOut := tmpOutFile.Name()
+	_ = tmpOutFile.Close()
 	defer func() { _ = os.Remove(tmpOut) }()
 
 	sizeArg := strconv.Itoa(sizeMB) + "M"
 	cmd := exec.CommandContext(ctx, mke2fsBin, "-t", "ext4", "-d", stagingDir, "-F", tmpOut, sizeArg)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("bootstrap: mke2fs failed: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	if err := syncFile(tmpOut); err != nil {
+		return fmt.Errorf("bootstrap: sync rootfs: %w", err)
 	}
 	if err := os.Chmod(tmpOut, 0o644); err != nil {
 		return fmt.Errorf("bootstrap: chmod rootfs: %w", err)
@@ -588,19 +689,50 @@ func ensureQemuImage(ctx context.Context, rawRootfsPath, qcow2DestPath string) e
 	if err != nil {
 		return fmt.Errorf("bootstrap: qemu-img not found in PATH: %w", err)
 	}
-	tmpOut := qcow2DestPath + ".tmp"
-	_ = os.Remove(tmpOut)
+	tmpOutFile, err := os.CreateTemp(filepath.Dir(qcow2DestPath), ".qemu-*.qcow2.tmp")
+	if err != nil {
+		return fmt.Errorf("bootstrap: create qcow2 temp file: %w", err)
+	}
+	tmpOut := tmpOutFile.Name()
+	_ = tmpOutFile.Close()
 	defer func() { _ = os.Remove(tmpOut) }()
 
 	cmd := exec.CommandContext(ctx, qemuImgBin, "convert", "-f", "raw", "-O", "qcow2", rawRootfsPath, tmpOut)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("bootstrap: qemu-img convert failed: %w: %s", err, strings.TrimSpace(string(out)))
 	}
+	if err := syncFile(tmpOut); err != nil {
+		return fmt.Errorf("bootstrap: sync qcow2: %w", err)
+	}
 	if err := os.Chmod(tmpOut, 0o644); err != nil {
 		return fmt.Errorf("bootstrap: chmod qcow2: %w", err)
 	}
 	if err := os.Rename(tmpOut, qcow2DestPath); err != nil {
 		return fmt.Errorf("bootstrap: install qcow2 %s: %w", qcow2DestPath, err)
+	}
+	return nil
+}
+
+func validateELFArch(binPath, targetArch string) error {
+	ef, err := elf.Open(binPath)
+	if err != nil {
+		// Non-ELF script/test stub allowed only if not an ELF binary? No, a real
+		// compute-agent binary must be ELF matching targetArch, unless it's a tiny test stub.
+		if !fileIsELF(binPath) {
+			return nil
+		}
+		return fmt.Errorf("bootstrap: inspect compute-agent ELF %s: %w", binPath, err)
+	}
+	defer ef.Close()
+	switch targetArch {
+	case "amd64":
+		if ef.Machine != elf.EM_X86_64 {
+			return fmt.Errorf("bootstrap: compute-agent %s has ELF arch %s, want amd64 (EM_X86_64)", binPath, ef.Machine)
+		}
+	case "arm64":
+		if ef.Machine != elf.EM_AARCH64 {
+			return fmt.Errorf("bootstrap: compute-agent %s has ELF arch %s, want arm64 (EM_AARCH64)", binPath, ef.Machine)
+		}
 	}
 	return nil
 }
@@ -641,6 +773,10 @@ func downloadFile(ctx context.Context, client *http.Client, url, destPath string
 		_ = f.Close()
 		return "", err
 	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return "", err
+	}
 	if err := f.Close(); err != nil {
 		return "", err
 	}
@@ -661,8 +797,66 @@ func extractTarGz(tarGzPath, destDir string) error {
 	defer gzr.Close()
 
 	tr := tar.NewReader(gzr)
-	cleanDest := filepath.Clean(destDir)
+	cleanDest, err := filepath.EvalSymlinks(filepath.Clean(destDir))
+	if err != nil {
+		cleanDest = filepath.Clean(destDir)
+	}
 	prefix := cleanDest + string(os.PathSeparator)
+
+	// ensureParentWithinRoot verifies that no existing component along relPath's
+	// directory chain is a symlink escaping cleanDest (preventing ZipSlip via
+	// symlinked intermediate directories).
+	ensureParentWithinRoot := func(targetPath string) error {
+		parent := filepath.Dir(targetPath)
+		if parent != cleanDest && !strings.HasPrefix(parent, prefix) {
+			return fmt.Errorf("parent %q escapes staging dir", parent)
+		}
+		rel, err := filepath.Rel(cleanDest, parent)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+			return fmt.Errorf("parent %q escapes staging dir", parent)
+		}
+		if rel == "." {
+			return nil
+		}
+		cur := cleanDest
+		for _, part := range strings.Split(rel, string(os.PathSeparator)) {
+			if part == "" || part == "." {
+				continue
+			}
+			cur = filepath.Join(cur, part)
+			fi, lErr := os.Lstat(cur)
+			if lErr != nil {
+				if errors.Is(lErr, os.ErrNotExist) {
+					continue
+				}
+				return lErr
+			}
+			if fi.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("tar entry traverses symlink directory %q", cur)
+			}
+			if !fi.IsDir() {
+				return fmt.Errorf("tar entry parent %q is not a directory", cur)
+			}
+		}
+		return nil
+	}
+
+	tarMode := func(hdr *tar.Header, fallback os.FileMode) os.FileMode {
+		m := os.FileMode(hdr.Mode) & 0o777
+		if m == 0 {
+			m = fallback
+		}
+		if hdr.Mode&0o4000 != 0 {
+			m |= os.ModeSetuid
+		}
+		if hdr.Mode&0o2000 != 0 {
+			m |= os.ModeSetgid
+		}
+		if hdr.Mode&0o1000 != 0 {
+			m |= os.ModeSticky
+		}
+		return m
+	}
 
 	for {
 		hdr, err := tr.Next()
@@ -681,17 +875,28 @@ func extractTarGz(tarGzPath, destDir string) error {
 		if !strings.HasPrefix(target, prefix) {
 			return fmt.Errorf("tar entry %q escapes staging dir", hdr.Name)
 		}
+		if err := ensureParentWithinRoot(target); err != nil {
+			return fmt.Errorf("tar entry %q: %w", hdr.Name, err)
+		}
 
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			if err := os.MkdirAll(target, os.FileMode(hdr.Mode)&0o777); err != nil {
+			if fi, lErr := os.Lstat(target); lErr == nil && fi.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("tar dir %q conflicts with existing symlink", hdr.Name)
+			}
+			m := tarMode(hdr, 0o755)
+			if err := os.MkdirAll(target, m&0o777); err != nil {
 				return err
 			}
+			_ = os.Chmod(target, m)
 		case tar.TypeReg, tar.TypeRegA:
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 				return err
 			}
-			out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, os.FileMode(hdr.Mode)&0o777)
+			// Remove any pre-existing entry (including symlinks) before creating regular file.
+			_ = os.Remove(target)
+			m := tarMode(hdr, 0o644)
+			out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_EXCL, m&0o777)
 			if err != nil {
 				return err
 			}
@@ -702,12 +907,29 @@ func extractTarGz(tarGzPath, destDir string) error {
 			if err := out.Close(); err != nil {
 				return err
 			}
+			_ = os.Chmod(target, m)
 		case tar.TypeSymlink:
+			link := hdr.Linkname
+			if strings.ContainsRune(link, 0) {
+				return fmt.Errorf("symlink %q contains NUL byte", hdr.Name)
+			}
+			// Validate symlink destination stays within the rootfs tree (both
+			// relative links like ../bin/busybox and rootfs-absolute links like
+			// /bin/busybox are checked against cleanDest).
+			var resolved string
+			if filepath.IsAbs(link) {
+				resolved = filepath.Join(cleanDest, filepath.Clean(link))
+			} else {
+				resolved = filepath.Clean(filepath.Join(filepath.Dir(target), link))
+			}
+			if resolved != cleanDest && !strings.HasPrefix(resolved, prefix) {
+				return fmt.Errorf("symlink %q -> %q escapes staging dir", hdr.Name, link)
+			}
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 				return err
 			}
 			_ = os.Remove(target)
-			if err := os.Symlink(hdr.Linkname, target); err != nil {
+			if err := os.Symlink(link, target); err != nil {
 				return err
 			}
 		case tar.TypeLink:
@@ -715,6 +937,12 @@ func extractTarGz(tarGzPath, destDir string) error {
 			linkTarget := filepath.Join(cleanDest, linkClean)
 			if !strings.HasPrefix(linkTarget, prefix) {
 				return fmt.Errorf("hardlink %q escapes staging dir", hdr.Linkname)
+			}
+			if err := ensureParentWithinRoot(linkTarget); err != nil {
+				return fmt.Errorf("hardlink %q: %w", hdr.Linkname, err)
+			}
+			if fi, lErr := os.Lstat(linkTarget); lErr == nil && fi.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("hardlink %q targets symlink", hdr.Linkname)
 			}
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 				return err
@@ -729,21 +957,47 @@ func extractTarGz(tarGzPath, destDir string) error {
 }
 
 func copyFile(src, dst string, mode os.FileMode) error {
+	_, err := copyFileWithSHA256(src, dst, mode)
+	return err
+}
+
+func copyFileWithSHA256(src, dst string, mode os.FileMode) (string, error) {
 	in, err := os.Open(src)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer in.Close()
 
 	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
 	if err != nil {
-		return err
+		return "", err
 	}
-	if _, err := io.Copy(out, in); err != nil {
+	hasher := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(out, hasher), in); err != nil {
 		_ = out.Close()
+		return "", err
+	}
+	if err := out.Sync(); err != nil {
+		_ = out.Close()
+		return "", err
+	}
+	if err := out.Close(); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hasher.Sum(nil)), nil
+}
+
+func syncFile(path string) error {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
 		return err
 	}
-	return out.Close()
+	err = f.Sync()
+	cErr := f.Close()
+	if err != nil {
+		return err
+	}
+	return cErr
 }
 
 func fileNonEmpty(path string) bool {
@@ -760,4 +1014,26 @@ func fileIsELF(path string) bool {
 	buf := make([]byte, 4)
 	n, err := io.ReadFull(f, buf)
 	return err == nil && n == 4 && bytes.Equal(buf, elfMagic)
+}
+
+func fileIsExt4(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	buf := make([]byte, 1082)
+	n, err := io.ReadFull(f, buf)
+	return err == nil && n == 1082 && buf[1080] == 0x53 && buf[1081] == 0xEF
+}
+
+func fileIsQCOW2(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	buf := make([]byte, 4)
+	n, err := io.ReadFull(f, buf)
+	return err == nil && n == 4 && bytes.Equal(buf, qcow2Magic)
 }

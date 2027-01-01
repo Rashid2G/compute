@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"os"
 	"os/exec"
@@ -36,8 +37,15 @@ const (
 	diskTransferAckOK    byte = 0
 	diskTransferAckError byte = 1
 
+	// DiskTransferPullStatus* prefix byte sent on DiskTransferModePull responses
+	// so errors are never confused with a 0-byte diskless container EOF.
+	DiskTransferPullStatusData   byte = 0
+	DiskTransferPullStatusNoDisk byte = 1
+	DiskTransferPullStatusError  byte = 2
+
 	maxDiskTransferChunkSize = 16 * 1024 * 1024 // 16 MiB
 	defaultDiskChunkSize     = 1024 * 1024      // 1 MiB
+	maxExecStdinBytes        = 16 * 1024 * 1024 // 16 MiB
 	tunnelDialTimeout        = 10 * time.Second
 )
 
@@ -118,6 +126,10 @@ func (a *Agent) handleExecStream(ctx context.Context, hdr nodelink.StreamHeader,
 			if typ == nodelink.FrameStdin {
 				if len(payload) == 0 {
 					break
+				}
+				if stdinBuf.Len()+len(payload) > maxExecStdinBytes {
+					_ = nodelink.WriteErrorFrame(stream, fmt.Sprintf("exec stdin exceeds limit of %d bytes", maxExecStdinBytes))
+					return
 				}
 				_, _ = stdinBuf.Write(payload)
 			}
@@ -291,7 +303,9 @@ func (p *nodelinkFramePipe) writeError(msg string) error {
 }
 
 func (p *nodelinkFramePipe) Close() error {
-	return p.writeExit(0)
+	err := p.writeExit(0)
+	_ = p.conn.SetReadDeadline(time.Now())
+	return err
 }
 
 func (a *Agent) handleTunnelStream(ctx context.Context, hdr nodelink.StreamHeader, stream net.Conn) {
@@ -329,6 +343,12 @@ func (a *Agent) handleTunnelStream(ctx context.Context, hdr nodelink.StreamHeade
 	}
 	defer backend.Close()
 
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = backend.Close()
+		_ = stream.Close()
+	})
+	defer stopCancel()
+
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
@@ -336,6 +356,8 @@ func (a *Agent) handleTunnelStream(ctx context.Context, hdr nodelink.StreamHeade
 		_, _ = io.Copy(backend, stream)
 		if tc, ok := backend.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
+		} else {
+			_ = backend.Close()
 		}
 	}()
 	go func() {
@@ -409,7 +431,9 @@ func (a *Agent) handleDiskTransferStream(ctx context.Context, hdr nodelink.Strea
 		srcPath := findSandboxDiskPath(sbxDir)
 		if srcPath == "" {
 			// OCI-backed container sandboxes (e.g. Podman) have no VM disk file;
-			// return 0-byte clean EOF so container migrations succeed seamlessly.
+			// send explicit DiskTransferPullStatusNoDisk so errors are never
+			// mistaken for a diskless sandbox.
+			_ = writeFull(stream, []byte{DiskTransferPullStatusNoDisk})
 			return
 		}
 		transferPath, cleanup, err := flattenQCOW2IfNeeded(ctx, srcPath)
@@ -419,9 +443,13 @@ func (a *Agent) handleDiskTransferStream(ctx context.Context, hdr nodelink.Strea
 				slog.String("migration_id", hdr.MigrationID),
 				slog.String("error", err.Error()),
 			)
+			_ = writeDiskTransferPullError(stream, err.Error())
 			return
 		}
 		defer cleanup()
+		if err := writeFull(stream, []byte{DiskTransferPullStatusData}); err != nil {
+			return
+		}
 		if err := sendSparseDisk(ctx, stream, transferPath); err != nil {
 			a.Logger.Warn("nodeagent disk transfer send failed",
 				slog.String("sandbox_id", hdr.SandboxID),
@@ -604,6 +632,9 @@ func receiveSparseDisk(ctx context.Context, r io.Reader, sbxDir string) error {
 		return fmt.Errorf("read disk transfer preamble: %w", err)
 	}
 	totalSize := binary.BigEndian.Uint64(preamble[0:8])
+	if totalSize > math.MaxInt64 {
+		return fmt.Errorf("disk transfer total size %d exceeds max int64", totalSize)
+	}
 	expectedFull := preamble[8:40]
 
 	migratingPath := filepath.Join(sbxDir, "rootfs.migrating")
@@ -640,6 +671,9 @@ func receiveSparseDisk(ctx context.Context, r io.Reader, sbxDir string) error {
 		}
 		if length > maxDiskTransferChunkSize {
 			return fmt.Errorf("chunk length %d exceeds max %d", length, maxDiskTransferChunkSize)
+		}
+		if offset > totalSize || uint64(length) > totalSize-offset {
+			return fmt.Errorf("chunk range [%d, %d) exceeds total disk size %d", offset, offset+uint64(length), totalSize)
 		}
 
 		var wantHash [32]byte
@@ -707,6 +741,48 @@ func findSandboxDiskPath(sbxDir string) string {
 		}
 	}
 	return ""
+}
+
+func writeDiskTransferPullError(w io.Writer, msg string) error {
+	var hdr [5]byte
+	hdr[0] = DiskTransferPullStatusError
+	binary.BigEndian.PutUint32(hdr[1:5], uint32(len(msg)))
+	if err := writeFull(w, hdr[:]); err != nil {
+		return err
+	}
+	if len(msg) > 0 {
+		return writeFull(w, []byte(msg))
+	}
+	return nil
+}
+
+// ReadDiskTransferPullStatus reads the 1-byte status prefix of a DiskTransferModePull response.
+// Returns DiskTransferPullStatusData, DiskTransferPullStatusNoDisk, or an error.
+func ReadDiskTransferPullStatus(r io.Reader) (byte, error) {
+	var status [1]byte
+	if _, err := io.ReadFull(r, status[:]); err != nil {
+		return 0, fmt.Errorf("read disk transfer pull status: %w", err)
+	}
+	switch status[0] {
+	case DiskTransferPullStatusData, DiskTransferPullStatusNoDisk:
+		return status[0], nil
+	case DiskTransferPullStatusError:
+		var lenBuf [4]byte
+		if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
+			return DiskTransferPullStatusError, fmt.Errorf("disk transfer pull failed (truncated error): %w", err)
+		}
+		msgLen := binary.BigEndian.Uint32(lenBuf[:])
+		if msgLen > 0 && msgLen <= 64*1024 {
+			buf := make([]byte, msgLen)
+			if _, err := io.ReadFull(r, buf); err != nil {
+				return DiskTransferPullStatusError, err
+			}
+			return DiskTransferPullStatusError, fmt.Errorf("disk transfer pull failed: %s", string(buf))
+		}
+		return DiskTransferPullStatusError, errors.New("disk transfer pull failed")
+	default:
+		return status[0], fmt.Errorf("unknown disk transfer pull status %d", status[0])
+	}
 }
 
 func writeDiskTransferAck(w io.Writer, status byte, msg string) error {

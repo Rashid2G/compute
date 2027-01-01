@@ -44,6 +44,9 @@ func (c *Controller) Run(ctx context.Context) error {
 
 	rv, err := c.resync(ctx)
 	if err != nil {
+		if reconcile.IsContextDone(ctx, err) {
+			return nil
+		}
 		return err
 	}
 
@@ -94,7 +97,7 @@ func (c *Controller) Run(ctx context.Context) error {
 		return reconcile.ReconcileLoop(gctx, c.deps, ControllerName, c.queue, c.Reconcile)
 	})
 
-	if err := g.Wait(); err != nil && !errors.Is(err, context.Canceled) {
+	if err := g.Wait(); err != nil && !reconcile.IsContextDone(ctx, err) {
 		return err
 	}
 	return nil
@@ -163,8 +166,12 @@ func (c *Controller) ReconcileSandbox(ctx context.Context, sandboxID string) err
 	}
 
 	existingByVol := make(map[string]model.VolumeAttachment)
+	otherAttachmentsByVol := make(map[string][]model.VolumeAttachment)
 	for _, att := range atts {
 		if att.Spec.SandboxID != sandboxID {
+			if !att.IsDeleting() {
+				otherAttachmentsByVol[att.Spec.VolumeID] = append(otherAttachmentsByVol[att.Spec.VolumeID], att)
+			}
 			continue
 		}
 		if sbxMissing || sbx.IsDeleting() || !sandboxReferencesVolume(&sbx, att.Spec.VolumeID) {
@@ -187,6 +194,32 @@ func (c *Controller) ReconcileSandbox(ctx context.Context, sandboxID string) err
 		if ref.VolumeID == "" {
 			continue
 		}
+		// Enforce RWO exclusion: reject creating/updating a read-write attachment if another
+		// sandbox holds the volume, or any attachment if another sandbox holds it read-write.
+		rwoConflict := false
+		for _, other := range otherAttachmentsByVol[ref.VolumeID] {
+			if !ref.ReadOnly || !other.Spec.ReadOnly {
+				rwoConflict = true
+				break
+			}
+		}
+		if rwoConflict {
+			c.deps.Log().Warn("refusing volume attachment due to RWO conflict",
+				"sandbox_id", sbx.ID, "volume_id", ref.VolumeID, "read_only", ref.ReadOnly)
+			continue
+		}
+
+		// Verify volume node locality if already bound.
+		var vol model.Volume
+		if vErr := c.deps.Store.Get(ctx, model.KindVolume, ref.VolumeID, &vol); vErr == nil {
+			if vol.Binding != nil && vol.Binding.NodeID != "" && vol.Binding.NodeID != sbx.Binding.NodeID {
+				c.deps.Log().Warn("refusing volume attachment across nodes",
+					"sandbox_id", sbx.ID, "sandbox_node", sbx.Binding.NodeID,
+					"volume_id", vol.ID, "volume_node", vol.Binding.NodeID)
+				continue
+			}
+		}
+
 		if existing, ok := existingByVol[ref.VolumeID]; ok {
 			if existing.Spec.NodeID != sbx.Binding.NodeID || existing.Spec.MountPath != ref.MountPath || existing.Spec.ReadOnly != ref.ReadOnly {
 				updated := existing.Spec
@@ -195,7 +228,10 @@ func (c *Controller) ReconcileSandbox(ctx context.Context, sandboxID string) err
 				updated.ReadOnly = ref.ReadOnly
 				if _, err := c.deps.Store.UpdateSpec(ctx, model.KindVolumeAttachment, existing.ID, existing.ResourceVersion, func(_ json.RawMessage) (any, error) {
 					return updated, nil
-				}); err != nil && !errors.Is(err, store.ErrConflict) {
+				}); err != nil {
+					if errors.Is(err, store.ErrConflict) {
+						c.deps.RecordOCCConflict(model.KindVolumeAttachment)
+					}
 					return err
 				}
 			}
@@ -276,13 +312,37 @@ func (c *Controller) ReconcileVolume(ctx context.Context, volumeID string) error
 			return nil
 		}
 
-		// Detached: remove both in-use and storage-cleanup finalizers so deletion completes.
-		if vol.HasFinalizer(model.FinalizerVolumeInUse) || vol.HasFinalizer(model.FinalizerStorageCleanup) {
+		// Detached: remove FinalizerVolumeInUse. Only remove FinalizerStorageCleanup
+		// directly if the volume was never bound to a node (no .ext4 on disk) or the
+		// bound node no longer exists in Store. For bound volumes on live nodes,
+		// nodeagent owns removing FinalizerStorageCleanup AFTER deleting the .ext4 file.
+		canStripStorage := vol.Binding == nil || vol.Binding.NodeID == ""
+		if !canStripStorage {
+			var boundNode model.Node
+			if nErr := c.deps.Store.Get(ctx, model.KindNode, vol.Binding.NodeID, &boundNode); errors.Is(nErr, store.ErrNotFound) {
+				canStripStorage = true
+			}
+		}
+
+		needRemoveInUse := vol.HasFinalizer(model.FinalizerVolumeInUse)
+		needRemoveStorage := canStripStorage && vol.HasFinalizer(model.FinalizerStorageCleanup)
+		if needRemoveInUse || needRemoveStorage {
 			_, err := c.deps.Store.UpdateMeta(ctx, model.KindVolume, vol.ID, rv, func(meta *model.ObjectMeta) error {
 				meta.RemoveFinalizer(model.FinalizerVolumeInUse)
-				meta.RemoveFinalizer(model.FinalizerStorageCleanup)
+				if canStripStorage {
+					meta.RemoveFinalizer(model.FinalizerStorageCleanup)
+				}
 				return nil
 			})
+			if err != nil && errors.Is(err, store.ErrConflict) {
+				c.deps.RecordOCCConflict(model.KindVolume)
+			}
+			return err
+		}
+		if vol.Status.Phase != "Terminating" {
+			status := vol.Status
+			status.Phase = "Terminating"
+			_, err := c.deps.Store.UpdateStatus(ctx, model.KindVolume, vol.ID, rv, status, status.Phase)
 			if err != nil && errors.Is(err, store.ErrConflict) {
 				c.deps.RecordOCCConflict(model.KindVolume)
 			}
@@ -382,18 +442,38 @@ func (c *Controller) ReconcileSnapshot(ctx context.Context, snapID string) error
 		return err
 	}
 
+	rv := snap.ResourceVersion
+	// Backfill Spec.NodeID once the source volume is bound so nodeagent picks up snapshots
+	// requested before volume binding completed.
+	if snap.Spec.NodeID == "" && vol.Binding != nil && vol.Binding.NodeID != "" {
+		updatedSpec := snap.Spec
+		updatedSpec.NodeID = vol.Binding.NodeID
+		newRV, err := c.deps.Store.UpdateSpec(ctx, model.KindVolumeSnapshot, snap.ID, rv, func(_ json.RawMessage) (any, error) {
+			return updatedSpec, nil
+		})
+		if err != nil {
+			if errors.Is(err, store.ErrConflict) {
+				c.deps.RecordOCCConflict(model.KindVolumeSnapshot)
+			}
+			return err
+		}
+		rv = newRV
+	}
+
 	if snap.Status.Phase == "" {
 		status := snap.Status
 		status.Phase = "Pending"
 		status.SizeMB = vol.Spec.SizeMB
-		_, err := c.deps.Store.UpdateStatus(ctx, model.KindVolumeSnapshot, snap.ID, snap.ResourceVersion, status, status.Phase)
+		_, err := c.deps.Store.UpdateStatus(ctx, model.KindVolumeSnapshot, snap.ID, rv, status, status.Phase)
 		return err
 	}
 	return nil
 }
 
 func (c *Controller) isVolumeInUse(ctx context.Context, volumeID string) (bool, error) {
-	atts, _, err := store.ListTyped[model.VolumeAttachment](ctx, c.deps.Store, model.KindVolumeAttachment, store.ListFilter{})
+	atts, _, err := store.ListTyped[model.VolumeAttachment](ctx, c.deps.Store, model.KindVolumeAttachment, store.ListFilter{
+		IncludeDeleting: true,
+	})
 	if err != nil {
 		return false, err
 	}
@@ -402,18 +482,17 @@ func (c *Controller) isVolumeInUse(ctx context.Context, volumeID string) (bool, 
 			continue
 		}
 		var sbx model.Sandbox
-		if err := c.deps.Store.Get(ctx, model.KindSandbox, att.Spec.SandboxID, &sbx); err == nil && !sbx.IsDeleting() {
+		if err := c.deps.Store.Get(ctx, model.KindSandbox, att.Spec.SandboxID, &sbx); err == nil {
 			return true, nil
 		}
 	}
-	sbxs, _, err := store.ListTyped[model.Sandbox](ctx, c.deps.Store, model.KindSandbox, store.ListFilter{})
+	sbxs, _, err := store.ListTyped[model.Sandbox](ctx, c.deps.Store, model.KindSandbox, store.ListFilter{
+		IncludeDeleting: true,
+	})
 	if err != nil {
 		return false, err
 	}
 	for _, sbx := range sbxs {
-		if sbx.IsDeleting() {
-			continue
-		}
 		if sandboxReferencesVolume(&sbx, volumeID) {
 			return true, nil
 		}

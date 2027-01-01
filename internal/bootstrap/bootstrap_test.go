@@ -1,12 +1,18 @@
 package bootstrap
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -36,6 +42,7 @@ func TestInitScript(t *testing.T) {
 		"mount -t sysfs sysfs /sys",
 		"mount -t devtmpfs devtmpfs /dev",
 		"mount -t devpts devpts /dev/pts",
+		"mount -t tmpfs tmpfs /dev/shm",
 		"mount -t tmpfs tmpfs /run",
 		"mount -t tmpfs tmpfs /tmp",
 		"compute.hostname=",
@@ -48,7 +55,7 @@ func TestInitScript(t *testing.T) {
 		"ip route add default via \"$GUEST_GW\" dev eth0",
 		"route add default gw \"$GUEST_GW\" eth0",
 		"/etc/resolv.conf",
-		"/usr/local/bin/compute-agent -port 1024",
+		"exec /usr/local/bin/compute-agent -port 1024",
 	}
 	for _, want := range mustContain {
 		if !strings.Contains(script, want) {
@@ -98,14 +105,17 @@ func TestEnsureImagesNoOpWhenFilesExist(t *testing.T) {
 	dir := t.TempDir()
 	p := Paths(dir)
 
-	// Seed valid ELF header for vmlinux and non-empty rootfs + qcow2.
+	// Seed valid ELF header for vmlinux, valid ext4 magic for rootfs.ext4, and valid QCOW2 magic for qemu.qcow2.
 	if err := os.WriteFile(p.KernelPath, append([]byte{0x7f, 'E', 'L', 'F'}, make([]byte, 64)...), 0o644); err != nil {
 		t.Fatalf("seed kernel: %v", err)
 	}
-	if err := os.WriteFile(p.FirecrackerRootfsPath, []byte("ext4-placeholder"), 0o644); err != nil {
+	ext4Buf := make([]byte, 2048)
+	ext4Buf[1080] = 0x53
+	ext4Buf[1081] = 0xEF
+	if err := os.WriteFile(p.FirecrackerRootfsPath, ext4Buf, 0o644); err != nil {
 		t.Fatalf("seed rootfs: %v", err)
 	}
-	if err := os.WriteFile(p.QemuImagePath, []byte("qcow2-placeholder"), 0o644); err != nil {
+	if err := os.WriteFile(p.QemuImagePath, []byte{'Q', 'F', 'I', 0xfb, 0, 0, 0, 3}, 0o644); err != nil {
 		t.Fatalf("seed qcow2: %v", err)
 	}
 
@@ -180,7 +190,7 @@ func TestResolvePathsWithoutDefaultFallback(t *testing.T) {
 
 func TestEnsureRootfsRequiresAgentBinary(t *testing.T) {
 	dir := t.TempDir()
-	err := ensureRootfs(context.Background(), http.DefaultClient, "http://127.0.0.1:1/rootfs.tar.gz", "", filepath.Join(dir, "rootfs.ext4"), 64, false)
+	err := ensureRootfs(context.Background(), http.DefaultClient, "http://127.0.0.1:1/rootfs.tar.gz", "", "", "", "amd64", filepath.Join(dir, "rootfs.ext4"), 64, false)
 	if err == nil {
 		t.Fatal("expected error when compute-agent binary is missing and AllowMissingAgent=false")
 	}
@@ -197,5 +207,195 @@ func TestFindAgentBinaryExplicit(t *testing.T) {
 	}
 	if got := FindAgentBinary(agentPath); got != agentPath {
 		t.Errorf("FindAgentBinary(%q) = %q", agentPath, got)
+	}
+}
+
+type tarSpec struct {
+	name     string
+	typ      byte
+	body     string
+	linkname string
+	mode     int64
+}
+
+func makeTarGz(t *testing.T, entries []tarSpec) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gzw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gzw)
+	for _, e := range entries {
+		mode := e.mode
+		if mode == 0 {
+			if e.typ == tar.TypeDir {
+				mode = 0o755
+			} else {
+				mode = 0o644
+			}
+		}
+		hdr := &tar.Header{
+			Name:     e.name,
+			Typeflag: e.typ,
+			Linkname: e.linkname,
+			Mode:     mode,
+			Size:     int64(len(e.body)),
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatal(err)
+		}
+		if e.typ == tar.TypeReg && len(e.body) > 0 {
+			if _, err := tw.Write([]byte(e.body)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gzw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestExtractTarGzZipSlipSymlinkAndHardlinkProtection(t *testing.T) {
+	// 1. Relative symlink escaping root must be rejected.
+	badSym := makeTarGz(t, []tarSpec{
+		{name: "escape", typ: tar.TypeSymlink, linkname: "../../etc/passwd"},
+	})
+	badSymPath := filepath.Join(t.TempDir(), "bad-sym.tar.gz")
+	_ = os.WriteFile(badSymPath, badSym, 0o644)
+	if err := extractTarGz(badSymPath, t.TempDir()); err == nil {
+		t.Errorf("expected error for escaping relative symlink")
+	}
+
+	// 2. Symlink directory traversal (create dir symlink, then write through it) must be rejected.
+	dirSlip := makeTarGz(t, []tarSpec{
+		{name: "sub", typ: tar.TypeSymlink, linkname: "/tmp"},
+		{name: "sub/pwned.txt", typ: tar.TypeReg, body: "evil"},
+	})
+	dirSlipPath := filepath.Join(t.TempDir(), "dir-slip.tar.gz")
+	_ = os.WriteFile(dirSlipPath, dirSlip, 0o644)
+	if err := extractTarGz(dirSlipPath, t.TempDir()); err == nil {
+		t.Errorf("expected error when writing file through symlink directory")
+	}
+
+	// 3. Hardlink to symlink or outside root must be rejected.
+	badHard := makeTarGz(t, []tarSpec{
+		{name: "hl", typ: tar.TypeLink, linkname: "../../etc/hosts"},
+	})
+	badHardPath := filepath.Join(t.TempDir(), "bad-hard.tar.gz")
+	_ = os.WriteFile(badHardPath, badHard, 0o644)
+	if err := extractTarGz(badHardPath, t.TempDir()); err == nil {
+		t.Errorf("expected error for escaping hardlink")
+	}
+
+	// 4. Valid Alpine-style rootfs (absolute symlink /sbin/init -> /bin/busybox, sticky /tmp) succeeds.
+	good := makeTarGz(t, []tarSpec{
+		{name: "bin/", typ: tar.TypeDir, mode: 0o755},
+		{name: "bin/busybox", typ: tar.TypeReg, body: "busybox", mode: 0o755},
+		{name: "sbin/", typ: tar.TypeDir, mode: 0o755},
+		{name: "sbin/init", typ: tar.TypeSymlink, linkname: "/bin/busybox"},
+		{name: "tmp/", typ: tar.TypeDir, mode: 0o1777},
+	})
+	goodPath := filepath.Join(t.TempDir(), "good.tar.gz")
+	_ = os.WriteFile(goodPath, good, 0o644)
+	dst := t.TempDir()
+	if err := extractTarGz(goodPath, dst); err != nil {
+		t.Fatalf("valid Alpine-style tarball failed: %v", err)
+	}
+	fi, err := os.Stat(filepath.Join(dst, "tmp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode()&os.ModeSticky == 0 {
+		t.Errorf("expected sticky bit preserved on /tmp, mode=%v", fi.Mode())
+	}
+}
+
+func TestEnsureImagesRootfsSHA256AndConcurrentLocking(t *testing.T) {
+	tarBytes := makeTarGz(t, []tarSpec{
+		{name: "bin/", typ: tar.TypeDir},
+		{name: "bin/busybox", typ: tar.TypeReg, body: "bb", mode: 0o755},
+		{name: "sbin/init", typ: tar.TypeSymlink, linkname: "/bin/busybox"},
+	})
+	tarSum := sha256.Sum256(tarBytes)
+	tarSHA := hex.EncodeToString(tarSum[:])
+
+	kernelBytes := append([]byte{0x7f, 'E', 'L', 'F'}, make([]byte, 64)...)
+	kSum := sha256.Sum256(kernelBytes)
+	kSHA := hex.EncodeToString(kSum[:])
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/vmlinux":
+			_, _ = w.Write(kernelBytes)
+		case "/rootfs.tar.gz":
+			_, _ = w.Write(tarBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// Provide stub mke2fs and qemu-img that emit valid ext4/qcow2 headers.
+	fakeBin := t.TempDir()
+	mke2fsStub := "#!/bin/sh\nout=\"\"\nprev=\"\"\nfor a in \"$@\"; do prev=\"$out\"; out=\"$a\"; done\n# -t ext4 -d dir -F <tmpOut> <size>\npython3 -c 'import sys; b=bytearray(2048); b[1080]=0x53; b[1081]=0xEF; open(sys.argv[1],\"wb\").write(b)' \"$prev\"\n"
+	qemuImgStub := "#!/bin/sh\nout=\"\"\nfor a in \"$@\"; do out=\"$a\"; done\nprintf 'QFI\\373\\0\\0\\0\\3' > \"$out\"\n"
+	_ = os.WriteFile(filepath.Join(fakeBin, "mke2fs"), []byte(mke2fsStub), 0o755)
+	_ = os.WriteFile(filepath.Join(fakeBin, "qemu-img"), []byte(qemuImgStub), 0o755)
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	// 1. Wrong RootfsSHA256 must fail fast.
+	badDir := t.TempDir()
+	_, err := EnsureImages(context.Background(), Options{
+		ImagesDir:         badDir,
+		KernelURL:         srv.URL + "/vmlinux",
+		KernelSHA256:      kSHA,
+		RootfsURL:         srv.URL + "/rootfs.tar.gz",
+		RootfsSHA256:      strings.Repeat("0", 64),
+		HTTPClient:        srv.Client(),
+		AllowMissingAgent: true,
+	})
+	if err == nil || !strings.Contains(err.Error(), "sha256 mismatch") {
+		t.Fatalf("expected rootfs sha256 mismatch error, got %v", err)
+	}
+
+	// 2. Concurrent EnsureImages calls must serialize safely without clobbering temp files.
+	sharedDir := t.TempDir()
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, e := EnsureImages(context.Background(), Options{
+				ImagesDir:         sharedDir,
+				KernelURL:         srv.URL + "/vmlinux",
+				KernelSHA256:      kSHA,
+				RootfsURL:         srv.URL + "/rootfs.tar.gz",
+				RootfsSHA256:      tarSHA,
+				HTTPClient:        srv.Client(),
+				AllowMissingAgent: true,
+			})
+			errs <- e
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		if e != nil {
+			t.Fatalf("concurrent EnsureImages failed: %v", e)
+		}
+	}
+	p := Paths(sharedDir)
+	if !fileIsELF(p.KernelPath) || !fileIsExt4(p.FirecrackerRootfsPath) || !fileIsQCOW2(p.QemuImagePath) {
+		t.Fatalf("expected valid kernel/ext4/qcow2 after concurrent EnsureImages")
+	}
+
+	// 3. Corrupt 1-byte cached files must NOT be accepted as valid.
+	corrupt := filepath.Join(t.TempDir(), "corrupt")
+	_ = os.WriteFile(corrupt, []byte("x"), 0o644)
+	if fileIsExt4(corrupt) || fileIsQCOW2(corrupt) || fileIsELF(corrupt) {
+		t.Errorf("1-byte corrupt file should fail magic validation")
 	}
 }

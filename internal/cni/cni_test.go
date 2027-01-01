@@ -3,10 +3,12 @@ package cni
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"io"
 	"net"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -586,6 +588,11 @@ func (f *fakeNetlink) EnsureVethPair(sandboxID, bridgeName string, _ int, _, _, 
 func (f *fakeNetlink) DeleteInterface(name string) error {
 	delete(f.taps, name)
 	delete(f.veths, name)
+	for vni, br := range f.bridges {
+		if br == name {
+			delete(f.bridges, vni)
+		}
+	}
 	f.deleted = append(f.deleted, name)
 	return nil
 }
@@ -795,5 +802,286 @@ func TestManagerAutoWireGuardKeyPersistenceAndZeroPeers(t *testing.T) {
 	}
 	if mgr2.WireGuardPublicKey() != pub1 {
 		t.Fatalf("persisted WireGuardPublicKey mismatch: got %q want %q", mgr2.WireGuardPublicKey(), pub1)
+	}
+}
+
+func TestBuildRulesetSecurityHardeningAndOrdering(t *testing.T) {
+	state := PolicyState{
+		HostUplinkIface: "eth0",
+		Networks: []NetworkPolicy{
+			{
+				NetworkID:  "net-iso",
+				VNI:        10,
+				BridgeName: BridgeName(10),
+				CIDR:       "10.80.10.0/24",
+				GatewayIP:  "10.80.10.1",
+				Mode:       model.NetworkModeIsolated,
+				EgressPolicy: model.EgressPolicy{
+					AllowInternet: true,
+					AllowLAN:      false,
+					AllowIMDS:     false,
+					AllowedCIDRs:  []string{"0.0.0.0/0"},
+				},
+			},
+			{
+				NetworkID:  "net-shared-only",
+				VNI:        20,
+				BridgeName: BridgeName(20),
+				CIDR:       "10.80.20.0/24",
+				GatewayIP:  "10.80.20.1",
+				Mode:       model.NetworkModeShared,
+				EgressPolicy: model.EgressPolicy{
+					AllowInternet: true,
+					AllowLAN:      true,
+					AllowIMDS:     true,
+				},
+			},
+			{
+				NetworkID:  "net-overlay",
+				VNI:        30,
+				BridgeName: BridgeName(30),
+				CIDR:       "10.80.30.0/24",
+				GatewayIP:  "10.80.30.1",
+				Mode:       model.NetworkModeOverlay,
+				EgressPolicy: model.EgressPolicy{
+					AllowInternet: true,
+				},
+			},
+		},
+		PortForwards: []PortForwardPolicy{
+			{ID: "pf-priv", Protocol: "tcp", ListenPort: 8080, EndpointIP: "10.80.10.2", TargetPort: 80, Public: false},
+			{ID: "pf-pub", Protocol: "tcp", ListenPort: 8443, EndpointIP: "10.80.10.2", TargetPort: 443, Public: true},
+		},
+	}
+
+	rs, err := BuildRuleset(state)
+	if err != nil {
+		t.Fatalf("BuildRuleset: %v", err)
+	}
+
+	indexOf := func(rules []RuleSpec, pred func(RuleSpec) bool) int {
+		for i, r := range rules {
+			if pred(r) {
+				return i
+			}
+		}
+		return -1
+	}
+
+	// 1. MSSClamp MUST precede EstRel so SYN-ACK gets clamped.
+	mssIdx := indexOf(rs.InetForward, func(r RuleSpec) bool { return r.Kind == RuleKindForwardMSSClamp })
+	estIdx := indexOf(rs.InetForward, func(r RuleSpec) bool { return r.Kind == RuleKindForwardEstRel })
+	if mssIdx < 0 || estIdx < 0 || mssIdx > estIdx {
+		t.Fatalf("expected MSSClamp (%d) before EstRel (%d)", mssIdx, estIdx)
+	}
+
+	// 2. LoopbackDrop unconditional (even on AllowLAN=true) and IMDSDrop MUST precede AllowCIDR.
+	loSharedIdx := indexOf(rs.InetForward, func(r RuleSpec) bool {
+		return r.Kind == RuleKindForwardLoopbackDrop && r.InIface == "cmpbr-20"
+	})
+	if loSharedIdx < 0 {
+		t.Fatal("expected unconditional LoopbackDrop on AllowLAN=true bridge cmpbr-20")
+	}
+	imdsIdx := indexOf(rs.InetForward, func(r RuleSpec) bool {
+		return r.Kind == RuleKindForwardIMDSDrop && r.InIface == "cmpbr-10" && r.DstCIDR == IMDSHostCIDR
+	})
+	allowIdx := indexOf(rs.InetForward, func(r RuleSpec) bool {
+		return r.Kind == RuleKindForwardAllowCIDR && r.InIface == "cmpbr-10" && r.DstCIDR == "0.0.0.0/0"
+	})
+	if imdsIdx < 0 || allowIdx < 0 || imdsIdx > allowIdx {
+		t.Fatalf("expected IMDSDrop (%d) before AllowCIDR (%d)", imdsIdx, allowIdx)
+	}
+
+	// 3. CGNAT 100.64.0.0/10 blocked under AllowLAN=false + IPv6 forward drop emitted.
+	if indexOf(rs.InetForward, func(r RuleSpec) bool {
+		return r.Kind == RuleKindForwardRFC1918Drop && r.InIface == "cmpbr-10" && r.DstCIDR == "100.64.0.0/10"
+	}) < 0 {
+		t.Fatal("missing 100.64.0.0/10 CGNAT drop rule")
+	}
+	if indexOf(rs.InetForward, func(r RuleSpec) bool {
+		return r.Kind == RuleKindForwardIPv6Drop && r.InIface == "cmpbr-10"
+	}) < 0 {
+		t.Fatal("missing IPv6 forward drop rule")
+	}
+
+	// 4. DNAT rules require fib local dst; private PF restricts InIface="lo"; ForwardDNATAllow requires MatchCTDNAT + NotInIface="cmpbr-*".
+	privDNAT := indexOf(rs.InetPrerouting, func(r RuleSpec) bool {
+		return r.Kind == RuleKindNATDNAT && r.DstPort == 8080 && r.MatchLocalDst && r.InIface == "lo"
+	})
+	pubDNAT := indexOf(rs.InetPrerouting, func(r RuleSpec) bool {
+		return r.Kind == RuleKindNATDNAT && r.DstPort == 8443 && r.MatchLocalDst && r.NotInIface == "cmpbr-*"
+	})
+	if privDNAT < 0 || pubDNAT < 0 {
+		t.Fatalf("DNAT rules missing local/public scoping: priv=%d pub=%d", privDNAT, pubDNAT)
+	}
+	dnatFwd := indexOf(rs.InetForward, func(r RuleSpec) bool {
+		return r.Kind == RuleKindForwardDNATAllow && r.DstPort == 80 && r.MatchCTDNAT && r.NotInIface == "cmpbr-*"
+	})
+	if dnatFwd < 0 {
+		t.Fatal("ForwardDNATAllow missing MatchCTDNAT or NotInIface=cmpbr-*")
+	}
+
+	// 5. WireGuard overlay: Shared mode has NO WG overlay rule; Overlay mode is SrcCIDR+DstCIDR scoped; WG catch-all drops + WG input drop exist.
+	if indexOf(rs.InetForward, func(r RuleSpec) bool {
+		return r.Kind == RuleKindForwardWGOverlay && (r.InIface == "cmpbr-20" || r.OutIface == "cmpbr-20")
+	}) >= 0 {
+		t.Fatal("Shared mode bridge cmpbr-20 must not have WireGuard overlay rules")
+	}
+	if indexOf(rs.InetForward, func(r RuleSpec) bool {
+		return r.Kind == RuleKindForwardWGOverlay && r.InIface == "cmpbr-30" && r.OutIface == WireGuardInterfaceName &&
+			r.SrcCIDR == "10.80.30.0/24" && r.DstCIDR == "10.80.30.0/24"
+	}) < 0 {
+		t.Fatal("Overlay mode bridge cmpbr-30 missing SrcCIDR+DstCIDR scoped WG rule")
+	}
+	if indexOf(rs.InetForward, func(r RuleSpec) bool {
+		return r.Kind == RuleKindForwardWGDrop && r.InIface == "cmpbr-*" && r.OutIface == WireGuardInterfaceName
+	}) < 0 {
+		t.Fatal("missing catch-all bridge -> wg-compute drop")
+	}
+	if indexOf(rs.InetInput, func(r RuleSpec) bool {
+		return r.Kind == RuleKindInputDropWG && r.InIface == WireGuardInterfaceName && r.NotSrcCIDR == WireGuardMeshSubnetCIDR
+	}) < 0 {
+		t.Fatal("missing InetInput WG sandbox traffic drop rule")
+	}
+}
+
+type failingWGBackend struct {
+	fakeWGBackend
+}
+
+func (f *failingWGBackend) EnsureDevice(WireGuardConfig) error {
+	return errors.New("wg binary not installed")
+}
+
+func TestManagerFailClosedAndOrphanPruning(t *testing.T) {
+	nl := newFakeNetlink()
+	// Pre-populate stale interfaces from a prior daemon run plus an unrelated host interface.
+	nl.bridges[999] = BridgeName(999)
+	nl.taps["cmptap-deadbeef"] = BridgeName(999)
+
+	fw := &fakeFirewall{}
+	wgMgr, err := NewWireGuardManager(WireGuardConfig{}, &failingWGBackend{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := NewManager(ManagerConfig{
+		Netlink:    nl,
+		Firewall:   fw,
+		WireGuard:  wgMgr,
+		DisableDNS: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = mgr.Reconcile(context.Background(), DesiredState{
+		NodeID: "node-1",
+		Networks: []model.Network{
+			{
+				ObjectMeta: model.ObjectMeta{ID: "net-1", Name: "n1", TenantID: "tnt_a"},
+				Spec:       model.NetworkSpec{CIDR: "10.81.1.0/24", VNI: 101, Mode: model.NetworkModeIsolated},
+			},
+		},
+		Endpoints: []model.NetworkEndpoint{
+			{
+				ObjectMeta: model.ObjectMeta{ID: "ep-1", TenantID: "tnt_a"},
+				Spec:       model.NetworkEndpointSpec{SandboxID: "sb-1", NetworkID: "net-1", IP: "10.81.1.2", MAC: "02:00:0a:51:01:02"},
+			},
+		},
+		LocalEndpoints: []LocalEndpointAttachment{
+			{SandboxID: "sb-1", NetworkID: "net-1", Runtime: model.RuntimeFirecracker, IP: "10.81.1.2", MAC: "02:00:0a:51:01:02"},
+			// Unknown network causes an endpoint error; firewall MUST still apply for sb-1!
+			{SandboxID: "sb-bad", NetworkID: "net-missing", Runtime: model.RuntimeFirecracker, IP: "10.81.9.2", MAC: "02:00:0a:51:09:02"},
+		},
+		PortForwards: []model.PortForward{
+			// Invalid phase & cross-tenant PFs must be ignored.
+			{ObjectMeta: model.ObjectMeta{ID: "pf-invalid", TenantID: "tnt_a"}, Spec: model.PortForwardSpec{SandboxID: "sb-1", Protocol: "tcp", ListenPort: 8081, TargetPort: 80}, Status: model.PortForwardStatus{Phase: "Invalid"}},
+			{ObjectMeta: model.ObjectMeta{ID: "pf-xtenant", TenantID: "tnt_b"}, Spec: model.PortForwardSpec{SandboxID: "sb-1", Protocol: "tcp", ListenPort: 8082, TargetPort: 80}, Status: model.PortForwardStatus{Phase: "Active"}},
+			{ObjectMeta: model.ObjectMeta{ID: "pf-ok", TenantID: "tnt_a"}, Spec: model.PortForwardSpec{SandboxID: "sb-1", Protocol: "tcp", ListenPort: 8083, TargetPort: 80}, Status: model.PortForwardStatus{Phase: "Active"}},
+		},
+	})
+	if err == nil {
+		t.Fatal("expected error from failing WireGuard and missing network")
+	}
+	// Fail-closed guarantee: firewall.Apply MUST have been called with sb-1 protected!
+	if fw.applies != 1 {
+		t.Fatalf("expected firewall.Apply called once despite WireGuard/endpoint errors, got %d", fw.applies)
+	}
+	if len(fw.lastState.Endpoints) != 1 || fw.lastState.Endpoints[0].SandboxID != "sb-1" {
+		t.Fatalf("expected sb-1 protected in firewall state, got %+v", fw.lastState.Endpoints)
+	}
+	if len(fw.lastState.PortForwards) != 1 || fw.lastState.PortForwards[0].ID != "pf-ok" {
+		t.Fatalf("expected only Active same-tenant port forward pf-ok, got %+v", fw.lastState.PortForwards)
+	}
+	// Stale pre-restart orphan TAP/bridge must have been pruned.
+	if _, still := nl.taps["cmptap-deadbeef"]; still {
+		t.Fatal("orphan cmptap-deadbeef was not pruned")
+	}
+	if _, still := nl.bridges[999]; still {
+		t.Fatal("orphan bridge cmpbr-999 was not pruned")
+	}
+}
+
+func TestWireGuardConflictingAllowedIPsRejected(t *testing.T) {
+	backend := &fakeWGBackend{}
+	mgr, err := NewWireGuardManager(WireGuardConfig{}, backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, pubA, _ := GenerateWireGuardKeyPair()
+	_, pubB, _ := GenerateWireGuardKeyPair()
+	err = mgr.ReconcilePeers([]WireGuardPeer{
+		{NodeID: "n1", PublicKey: pubA, AllowedIPs: []string{"10.200.0.0/24"}},
+		{NodeID: "n2", PublicKey: pubB, AllowedIPs: []string{"10.200.0.10/32"}},
+	})
+	if err == nil || !strings.Contains(err.Error(), "overlaps") {
+		t.Fatalf("expected overlapping AllowedIPs error, got %v", err)
+	}
+}
+
+func TestBridgeDNSFloodAndCloseNoHang(t *testing.T) {
+	srv, err := NewBridgeDNSServer(BridgeDNSConfig{
+		GatewayIP:      "127.0.0.1",
+		NetworkName:    "flood",
+		AllowInternet:  false,
+		AllowEphemeral: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.UpdateRecords("flood", "", []DNSRecord{{SandboxName: "box", IP: "10.80.1.2"}}, false)
+	if err := srv.Start(0, true); err != nil {
+		t.Fatal(err)
+	}
+
+	// Open an idle TCP connection to verify Close() tears it down without deadlocking.
+	idleConn, err := net.DialTimeout("tcp4", srv.TCPAddr(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idleConn.Close()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp := queryDNSUDP(t, srv.UDPAddr(), "box.local.", dnsmessage.TypeA)
+			if resp.Header.RCode != dnsmessage.RCodeSuccess {
+				t.Errorf("unexpected rcode %v", resp.Header.RCode)
+			}
+		}()
+	}
+	wg.Wait()
+
+	done := make(chan error, 1)
+	go func() { done <- srv.Close() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("BridgeDNSServer.Close() hung with active TCP connection")
 	}
 }

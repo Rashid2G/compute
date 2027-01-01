@@ -43,8 +43,8 @@ var (
 // NewID generates a strictly monotonic time-sortable ULID with the given prefix: <prefix>_<ULID>.
 func NewID(prefix string) string {
 	ulidMu.Lock()
+	defer ulidMu.Unlock()
 	id := ulid.MustNew(ulid.Timestamp(time.Now().UTC()), ulidEntropy)
-	ulidMu.Unlock()
 	if prefix == "" {
 		return id.String()
 	}

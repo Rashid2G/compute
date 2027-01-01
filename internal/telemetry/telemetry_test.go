@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestLoggerCorrelationAndFormats(t *testing.T) {
@@ -220,5 +222,51 @@ func TestTracers(t *testing.T) {
 	}
 	if !strings.Contains(string(received), `"name":"bind"`) {
 		t.Fatalf("expected span name in OTLP payload: %s", string(received))
+	}
+}
+
+func TestMetricsNaNGuardAndNonBlockingOTLPExport(t *testing.T) {
+	reg := NewRegistry()
+	gv := reg.NewGaugeVec("test_gauge", "help", "k")
+	hv := reg.NewHistogramVec("test_hist", "help", DefaultBuckets, "k")
+
+	gv.Set(42, "a")
+	gv.Set(math.NaN(), "a")
+	gv.WithLabelValues("a").Add(math.NaN())
+	if got := gv.WithLabelValues("a").Value(); got != 42 {
+		t.Fatalf("gauge poisoned by NaN: got %v want 42", got)
+	}
+
+	hv.Observe(0.5, "a")
+	hv.Observe(math.NaN(), "a")
+	rendered := reg.Render()
+	if strings.Contains(rendered, "NaN") {
+		t.Fatalf("histogram or gauge rendered NaN:\n%s", rendered)
+	}
+
+	// Stalled OTLP collector must not block span.End() when batch triggers async export.
+	unblock := make(chan struct{})
+	stalledSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-unblock:
+		case <-r.Context().Done():
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer func() {
+		close(unblock)
+		stalledSrv.Close()
+	}()
+
+	hook := NewOTLPExporterHook(OTLPConfig{
+		Endpoint:   stalledSrv.URL,
+		BatchSize:  1,
+		HTTPClient: &http.Client{Timeout: 2 * time.Second},
+	})
+	start := time.Now()
+	_, sp := hook.Start(context.Background(), "fast-op")
+	sp.End()
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("span.End() blocked on stalled OTLP collector for %v", elapsed)
 	}
 }

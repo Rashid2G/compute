@@ -27,7 +27,11 @@ var RFC1918CIDRs = []string{
 	"10.0.0.0/8",
 	"172.16.0.0/12",
 	"192.168.0.0/16",
+	"100.64.0.0/10",
 }
+
+// WireGuardMeshSubnetCIDR is the control-plane/node WireGuard mesh IP subnet.
+const WireGuardMeshSubnetCIDR = "10.244.0.0/16"
 
 // EndpointPolicy declares L2/L3 policy attributes for a sandbox attachment
 // across Firecracker (cmptap-*), QEMU (cmptap-*), and Podman (cmpveth-*).
@@ -105,6 +109,7 @@ const (
 	RuleKindInputGatewayDNS RuleKind = "input_allow_gateway_dns"
 	RuleKindInputICMP       RuleKind = "input_allow_gateway_icmp"
 	RuleKindInputDropHost   RuleKind = "input_drop_host_ports"
+	RuleKindInputDropWG     RuleKind = "input_drop_wg_sandbox"
 
 	RuleKindForwardEstRel       RuleKind = "forward_established_related"
 	RuleKindForwardMSSClamp     RuleKind = "forward_wg_mss_clamp"
@@ -112,7 +117,9 @@ const (
 	RuleKindForwardPeerIsolated RuleKind = "forward_peer_isolated_drop"
 	RuleKindForwardPeerShared   RuleKind = "forward_peer_shared_accept"
 	RuleKindForwardWGOverlay    RuleKind = "forward_wg_overlay_accept"
+	RuleKindForwardWGDrop       RuleKind = "forward_wg_drop"
 	RuleKindForwardCrossBrDrop  RuleKind = "forward_cross_bridge_drop"
+	RuleKindForwardIPv6Drop     RuleKind = "forward_ipv6_drop"
 	RuleKindForwardAllowCIDR    RuleKind = "forward_allow_cidr"
 	RuleKindForwardIMDSDrop     RuleKind = "forward_imds_drop"
 	RuleKindForwardRFC1918Drop  RuleKind = "forward_rfc1918_drop"
@@ -125,26 +132,29 @@ const (
 
 // RuleSpec is a pure, platform-independent representation of a single nftables rule.
 type RuleSpec struct {
-	Table       string
-	Chain       string
-	Kind        RuleKind
-	Action      string // "accept", "drop", "dnat", "masquerade", "mss_clamp"
-	InIface     string
-	NotInIface  string
-	OutIface    string
-	NotOutIface string
-	SrcMAC      string
-	SrcIP       string
-	SrcCIDR     string
-	DstIP       string
-	DstCIDR     string
-	Protocol    string // "tcp", "udp", "icmp"
-	SrcPort     uint16
-	DstPort     uint16
-	TargetIP    string
-	TargetPort  uint16
-	MSS         uint16
-	Description string
+	Table         string
+	Chain         string
+	Kind          RuleKind
+	Action        string // "accept", "drop", "dnat", "masquerade", "mss_clamp"
+	InIface       string
+	NotInIface    string
+	OutIface      string
+	NotOutIface   string
+	SrcMAC        string
+	SrcIP         string
+	SrcCIDR       string
+	NotSrcCIDR    string
+	DstIP         string
+	DstCIDR       string
+	Protocol      string // "tcp", "udp", "icmp"
+	SrcPort       uint16
+	DstPort       uint16
+	TargetIP      string
+	TargetPort    uint16
+	MSS           uint16
+	MatchLocalDst bool
+	MatchCTDNAT   bool
+	Description   string
 }
 
 // Ruleset is the compiled declarative nftables policy across both Compute CNI tables.
@@ -323,18 +333,23 @@ func BuildRuleset(state PolicyState) (*Ruleset, error) {
 			Description: fmt.Sprintf("allow ICMP echo to gateway %s on %s", nw.GatewayIP, nw.BridgeName),
 		})
 	}
-	rs.InetInput = append(rs.InetInput, RuleSpec{
-		Table: InetTableName, Chain: "input", Kind: RuleKindInputDropHost, Action: "drop",
-		InIface:     BridgePrefix + "*",
-		Description: "drop all other guest-to-host packets on compute bridges",
-	})
+	rs.InetInput = append(rs.InetInput,
+		RuleSpec{
+			Table: InetTableName, Chain: "input", Kind: RuleKindInputDropHost, Action: "drop",
+			InIface:     BridgePrefix + "*",
+			Description: "drop all other guest-to-host packets on compute bridges",
+		},
+		RuleSpec{
+			Table: InetTableName, Chain: "input", Kind: RuleKindInputDropWG, Action: "drop",
+			InIface:     wgIface,
+			NotSrcCIDR:  WireGuardMeshSubnetCIDR,
+			Description: fmt.Sprintf("drop non-mesh sandbox traffic arriving on %s from reaching host ports", wgIface),
+		},
+	)
 
 	// 3. Inet prerouting (DNAT port-forwards) and forward allow rules.
+	// MSS clamping MUST precede established/related accept so SYN-ACK packets are clamped.
 	rs.InetForward = append(rs.InetForward,
-		RuleSpec{
-			Table: InetTableName, Chain: "forward", Kind: RuleKindForwardEstRel, Action: "accept",
-			Description: "accept established/related forwarded traffic",
-		},
 		RuleSpec{
 			Table: InetTableName, Chain: "forward", Kind: RuleKindForwardMSSClamp, Action: "mss_clamp",
 			OutIface: wgIface, Protocol: "tcp", MSS: mss,
@@ -344,6 +359,10 @@ func BuildRuleset(state PolicyState) (*Ruleset, error) {
 			Table: InetTableName, Chain: "forward", Kind: RuleKindForwardMSSClamp, Action: "mss_clamp",
 			InIface: wgIface, Protocol: "tcp", MSS: mss,
 			Description: fmt.Sprintf("clamp inbound TCP MSS to %d on %s", mss, wgIface),
+		},
+		RuleSpec{
+			Table: InetTableName, Chain: "forward", Kind: RuleKindForwardEstRel, Action: "accept",
+			Description: "accept established/related forwarded traffic",
 		},
 	)
 
@@ -362,17 +381,31 @@ func BuildRuleset(state PolicyState) (*Ruleset, error) {
 		if targetIP == nil {
 			return nil, fmt.Errorf("cni: port forward %q invalid endpoint IP %q", pf.ID, pf.EndpointIP)
 		}
-		rs.InetPrerouting = append(rs.InetPrerouting, RuleSpec{
+		dnatRule := RuleSpec{
 			Table: InetTableName, Chain: "prerouting", Kind: RuleKindNATDNAT, Action: "dnat",
 			Protocol: proto, DstPort: uint16(pf.ListenPort),
 			TargetIP: targetIP.String(), TargetPort: uint16(pf.TargetPort),
-			Description: fmt.Sprintf("DNAT %s/%d -> %s:%d", proto, pf.ListenPort, targetIP, pf.TargetPort),
-		})
-		rs.InetForward = append(rs.InetForward, RuleSpec{
+			MatchLocalDst: true,
+			Description:   fmt.Sprintf("DNAT local %s/%d -> %s:%d", proto, pf.ListenPort, targetIP, pf.TargetPort),
+		}
+		if !pf.Public {
+			dnatRule.InIface = "lo"
+		} else {
+			dnatRule.NotInIface = BridgePrefix + "*"
+		}
+		rs.InetPrerouting = append(rs.InetPrerouting, dnatRule)
+
+		fwdAllow := RuleSpec{
 			Table: InetTableName, Chain: "forward", Kind: RuleKindForwardDNATAllow, Action: "accept",
 			Protocol: proto, DstIP: targetIP.String(), DstPort: uint16(pf.TargetPort),
-			Description: fmt.Sprintf("allow forwarded %s traffic to %s:%d", proto, targetIP, pf.TargetPort),
-		})
+			NotInIface:  BridgePrefix + "*",
+			MatchCTDNAT: true,
+			Description: fmt.Sprintf("allow DNAT forwarded %s traffic to %s:%d", proto, targetIP, pf.TargetPort),
+		}
+		if !pf.Public {
+			fwdAllow.InIface = "lo"
+		}
+		rs.InetForward = append(rs.InetForward, fwdAllow)
 	}
 
 	// 4. Per-network peer isolation and overlay forwarding.
@@ -381,58 +414,82 @@ func BuildRuleset(state PolicyState) (*Ruleset, error) {
 		if mode == "" {
 			mode = model.NetworkModeIsolated
 		}
-		if mode == model.NetworkModeIsolated {
+		switch mode {
+		case model.NetworkModeIsolated:
 			rs.InetForward = append(rs.InetForward, RuleSpec{
 				Table: InetTableName, Chain: "forward", Kind: RuleKindForwardPeerIsolated, Action: "drop",
 				InIface: nw.BridgeName, OutIface: nw.BridgeName,
 				Description: fmt.Sprintf("drop inter-sandbox L3 hairpin on isolated bridge %s", nw.BridgeName),
 			})
-		} else {
-			// Shared / Overlay: allow intra-network CIDR forwarding and WireGuard overlay transit.
+		case model.NetworkModeShared:
+			// Shared: intra-node bridge forwarding only (no WireGuard overlay transit).
+			rs.InetForward = append(rs.InetForward, RuleSpec{
+				Table: InetTableName, Chain: "forward", Kind: RuleKindForwardPeerShared, Action: "accept",
+				InIface: nw.BridgeName, OutIface: nw.BridgeName, DstCIDR: nw.CIDR,
+				Description: fmt.Sprintf("allow intra-network forwarding on %s (%s)", nw.BridgeName, nw.CIDR),
+			})
+		case model.NetworkModeOverlay:
+			// Overlay: intra-network forwarding + CIDR-scoped WireGuard overlay transit.
 			rs.InetForward = append(rs.InetForward,
 				RuleSpec{
 					Table: InetTableName, Chain: "forward", Kind: RuleKindForwardPeerShared, Action: "accept",
 					InIface: nw.BridgeName, OutIface: nw.BridgeName, DstCIDR: nw.CIDR,
 					Description: fmt.Sprintf("allow intra-network forwarding on %s (%s)", nw.BridgeName, nw.CIDR),
 				},
-				RuleSpec{
-					Table: InetTableName, Chain: "forward", Kind: RuleKindForwardWGOverlay, Action: "accept",
-					InIface: nw.BridgeName, OutIface: wgIface,
-					Description: fmt.Sprintf("allow overlay egress %s -> %s", nw.BridgeName, wgIface),
-				},
-				RuleSpec{
-					Table: InetTableName, Chain: "forward", Kind: RuleKindForwardWGOverlay, Action: "accept",
-					InIface: wgIface, OutIface: nw.BridgeName,
-					Description: fmt.Sprintf("allow overlay ingress %s -> %s", wgIface, nw.BridgeName),
-				},
 			)
+			if nw.CIDR != "" {
+				rs.InetForward = append(rs.InetForward,
+					RuleSpec{
+						Table: InetTableName, Chain: "forward", Kind: RuleKindForwardWGOverlay, Action: "accept",
+						InIface: nw.BridgeName, OutIface: wgIface, SrcCIDR: nw.CIDR, DstCIDR: nw.CIDR,
+						Description: fmt.Sprintf("allow CIDR-scoped overlay egress %s (%s) -> %s", nw.BridgeName, nw.CIDR, wgIface),
+					},
+					RuleSpec{
+						Table: InetTableName, Chain: "forward", Kind: RuleKindForwardWGOverlay, Action: "accept",
+						InIface: wgIface, OutIface: nw.BridgeName, SrcCIDR: nw.CIDR, DstCIDR: nw.CIDR,
+						Description: fmt.Sprintf("allow CIDR-scoped overlay ingress %s -> %s (%s)", wgIface, nw.BridgeName, nw.CIDR),
+					},
+				)
+			}
 		}
 	}
 
-	// 5. Strict cross-bridge isolation catch-all: never forward between two different Compute bridges.
-	rs.InetForward = append(rs.InetForward, RuleSpec{
-		Table: InetTableName, Chain: "forward", Kind: RuleKindForwardCrossBrDrop, Action: "drop",
-		InIface: BridgePrefix + "*", OutIface: BridgePrefix + "*",
-		Description: "drop cross-bridge forwarding between compute networks",
-	})
+	// 5. Strict cross-bridge and non-overlay WireGuard isolation catch-alls.
+	rs.InetForward = append(rs.InetForward,
+		RuleSpec{
+			Table: InetTableName, Chain: "forward", Kind: RuleKindForwardCrossBrDrop, Action: "drop",
+			InIface: BridgePrefix + "*", OutIface: BridgePrefix + "*",
+			Description: "drop cross-bridge forwarding between compute networks",
+		},
+		RuleSpec{
+			Table: InetTableName, Chain: "forward", Kind: RuleKindForwardWGDrop, Action: "drop",
+			InIface: BridgePrefix + "*", OutIface: wgIface,
+			Description: fmt.Sprintf("drop unauthorized bridge -> %s forwarding", wgIface),
+		},
+		RuleSpec{
+			Table: InetTableName, Chain: "forward", Kind: RuleKindForwardWGDrop, Action: "drop",
+			InIface: wgIface, OutIface: BridgePrefix + "*",
+			Description: fmt.Sprintf("drop unauthorized %s -> bridge forwarding", wgIface),
+		},
+	)
 
-	// 6. Per-network egress firewall (IMDS, RFC1918 LAN, AllowedCIDRs, AllowInternet) & Postrouting Masquerade.
+	// 6. Per-network egress firewall (IPv6 drop, Loopback, IMDS, AllowedCIDRs, RFC1918/CGNAT, AllowInternet) & Postrouting Masquerade.
 	for _, nw := range networks {
-		for _, cidr := range nw.EgressPolicy.AllowedCIDRs {
-			cidr = strings.TrimSpace(cidr)
-			if cidr == "" {
-				continue
-			}
-			if _, _, err := net.ParseCIDR(cidr); err != nil {
-				return nil, fmt.Errorf("cni: network %q invalid allowed CIDR %q: %w", nw.NetworkID, cidr, err)
-			}
-			rs.InetForward = append(rs.InetForward, RuleSpec{
-				Table: InetTableName, Chain: "forward", Kind: RuleKindForwardAllowCIDR, Action: "accept",
-				InIface: nw.BridgeName, DstCIDR: cidr,
-				Description: fmt.Sprintf("allow egress from %s to %s", nw.BridgeName, cidr),
-			})
-		}
+		// Defense-in-depth: drop forwarded IPv6 packets from compute bridges.
+		rs.InetForward = append(rs.InetForward, RuleSpec{
+			Table: InetTableName, Chain: "forward", Kind: RuleKindForwardIPv6Drop, Action: "drop",
+			InIface:     nw.BridgeName,
+			Description: fmt.Sprintf("block IPv6 forwarding from %s", nw.BridgeName),
+		})
 
+		// Loopback 127.0.0.0/8 is ALWAYS blocked regardless of AllowLAN or AllowedCIDRs.
+		rs.InetForward = append(rs.InetForward, RuleSpec{
+			Table: InetTableName, Chain: "forward", Kind: RuleKindForwardLoopbackDrop, Action: "drop",
+			InIface: nw.BridgeName, DstCIDR: "127.0.0.0/8",
+			Description: fmt.Sprintf("block loopback 127.0.0.0/8 from %s", nw.BridgeName),
+		})
+
+		// IMDS/link-local drops MUST precede AllowedCIDRs so 0.0.0.0/0 cannot bypass AllowIMDS=false.
 		if !nw.EgressPolicy.AllowIMDS {
 			rs.InetForward = append(rs.InetForward,
 				RuleSpec{
@@ -448,19 +505,29 @@ func BuildRuleset(state PolicyState) (*Ruleset, error) {
 			)
 		}
 
+		for _, cidr := range nw.EgressPolicy.AllowedCIDRs {
+			cidr = strings.TrimSpace(cidr)
+			if cidr == "" {
+				continue
+			}
+			if _, _, err := net.ParseCIDR(cidr); err != nil {
+				return nil, fmt.Errorf("cni: network %q invalid allowed CIDR %q: %w", nw.NetworkID, cidr, err)
+			}
+			rs.InetForward = append(rs.InetForward, RuleSpec{
+				Table: InetTableName, Chain: "forward", Kind: RuleKindForwardAllowCIDR, Action: "accept",
+				InIface: nw.BridgeName, DstCIDR: cidr,
+				Description: fmt.Sprintf("allow egress from %s to %s", nw.BridgeName, cidr),
+			})
+		}
+
 		if !nw.EgressPolicy.AllowLAN {
 			for _, lanCIDR := range RFC1918CIDRs {
 				rs.InetForward = append(rs.InetForward, RuleSpec{
 					Table: InetTableName, Chain: "forward", Kind: RuleKindForwardRFC1918Drop, Action: "drop",
 					InIface: nw.BridgeName, DstCIDR: lanCIDR,
-					Description: fmt.Sprintf("block RFC1918 LAN %s from %s", lanCIDR, nw.BridgeName),
+					Description: fmt.Sprintf("block private/LAN %s from %s", lanCIDR, nw.BridgeName),
 				})
 			}
-			rs.InetForward = append(rs.InetForward, RuleSpec{
-				Table: InetTableName, Chain: "forward", Kind: RuleKindForwardLoopbackDrop, Action: "drop",
-				InIface: nw.BridgeName, DstCIDR: "127.0.0.0/8",
-				Description: fmt.Sprintf("block loopback 127.0.0.0/8 from %s", nw.BridgeName),
-			})
 		}
 
 		if !nw.EgressPolicy.AllowInternet {

@@ -3,6 +3,7 @@
 package doctor
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -184,7 +185,7 @@ func RunWith(opts Options, p Probes) Report {
 	if len(available) > 0 {
 		runtimesCheck = ok("runtimes", Critical, "available: "+strings.Join(available, ", "))
 	} else {
-		runtimesCheck = fail("runtimes", Warning, "no sandbox runtime binaries/KVM detected",
+		runtimesCheck = fail("runtimes", Critical, "no sandbox runtime binaries/KVM detected",
 			"Install Firecracker, QEMU (with /dev/kvm), or Podman to execute sandboxes on this node.")
 	}
 
@@ -219,7 +220,7 @@ func RunWith(opts Options, p Probes) Report {
 
 func checkOS(p Probes) Check {
 	if p.GOOS != "linux" {
-		return fail("os", Warning, fmt.Sprintf("running on %s", p.GOOS),
+		return fail("os", Critical, fmt.Sprintf("running on %s", p.GOOS),
 			"Compute runtimes and CNI require Linux; control-plane mode works on any OS.")
 	}
 	return ok("os", Critical, "linux")
@@ -230,7 +231,7 @@ func checkArch(p Probes) Check {
 	case "amd64", "arm64":
 		return ok("arch", Critical, p.GOARCH)
 	default:
-		return fail("arch", Warning, p.GOARCH+" is not officially supported", "Use amd64 or arm64.")
+		return fail("arch", Critical, p.GOARCH+" is not officially supported", "Use amd64 or arm64.")
 	}
 }
 
@@ -382,6 +383,9 @@ func candidateDoctorImageDirs(stateDir string) []string {
 }
 
 func checkVhostVsock(p Probes) Check {
+	if p.GOOS != "linux" {
+		return ok("vhost_vsock", Info, "skipped")
+	}
 	if p.Stat == nil {
 		return ok("vhost_vsock", Info, "probe unavailable")
 	}
@@ -424,6 +428,9 @@ func checkPodmanPQuota(storageDir string, p Probes) Check {
 }
 
 func checkCgroupV2(p Probes) Check {
+	if p.GOOS != "linux" {
+		return ok("cgroup_v2", Info, "skipped")
+	}
 	if p.ReadFile == nil {
 		return ok("cgroup_v2", Info, "probe unavailable")
 	}
@@ -437,6 +444,9 @@ func checkCgroupV2(p Probes) Check {
 }
 
 func checkNftables(p Probes) Check {
+	if p.GOOS != "linux" {
+		return ok("nftables", Info, "skipped")
+	}
 	if p.ExecOutput == nil {
 		return ok("nftables", Info, "probe unavailable")
 	}
@@ -454,13 +464,16 @@ func checkNftables(p Probes) Check {
 }
 
 func checkWireGuard(p Probes) Check {
+	if p.GOOS != "linux" {
+		return ok("wireguard", Info, "skipped")
+	}
 	if p.Stat != nil {
 		if _, err := p.Stat("/sys/module/wireguard"); err == nil {
 			return ok("wireguard", Info, "kernel module loaded")
 		}
 	}
 	if p.ExecOutput != nil {
-		if out, err := p.ExecOutput("ip", "link", "show", "type", "wireguard"); err == nil && len(out) >= 0 {
+		if out, err := p.ExecOutput("ip", "link", "show", "type", "wireguard"); err == nil && len(bytes.TrimSpace(out)) > 0 {
 			return ok("wireguard", Info, "netlink available")
 		}
 	}
@@ -474,32 +487,58 @@ func checkDiskSpace(stateDir string, minMB int64, p Probes) Check {
 	}
 	stats, err := p.DiskStats(stateDir)
 	if err != nil {
-		return fail("disk_space", Warning, fmt.Sprintf("DiskStats(%s): %v", stateDir, err),
+		return fail("disk_space", Critical, fmt.Sprintf("DiskStats(%s): %v", stateDir, err),
 			"Ensure the state directory exists on a writable mounted filesystem.")
 	}
 	availMB := int64(stats.AvailableBytes / (1024 * 1024))
 	if availMB < minMB {
-		return fail("disk_space", Warning,
+		return fail("disk_space", Critical,
 			fmt.Sprintf("%s has %d MB free (minimum %d MB)", stats.Path, availMB, minMB),
 			"Free disk space or lower COMPUTE_MIN_FREE_DISK_MB.")
 	}
-	return ok("disk_space", Warning, fmt.Sprintf("%s has %d MB free", stats.Path, availMB))
+	return ok("disk_space", Critical, fmt.Sprintf("%s has %d MB free", stats.Path, availMB))
 }
 
 func checkLegacyIPTables(p Probes) Check {
 	if p.GOOS != "linux" || p.ExecOutput == nil {
 		return ok("legacy_iptables", Info, "skipped")
 	}
+	type iptQuery struct {
+		bin  string
+		args []string
+	}
+	queries := []iptQuery{
+		{bin: "iptables", args: []string{"-w", "-S", "FORWARD"}},
+		{bin: "iptables", args: []string{"-w", "-S", "INPUT"}},
+		{bin: "iptables", args: []string{"-w", "-S", "OUTPUT"}},
+		{bin: "iptables", args: []string{"-w", "-t", "nat", "-S", "PREROUTING"}},
+		{bin: "iptables", args: []string{"-w", "-t", "nat", "-S", "POSTROUTING"}},
+		{bin: "iptables", args: []string{"-w", "-S"}},
+		{bin: "iptables", args: []string{"-w", "-t", "nat", "-S"}},
+		{bin: "ip6tables", args: []string{"-w", "-S", "FORWARD"}},
+		{bin: "ip6tables", args: []string{"-w", "-S", "INPUT"}},
+		{bin: "ip6tables", args: []string{"-w", "-S", "OUTPUT"}},
+	}
+
 	var found []string
-	for _, chain := range []string{"FORWARD", "INPUT"} {
-		out, err := p.ExecOutput("iptables", "-w", "-S", chain)
+	seen := make(map[string]struct{})
+	succeeded := 0
+	for _, q := range queries {
+		out, err := p.ExecOutput(q.bin, q.args...)
 		if err != nil {
-			return ok("legacy_iptables", Info, "skipped (iptables unavailable or unprivileged)")
+			continue
 		}
+		succeeded++
 		for _, line := range strings.Split(string(out), "\n") {
 			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
+			}
 			if containsLegacyComputeChain(line) {
-				found = append(found, line)
+				if _, dup := seen[line]; !dup {
+					seen[line] = struct{}{}
+					found = append(found, line)
+				}
 			}
 		}
 	}
@@ -508,14 +547,26 @@ func checkLegacyIPTables(p Probes) Check {
 			fmt.Sprintf("found %d stale legacy iptables COMPUTE rule(s): %s", len(found), found[0]),
 			"Remove legacy COMPUTE_* iptables rules/chains; Compute now uses atomic nftables exclusively.")
 	}
+	if succeeded == 0 {
+		return ok("legacy_iptables", Info, "skipped (iptables unavailable or unprivileged)")
+	}
 	return ok("legacy_iptables", Info, "no legacy COMPUTE iptables chains found")
 }
 
 func containsLegacyComputeChain(line string) bool {
-	if !strings.HasPrefix(line, "-A ") {
+	if !strings.HasPrefix(line, "-A ") && !strings.HasPrefix(line, "-N ") {
 		return false
 	}
-	for _, tok := range []string{"COMPUTE_EGRESS", "COMPUTE_HOST_IN", "COMPUTE_ISO_FWD", "COMPUTE_ISO_IN", "COMPUTE_ISO_OUT"} {
+	for _, tok := range []string{
+		"COMPUTE_EGRESS",
+		"COMPUTE_HOST_IN",
+		"COMPUTE_ISO_FWD",
+		"COMPUTE_ISO_IN",
+		"COMPUTE_ISO_OUT",
+		"COMPUTE_NAT",
+		"COMPUTE_PREROUTING",
+		"COMPUTE_POSTROUTING",
+	} {
 		if strings.Contains(line, tok) {
 			return true
 		}

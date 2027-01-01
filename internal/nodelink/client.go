@@ -58,6 +58,7 @@ type Client struct {
 	onTunnelRejected func(hdr StreamHeader, err error)
 
 	mu                 sync.RWMutex
+	token              string
 	handlers           map[StreamType]StreamHandler
 	endpointAuthorizer EndpointAuthorizer
 	session            *yamux.Session
@@ -174,14 +175,58 @@ func (c *Client) DialWebSocket(ctx context.Context, wsURL, token string, tlsConf
 	}
 }
 
+// SetToken updates the bearer token used for subsequent WebSocket reconnects.
+func (c *Client) SetToken(token string) {
+	c.mu.Lock()
+	c.token = token
+	c.mu.Unlock()
+}
+
+func (c *Client) currentToken(fallback string) string {
+	c.mu.RLock()
+	tok := c.token
+	c.mu.RUnlock()
+	if tok != "" {
+		return tok
+	}
+	return fallback
+}
+
 // RunWebSocket maintains a persistent outbound WebSocket connection to the Hub,
 // reconnecting with exponential backoff whenever the session drops until ctx is cancelled.
 // If onConnected is non-nil, it is invoked after each successful connection.
 func (c *Client) RunWebSocket(ctx context.Context, wsURL, token string, tlsConfig *tls.Config, onConnected func(ctx context.Context) error) error {
+	const healthySessionThreshold = 10 * time.Second
+	backoff := c.initialBackoff
+	firstAttempt := true
+
+	sleepBackoff := func() error {
+		timer := time.NewTimer(backoff)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+		}
+		backoff *= 2
+		if backoff > c.maxBackoff {
+			backoff = c.maxBackoff
+		}
+		return nil
+	}
+
 	for {
-		if err := c.DialWebSocket(ctx, wsURL, token, tlsConfig); err != nil {
+		if !firstAttempt {
+			if err := sleepBackoff(); err != nil {
+				return err
+			}
+		}
+		firstAttempt = false
+
+		if err := c.DialWebSocket(ctx, wsURL, c.currentToken(token), tlsConfig); err != nil {
 			return err
 		}
+		connectedAt := time.Now()
 		if onConnected != nil {
 			if err := onConnected(ctx); err != nil {
 				c.logger.Warn("nodelink onConnected callback failed",
@@ -204,6 +249,9 @@ func (c *Client) RunWebSocket(ctx context.Context, wsURL, token string, tlsConfi
 			return ctx.Err()
 		case <-sess.CloseChan():
 			c.resetSession()
+			if time.Since(connectedAt) >= healthySessionThreshold {
+				backoff = c.initialBackoff
+			}
 		}
 	}
 }
@@ -232,7 +280,7 @@ func (c *Client) dialOnce(ctx context.Context, wsURL, token string, tlsConfig *t
 	if err != nil {
 		return nil, resp, err
 	}
-	wsConn.SetReadLimit(-1)
+	wsConn.SetReadLimit(32 * 1024 * 1024)
 
 	sessionCtx, cancel := context.WithCancel(context.Background())
 	netConn := wsNetConn(sessionCtx, wsConn)
@@ -323,7 +371,14 @@ func (c *Client) controlReadLoop(ctx context.Context, sess *yamux.Session, ctrl 
 	defer func() {
 		_ = ctrl.Close()
 		_ = sess.Close()
-		c.failPendingAndWatches()
+		// Only fail pending RPCs and watches if this session is still the active
+		// session; otherwise a stale session closing could wipe a newer session's state.
+		c.mu.RLock()
+		isCurrent := c.session == sess
+		c.mu.RUnlock()
+		if isCurrent {
+			c.failPendingAndWatches()
+		}
 	}()
 
 	go func() {
@@ -362,7 +417,16 @@ func (c *Client) controlReadLoop(ctx context.Context, sess *yamux.Session, ctrl 
 			w, ok := c.watches[env.ID]
 			c.watchMu.Unlock()
 			if ok {
-				w.send(ctx, payload.Event)
+				if !w.trySend(payload.Event) {
+					// Slow consumer buffer full: close the watch rather than blocking
+					// controlReadLoop (which would deadlock OpResponse / RenewLease).
+					c.watchMu.Lock()
+					if cur, exists := c.watches[env.ID]; exists && cur == w {
+						delete(c.watches, env.ID)
+					}
+					c.watchMu.Unlock()
+					w.close()
+				}
 			}
 		}
 	}
@@ -383,11 +447,13 @@ func (c *Client) acceptStreamLoop(ctx context.Context, sess *yamux.Session) {
 }
 
 func (c *Client) dispatchIncomingStream(ctx context.Context, stream net.Conn) {
+	_ = stream.SetReadDeadline(time.Now().Add(10 * time.Second))
 	hdr, err := ReadStreamHeader(stream)
 	if err != nil {
 		_ = stream.Close()
 		return
 	}
+	_ = stream.SetReadDeadline(time.Time{})
 
 	c.mu.RLock()
 	handler := c.handlers[hdr.Type]
@@ -457,12 +523,13 @@ func (c *Client) failPendingAndWatches() {
 func (c *Client) callControl(ctx context.Context, op ControlOp, reqPayload any, customID string) (ControlEnvelope, error) {
 	c.mu.RLock()
 	ctrl := c.ctrlStream
+	sess := c.session
 	closed := c.closed
 	c.mu.RUnlock()
 	if closed {
 		return ControlEnvelope{}, ErrClientClosed
 	}
-	if ctrl == nil {
+	if ctrl == nil || sess == nil {
 		return ControlEnvelope{}, ErrNodeNotConnected
 	}
 
@@ -506,6 +573,11 @@ func (c *Client) callControl(ctx context.Context, op ControlOp, reqPayload any, 
 		delete(c.pending, id)
 		c.pendingMu.Unlock()
 		return ControlEnvelope{}, ctx.Err()
+	case <-sess.CloseChan():
+		c.pendingMu.Lock()
+		delete(c.pending, id)
+		c.pendingMu.Unlock()
+		return ControlEnvelope{}, ErrNodeNotConnected
 	case resp, ok := <-respCh:
 		if !ok {
 			return ControlEnvelope{}, ErrNodeNotConnected
@@ -568,15 +640,21 @@ func (c *Client) Watch(ctx context.Context, kinds []model.ObjectKind, sinceRV in
 	}
 
 	// Unsubscribe cleanly when caller cancels ctx.
+	c.wg.Add(1)
 	go func() {
-		<-ctx.Done()
+		defer c.wg.Done()
+		select {
+		case <-ctx.Done():
+		case <-w.done:
+			return
+		}
 		c.watchMu.Lock()
 		cur, exists := c.watches[subID]
-		if exists {
+		if exists && cur == w {
 			delete(c.watches, subID)
 		}
 		c.watchMu.Unlock()
-		if exists {
+		if exists && cur == w {
 			cur.close()
 		}
 		// Best-effort notify Hub to cancel server-side watch.
@@ -707,16 +785,17 @@ func newClientWatch(buf int) *clientWatch {
 	}
 }
 
-func (w *clientWatch) send(ctx context.Context, ev model.WatchEvent) {
+func (w *clientWatch) trySend(ev model.WatchEvent) bool {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
 	if w.closed {
-		return
+		return false
 	}
 	select {
 	case w.ch <- ev:
-	case <-w.done:
-	case <-ctx.Done():
+		return true
+	default:
+		return false
 	}
 }
 

@@ -67,6 +67,34 @@ func (c *Client) Dial(ctx context.Context) (net.Conn, error) {
 	return c.dialer.Dial(ctx)
 }
 
+const (
+	// maxControlLineBytes bounds JSON-line control messages (accommodates 50 MiB
+	// base64-encoded file payloads while preventing unbounded OOM).
+	maxControlLineBytes = 72 * 1024 * 1024
+	// maxStreamLineBytes bounds JSON-framed streaming frames.
+	maxStreamLineBytes = 16 * 1024 * 1024
+)
+
+func readBoundedLine(r *bufio.Reader, limit int) ([]byte, error) {
+	var out []byte
+	for {
+		frag, err := r.ReadSlice('\n')
+		if len(out)+len(frag) > limit {
+			return nil, fmt.Errorf("agent line exceeds %d bytes", limit)
+		}
+		out = append(out, frag...)
+		if err == nil {
+			return out, nil
+		}
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			if errors.Is(err, io.EOF) && len(out) > 0 {
+				return out, nil
+			}
+			return nil, err
+		}
+	}
+}
+
 // roundTrip opens a vsock connection, sends a JSON-framed Request, and reads the Response.
 func (c *Client) roundTrip(ctx context.Context, req Request) (*Response, error) {
 	conn, err := c.Dial(ctx)
@@ -75,10 +103,15 @@ func (c *Client) roundTrip(ctx context.Context, req Request) (*Response, error) 
 	}
 	defer conn.Close()
 
-	// Apply deadline from context if present
+	// Apply deadline and cancellation from context so context.WithCancel without
+	// a deadline immediately interrupts blocked reads/writes.
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
 	}
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+	})
+	defer stopCancel()
 
 	reqBytes, err := json.Marshal(req)
 	if err != nil {
@@ -87,12 +120,18 @@ func (c *Client) roundTrip(ctx context.Context, req Request) (*Response, error) 
 	reqBytes = append(reqBytes, '\n')
 
 	if _, err := conn.Write(reqBytes); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, fmt.Errorf("failed to send request: %w", err)
 	}
 
 	reader := bufio.NewReader(conn)
-	resBytes, err := reader.ReadBytes('\n')
+	resBytes, err := readBoundedLine(reader, maxControlLineBytes)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, fmt.Errorf("failed to read response: %w", err)
 	}
 
@@ -128,6 +167,19 @@ func (c *Client) WaitReady(ctx context.Context, pollInterval time.Duration) erro
 	if pollInterval <= 0 {
 		pollInterval = 50 * time.Millisecond
 	}
+	probe := func() error {
+		probeCtx, probeCancel := context.WithTimeout(ctx, 200*time.Millisecond)
+		err := c.Ping(probeCtx)
+		probeCancel()
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if probe() == nil {
+		return nil
+	}
+
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 
@@ -136,10 +188,7 @@ func (c *Client) WaitReady(ctx context.Context, pollInterval time.Duration) erro
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
-			probeCtx, probeCancel := context.WithTimeout(ctx, 200*time.Millisecond)
-			err := c.Ping(probeCtx)
-			probeCancel()
-			if err == nil {
+			if probe() == nil {
 				return nil
 			}
 		}
@@ -172,6 +221,10 @@ func (c *Client) ExecStream(ctx context.Context, req Request, onEvent func(Strea
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
 	}
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+	})
+	defer stopCancel()
 
 	reqBytes, err := json.Marshal(req)
 	if err != nil {
@@ -180,17 +233,18 @@ func (c *Client) ExecStream(ctx context.Context, req Request, onEvent func(Strea
 	reqBytes = append(reqBytes, '\n')
 
 	if _, err := conn.Write(reqBytes); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, fmt.Errorf("failed to send stream request: %w", err)
 	}
 
 	reader := bufio.NewReader(conn)
 	var finalRes Response
-	var finalExit int
-	var durationMs int64
 	hasExit := false
 
 	for {
-		line, readErr := reader.ReadBytes('\n')
+		line, readErr := readBoundedLine(reader, maxStreamLineBytes)
 		if len(line) > 0 {
 			var frame StreamFrame
 			if err := json.Unmarshal(line, &frame); err == nil {
@@ -199,10 +253,12 @@ func (c *Client) ExecStream(ctx context.Context, req Request, onEvent func(Strea
 						return nil, cbErr
 					}
 				}
+				if frame.Type == FrameError && frame.Error != "" {
+					finalRes.Error = frame.Error
+				}
 				if frame.Type == FrameExit {
 					hasExit = true
-					finalExit = frame.ExitCode
-					finalRes.ExitCode = finalExit
+					finalRes.ExitCode = frame.ExitCode
 					finalRes.Status = StatusOK
 					if frame.Error != "" {
 						finalRes.Error = frame.Error
@@ -212,6 +268,9 @@ func (c *Client) ExecStream(ctx context.Context, req Request, onEvent func(Strea
 			}
 		}
 		if readErr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			if errors.Is(readErr, io.EOF) {
 				break
 			}
@@ -220,10 +279,11 @@ func (c *Client) ExecStream(ctx context.Context, req Request, onEvent func(Strea
 	}
 
 	if !hasExit {
-		finalRes.Status = StatusOK
-		finalRes.ExitCode = 0
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, io.ErrUnexpectedEOF
 	}
-	finalRes.DurationMS = durationMs
 	return &finalRes, nil
 }
 
@@ -235,16 +295,31 @@ func (c *Client) StartStreamSession(ctx context.Context, req Request) (*StreamSe
 		return nil, err
 	}
 
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	}
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+	})
+
 	reqBytes, err := json.Marshal(req)
 	if err != nil {
+		stopCancel()
 		_ = conn.Close()
 		return nil, err
 	}
 	reqBytes = append(reqBytes, '\n')
 	if _, err := conn.Write(reqBytes); err != nil {
+		stopCancel()
 		_ = conn.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, err
 	}
+	stopCancel()
+	// Clear startup deadline so the long-lived interactive session does not expire prematurely.
+	_ = conn.SetDeadline(time.Time{})
 
 	return &StreamSession{
 		conn:   conn,
@@ -293,7 +368,7 @@ func (s *StreamSession) sendFrame(frame StreamFrame) error {
 
 // ReadFrame reads the next frame from the stream session.
 func (s *StreamSession) ReadFrame() (StreamFrame, error) {
-	line, err := s.reader.ReadBytes('\n')
+	line, err := readBoundedLine(s.reader, maxStreamLineBytes)
 	if err != nil {
 		return StreamFrame{}, err
 	}
@@ -322,17 +397,29 @@ func (c *Client) StartBinaryStreamSession(ctx context.Context, req Request) (*Bi
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
 	}
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+	})
 
 	reqBytes, err := json.Marshal(req)
 	if err != nil {
+		stopCancel()
 		_ = conn.Close()
 		return nil, fmt.Errorf("failed to encode binary stream request: %w", err)
 	}
 	reqBytes = append(reqBytes, '\n')
 	if _, err := conn.Write(reqBytes); err != nil {
+		stopCancel()
 		_ = conn.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, fmt.Errorf("failed to send binary stream request: %w", err)
 	}
+	stopCancel()
+	// Clear startup deadline so the interactive session does not inherit a short
+	// connection-establishment timeout.
+	_ = conn.SetDeadline(time.Time{})
 
 	return &BinaryStreamSession{
 		conn:   conn,
@@ -348,11 +435,23 @@ func (c *Client) ExecBinaryStream(ctx context.Context, req Request, onFrame func
 	}
 	defer sess.Close()
 
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = sess.conn.SetDeadline(deadline)
+	}
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = sess.conn.SetDeadline(time.Now())
+	})
+	defer stopCancel()
+
 	var finalRes Response
 	finalRes.Status = StatusOK
+	hasExit := false
 	for {
 		frame, readErr := sess.ReadFrame()
 		if readErr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			if errors.Is(readErr, io.EOF) {
 				break
 			}
@@ -367,11 +466,18 @@ func (c *Client) ExecBinaryStream(ctx context.Context, req Request, onFrame func
 			finalRes.Error = string(frame.Data)
 		}
 		if frame.Type == BinFrameExit {
+			hasExit = true
 			if code, decErr := DecodeExitPayload(frame.Data); decErr == nil {
 				finalRes.ExitCode = code
 			}
 			break
 		}
+	}
+	if !hasExit {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, io.ErrUnexpectedEOF
 	}
 	return &finalRes, nil
 }

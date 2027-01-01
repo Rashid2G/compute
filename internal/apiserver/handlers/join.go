@@ -12,8 +12,21 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/Rashid2G/compute/pkg/api"
+)
+
+type sha256CacheEntry struct {
+	size    int64
+	modTime time.Time
+	sumHex  string
+}
+
+var (
+	sha256CacheMu sync.RWMutex
+	sha256Cache   = make(map[string]sha256CacheEntry)
 )
 
 var downloadFilenameRe = regexp.MustCompile(`^(compute|compute-worker|compute-agent)-linux-(amd64|arm64)(\.sha256)?$`)
@@ -154,20 +167,43 @@ func serveDownloadFile(w http.ResponseWriter, r *http.Request, diskPath, downloa
 }
 
 func serveComputedSHA256(w http.ResponseWriter, r *http.Request, binPath, baseBinFilename string) {
-	f, err := os.Open(binPath)
-	if err != nil {
+	fi, err := os.Stat(binPath)
+	if err != nil || !fi.Mode().IsRegular() {
 		WriteJSON(w, http.StatusNotFound, api.NewAPIError(api.ErrCodeNotFound, "binary file not found", TraceID(r)))
 		return
 	}
-	defer func() { _ = f.Close() }()
 
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		WriteJSON(w, http.StatusInternalServerError, api.NewAPIError(api.ErrCodeInternalError, "compute sha256: "+err.Error(), TraceID(r)))
-		return
+	sha256CacheMu.RLock()
+	cached, ok := sha256Cache[binPath]
+	sha256CacheMu.RUnlock()
+
+	sumHex := ""
+	if ok && cached.size == fi.Size() && cached.modTime.Equal(fi.ModTime()) {
+		sumHex = cached.sumHex
+	} else {
+		f, err := os.Open(binPath)
+		if err != nil {
+			WriteJSON(w, http.StatusNotFound, api.NewAPIError(api.ErrCodeNotFound, "binary file not found", TraceID(r)))
+			return
+		}
+		h := sha256.New()
+		_, copyErr := io.Copy(h, f)
+		_ = f.Close()
+		if copyErr != nil {
+			WriteJSON(w, http.StatusInternalServerError, api.NewAPIError(api.ErrCodeInternalError, "compute sha256 failed", TraceID(r)))
+			return
+		}
+		sumHex = hex.EncodeToString(h.Sum(nil))
+		sha256CacheMu.Lock()
+		sha256Cache[binPath] = sha256CacheEntry{
+			size:    fi.Size(),
+			modTime: fi.ModTime(),
+			sumHex:  sumHex,
+		}
+		sha256CacheMu.Unlock()
 	}
 
-	line := fmt.Sprintf("%s  %s\n", hex.EncodeToString(h.Sum(nil)), baseBinFilename)
+	line := fmt.Sprintf("%s  %s\n", sumHex, baseBinFilename)
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)

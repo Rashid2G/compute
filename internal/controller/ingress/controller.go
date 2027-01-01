@@ -56,6 +56,9 @@ func (c *Controller) Run(ctx context.Context) error {
 
 	rv, err := c.resync(ctx)
 	if err != nil {
+		if reconcile.IsContextDone(ctx, err) {
+			return nil
+		}
 		return err
 	}
 
@@ -90,7 +93,7 @@ func (c *Controller) Run(ctx context.Context) error {
 		return reconcile.ReconcileLoop(gctx, c.deps, ControllerName, c.queue, c.Reconcile)
 	})
 
-	if err := g.Wait(); err != nil && !errors.Is(err, context.Canceled) {
+	if err := g.Wait(); err != nil && !reconcile.IsContextDone(ctx, err) {
 		return err
 	}
 	return nil
@@ -211,8 +214,11 @@ func (c *Controller) ReconcileIngressRoute(ctx context.Context, routeID string) 
 		return nil
 	}
 
-	// Validate hostname.
+	// Validate hostname (default to <sandbox>.<BaseDomain> if omitted).
 	hostname := strings.TrimSpace(ing.Spec.Hostname)
+	if hostname == "" && c.opts.BaseDomain != "" && sbx.Name != "" {
+		hostname = strings.ToLower(sbx.Name) + "." + strings.TrimPrefix(strings.TrimSpace(c.opts.BaseDomain), ".")
+	}
 	if !isValidHostname(hostname) {
 		if status.Phase != PhaseInvalid {
 			status.Phase = PhaseInvalid
@@ -235,13 +241,54 @@ func (c *Controller) ReconcileIngressRoute(ctx context.Context, routeID string) 
 		return nil
 	}
 
-	scheme := "http"
-	if ing.Spec.TLS {
-		scheme = "https"
-	}
 	pathPrefix := ing.Spec.PathPrefix
 	if pathPrefix != "" && !strings.HasPrefix(pathPrefix, "/") {
 		pathPrefix = "/" + pathPrefix
+	}
+
+	// Enforce cross-tenant hostname + pathPrefix collision detection (oldest route wins).
+	allRoutes, _, err := store.ListTyped[model.IngressRoute](ctx, c.deps.Store, model.KindIngressRoute, store.ListFilter{})
+	if err != nil {
+		return err
+	}
+	for _, other := range allRoutes {
+		if other.ID == ing.ID || other.IsDeleting() || other.Status.Phase == PhaseInvalid {
+			continue
+		}
+		otherHost := strings.TrimSpace(other.Spec.Hostname)
+		otherPrefix := other.Spec.PathPrefix
+		if otherPrefix != "" && !strings.HasPrefix(otherPrefix, "/") {
+			otherPrefix = "/" + otherPrefix
+		}
+		if strings.EqualFold(otherHost, hostname) && otherPrefix == pathPrefix {
+			olderWins := other.CreatedAt.Before(ing.CreatedAt) || (other.CreatedAt.Equal(ing.CreatedAt) && other.ID < ing.ID)
+			if olderWins {
+				if status.Phase != PhaseInvalid {
+					status.Phase = PhaseInvalid
+					statusChanged = true
+				}
+				if model.SetCondition(&status.Conditions, model.Condition{
+					Type:               "Valid",
+					Status:             model.ConditionFalse,
+					Reason:             "HostnameConflict",
+					Message:            fmt.Sprintf("hostname %q with path %q is already claimed by route %s", hostname, pathPrefix, other.ID),
+					ObservedGeneration: ing.Generation,
+					LastTransitionTime: now,
+				}) {
+					statusChanged = true
+				}
+				if statusChanged {
+					_, err := c.deps.Store.UpdateStatus(ctx, model.KindIngressRoute, ing.ID, ing.ResourceVersion, status, status.Phase)
+					return err
+				}
+				return nil
+			}
+		}
+	}
+
+	scheme := "http"
+	if ing.Spec.TLS {
+		scheme = "https"
 	}
 	url := fmt.Sprintf("%s://%s%s", scheme, hostname, pathPrefix)
 	if status.URL != url {
@@ -352,8 +399,47 @@ func (c *Controller) ReconcilePortForward(ctx context.Context, pfdID string) err
 	desiredPhase := PhasePending
 	boundAddr := ""
 	if sbx.Status.Phase == "Running" && sbx.Status.Endpoints.OverlayIP != "" {
+		candidateAddr := fmt.Sprintf("%s:%d", sbx.Status.Endpoints.OverlayIP, pfd.Spec.ListenPort)
+		// Check for listen-port collisions across active PortForwards.
+		allPFDs, _, pErr := store.ListTyped[model.PortForward](ctx, c.deps.Store, model.KindPortForward, store.ListFilter{})
+		if pErr != nil {
+			return pErr
+		}
+		portConflict := ""
+		for _, other := range allPFDs {
+			if other.ID == pfd.ID || other.IsDeleting() || other.Status.Phase == PhaseInvalid {
+				continue
+			}
+			if other.Spec.ListenPort == pfd.Spec.ListenPort && (other.Status.BoundAddress == candidateAddr || other.Spec.NodeID == pfd.Spec.NodeID) {
+				if other.CreatedAt.Before(pfd.CreatedAt) || (other.CreatedAt.Equal(pfd.CreatedAt) && other.ID < pfd.ID) {
+					portConflict = other.ID
+					break
+				}
+			}
+		}
+		if portConflict != "" {
+			if status.Phase != PhaseInvalid {
+				status.Phase = PhaseInvalid
+				statusChanged = true
+			}
+			if model.SetCondition(&status.Conditions, model.Condition{
+				Type:               "Valid",
+				Status:             model.ConditionFalse,
+				Reason:             "PortConflict",
+				Message:            fmt.Sprintf("listen port %d conflicts with port forward %s", pfd.Spec.ListenPort, portConflict),
+				ObservedGeneration: pfd.Generation,
+				LastTransitionTime: now,
+			}) {
+				statusChanged = true
+			}
+			if statusChanged {
+				_, err := c.deps.Store.UpdateStatus(ctx, model.KindPortForward, pfd.ID, pfd.ResourceVersion, status, status.Phase)
+				return err
+			}
+			return nil
+		}
 		desiredPhase = PhaseActive
-		boundAddr = fmt.Sprintf("%s:%d", sbx.Status.Endpoints.OverlayIP, pfd.Spec.ListenPort)
+		boundAddr = candidateAddr
 	}
 	if status.Phase != desiredPhase {
 		status.Phase = desiredPhase

@@ -123,8 +123,9 @@ func (h *Hub) HTTPHandler() http.Handler {
 			)
 			return
 		}
-		// Disable read limit so yamux frames of arbitrary size pass cleanly.
-		wsConn.SetReadLimit(-1)
+		// Bound WebSocket message size to prevent unbounded memory growth while
+		// still permitting full yamux frames and 16 MiB binary/control frames.
+		wsConn.SetReadLimit(32 * 1024 * 1024)
 
 		sessionCtx, cancel := context.WithCancel(context.Background())
 		netConn := wsNetConn(sessionCtx, wsConn)
@@ -259,11 +260,13 @@ func (h *Hub) serveNodeSession(ctx context.Context, ns *nodeSession) {
 }
 
 func (h *Hub) handleIncomingStream(ctx context.Context, ns *nodeSession, raw net.Conn) {
+	_ = raw.SetReadDeadline(time.Now().Add(10 * time.Second))
 	hdr, err := ReadStreamHeader(raw)
 	if err != nil {
 		_ = raw.Close()
 		return
 	}
+	_ = raw.SetReadDeadline(time.Time{})
 
 	stream := h.trackStream(hdr.Type, raw)
 	defer stream.Close()
@@ -436,17 +439,27 @@ func (h *Hub) handleRegister(ctx context.Context, ns *nodeSession, raw json.RawM
 		}
 	}
 
-	var existing model.Node
-	err := h.store.Get(ctx, model.KindNode, ns.nodeID, &existing)
-	if errors.Is(err, store.ErrNotFound) {
-		if err := h.store.Create(ctx, model.KindNode, &node); err != nil {
+	var persisted model.Node
+	for attempt := 0; attempt < 5; attempt++ {
+		var existing model.Node
+		err := h.store.Get(ctx, model.KindNode, ns.nodeID, &existing)
+		if errors.Is(err, store.ErrNotFound) {
+			createNode := node
+			if err := h.store.Create(ctx, model.KindNode, &createNode); err != nil {
+				if errors.Is(err, store.ErrAlreadyExists) {
+					continue
+				}
+				return nil, mapStoreErrorCode(err), err
+			}
+			persisted = createNode
+			break
+		} else if err != nil {
 			return nil, mapStoreErrorCode(err), err
 		}
-	} else if err != nil {
-		return nil, mapStoreErrorCode(err), err
-	} else {
+
 		// Node already exists; merge any worker-reported labels into Meta and Spec,
-		// then update observed status under OCC.
+		// then update observed status under OCC while preserving control-plane-owned
+		// NodeStatus.Allocated and Conditions.
 		rv := existing.ResourceVersion
 		mergedLabels := make(map[string]string)
 		for k, v := range node.Labels {
@@ -465,6 +478,9 @@ func (h *Hub) handleRegister(ctx context.Context, ns *nodeSession, raw json.RawM
 				}
 				return nil
 			})
+			if errors.Is(uErr, store.ErrConflict) {
+				continue
+			}
 			if uErr != nil {
 				return nil, mapStoreErrorCode(uErr), uErr
 			}
@@ -483,37 +499,115 @@ func (h *Hub) handleRegister(ctx context.Context, ns *nodeSession, raw json.RawM
 				}
 				return spec, nil
 			})
+			if errors.Is(uErr, store.ErrConflict) {
+				continue
+			}
 			if uErr != nil {
 				return nil, mapStoreErrorCode(uErr), uErr
 			}
 			rv = newRV
 		}
 
-		if _, err := h.store.UpdateStatus(ctx, model.KindNode, ns.nodeID, rv, node.Status, node.Status.Phase); err != nil {
+		mergedStatus := node.Status
+		// Preserve scheduler-owned Allocated and controller-owned Conditions.
+		mergedStatus.Allocated = existing.Status.Allocated
+		if len(existing.Status.Conditions) > 0 {
+			mergedStatus.Conditions = append([]model.Condition(nil), existing.Status.Conditions...)
+		}
+
+		if _, err := h.store.UpdateStatus(ctx, model.KindNode, ns.nodeID, rv, mergedStatus, mergedStatus.Phase); err != nil {
+			if errors.Is(err, store.ErrConflict) {
+				continue
+			}
 			return nil, mapStoreErrorCode(err), err
 		}
-		if err := h.store.Get(ctx, model.KindNode, ns.nodeID, &node); err != nil {
+		if err := h.store.Get(ctx, model.KindNode, ns.nodeID, &persisted); err != nil {
 			return nil, mapStoreErrorCode(err), err
 		}
+		break
+	}
+	if persisted.ID == "" {
+		return nil, "conflict", store.ErrConflict
 	}
 
-	// Mark single-use token as consumed by this nodeID if applicable.
-	if ns.token != nil && ns.token.SingleUse && ns.token.UsedByNodeID == "" {
-		_, _ = h.store.UpdateSpec(ctx, model.KindNodeToken, ns.token.ID, ns.token.ResourceVersion, func(cur json.RawMessage) (any, error) {
-			var m map[string]any
-			if err := json.Unmarshal(cur, &m); err != nil {
-				return nil, err
-			}
-			m["used_by_node_id"] = ns.nodeID
-			return m, nil
-		})
+	// Mint a durable per-node credential when the worker authenticated with an
+	// expiring bootstrap/enrollment token so reconnects survive past the 24h TTL.
+	var durableToken string
+	if ns.token != nil && !ns.token.ExpiresAt.IsZero() {
+		if minted, mErr := h.mintDurableNodeToken(ctx, ns.nodeID, ns.token); mErr == nil {
+			durableToken = minted
+		} else {
+			h.logger.Warn("failed to mint durable node token",
+				slog.String("node_id", ns.nodeID),
+				slog.String("error", mErr.Error()),
+			)
+		}
 	}
 
 	latestRV, err := h.store.LatestResourceVersion(ctx)
 	if err != nil {
 		return nil, "internal", err
 	}
-	return RegisterResponse{Node: node, LatestRV: latestRV}, "", nil
+	return RegisterResponse{Node: persisted, LatestRV: latestRV, NodeToken: durableToken}, "", nil
+}
+
+func (h *Hub) mintDurableNodeToken(ctx context.Context, nodeID string, source *model.NodeToken) (string, error) {
+	plaintext, hash, err := GenerateToken()
+	if err != nil {
+		return "", err
+	}
+	tokID := "ntk_cred_" + nodeID
+	labels := make(map[string]string, len(source.Labels))
+	for k, v := range source.Labels {
+		labels[k] = v
+	}
+	for attempt := 0; attempt < 3; attempt++ {
+		var existing model.NodeToken
+		err := h.store.Get(ctx, model.KindNodeToken, tokID, &existing)
+		if errors.Is(err, store.ErrNotFound) {
+			tok := model.NodeToken{
+				ObjectMeta: model.ObjectMeta{
+					ID:   tokID,
+					Name: "node-credential-" + nodeID,
+				},
+				TokenHash:    hash,
+				PoolID:       source.PoolID,
+				Labels:       labels,
+				SingleUse:    false,
+				UsedByNodeID: nodeID,
+				// Zero ExpiresAt indicates a durable per-node credential bound to nodeID.
+			}
+			if cErr := h.store.Create(ctx, model.KindNodeToken, &tok); cErr != nil {
+				if errors.Is(cErr, store.ErrAlreadyExists) {
+					continue
+				}
+				return "", cErr
+			}
+			return plaintext, nil
+		}
+		if err != nil {
+			return "", err
+		}
+		_, uErr := h.store.UpdateSpec(ctx, model.KindNodeToken, tokID, existing.ResourceVersion, func(cur json.RawMessage) (any, error) {
+			var m map[string]any
+			if err := json.Unmarshal(cur, &m); err != nil {
+				return nil, err
+			}
+			m["token_hash"] = hash
+			m["used_by_node_id"] = nodeID
+			m["single_use"] = false
+			delete(m, "expires_at")
+			return m, nil
+		})
+		if errors.Is(uErr, store.ErrConflict) {
+			continue
+		}
+		if uErr != nil {
+			return "", uErr
+		}
+		return plaintext, nil
+	}
+	return "", store.ErrConflict
 }
 
 func (h *Hub) handleListSnapshot(ctx context.Context, ns *nodeSession, raw json.RawMessage) (any, string, error) {
@@ -596,7 +690,9 @@ func (h *Hub) handleWatch(ctx context.Context, ns *nodeSession, raw json.RawMess
 	}
 
 	filtered := make(chan model.WatchEvent, 128)
+	h.wg.Add(1)
 	go func() {
+		defer h.wg.Done()
 		defer close(filtered)
 		for {
 			select {
@@ -816,7 +912,7 @@ func (h *Hub) authorizeNodeMutation(ctx context.Context, nodeID string, kind mod
 		if err := h.store.Get(ctx, model.KindVolume, id, &vol); err != nil {
 			return err
 		}
-		if vol.Binding != nil && vol.Binding.NodeID != nodeID {
+		if vol.Binding == nil || vol.Binding.NodeID != nodeID {
 			return fmt.Errorf("%w: volume %s is not bound to node %s", ErrUnauthorized, id, nodeID)
 		}
 		return nil
@@ -834,7 +930,7 @@ func (h *Hub) authorizeNodeMutation(ctx context.Context, nodeID string, kind mod
 		if err := h.store.Get(ctx, model.KindVolumeSnapshot, id, &snap); err != nil {
 			return err
 		}
-		if snap.Spec.NodeID != "" && snap.Spec.NodeID != nodeID {
+		if snap.Spec.NodeID == "" || snap.Spec.NodeID != nodeID {
 			return fmt.Errorf("%w: volume snapshot %s is not on node %s", ErrUnauthorized, id, nodeID)
 		}
 		return nil
@@ -843,12 +939,12 @@ func (h *Hub) authorizeNodeMutation(ctx context.Context, nodeID string, kind mod
 		if err := h.store.Get(ctx, model.KindPortForward, id, &pf); err != nil {
 			return err
 		}
-		if pf.Spec.NodeID != "" && pf.Spec.NodeID != nodeID {
+		if pf.Spec.NodeID == "" || pf.Spec.NodeID != nodeID {
 			return fmt.Errorf("%w: port forward %s is not on node %s", ErrUnauthorized, id, nodeID)
 		}
 		return nil
 	default:
-		return nil
+		return fmt.Errorf("%w: node %s cannot mutate %s/%s", ErrUnauthorized, nodeID, kind, id)
 	}
 }
 
@@ -1017,15 +1113,41 @@ func (h *Hub) authenticateRequest(ctx context.Context, r *http.Request) (string,
 			if !tok.ExpiresAt.IsZero() && now.After(tok.ExpiresAt) {
 				return "", nil, fmt.Errorf("%w: token expired", ErrUnauthorized)
 			}
-			if nodeID == "" {
+			if tok.SingleUse {
+				// Single-use enrollment tokens cannot be reused once claimed — enrolled workers
+				// receive a durable per-node credential on RegisterNode.
 				if tok.UsedByNodeID != "" {
-					nodeID = tok.UsedByNodeID
-				} else {
+					return "", nil, fmt.Errorf("%w: single-use token already used by %s", ErrUnauthorized, tok.UsedByNodeID)
+				}
+				if nodeID == "" {
 					nodeID = store.NewNodeID()
 				}
+				claimed, err := h.claimSingleUseToken(ctx, tok.ID, nodeID)
+				if err != nil {
+					return "", nil, err
+				}
+				tok = claimed
+			} else {
+				if nodeID == "" {
+					if tok.UsedByNodeID != "" {
+						nodeID = tok.UsedByNodeID
+					} else {
+						nodeID = store.NewNodeID()
+					}
+				}
+				if tok.UsedByNodeID != "" && tok.UsedByNodeID != nodeID {
+					return "", nil, fmt.Errorf("%w: token bound to node %s", ErrUnauthorized, tok.UsedByNodeID)
+				}
 			}
-			if tok.SingleUse && tok.UsedByNodeID != "" && tok.UsedByNodeID != nodeID {
-				return "", nil, fmt.Errorf("%w: single-use token already used by %s", ErrUnauthorized, tok.UsedByNodeID)
+
+			// Prevent node_id spoofing: reject displacing an active session that
+			// authenticated with a different node-bound credential.
+			h.mu.RLock()
+			existingSess, hasExisting := h.sessions[nodeID]
+			h.mu.RUnlock()
+			if hasExisting && !existingSess.session.IsClosed() && existingSess.token != nil &&
+				existingSess.token.ID != tok.ID && existingSess.token.UsedByNodeID == nodeID && tok.UsedByNodeID != nodeID {
+				return "", nil, fmt.Errorf("%w: node %s is already authenticated with a dedicated credential", ErrUnauthorized, nodeID)
 			}
 			return nodeID, tok, nil
 		}
@@ -1047,6 +1169,43 @@ func (h *Hub) authenticateRequest(ctx context.Context, r *http.Request) (string,
 	}
 
 	return "", nil, fmt.Errorf("%w: missing credentials", ErrUnauthorized)
+}
+
+func (h *Hub) claimSingleUseToken(ctx context.Context, tokenID, nodeID string) (*model.NodeToken, error) {
+	for attempt := 0; attempt < 5; attempt++ {
+		var cur model.NodeToken
+		if err := h.store.Get(ctx, model.KindNodeToken, tokenID, &cur); err != nil {
+			return nil, fmt.Errorf("%w: token lookup failed: %v", ErrUnauthorized, err)
+		}
+		if cur.UsedByNodeID != "" {
+			if cur.UsedByNodeID == nodeID {
+				return &cur, nil
+			}
+			return nil, fmt.Errorf("%w: single-use token already used by %s", ErrUnauthorized, cur.UsedByNodeID)
+		}
+		_, err := h.store.UpdateSpec(ctx, model.KindNodeToken, tokenID, cur.ResourceVersion, func(raw json.RawMessage) (any, error) {
+			var m map[string]any
+			if err := json.Unmarshal(raw, &m); err != nil {
+				return nil, err
+			}
+			if used, _ := m["used_by_node_id"].(string); used != "" && used != nodeID {
+				return nil, fmt.Errorf("%w: single-use token already used by %s", ErrUnauthorized, used)
+			}
+			m["used_by_node_id"] = nodeID
+			return m, nil
+		})
+		if errors.Is(err, store.ErrConflict) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if err := h.store.Get(ctx, model.KindNodeToken, tokenID, &cur); err != nil {
+			return nil, err
+		}
+		return &cur, nil
+	}
+	return nil, fmt.Errorf("%w: single-use token claim conflict", ErrUnauthorized)
 }
 
 func (h *Hub) trackStream(typ StreamType, conn net.Conn) net.Conn {

@@ -1,13 +1,50 @@
 package handlers
 
 import (
+	"net"
 	"net/http"
+	"path"
 	"strings"
 
 	"github.com/Rashid2G/compute/internal/store"
 	"github.com/Rashid2G/compute/pkg/api"
 	"github.com/Rashid2G/compute/pkg/model"
 )
+
+func normalizeIngressHostname(raw string) string {
+	h := strings.TrimSpace(raw)
+	if parsed, _, err := net.SplitHostPort(h); err == nil {
+		h = parsed
+	}
+	h = strings.TrimPrefix(h, "[")
+	h = strings.TrimSuffix(h, "]")
+	return strings.TrimSuffix(strings.ToLower(h), ".")
+}
+
+func normalizeIngressPathPrefix(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "/"
+	}
+	cleaned := path.Clean("/" + trimmed)
+	if !strings.HasPrefix(cleaned, "/") {
+		return "/" + cleaned
+	}
+	return cleaned
+}
+
+func isReservedIngressHostname(normHost string) bool {
+	if normHost == "" {
+		return true
+	}
+	firstLabel, _, _ := strings.Cut(normHost, ".")
+	switch firstLabel {
+	case "api", "gui", "www":
+		return true
+	default:
+		return false
+	}
+}
 
 // ListIngress handles GET /api/v1/ingress.
 func (d *Deps) ListIngress(w http.ResponseWriter, r *http.Request) {
@@ -30,15 +67,63 @@ func (d *Deps) CreateIngress(w http.ResponseWriter, r *http.Request) {
 		WriteJSON(w, http.StatusBadRequest, api.NewAPIError(api.ErrCodeBadRequest, "name is required", TraceID(r)))
 		return
 	}
-	if strings.TrimSpace(req.Spec.SandboxID) == "" || strings.TrimSpace(req.Spec.Hostname) == "" || req.Spec.TargetPort <= 0 {
-		WriteJSON(w, http.StatusBadRequest, api.NewAPIError(api.ErrCodeBadRequest, "spec.sandbox_id, spec.hostname, and positive spec.target_port are required", TraceID(r)))
+	if strings.TrimSpace(req.Spec.SandboxID) == "" || strings.TrimSpace(req.Spec.Hostname) == "" || req.Spec.TargetPort <= 0 || req.Spec.TargetPort > 65535 {
+		WriteJSON(w, http.StatusBadRequest, api.NewAPIError(api.ErrCodeBadRequest, "spec.sandbox_id, spec.hostname, and valid spec.target_port (1-65535) are required", TraceID(r)))
 		return
 	}
+	authMode := strings.ToLower(strings.TrimSpace(req.Spec.AuthMode))
+	if authMode != "" && authMode != "none" && authMode != "token" {
+		WriteJSON(w, http.StatusBadRequest, api.NewAPIError(api.ErrCodeBadRequest, "spec.auth_mode must be one of none, token", TraceID(r)))
+		return
+	}
+	if req.Spec.TailscaleServe && !p.IsAdmin() {
+		WriteJSON(w, http.StatusForbidden, api.NewAPIError(api.ErrCodePermissionDenied, "admin role required for tailscale_serve", TraceID(r)))
+		return
+	}
+	var sbx model.Sandbox
+	if err := d.Store.Get(r.Context(), model.KindSandbox, req.Spec.SandboxID, &sbx); err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	if !d.RequireTenantAccess(w, r, sbx.TenantID) {
+		return
+	}
+
+	normHost := normalizeIngressHostname(req.Spec.Hostname)
+	if !p.IsAdmin() && isReservedIngressHostname(normHost) {
+		WriteJSON(w, http.StatusForbidden, api.NewAPIError(api.ErrCodePermissionDenied, "hostname uses a reserved control-plane label", TraceID(r)))
+		return
+	}
+	normPrefix := normalizeIngressPathPrefix(req.Spec.PathPrefix)
+	existingRoutes, _, err := store.ListTyped[model.IngressRoute](r.Context(), d.Store, model.KindIngressRoute, store.ListFilter{})
+	if err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	for i := range existingRoutes {
+		er := &existingRoutes[i]
+		if er.IsDeleting() {
+			continue
+		}
+		if normalizeIngressHostname(er.Spec.Hostname) != normHost {
+			continue
+		}
+		if er.TenantID != sbx.TenantID {
+			WriteJSON(w, http.StatusConflict, api.NewAPIError(api.ErrCodeConflict, "hostname is already claimed by another tenant", TraceID(r)))
+			return
+		}
+		if normalizeIngressPathPrefix(er.Spec.PathPrefix) == normPrefix {
+			WriteJSON(w, http.StatusConflict, api.NewAPIError(api.ErrCodeConflict, "ingress route for hostname and path_prefix already exists", TraceID(r)))
+			return
+		}
+	}
+
+	req.Spec.Hostname = normHost
 	route := model.IngressRoute{
 		ObjectMeta: model.ObjectMeta{
 			ID:          store.NewIngressRouteID(),
 			Name:        strings.TrimSpace(req.Name),
-			TenantID:    p.TenantID,
+			TenantID:    sbx.TenantID,
 			Labels:      req.Labels,
 			Annotations: req.Annotations,
 		},
@@ -96,18 +181,45 @@ func (d *Deps) CreatePortForward(w http.ResponseWriter, r *http.Request) {
 		WriteJSON(w, http.StatusBadRequest, api.NewAPIError(api.ErrCodeBadRequest, "name is required", TraceID(r)))
 		return
 	}
-	if strings.TrimSpace(req.Spec.SandboxID) == "" || req.Spec.ListenPort <= 0 || req.Spec.TargetPort <= 0 {
-		WriteJSON(w, http.StatusBadRequest, api.NewAPIError(api.ErrCodeBadRequest, "spec.sandbox_id, listen_port, and target_port are required", TraceID(r)))
+	if strings.TrimSpace(req.Spec.SandboxID) == "" || req.Spec.ListenPort <= 0 || req.Spec.ListenPort > 65535 || req.Spec.TargetPort <= 0 || req.Spec.TargetPort > 65535 {
+		WriteJSON(w, http.StatusBadRequest, api.NewAPIError(api.ErrCodeBadRequest, "spec.sandbox_id and valid listen_port/target_port (1-65535) are required", TraceID(r)))
 		return
 	}
-	if req.Spec.Protocol == "" {
-		req.Spec.Protocol = "tcp"
+	proto := strings.ToLower(strings.TrimSpace(req.Spec.Protocol))
+	if proto == "" {
+		proto = "tcp"
 	}
+	if proto != "tcp" && proto != "udp" {
+		WriteJSON(w, http.StatusBadRequest, api.NewAPIError(api.ErrCodeBadRequest, "spec.protocol must be tcp or udp", TraceID(r)))
+		return
+	}
+	req.Spec.Protocol = proto
+
+	if !p.IsAdmin() {
+		if req.Spec.ListenPort < 1024 {
+			WriteJSON(w, http.StatusForbidden, api.NewAPIError(api.ErrCodePermissionDenied, "admin role required for privileged listen_port < 1024", TraceID(r)))
+			return
+		}
+		if req.Spec.Public {
+			WriteJSON(w, http.StatusForbidden, api.NewAPIError(api.ErrCodePermissionDenied, "admin role required for public port forwards", TraceID(r)))
+			return
+		}
+	}
+
+	var sbx model.Sandbox
+	if err := d.Store.Get(r.Context(), model.KindSandbox, req.Spec.SandboxID, &sbx); err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	if !d.RequireTenantAccess(w, r, sbx.TenantID) {
+		return
+	}
+
 	pf := model.PortForward{
 		ObjectMeta: model.ObjectMeta{
 			ID:          store.NewPortForwardID(),
 			Name:        strings.TrimSpace(req.Name),
-			TenantID:    p.TenantID,
+			TenantID:    sbx.TenantID,
 			Labels:      req.Labels,
 			Annotations: req.Annotations,
 		},

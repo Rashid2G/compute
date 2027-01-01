@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"os/exec"
@@ -16,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -81,11 +83,32 @@ type Config struct {
 
 // Driver implements cri.Runtime for QEMU virtual machines.
 type Driver struct {
-	cfg     Config
-	cgroups *isolation.CgroupManager
+	cfg                Config
+	cgroups            *isolation.CgroupManager
+	customProcessAlive bool
 
-	mu    sync.Mutex
-	procs map[string]*exec.Cmd
+	mu      sync.Mutex
+	procs   map[string]*trackedProc
+	sbLocks map[string]*sync.Mutex
+}
+
+type trackedProc struct {
+	cmd             *exec.Cmd
+	done            chan struct{}
+	exitErr         error
+	intentionalStop atomic.Bool
+}
+
+func (tp *trackedProc) exited() bool {
+	if tp == nil || tp.done == nil {
+		return false
+	}
+	select {
+	case <-tp.done:
+		return true
+	default:
+		return false
+	}
 }
 
 var _ cri.Runtime = (*Driver)(nil)
@@ -185,6 +208,7 @@ func NewDriver(cfg Config) *Driver {
 			return d.DialContext(ctx, "unix", sockPath)
 		}
 	}
+	customAlive := cfg.ProcessAlive != nil
 	if cfg.ProcessAlive == nil {
 		cfg.ProcessAlive = defaultProcessAlive
 	}
@@ -196,10 +220,24 @@ func NewDriver(cfg Config) *Driver {
 	}
 
 	return &Driver{
-		cfg:     cfg,
-		cgroups: isolation.NewCgroupManager(cfg.CgroupRoot),
-		procs:   make(map[string]*exec.Cmd),
+		cfg:                cfg,
+		cgroups:            isolation.NewCgroupManager(cfg.CgroupRoot),
+		customProcessAlive: customAlive,
+		procs:              make(map[string]*trackedProc),
+		sbLocks:            make(map[string]*sync.Mutex),
 	}
+}
+
+func (d *Driver) lockSandbox(sandboxID string) func() {
+	d.mu.Lock()
+	m, ok := d.sbLocks[sandboxID]
+	if !ok {
+		m = &sync.Mutex{}
+		d.sbLocks[sandboxID] = m
+	}
+	d.mu.Unlock()
+	m.Lock()
+	return m.Unlock
 }
 
 // Kind returns model.RuntimeQEMU.
@@ -296,11 +334,11 @@ func BuildArgs(cfg cri.SandboxConfig, opts LaunchArgsOptions) []string {
 		args = append(args, "-pidfile", opts.PIDFile)
 	}
 	if opts.QMPSock != "" {
-		args = append(args, "-qmp", fmt.Sprintf("unix:%s,server=on,wait=off", opts.QMPSock))
+		args = append(args, "-qmp", fmt.Sprintf("unix:%s,server=on,wait=off", escapeQEMUOpt(opts.QMPSock)))
 	}
 	if opts.SerialSock != "" {
 		args = append(args,
-			"-chardev", fmt.Sprintf("socket,id=serial0,path=%s,server=on,wait=off", opts.SerialSock),
+			"-chardev", fmt.Sprintf("socket,id=serial0,path=%s,server=on,wait=off", escapeQEMUOpt(opts.SerialSock)),
 			"-serial", "chardev:serial0",
 		)
 	}
@@ -331,11 +369,8 @@ func BuildArgs(cfg cri.SandboxConfig, opts LaunchArgsOptions) []string {
 	}
 
 	if rootfs := strings.TrimSpace(cfg.RootfsPath); rootfs != "" {
-		format := "qcow2"
-		if strings.HasSuffix(strings.ToLower(rootfs), ".raw") || strings.HasSuffix(strings.ToLower(rootfs), ".ext4") || strings.HasSuffix(strings.ToLower(rootfs), ".img") {
-			format = "raw"
-		}
-		args = append(args, "-drive", fmt.Sprintf("file=%s,format=%s,if=virtio,cache=writeback", rootfs, format))
+		format := DetectDiskFormat(rootfs)
+		args = append(args, "-drive", fmt.Sprintf("file=%s,format=%s,if=virtio,cache=writeback", escapeQEMUOpt(rootfs), format))
 	}
 
 	for _, vol := range cfg.Volumes {
@@ -346,20 +381,23 @@ func BuildArgs(cfg cri.SandboxConfig, opts LaunchArgsOptions) []string {
 		if vol.ReadOnly {
 			ro = "on"
 		}
-		args = append(args, "-drive", fmt.Sprintf("file=%s,format=raw,if=virtio,readonly=%s", vol.HostPath, ro))
+		volFmt := DetectDiskFormat(vol.HostPath)
+		args = append(args, "-drive", fmt.Sprintf("file=%s,format=%s,if=virtio,readonly=%s", escapeQEMUOpt(vol.HostPath), volFmt, ro))
 	}
 
 	if opts.SeedISOPath != "" {
-		args = append(args, "-drive", fmt.Sprintf("file=%s,media=cdrom,readonly=on,format=raw", opts.SeedISOPath))
+		args = append(args, "-drive", fmt.Sprintf("file=%s,media=cdrom,readonly=on,format=raw", escapeQEMUOpt(opts.SeedISOPath)))
 	}
 
 	if tap := strings.TrimSpace(cfg.Network.TapName); tap != "" {
-		args = append(args, "-netdev", fmt.Sprintf("tap,id=net0,ifname=%s,script=no,downscript=no", tap))
+		args = append(args, "-netdev", fmt.Sprintf("tap,id=net0,ifname=%s,script=no,downscript=no", escapeQEMUOpt(tap)))
 		dev := "virtio-net-pci,netdev=net0"
 		if mac := strings.TrimSpace(cfg.Network.MAC); mac != "" {
-			dev += ",mac=" + mac
+			dev += ",mac=" + escapeQEMUOpt(mac)
 		}
 		args = append(args, "-device", dev)
+	} else {
+		args = append(args, "-nic", "none")
 	}
 
 	if opts.EnableVsock && opts.VsockCID >= 3 {
@@ -381,8 +419,22 @@ func (d *Driver) Create(ctx context.Context, cfg cri.SandboxConfig) (*cri.Handle
 	if err := cri.ValidateSandboxID(cfg.ID); err != nil {
 		return nil, err
 	}
+	unlock := d.lockSandbox(cfg.ID)
+	defer unlock()
+	return d.createLocked(ctx, cfg)
+}
 
-	stateDir := d.resolveStateDir(cfg.StateDir)
+func (d *Driver) createLocked(ctx context.Context, cfg cri.SandboxConfig) (*cri.Handle, error) {
+	stateDir, err := d.checkedStateDir(cfg.StateDir)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := cri.LoadHandle(stateDir, cfg.ID); err == nil {
+		return nil, fmt.Errorf("%w: %s", cri.ErrAlreadyExists, cfg.ID)
+	} else if !errors.Is(err, cri.ErrNotFound) {
+		return nil, err
+	}
+
 	cfg.StateDir = stateDir
 	allowFallback := !d.cfg.DisableDefaultImagesFallback
 	if strings.TrimSpace(cfg.KernelPath) == "" {
@@ -402,13 +454,34 @@ func (d *Driver) Create(ctx context.Context, cfg cri.SandboxConfig) (*cri.Handle
 	if err != nil {
 		return nil, err
 	}
+	_, statDirErr := os.Stat(sbDir)
+	createdDir := errors.Is(statDirErr, os.ErrNotExist)
 	if err := os.MkdirAll(sbDir, 0o750); err != nil {
 		return nil, fmt.Errorf("qemu: create sandbox dir: %w", err)
 	}
 
+	cleanupOnErr := true
+	createdOverlay := false
+	overlayPath := filepath.Join(sbDir, "disk.qcow2")
+	seedPath := filepath.Join(sbDir, "cidata.iso")
+	defer func() {
+		if !cleanupOnErr {
+			return
+		}
+		if createdDir {
+			_ = os.RemoveAll(sbDir)
+			return
+		}
+		if createdOverlay {
+			_ = os.Remove(overlayPath)
+		}
+		_ = os.Remove(seedPath)
+		_ = os.Remove(filepath.Join(sbDir, "launch.json"))
+		_ = cri.DeleteHandle(stateDir, cfg.ID)
+	}()
+
 	// Create a per-sandbox QCOW2 copy-on-write overlay when a backing image exists on disk.
 	// If a pre-staged/migrated disk.qcow2 already exists in sbDir, reuse it without overwriting.
-	overlayPath := filepath.Join(sbDir, "disk.qcow2")
 	if fileNonEmpty(overlayPath) {
 		cfg.RootfsPath = overlayPath
 	} else if rootfs := strings.TrimSpace(cfg.RootfsPath); rootfs != "" &&
@@ -416,6 +489,7 @@ func (d *Driver) Create(ctx context.Context, cfg cri.SandboxConfig) (*cri.Handle
 		if err := createQCOW2Overlay(ctx, rootfs, overlayPath); err != nil {
 			return nil, fmt.Errorf("qemu: create overlay disk for %s: %w", cfg.ID, err)
 		}
+		createdOverlay = true
 		cfg.RootfsPath = overlayPath
 	}
 
@@ -433,16 +507,16 @@ func (d *Driver) Create(ctx context.Context, cfg cri.SandboxConfig) (*cri.Handle
 	if staticIP == "" {
 		staticIP = cfg.Network.IP
 	}
-	seedPath := filepath.Join(sbDir, "cidata.iso")
+	// StartupScript is executed uniformly by nodeagent across all runtimes via
+	// rt.Exec (avoiding double execution via cloud-init runcmd).
 	if err := GenerateSeedISO(seedPath, CloudInitConfig{
-		InstanceID:    cfg.ID,
-		Hostname:      hostname,
-		SSHPublicKey:  cfg.SSHPublicKey,
-		StartupScript: cfg.StartupScript,
-		StaticIP:      staticIP,
-		Gateway:       cfg.Network.Gateway,
-		DNSServers:    cfg.Network.DNS,
-		MAC:           cfg.Network.MAC,
+		InstanceID:   cfg.ID,
+		Hostname:     hostname,
+		SSHPublicKey: cfg.SSHPublicKey,
+		StaticIP:     staticIP,
+		Gateway:      cfg.Network.Gateway,
+		DNSServers:   cfg.Network.DNS,
+		MAC:          cfg.Network.MAC,
 	}); err != nil {
 		return nil, fmt.Errorf("qemu: generate seed ISO: %w", err)
 	}
@@ -466,15 +540,21 @@ func (d *Driver) Create(ctx context.Context, cfg cri.SandboxConfig) (*cri.Handle
 	if err := cri.SaveHandle(stateDir, handle); err != nil {
 		return nil, err
 	}
+	cleanupOnErr = false
 	return handle, nil
 }
 
 // Start launches the QEMU process, assigns cgroups v2, and waits for QMP readiness.
 func (d *Driver) Start(ctx context.Context, sandboxID string) error {
-	return d.startWithIncoming(ctx, sandboxID, "")
+	if err := cri.ValidateSandboxID(sandboxID); err != nil {
+		return err
+	}
+	unlock := d.lockSandbox(sandboxID)
+	defer unlock()
+	return d.startWithIncomingLocked(ctx, sandboxID, "")
 }
 
-func (d *Driver) startWithIncoming(ctx context.Context, sandboxID, incomingURI string) error {
+func (d *Driver) startWithIncomingLocked(ctx context.Context, sandboxID, incomingURI string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -487,6 +567,10 @@ func (d *Driver) startWithIncoming(ctx context.Context, sandboxID, incomingURI s
 	if err != nil {
 		return err
 	}
+	if d.isSandboxRunning(sandboxID, handle.PID) {
+		return fmt.Errorf("%w: qemu sandbox %s is already running (pid %d)", cri.ErrAlreadyExists, sandboxID, handle.PID)
+	}
+
 	sbDir, err := cri.SandboxDir(stateDir, sandboxID)
 	if err != nil {
 		return err
@@ -516,6 +600,11 @@ func (d *Driver) startWithIncoming(ctx context.Context, sandboxID, incomingURI s
 	_ = os.Remove(qmpSock)
 	_ = os.Remove(serialSock)
 
+	vsockCID := handle.VsockCID
+	if vsockErr != nil {
+		vsockCID = 0
+	}
+
 	args := BuildArgs(cfg, LaunchArgsOptions{
 		Arch:        goruntime.GOARCH,
 		UseKVM:      useKVM,
@@ -525,7 +614,7 @@ func (d *Driver) startWithIncoming(ctx context.Context, sandboxID, incomingURI s
 		SeedISOPath: seedISO,
 		IncomingURI: incomingURI,
 		EnableVsock: vsockErr == nil,
-		VsockCID:    handle.VsockCID,
+		VsockCID:    vsockCID,
 	})
 
 	binPath, err := ResolveQEMUBinary(d.cfg.BinaryPath, goruntime.GOARCH, d.cfg.LookPath, d.cfg.Stat)
@@ -534,6 +623,7 @@ func (d *Driver) startWithIncoming(ctx context.Context, sandboxID, incomingURI s
 	}
 
 	cmd := exec.Command(binPath, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	logFile, logErr := os.OpenFile(filepath.Join(sbDir, "qemu.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if logErr == nil {
 		cmd.Stdout = logFile
@@ -545,21 +635,24 @@ func (d *Driver) startWithIncoming(ctx context.Context, sandboxID, incomingURI s
 		}
 		return fmt.Errorf("qemu: start process: %w", err)
 	}
+	// Child inherited the log file descriptor; close parent copy immediately.
+	if logFile != nil {
+		_ = logFile.Close()
+	}
+
+	tp := d.trackProcess(sandboxID, stateDir, cmd, qmpSock, serialSock)
 
 	cleanupOnErr := true
 	defer func() {
 		if cleanupOnErr {
-			if cmd.Process != nil {
-				_ = cmd.Process.Kill()
-			}
-			_ = cmd.Wait()
+			d.killAndReap(sandboxID, tp)
 			_ = d.cgroups.Teardown(sandboxID)
 			_ = os.Remove(qmpSock)
 			_ = os.Remove(serialSock)
 		}
 	}()
 
-	if err := waitForSocket(ctx, qmpSock, d.cfg.SocketWaitTimeout); err != nil {
+	if err := waitForSocket(ctx, qmpSock, d.cfg.SocketWaitTimeout, tp); err != nil {
 		return fmt.Errorf("qemu: wait for QMP socket: %w", err)
 	}
 
@@ -570,65 +663,103 @@ func (d *Driver) startWithIncoming(ctx context.Context, sandboxID, incomingURI s
 	}); cgErr == nil {
 		handle.CgroupPath = cgPath
 		if cmd.Process != nil {
-			_ = d.cgroups.Assign(sandboxID, cmd.Process.Pid)
+			if aErr := d.cgroups.Assign(sandboxID, cmd.Process.Pid); aErr != nil {
+				slog.Warn("qemu: cgroup assign failed", "sandbox_id", sandboxID, "pid", cmd.Process.Pid, "err", aErr)
+			}
 		}
+	} else {
+		slog.Warn("qemu: cgroup setup failed", "sandbox_id", sandboxID, "err", cgErr)
 	}
 
-	d.mu.Lock()
-	d.procs[sandboxID] = cmd
-	d.mu.Unlock()
+	// When restoring from a hibernation state file (-incoming), QEMU loads the
+	// snapshot into a paused runstate (since Hibernate stopped vCPUs before
+	// migrating). Wait for incoming load to finish and issue QMP `cont` BEFORE
+	// clearing cleanupOnErr so any failure rolls back the half-restored VM.
+	if incomingURI != "" {
+		qc, qErr := d.cfg.QMPDialFn(ctx, qmpSock)
+		if qErr != nil {
+			return fmt.Errorf("qemu: dial QMP after incoming restore: %w", qErr)
+		}
+		resumed := false
+		deadline := time.Now().Add(d.cfg.SocketWaitTimeout)
+		var lastErr error
+		for time.Now().Before(deadline) {
+			if tp.exited() {
+				_ = qc.Close()
+				return fmt.Errorf("qemu: process exited during incoming restore: %v", tp.exitErr)
+			}
+			st, sErr := qc.QueryStatus(ctx)
+			if sErr != nil {
+				lastErr = sErr
+			} else if st != nil {
+				if st.Running {
+					resumed = true
+					break
+				}
+				if st.Status != "inmigrate" {
+					if cErr := qc.Cont(ctx); cErr != nil {
+						_ = qc.Close()
+						return fmt.Errorf("qemu: QMP cont after incoming restore: %w", cErr)
+					}
+					resumed = true
+					break
+				}
+			}
+			select {
+			case <-ctx.Done():
+				_ = qc.Close()
+				return ctx.Err()
+			case <-tp.done:
+				_ = qc.Close()
+				return fmt.Errorf("qemu: process exited during incoming restore: %v", tp.exitErr)
+			case <-time.After(25 * time.Millisecond):
+			}
+		}
+		_ = qc.Close()
+		if !resumed {
+			if lastErr != nil {
+				return fmt.Errorf("qemu: incoming restore did not reach running state: %w", lastErr)
+			}
+			return fmt.Errorf("qemu: timeout waiting for incoming restore to complete")
+		}
+	}
 
 	if cmd.Process != nil {
 		handle.PID = cmd.Process.Pid
 	}
 	handle.QMPPath = qmpSock
 	handle.SerialPath = serialSock
+	handle.VsockCID = vsockCID
 	handle.State = string(cri.StateRunning)
 	handle.StartedAt = time.Now().UTC()
 	if err := cri.SaveHandle(stateDir, handle); err != nil {
 		return err
 	}
 
-	cleanupOnErr = false
-	d.watchProcess(sandboxID, cmd, logFile)
-
-	// When restoring from a hibernation state file (-incoming), QEMU loads the
-	// snapshot into a paused runstate (since Hibernate stopped vCPUs before
-	// migrating). Wait for incoming load to finish and issue QMP `cont` so the
-	// guest resumes and compute-agent becomes reachable over AF_VSOCK.
-	if incomingURI != "" {
-		if qc, qErr := d.cfg.QMPDialFn(ctx, qmpSock); qErr == nil {
-			deadline := time.Now().Add(d.cfg.SocketWaitTimeout)
-			for time.Now().Before(deadline) {
-				st, sErr := qc.QueryStatus(ctx)
-				if sErr == nil && st != nil {
-					if st.Running {
-						break
-					}
-					if st.Status != "inmigrate" {
-						_ = qc.Cont(ctx)
-						break
-					}
-				}
-				select {
-				case <-ctx.Done():
-					_ = qc.Close()
-					return ctx.Err()
-				case <-time.After(25 * time.Millisecond):
-				}
+	if vsockErr == nil && handle.VsockCID >= 3 && !d.cfg.DisableAgentWait && d.cfg.AgentReadyTimeout > 0 {
+		if err := d.waitForAgent(ctx, handle.VsockCID, d.cfg.AgentReadyTimeout, tp); err != nil {
+			if ctx.Err() != nil || tp.exited() {
+				return fmt.Errorf("qemu: agent failed during boot: %w", err)
 			}
-			_ = qc.Close()
+			slog.Warn("qemu: guest agent not ready before timeout", "sandbox_id", sandboxID, "err", err)
 		}
 	}
 
-	if vsockErr == nil && handle.VsockCID >= 3 && !d.cfg.DisableAgentWait && d.cfg.AgentReadyTimeout > 0 {
-		_ = d.waitForAgent(ctx, handle.VsockCID, d.cfg.AgentReadyTimeout)
-	}
+	cleanupOnErr = false
 	return nil
 }
 
 // Stop requests graceful ACPI powerdown via QMP, then QMP quit, then SIGKILL.
 func (d *Driver) Stop(ctx context.Context, sandboxID string, timeout time.Duration) error {
+	if err := cri.ValidateSandboxID(sandboxID); err != nil {
+		return err
+	}
+	unlock := d.lockSandbox(sandboxID)
+	defer unlock()
+	return d.stopLocked(ctx, sandboxID, timeout)
+}
+
+func (d *Driver) stopLocked(ctx context.Context, sandboxID string, timeout time.Duration) error {
 	if timeout <= 0 {
 		timeout = d.cfg.StopTimeout
 	}
@@ -636,6 +767,26 @@ func (d *Driver) Stop(ctx context.Context, sandboxID string, timeout time.Durati
 	handle, err := cri.LoadHandle(stateDir, sandboxID)
 	if err != nil {
 		return err
+	}
+
+	d.mu.Lock()
+	tp := d.procs[sandboxID]
+	d.mu.Unlock()
+	if tp != nil {
+		tp.intentionalStop.Store(true)
+	}
+
+	sleepCtx := func(dur time.Duration) bool {
+		if ctx == nil {
+			time.Sleep(dur)
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(dur):
+			return true
+		}
 	}
 
 	if handle.PID > 0 && d.cfg.ProcessAlive(handle.PID) {
@@ -651,25 +802,46 @@ func (d *Driver) Stop(ctx context.Context, sandboxID string, timeout time.Durati
 			if !d.cfg.ProcessAlive(handle.PID) {
 				break
 			}
-			time.Sleep(50 * time.Millisecond)
+			if !sleepCtx(50 * time.Millisecond) {
+				break
+			}
 		}
 
 		if d.cfg.ProcessAlive(handle.PID) && handle.QMPPath != "" {
-			if qc, qErr := d.cfg.QMPDialFn(ctx, handle.QMPPath); qErr == nil {
-				_ = qc.Quit(ctx)
+			qCtx, qCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			if qc, qErr := d.cfg.QMPDialFn(qCtx, handle.QMPPath); qErr == nil {
+				_ = qc.Quit(qCtx)
 				_ = qc.Close()
 			}
-			time.Sleep(200 * time.Millisecond)
+			qCancel()
+			quitDeadline := time.Now().Add(500 * time.Millisecond)
+			for time.Now().Before(quitDeadline) && d.cfg.ProcessAlive(handle.PID) {
+				time.Sleep(25 * time.Millisecond)
+			}
 		}
-		if d.cfg.ProcessAlive(handle.PID) {
+		if d.cfg.ProcessAlive(handle.PID) && d.pidMatchesQEMU(sandboxID, handle.PID) {
 			_ = syscall.Kill(handle.PID, syscall.SIGKILL)
+			killDeadline := time.Now().Add(500 * time.Millisecond)
+			for time.Now().Before(killDeadline) && d.cfg.ProcessAlive(handle.PID) {
+				time.Sleep(25 * time.Millisecond)
+			}
 		}
 	}
 
+	if tp != nil && tp.done != nil {
+		select {
+		case <-tp.done:
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
 	d.reap(sandboxID)
 	_ = d.cgroups.Teardown(sandboxID)
-	_ = os.Remove(handle.QMPPath)
-	_ = os.Remove(handle.SerialPath)
+	if handle.QMPPath != "" {
+		_ = os.Remove(handle.QMPPath)
+	}
+	if handle.SerialPath != "" {
+		_ = os.Remove(handle.SerialPath)
+	}
 
 	handle.PID = 0
 	handle.State = string(cri.StateStopped)
@@ -678,6 +850,12 @@ func (d *Driver) Stop(ctx context.Context, sandboxID string, timeout time.Durati
 
 // Pause halts guest vCPUs via QMP `stop`.
 func (d *Driver) Pause(ctx context.Context, sandboxID string) error {
+	if err := cri.ValidateSandboxID(sandboxID); err != nil {
+		return err
+	}
+	unlock := d.lockSandbox(sandboxID)
+	defer unlock()
+
 	stateDir := d.resolveStateDir("")
 	handle, err := cri.LoadHandle(stateDir, sandboxID)
 	if err != nil {
@@ -697,6 +875,12 @@ func (d *Driver) Pause(ctx context.Context, sandboxID string) error {
 
 // Resume resumes guest vCPUs via QMP `cont`.
 func (d *Driver) Resume(ctx context.Context, sandboxID string) error {
+	if err := cri.ValidateSandboxID(sandboxID); err != nil {
+		return err
+	}
+	unlock := d.lockSandbox(sandboxID)
+	defer unlock()
+
 	stateDir := d.resolveStateDir("")
 	handle, err := cri.LoadHandle(stateDir, sandboxID)
 	if err != nil {
@@ -714,15 +898,25 @@ func (d *Driver) Resume(ctx context.Context, sandboxID string) error {
 	return cri.SaveHandle(stateDir, handle)
 }
 
-// Hibernate pauses the VM, migrates RAM/device state into snapshotDir/vm.state via QMP, and exits QEMU.
+// Hibernate pauses the VM, migrates RAM/device state into snapshotDir/vm.state via QMP,
+// polls query-migrate until completed, exits QEMU cleanly, and snapshots disk state.
 func (d *Driver) Hibernate(ctx context.Context, sandboxID string, snapshotDir string) error {
+	if err := cri.ValidateSandboxID(sandboxID); err != nil {
+		return err
+	}
 	if strings.TrimSpace(snapshotDir) == "" {
 		return fmt.Errorf("%w: snapshotDir is required", cri.ErrInvalidConfig)
 	}
+	unlock := d.lockSandbox(sandboxID)
+	defer unlock()
+
 	stateDir := d.resolveStateDir("")
 	handle, err := cri.LoadHandle(stateDir, sandboxID)
 	if err != nil {
 		return err
+	}
+	if handle.QMPPath == "" {
+		return fmt.Errorf("%w: missing QMP socket for %s", cri.ErrInvalidConfig, sandboxID)
 	}
 	if err := os.MkdirAll(snapshotDir, 0o750); err != nil {
 		return err
@@ -738,39 +932,180 @@ func (d *Driver) Hibernate(ctx context.Context, sandboxID string, snapshotDir st
 		return fmt.Errorf("qemu: stop before hibernate: %w", err)
 	}
 	stateFile := filepath.Join(snapshotDir, "vm.state")
+	rollback := func() {
+		rbCtx, rbCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = qc.Cont(rbCtx)
+		rbCancel()
+		_ = os.Remove(stateFile)
+	}
+
 	if err := qc.Migrate(ctx, fmt.Sprintf("file:%s", stateFile)); err != nil {
-		_ = qc.Cont(ctx)
+		rollback()
 		return fmt.Errorf("qemu: migrate to file: %w", err)
 	}
-	_ = qc.Quit(ctx)
+
+	// QMP `migrate` is asynchronous; poll `query-migrate` until completed so
+	// `quit` never truncates vm.state mid-write.
+	for {
+		info, qErr := qc.QueryMigrate(ctx)
+		if qErr != nil {
+			rollback()
+			return fmt.Errorf("qemu: query-migrate: %w", qErr)
+		}
+		switch strings.ToLower(strings.TrimSpace(info.Status)) {
+		case "completed":
+			goto migrateDone
+		case "failed", "cancelled", "cancelling":
+			rollback()
+			return fmt.Errorf("qemu: migration %s: %s", info.Status, info.ErrorDesc)
+		}
+		select {
+		case <-ctx.Done():
+			rollback()
+			return fmt.Errorf("qemu: hibernate cancelled while migrating: %w", ctx.Err())
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+
+migrateDone:
+	d.mu.Lock()
+	tp := d.procs[sandboxID]
+	d.mu.Unlock()
+	if tp != nil {
+		tp.intentionalStop.Store(true)
+	}
+
+	if qErr := qc.Quit(ctx); qErr != nil {
+		slog.Warn("qemu: QMP quit after hibernate failed; escalating to signal", "sandbox_id", sandboxID, "err", qErr)
+	}
+
+	if handle.PID > 0 {
+		quitDeadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(quitDeadline) && d.cfg.ProcessAlive(handle.PID) {
+			time.Sleep(25 * time.Millisecond)
+		}
+		if d.cfg.ProcessAlive(handle.PID) && d.pidMatchesQEMU(sandboxID, handle.PID) {
+			_ = syscall.Kill(handle.PID, syscall.SIGKILL)
+			killDeadline := time.Now().Add(500 * time.Millisecond)
+			for time.Now().Before(killDeadline) && d.cfg.ProcessAlive(handle.PID) {
+				time.Sleep(25 * time.Millisecond)
+			}
+		}
+	}
+	if tp != nil && tp.done != nil {
+		select {
+		case <-tp.done:
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
 
 	d.reap(sandboxID)
 	_ = d.cgroups.Teardown(sandboxID)
+	if handle.QMPPath != "" {
+		_ = os.Remove(handle.QMPPath)
+	}
+	if handle.SerialPath != "" {
+		_ = os.Remove(handle.SerialPath)
+	}
+
+	// Preserve disk.qcow2 and cidata.iso alongside vm.state so Restore into a
+	// fresh sandbox ID has matching block/CDROM device state.
+	if sbDir, dirErr := cri.SandboxDir(stateDir, sandboxID); dirErr == nil && filepath.Clean(snapshotDir) != filepath.Clean(sbDir) {
+		if diskSrc := filepath.Join(sbDir, "disk.qcow2"); fileNonEmpty(diskSrc) {
+			if cpErr := copyFileAtomic(diskSrc, filepath.Join(snapshotDir, "disk.qcow2")); cpErr != nil {
+				slog.Warn("qemu: failed to copy disk.qcow2 into snapshot dir", "sandbox_id", sandboxID, "err", cpErr)
+			}
+		}
+		if isoSrc := filepath.Join(sbDir, "cidata.iso"); fileNonEmpty(isoSrc) {
+			_ = copyFileAtomic(isoSrc, filepath.Join(snapshotDir, "cidata.iso"))
+		}
+	}
+
 	handle.PID = 0
 	handle.State = string(cri.StateHibernated)
 	return cri.SaveHandle(stateDir, handle)
 }
 
-// Restore recreates handle state and launches QEMU with `-incoming file:<snapshotDir>/vm.state`.
+// Restore recreates or reuses handle state and launches QEMU with `-incoming file:<snapshotDir>/vm.state`.
 func (d *Driver) Restore(ctx context.Context, cfg cri.SandboxConfig, snapshotDir string) (*cri.Handle, error) {
+	if err := cri.ValidateSandboxID(cfg.ID); err != nil {
+		return nil, err
+	}
 	if strings.TrimSpace(snapshotDir) == "" {
 		return nil, fmt.Errorf("%w: snapshotDir is required", cri.ErrInvalidConfig)
 	}
-	handle, err := d.Create(ctx, cfg)
+	stateDir, err := d.checkedStateDir(cfg.StateDir)
 	if err != nil {
 		return nil, err
 	}
-	stateFile := filepath.Join(snapshotDir, "vm.state")
-	if err := d.startWithIncoming(ctx, cfg.ID, fmt.Sprintf("file:%s", stateFile)); err != nil {
+	unlock := d.lockSandbox(cfg.ID)
+	defer unlock()
+
+	sbDir, err := cri.SandboxDir(stateDir, cfg.ID)
+	if err != nil {
 		return nil, err
 	}
-	return cri.LoadHandle(d.resolveStateDir(cfg.StateDir), handle.SandboxID)
+
+	createdNew := false
+	existingHandle, loadErr := cri.LoadHandle(stateDir, cfg.ID)
+	if loadErr == nil {
+		if d.isSandboxRunning(cfg.ID, existingHandle.PID) {
+			return nil, fmt.Errorf("%w: qemu sandbox %s is already running (pid %d)", cri.ErrAlreadyExists, cfg.ID, existingHandle.PID)
+		}
+		// Ensure disk.qcow2 is present if previously moved/cleaned.
+		if snapDisk := filepath.Join(snapshotDir, "disk.qcow2"); fileNonEmpty(snapDisk) && !fileNonEmpty(filepath.Join(sbDir, "disk.qcow2")) {
+			if cpErr := copyFileAtomic(snapDisk, filepath.Join(sbDir, "disk.qcow2")); cpErr != nil {
+				return nil, fmt.Errorf("qemu: restore disk.qcow2: %w", cpErr)
+			}
+		}
+	} else if errors.Is(loadErr, cri.ErrNotFound) {
+		createdNew = true
+		if err := os.MkdirAll(sbDir, 0o750); err != nil {
+			return nil, fmt.Errorf("qemu: create restore sandbox dir: %w", err)
+		}
+		if snapDisk := filepath.Join(snapshotDir, "disk.qcow2"); fileNonEmpty(snapDisk) && !fileNonEmpty(filepath.Join(sbDir, "disk.qcow2")) {
+			if cpErr := copyFileAtomic(snapDisk, filepath.Join(sbDir, "disk.qcow2")); cpErr != nil {
+				_ = os.RemoveAll(sbDir)
+				return nil, fmt.Errorf("qemu: stage snapshot disk.qcow2: %w", cpErr)
+			}
+		}
+		if _, err := d.createLocked(ctx, cfg); err != nil {
+			_ = os.RemoveAll(sbDir)
+			return nil, err
+		}
+		if snapISO := filepath.Join(snapshotDir, "cidata.iso"); fileNonEmpty(snapISO) {
+			_ = copyFileAtomic(snapISO, filepath.Join(sbDir, "cidata.iso"))
+		}
+	} else {
+		return nil, loadErr
+	}
+
+	stateFile := filepath.Join(snapshotDir, "vm.state")
+	if err := d.startWithIncomingLocked(ctx, cfg.ID, fmt.Sprintf("file:%s", stateFile)); err != nil {
+		if createdNew {
+			_ = os.RemoveAll(sbDir)
+		}
+		return nil, err
+	}
+	return cri.LoadHandle(stateDir, cfg.ID)
 }
 
 // Delete stops the QEMU process, tears down cgroups, and removes the sandbox directory.
 func (d *Driver) Delete(ctx context.Context, sandboxID string) error {
-	_ = d.Stop(ctx, sandboxID, 2*time.Second)
-	sbDir, err := cri.SandboxDir(d.resolveStateDir(""), sandboxID)
+	if err := cri.ValidateSandboxID(sandboxID); err != nil {
+		return err
+	}
+	unlock := d.lockSandbox(sandboxID)
+	defer unlock()
+
+	stateDir := d.resolveStateDir("")
+	if handle, err := cri.LoadHandle(stateDir, sandboxID); err == nil {
+		if handle.Runtime != "" && handle.Runtime != model.RuntimeQEMU {
+			return cri.ErrNotFound
+		}
+		_ = d.stopLocked(ctx, sandboxID, 2*time.Second)
+	}
+	sbDir, err := cri.SandboxDir(stateDir, sandboxID)
 	if err != nil {
 		return err
 	}
@@ -829,6 +1164,10 @@ func (d *Driver) Exec(ctx context.Context, sandboxID string, req cri.ExecSpec) (
 	}
 
 	start := time.Now()
+	timeoutSec := 0
+	if req.Timeout > 0 {
+		timeoutSec = int((req.Timeout + time.Second - 1) / time.Second)
+	}
 	res, err := d.execWithRetry(ctx, handle.VsockCID, agent.Request{
 		Cmd:        req.Cmd,
 		Command:    req.Command,
@@ -837,7 +1176,7 @@ func (d *Driver) Exec(ctx context.Context, sandboxID string, req cri.ExecSpec) (
 		Env:        req.Env,
 		StdinBytes: req.Stdin,
 		Binary:     true,
-		TimeoutSec: int(req.Timeout.Seconds()),
+		TimeoutSec: timeoutSec,
 	})
 	if err != nil {
 		return nil, err
@@ -892,24 +1231,24 @@ func (d *Driver) ExecStream(ctx context.Context, sandboxID string, req cri.ExecS
 		defer rs.SetResizeHandler(nil)
 	}
 
-	errCh := make(chan error, 2)
+	guestDone := make(chan error, 1)
+	stdinErr := make(chan error, 1)
 	go func() {
 		buf := make([]byte, 32*1024)
 		for {
 			n, rErr := stream.Read(buf)
 			if n > 0 {
 				if wErr := sess.SendStdin(buf[:n]); wErr != nil {
-					errCh <- wErr
+					stdinErr <- wErr
 					return
 				}
 			}
 			if rErr != nil {
 				if errors.Is(rErr, io.EOF) {
 					_ = sess.SendEOF()
-					errCh <- nil
 					return
 				}
-				errCh <- rErr
+				stdinErr <- rErr
 				return
 			}
 		}
@@ -919,25 +1258,25 @@ func (d *Driver) ExecStream(ctx context.Context, sandboxID string, req cri.ExecS
 			frame, rErr := sess.ReadFrame()
 			if rErr != nil {
 				if errors.Is(rErr, io.EOF) {
-					errCh <- nil
+					guestDone <- nil
 					return
 				}
-				errCh <- rErr
+				guestDone <- rErr
 				return
 			}
 			switch frame.Type {
 			case agent.BinFrameStdout, agent.BinFrameStderr:
 				if len(frame.Data) > 0 {
 					if _, wErr := stream.Write(frame.Data); wErr != nil {
-						errCh <- wErr
+						guestDone <- wErr
 						return
 					}
 				}
 			case agent.BinFrameExit:
-				errCh <- nil
+				guestDone <- nil
 				return
 			case agent.BinFrameError:
-				errCh <- errors.New(string(frame.Data))
+				guestDone <- errors.New(string(frame.Data))
 				return
 			}
 		}
@@ -945,13 +1284,25 @@ func (d *Driver) ExecStream(ctx context.Context, sandboxID string, req cri.ExecS
 
 	select {
 	case <-ctx.Done():
+		_ = sess.Close()
 		return ctx.Err()
-	case err := <-errCh:
+	case err := <-guestDone:
+		_ = sess.Close()
 		return err
+	case err := <-stdinErr:
+		select {
+		case gErr := <-guestDone:
+			_ = sess.Close()
+			return gErr
+		default:
+			_ = sess.Close()
+			return err
+		}
 	}
 }
 
-// Console connects to the guest via vsock PTY when available, falling back to the serial Unix socket.
+// Console connects to the guest via vsock PTY when available, falling back to the serial Unix socket
+// only when vsock is unavailable or fails to connect (never on ctx cancellation or normal session end).
 func (d *Driver) Console(ctx context.Context, sandboxID string, rows, cols uint16, stream io.ReadWriteCloser) error {
 	if stream == nil {
 		return fmt.Errorf("%w: stream is required", cri.ErrInvalidConfig)
@@ -967,13 +1318,17 @@ func (d *Driver) Console(ctx context.Context, sandboxID string, rows, cols uint1
 		cols = 80
 	}
 	if handle.VsockCID >= 3 {
-		if err := d.ExecStream(ctx, sandboxID, cri.ExecSpec{
+		err := d.ExecStream(ctx, sandboxID, cri.ExecSpec{
 			Cmd:  []string{"/bin/sh"},
 			TTY:  true,
 			Rows: rows,
 			Cols: cols,
-		}, stream); err == nil {
+		}, stream)
+		if err == nil {
 			return nil
+		}
+		if ctx.Err() != nil || (!errors.Is(err, agent.ErrVsockConnect) && !errors.Is(err, agent.ErrHandshake) && !errors.Is(err, cri.ErrUnavailable)) {
+			return err
 		}
 	}
 
@@ -986,13 +1341,27 @@ func (d *Driver) Console(ctx context.Context, sandboxID string, rows, cols uint1
 	}
 	defer conn.Close()
 
-	errCh := make(chan error, 2)
-	go func() { _, e := io.Copy(conn, stream); errCh <- e }()
-	go func() { _, e := io.Copy(stream, conn); errCh <- e }()
+	guestDone := make(chan error, 1)
+	stdinErr := make(chan error, 1)
+	go func() {
+		_, e := io.Copy(conn, stream)
+		if e != nil && !errors.Is(e, io.EOF) {
+			stdinErr <- e
+		}
+	}()
+	go func() {
+		_, e := io.Copy(stream, conn)
+		guestDone <- e
+	}()
 	select {
 	case <-ctx.Done():
+		_ = conn.Close()
 		return ctx.Err()
-	case err := <-errCh:
+	case err := <-guestDone:
+		_ = conn.Close()
+		return err
+	case err := <-stdinErr:
+		_ = conn.Close()
 		return err
 	}
 }
@@ -1031,37 +1400,131 @@ func (d *Driver) resolveStateDir(override string) string {
 	return "/var/lib/compute"
 }
 
+func (d *Driver) checkedStateDir(override string) (string, error) {
+	ov := strings.TrimSpace(override)
+	drv := strings.TrimSpace(d.cfg.StateDir)
+	if ov != "" && drv != "" && filepath.Clean(ov) != filepath.Clean(drv) {
+		return "", fmt.Errorf("%w: sandbox state_dir %q does not match driver state_dir %q", cri.ErrInvalidConfig, ov, drv)
+	}
+	return d.resolveStateDir(ov), nil
+}
+
+func (d *Driver) isSandboxRunning(sandboxID string, handlePID int) bool {
+	d.mu.Lock()
+	tp := d.procs[sandboxID]
+	d.mu.Unlock()
+	if tp != nil && tp.cmd != nil && tp.cmd.Process != nil && !tp.exited() {
+		if d.cfg.ProcessAlive(tp.cmd.Process.Pid) {
+			return true
+		}
+	}
+	if handlePID > 0 && d.cfg.ProcessAlive(handlePID) && d.pidMatchesQEMU(sandboxID, handlePID) {
+		return true
+	}
+	return false
+}
+
+func (d *Driver) pidMatchesQEMU(sandboxID string, pid int) bool {
+	d.mu.Lock()
+	tp := d.procs[sandboxID]
+	d.mu.Unlock()
+	if tp != nil && tp.cmd != nil && tp.cmd.Process != nil && tp.cmd.Process.Pid == pid {
+		return true
+	}
+	if d.customProcessAlive {
+		return true
+	}
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	if err != nil {
+		return false
+	}
+	cmdline := strings.ToLower(strings.ReplaceAll(string(data), "\x00", " "))
+	return strings.Contains(cmdline, "qemu")
+}
+
 func (d *Driver) reap(sandboxID string) {
 	d.mu.Lock()
 	delete(d.procs, sandboxID)
 	d.mu.Unlock()
 }
 
-// watchProcess spawns a background reaper goroutine so terminated QEMU child
-// processes are always waited on and never linger as <defunct> zombies.
-func (d *Driver) watchProcess(sandboxID string, cmd *exec.Cmd, logFile *os.File) {
+// trackProcess spawns a single background reaper goroutine so terminated QEMU
+// child processes are always waited on, never linger as <defunct> zombies, and
+// unexpected crashes clean up stale sockets, cgroups, and handle.json state.
+func (d *Driver) trackProcess(sandboxID, stateDir string, cmd *exec.Cmd, qmpSock, serialSock string) *trackedProc {
 	if cmd == nil || cmd.Process == nil {
-		if logFile != nil {
-			_ = logFile.Close()
-		}
-		return
+		return &trackedProc{cmd: cmd}
 	}
+	pid := cmd.Process.Pid
+	tp := &trackedProc{
+		cmd:  cmd,
+		done: make(chan struct{}),
+	}
+	d.mu.Lock()
+	d.procs[sandboxID] = tp
+	d.mu.Unlock()
+
 	go func() {
-		_ = cmd.Wait()
-		if logFile != nil {
-			_ = logFile.Close()
-		}
+		tp.exitErr = cmd.Wait()
+		close(tp.done)
 		d.mu.Lock()
-		if d.procs[sandboxID] == cmd {
+		if d.procs[sandboxID] == tp {
 			delete(d.procs, sandboxID)
 		}
 		d.mu.Unlock()
+
+		// On unexpected crash/OOM, clean up stale handle, sockets, and cgroups.
+		if !tp.intentionalStop.Load() {
+			unlock := d.lockSandbox(sandboxID)
+			if h, err := cri.LoadHandle(stateDir, sandboxID); err == nil && h.PID == pid {
+				_ = d.cgroups.Teardown(sandboxID)
+				if qmpSock != "" {
+					_ = os.Remove(qmpSock)
+				}
+				if serialSock != "" {
+					_ = os.Remove(serialSock)
+				}
+				h.PID = 0
+				if h.State == string(cri.StateRunning) || h.State == string(cri.StatePaused) {
+					h.State = string(cri.StateStopped)
+				}
+				_ = cri.SaveHandle(stateDir, h)
+			}
+			unlock()
+		}
 	}()
+	return tp
 }
 
-func waitForSocket(ctx context.Context, sockPath string, timeout time.Duration) error {
+func (d *Driver) killAndReap(sandboxID string, tp *trackedProc) {
+	if tp == nil || tp.cmd == nil || tp.cmd.Process == nil {
+		return
+	}
+	tp.intentionalStop.Store(true)
+	_ = tp.cmd.Process.Kill()
+	if tp.done != nil {
+		select {
+		case <-tp.done:
+		case <-time.After(2 * time.Second):
+		}
+	}
+	d.mu.Lock()
+	if d.procs[sandboxID] == tp {
+		delete(d.procs, sandboxID)
+	}
+	d.mu.Unlock()
+}
+
+func waitForSocket(ctx context.Context, sockPath string, timeout time.Duration, tp *trackedProc) error {
 	deadline := time.Now().Add(timeout)
+	var doneCh <-chan struct{}
+	if tp != nil {
+		doneCh = tp.done
+	}
 	for {
+		if tp != nil && tp.exited() {
+			return fmt.Errorf("qemu process exited before socket %s appeared: %v", sockPath, tp.exitErr)
+		}
 		if _, err := os.Stat(sockPath); err == nil {
 			return nil
 		}
@@ -1071,6 +1534,8 @@ func waitForSocket(ctx context.Context, sockPath string, timeout time.Duration) 
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-doneCh:
+			return fmt.Errorf("qemu process exited before socket %s appeared: %v", sockPath, tp.exitErr)
 		case <-time.After(25 * time.Millisecond):
 		}
 	}
@@ -1091,17 +1556,33 @@ func defaultProcessAlive(pid int) bool {
 	if pid <= 0 {
 		return false
 	}
-	err := syscall.Kill(pid, 0)
-	return err == nil || errors.Is(err, syscall.EPERM)
+	if err := syscall.Kill(pid, 0); err != nil && !errors.Is(err, syscall.EPERM) {
+		return false
+	}
+	if data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat"); err == nil {
+		if idx := strings.LastIndexByte(string(data), ')'); idx >= 0 && idx+2 < len(data) {
+			if data[idx+2] == 'Z' {
+				return false
+			}
+		}
+	}
+	return true
 }
 
-func (d *Driver) waitForAgent(ctx context.Context, cid uint32, timeout time.Duration) error {
+func (d *Driver) waitForAgent(ctx context.Context, cid uint32, timeout time.Duration, tp *trackedProc) error {
 	deadline := time.Now().Add(timeout)
 	client := d.cfg.AgentClientFactory(cid, d.cfg.VsockPort)
 	var lastErr error
+	var doneCh <-chan struct{}
+	if tp != nil {
+		doneCh = tp.done
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if tp != nil && tp.exited() {
+			return fmt.Errorf("qemu process exited: %v", tp.exitErr)
 		}
 		pingCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 		err := client.Ping(pingCtx)
@@ -1116,6 +1597,8 @@ func (d *Driver) waitForAgent(ctx context.Context, cid uint32, timeout time.Dura
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-doneCh:
+			return fmt.Errorf("qemu process exited: %v", tp.exitErr)
 		case <-time.After(150 * time.Millisecond):
 		}
 	}
@@ -1167,38 +1650,87 @@ func (d *Driver) execStreamWithRetry(ctx context.Context, cid uint32, req agent.
 	}
 }
 
+// DetectDiskFormat inspects the first 4 bytes of path for the QCOW2 magic
+// header ("QFI\xfb"). If the file is readable, magic bytes are authoritative
+// (handling .img cloud images and extensionless ArtifactCache blobs accurately).
+// If the file cannot be opened (e.g. unit tests passing synthetic paths), it
+// falls back to the filename extension.
+func DetectDiskFormat(path string) string {
+	f, err := os.Open(path)
+	if err == nil {
+		var hdr [4]byte
+		n, _ := io.ReadFull(f, hdr[:])
+		_ = f.Close()
+		if n == 4 && hdr[0] == 'Q' && hdr[1] == 'F' && hdr[2] == 'I' && hdr[3] == 0xfb {
+			return "qcow2"
+		}
+		return "raw"
+	}
+	lower := strings.ToLower(strings.TrimSpace(path))
+	if strings.HasSuffix(lower, ".qcow2") || strings.HasSuffix(lower, ".qcow") {
+		return "qcow2"
+	}
+	return "raw"
+}
+
+func escapeQEMUOpt(s string) string {
+	return strings.ReplaceAll(s, ",", ",,")
+}
+
 func createQCOW2Overlay(ctx context.Context, basePath, overlayPath string) error {
 	absBase, err := filepath.Abs(basePath)
 	if err != nil {
 		return err
 	}
-	backingFmt := "qcow2"
-	lower := strings.ToLower(absBase)
-	if strings.HasSuffix(lower, ".raw") || strings.HasSuffix(lower, ".ext4") || strings.HasSuffix(lower, ".img") {
-		backingFmt = "raw"
-	}
+	backingFmt := DetectDiskFormat(absBase)
 	qemuImgBin, err := exec.LookPath("qemu-img")
 	if err != nil {
 		return fmt.Errorf("qemu-img not found in PATH: %w", err)
 	}
 	cmd := exec.CommandContext(ctx, qemuImgBin, "create", "-f", "qcow2", "-b", absBase, "-F", backingFmt, overlayPath)
 	if out, err := cmd.CombinedOutput(); err != nil {
+		_ = os.Remove(overlayPath)
 		return fmt.Errorf("qemu-img create failed: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
 
-func fileNonEmpty(path string) bool {
-	fi, err := os.Stat(path)
-	return err == nil && !fi.IsDir() && fi.Size() > 0
+func copyFileAtomic(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	tmp, err := os.CreateTemp(filepath.Dir(dst), "."+filepath.Base(dst)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := io.Copy(tmp, in); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
-func fileReadable(path string) bool {
-	f, err := os.Open(path)
-	if err != nil {
-		return false
-	}
-	fi, err := f.Stat()
-	_ = f.Close()
+func fileNonEmpty(path string) bool {
+	fi, err := os.Stat(path)
 	return err == nil && !fi.IsDir() && fi.Size() > 0
 }

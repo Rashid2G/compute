@@ -43,9 +43,42 @@ const (
 	defaultStopTimeout  = 10 * time.Second
 	defaultProbeTimeout = 3 * time.Second
 	defaultWaitDelay    = 250 * time.Millisecond
+	maxRunnerOutputSize = 16 * 1024 * 1024
 )
 
-var envKeyRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+var (
+	envKeyRe   = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	imageRefRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,511}$`)
+	volumeIDRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
+)
+
+type limitedBuffer struct {
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if b.limit <= 0 {
+		return b.buf.Write(p)
+	}
+	rem := b.limit - b.buf.Len()
+	if rem > 0 {
+		if len(p) <= rem {
+			_, _ = b.buf.Write(p)
+		} else {
+			_, _ = b.buf.Write(p[:rem])
+			b.truncated = true
+		}
+	} else if len(p) > 0 {
+		b.truncated = true
+	}
+	return len(p), nil
+}
+
+func (b *limitedBuffer) Bytes() []byte {
+	return b.buf.Bytes()
+}
 
 // CommandResult captures stdout, stderr, and exit status from a CLI execution.
 type CommandResult struct {
@@ -77,15 +110,20 @@ func (execCommandRunner) Run(ctx context.Context, bin string, args []string, std
 	if stdin != nil {
 		cmd.Stdin = stdin
 	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	stdout := &limitedBuffer{limit: maxRunnerOutputSize}
+	stderr := &limitedBuffer{limit: maxRunnerOutputSize}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 	err := cmd.Run()
 	res := CommandResult{
 		Stdout: stdout.Bytes(),
 		Stderr: stderr.Bytes(),
 	}
 	if err != nil {
+		if ctx.Err() != nil {
+			res.ExitCode = -1
+			return res, ctx.Err()
+		}
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
 			res.ExitCode = exitErr.ExitCode()
@@ -167,6 +205,8 @@ type Driver struct {
 	mu              sync.RWMutex
 	probedDiskQuota bool
 	diskQuotaOK     bool
+	mounted         map[string]bool
+	sbLocks         map[string]*sync.Mutex
 }
 
 var _ cri.Runtime = (*Driver)(nil)
@@ -203,7 +243,23 @@ func NewDriver(cfg Config) *Driver {
 	if cfg.StartInteractive == nil {
 		cfg.StartInteractive = startInteractivePTY
 	}
-	return &Driver{cfg: cfg}
+	return &Driver{
+		cfg:     cfg,
+		mounted: make(map[string]bool),
+		sbLocks: make(map[string]*sync.Mutex),
+	}
+}
+
+func (d *Driver) lockSandbox(sandboxID string) func() {
+	d.mu.Lock()
+	m, ok := d.sbLocks[sandboxID]
+	if !ok {
+		m = &sync.Mutex{}
+		d.sbLocks[sandboxID] = m
+	}
+	d.mu.Unlock()
+	m.Lock()
+	return m.Unlock
 }
 
 // SELinuxEnforcing reports whether the host has SELinux enabled in enforcing mode.
@@ -287,12 +343,13 @@ func BuildCreateArgs(cfg cri.SandboxConfig, opts CreateArgsOptions) ([]string, e
 	if imageRef == "" {
 		imageRef = DefaultImageRef
 	}
-	if strings.ContainsAny(imageRef, " \t\r\n;") {
-		return nil, fmt.Errorf("%w: invalid image_ref %q", cri.ErrInvalidConfig, imageRef)
+	if err := validateImageRef(imageRef); err != nil {
+		return nil, err
 	}
 
 	args := []string{
 		"create",
+		"--init",
 		"--name", ContainerName(cfg.ID),
 		"--label", fmt.Sprintf("%s=true", LabelManaged),
 		"--label", fmt.Sprintf("%s=%s", LabelSandboxID, cfg.ID),
@@ -333,12 +390,21 @@ func BuildCreateArgs(cfg cri.SandboxConfig, opts CreateArgsOptions) ([]string, e
 	}
 
 	if user := strings.TrimSpace(cfg.User); user != "" {
+		if err := validateNoFlagOrControl("user", user); err != nil {
+			return nil, err
+		}
 		args = append(args, "--user", user)
 	}
 	if wd := strings.TrimSpace(cfg.WorkDir); wd != "" {
+		if err := validateNoFlagOrControl("workdir", wd); err != nil {
+			return nil, err
+		}
 		args = append(args, "--workdir", wd)
 	}
 	if hostname := strings.TrimSpace(cfg.Name); hostname != "" {
+		if err := validateNoFlagOrControl("hostname", hostname); err != nil {
+			return nil, err
+		}
 		args = append(args, "--hostname", hostname)
 	}
 
@@ -356,6 +422,12 @@ func BuildCreateArgs(cfg cri.SandboxConfig, opts CreateArgsOptions) ([]string, e
 		if strings.TrimSpace(vol.HostPath) == "" || strings.TrimSpace(vol.MountPath) == "" {
 			return nil, fmt.Errorf("%w: volume host_path and mount_path are required", cri.ErrInvalidConfig)
 		}
+		if err := validateMountPath(vol.HostPath); err != nil {
+			return nil, fmt.Errorf("%w: invalid volume host_path %q: %v", cri.ErrInvalidConfig, vol.HostPath, err)
+		}
+		if err := validateMountPath(vol.MountPath); err != nil {
+			return nil, fmt.Errorf("%w: invalid volume mount_path %q: %v", cri.ErrInvalidConfig, vol.MountPath, err)
+		}
 		opt := fmt.Sprintf("type=bind,source=%s,target=%s", vol.HostPath, vol.MountPath)
 		if vol.ReadOnly {
 			opt += ",readonly"
@@ -367,19 +439,47 @@ func BuildCreateArgs(cfg cri.SandboxConfig, opts CreateArgsOptions) ([]string, e
 	}
 
 	if len(cfg.Cmd) > 0 {
-		args = append(args, imageRef)
+		args = append(args, "--", imageRef)
 		args = append(args, cfg.Cmd...)
 	} else {
-		args = append(args, "--entrypoint", "", imageRef, "/bin/sleep", "infinity")
+		args = append(args, "--entrypoint", "", "--", imageRef, "/bin/sleep", "infinity")
 	}
 
 	return args, nil
 }
 
+func validateImageRef(ref string) error {
+	if ref == "" || strings.HasPrefix(ref, "-") || !imageRefRe.MatchString(ref) || strings.Contains(ref, "..") {
+		return fmt.Errorf("%w: invalid image_ref %q", cri.ErrInvalidConfig, ref)
+	}
+	return nil
+}
+
+func validateNoFlagOrControl(field, val string) error {
+	if strings.HasPrefix(val, "-") || strings.ContainsAny(val, "\r\n\x00") {
+		return fmt.Errorf("%w: invalid %s %q", cri.ErrInvalidConfig, field, val)
+	}
+	return nil
+}
+
+func validateMountPath(p string) error {
+	if strings.ContainsAny(p, ",\r\n\x00") {
+		return errors.New("path must not contain commas or control characters")
+	}
+	return nil
+}
+
+func validateVolumeID(volID string) error {
+	if volID == "" || !volumeIDRe.MatchString(volID) || strings.Contains(volID, "..") {
+		return fmt.Errorf("%w: invalid volume id %q", cri.ErrInvalidConfig, volID)
+	}
+	return nil
+}
+
 // BuildExecArgs constructs the strict `podman exec` argv slice without shell interpolation.
 func BuildExecArgs(containerID string, req cri.ExecSpec, interactive bool) ([]string, error) {
-	if strings.TrimSpace(containerID) == "" {
-		return nil, fmt.Errorf("%w: container ID is required", cri.ErrInvalidConfig)
+	if strings.TrimSpace(containerID) == "" || strings.HasPrefix(strings.TrimSpace(containerID), "-") {
+		return nil, fmt.Errorf("%w: invalid container ID %q", cri.ErrInvalidConfig, containerID)
 	}
 
 	args := []string{"exec"}
@@ -390,9 +490,15 @@ func BuildExecArgs(containerID string, req cri.ExecSpec, interactive bool) ([]st
 		args = append(args, "-t")
 	}
 	if user := strings.TrimSpace(req.User); user != "" {
+		if err := validateNoFlagOrControl("user", user); err != nil {
+			return nil, err
+		}
 		args = append(args, "--user", user)
 	}
 	if wd := strings.TrimSpace(req.WorkDir); wd != "" {
+		if err := validateNoFlagOrControl("workdir", wd); err != nil {
+			return nil, err
+		}
 		args = append(args, "--workdir", wd)
 	}
 	for _, k := range sortedKeys(req.Env) {
@@ -420,34 +526,101 @@ func (d *Driver) Create(ctx context.Context, cfg cri.SandboxConfig) (*cri.Handle
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	stateDir := d.resolveStateDir(cfg.StateDir)
+	if err := cri.ValidateSandboxID(cfg.ID); err != nil {
+		return nil, err
+	}
+	stateDir, err := d.checkedStateDir(cfg.StateDir)
+	if err != nil {
+		return nil, err
+	}
+	unlock := d.lockSandbox(cfg.ID)
+	defer unlock()
+
+	if _, err := cri.LoadHandle(stateDir, cfg.ID); err == nil {
+		return nil, fmt.Errorf("%w: %s", cri.ErrAlreadyExists, cfg.ID)
+	} else if !errors.Is(err, cri.ErrNotFound) {
+		return nil, err
+	}
+
 	cfg.StateDir = stateDir
 	if strings.TrimSpace(cfg.ImageRef) == "" {
 		cfg.ImageRef = DefaultImageRef
 	}
 
-	if len(cfg.Network.DNS) > 0 && stateDir != "" {
-		sbxDir, err := cri.SandboxDir(stateDir, cfg.ID)
+	// Support cached oci-tar artifacts passed via cfg.RootfsPath by loading the
+	// OCI image tarball into Podman's local storage before `podman create`.
+	if tarPath := strings.TrimSpace(cfg.RootfsPath); tarPath != "" {
+		loadedRef, err := d.loadOCIArchive(ctx, tarPath)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("podman load oci-tar %s for %s: %w", tarPath, cfg.ID, err)
 		}
+		if loadedRef != "" {
+			cfg.ImageRef = loadedRef
+		}
+	}
+
+	sbxDir, err := cri.SandboxDir(stateDir, cfg.ID)
+	if err != nil {
+		return nil, err
+	}
+	_, statDirErr := os.Stat(sbxDir)
+	createdDir := errors.Is(statDirErr, os.ErrNotExist)
+
+	// Keep an unmodified copy of cfg for launch.json so original ext4 image
+	// paths survive Stop -> Start cycles without being overwritten by mount dirs.
+	persistedCfg := cfg
+	persistedCfg.Volumes = append([]cri.VolumeMount(nil), cfg.Volumes...)
+
+	createCfg := cfg
+	createCfg.Volumes = append([]cri.VolumeMount(nil), cfg.Volumes...)
+
+	var mountedDirs []string
+	var createdContainerID string
+	cleanupOnErr := true
+	defer func() {
+		if !cleanupOnErr {
+			return
+		}
+		bgCtx := context.WithoutCancel(ctx)
+		if createdContainerID != "" {
+			_, _ = d.cfg.Runner.Run(bgCtx, d.cfg.BinaryPath, []string{"rm", "-f", createdContainerID}, nil)
+		}
+		allUnmounted := true
+		for _, mDir := range mountedDirs {
+			if uErr := d.cfg.Mounter.Unmount(bgCtx, mDir); uErr != nil {
+				allUnmounted = false
+			} else {
+				d.markMounted(mDir, false)
+			}
+		}
+		if createdDir && allUnmounted {
+			_ = os.RemoveAll(sbxDir)
+		}
+	}()
+
+	if len(cfg.Network.DNS) > 0 && stateDir != "" {
 		if err := os.MkdirAll(sbxDir, 0o755); err != nil {
 			return nil, fmt.Errorf("mkdir sandbox dir: %w", err)
 		}
 		var resolv strings.Builder
 		for _, srv := range cfg.Network.DNS {
-			if s := strings.TrimSpace(srv); s != "" {
-				resolv.WriteString("nameserver ")
-				resolv.WriteString(s)
-				resolv.WriteByte('\n')
+			s := strings.TrimSpace(srv)
+			if s == "" {
+				continue
 			}
+			if strings.ContainsAny(s, " \t\r\n\x00") {
+				return nil, fmt.Errorf("%w: invalid DNS server %q", cri.ErrInvalidConfig, srv)
+			}
+			resolv.WriteString("nameserver ")
+			resolv.WriteString(s)
+			resolv.WriteByte('\n')
 		}
 		if resolv.Len() > 0 {
 			resolvPath := filepath.Join(sbxDir, "resolv.conf")
 			if err := os.WriteFile(resolvPath, []byte(resolv.String()), 0o644); err != nil {
 				return nil, fmt.Errorf("write resolv.conf: %w", err)
 			}
-			cfg.Volumes = append(cfg.Volumes, cri.VolumeMount{
+			createCfg.Volumes = append(createCfg.Volumes, cri.VolumeMount{
 				HostPath:  resolvPath,
 				MountPath: "/etc/resolv.conf",
 				ReadOnly:  true,
@@ -458,28 +631,29 @@ func (d *Driver) Create(ctx context.Context, cfg cri.SandboxConfig) (*cri.Handle
 	// Loop-mount any regular disk-image files (e.g. local-ext4 CSI volumes)
 	// into <stateDir>/sandboxes/<id>/mounts/<volID> so Podman bind-mounts a
 	// real directory instead of a raw .ext4 file.
-	var mountedDirs []string
-	if stateDir != "" && len(cfg.Volumes) > 0 {
-		sbxDir, err := cri.SandboxDir(stateDir, cfg.ID)
-		if err != nil {
-			return nil, err
-		}
-		for i := range cfg.Volumes {
-			vol := &cfg.Volumes[i]
+	if stateDir != "" && len(createCfg.Volumes) > 0 {
+		seenVolIDs := make(map[string]bool)
+		for i := range createCfg.Volumes {
+			vol := &createCfg.Volumes[i]
 			if !isLoopMountableImage(vol.HostPath, vol.FSType) {
 				continue
 			}
 			volID := strings.TrimSpace(vol.ID)
 			if volID == "" {
 				volID = fmt.Sprintf("vol-%d", i)
+			} else if err := validateVolumeID(volID); err != nil {
+				return nil, err
 			}
+			if seenVolIDs[volID] {
+				return nil, fmt.Errorf("%w: duplicate volume id %q", cri.ErrInvalidConfig, volID)
+			}
+			seenVolIDs[volID] = true
+
 			mountDir := filepath.Join(sbxDir, "mounts", volID)
 			if err := d.cfg.Mounter.MountLoop(ctx, vol.HostPath, mountDir, vol.ReadOnly); err != nil {
-				for _, mDir := range mountedDirs {
-					_ = d.cfg.Mounter.Unmount(context.WithoutCancel(ctx), mDir)
-				}
 				return nil, fmt.Errorf("podman loop-mount volume %s for %s: %w", volID, cfg.ID, err)
 			}
+			d.markMounted(mountDir, true)
 			mountedDirs = append(mountedDirs, mountDir)
 			vol.HostPath = mountDir
 		}
@@ -489,24 +663,18 @@ func (d *Driver) Create(ctx context.Context, cfg cri.SandboxConfig) (*cri.Handle
 	if d.cfg.SELinuxEnforcingFn != nil {
 		seLinux = d.cfg.SELinuxEnforcingFn()
 	}
-	args, err := BuildCreateArgs(cfg, CreateArgsOptions{
+	args, err := BuildCreateArgs(createCfg, CreateArgsOptions{
 		SupportsDiskQuota: d.supportsDiskQuota(),
 		SELinuxRelabel:    seLinux,
 		DefaultPidsLimit:  d.cfg.DefaultPidsLimit,
 		CgroupParent:      d.cfg.CgroupParent,
 	})
 	if err != nil {
-		for _, mDir := range mountedDirs {
-			_ = d.cfg.Mounter.Unmount(context.WithoutCancel(ctx), mDir)
-		}
 		return nil, err
 	}
 
 	res, err := d.cfg.Runner.Run(ctx, d.cfg.BinaryPath, args, nil)
 	if err != nil || res.ExitCode != 0 {
-		for _, mDir := range mountedDirs {
-			_ = d.cfg.Mounter.Unmount(context.WithoutCancel(ctx), mDir)
-		}
 		return nil, fmt.Errorf("podman create %s failed: %s", cfg.ID, cmdErrDetail(res, err))
 	}
 
@@ -514,8 +682,9 @@ func (d *Driver) Create(ctx context.Context, cfg cri.SandboxConfig) (*cri.Handle
 	if containerID == "" {
 		containerID = ContainerName(cfg.ID)
 	}
+	createdContainerID = containerID
 
-	if err := cri.SaveSandboxConfig(stateDir, cfg); err != nil {
+	if err := cri.SaveSandboxConfig(stateDir, persistedCfg); err != nil {
 		return nil, err
 	}
 
@@ -530,30 +699,113 @@ func (d *Driver) Create(ctx context.Context, cfg cri.SandboxConfig) (*cri.Handle
 	if err := cri.SaveHandle(stateDir, handle); err != nil {
 		return nil, err
 	}
+	cleanupOnErr = false
 	return handle, nil
 }
 
-// Start starts the Podman container and attaches the CNI veth into its network namespace.
+// loadOCIArchive runs `podman load -q -i <tarPath>` and extracts the loaded image reference.
+func (d *Driver) loadOCIArchive(ctx context.Context, tarPath string) (string, error) {
+	fi, err := os.Stat(tarPath)
+	if err != nil {
+		return "", err
+	}
+	if fi.IsDir() {
+		return "", fmt.Errorf("%w: oci-tar path %q is a directory", cri.ErrInvalidConfig, tarPath)
+	}
+	res, err := d.cfg.Runner.Run(ctx, d.cfg.BinaryPath, []string{"load", "-q", "-i", tarPath}, nil)
+	if err != nil || res.ExitCode != 0 {
+		return "", fmt.Errorf("podman load failed: %s", cmdErrDetail(res, err))
+	}
+	return parsePodmanLoadRef(string(res.Stdout)), nil
+}
+
+func parsePodmanLoadRef(output string) string {
+	for _, line := range strings.Split(output, "\n") {
+		line = strings.TrimSpace(line)
+		for _, prefix := range []string{"Loaded image(s):", "Loaded image:", "Loaded image ID:"} {
+			if strings.HasPrefix(line, prefix) {
+				rest := strings.TrimSpace(strings.TrimPrefix(line, prefix))
+				// Podman may list comma-separated refs; pick the first non-empty one.
+				if parts := strings.Split(rest, ","); len(parts) > 0 {
+					if ref := strings.TrimSpace(parts[0]); ref != "" {
+						return ref
+					}
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// Start remounts any loop volumes, starts the Podman container, and attaches the CNI veth.
 func (d *Driver) Start(ctx context.Context, sandboxID string) error {
+	if err := cri.ValidateSandboxID(sandboxID); err != nil {
+		return err
+	}
+	unlock := d.lockSandbox(sandboxID)
+	defer unlock()
+
 	stateDir := d.resolveStateDir("")
 	handle, err := cri.LoadHandle(stateDir, sandboxID)
 	if err != nil {
 		return err
 	}
-	cfg, _ := cri.LoadSandboxConfig(stateDir, sandboxID)
+	cfg, err := cri.LoadSandboxConfig(stateDir, sandboxID)
+	if err != nil {
+		return fmt.Errorf("podman load sandbox config %s: %w", sandboxID, err)
+	}
+
+	// Idempotently remount any loop-mounted ext4 volumes that were unmounted on Stop.
+	var remountedDirs []string
+	if stateDir != "" && len(cfg.Volumes) > 0 {
+		sbxDir, err := cri.SandboxDir(stateDir, sandboxID)
+		if err != nil {
+			return err
+		}
+		for i, vol := range cfg.Volumes {
+			if !isLoopMountableImage(vol.HostPath, vol.FSType) {
+				continue
+			}
+			volID := strings.TrimSpace(vol.ID)
+			if volID == "" {
+				volID = fmt.Sprintf("vol-%d", i)
+			} else if err := validateVolumeID(volID); err != nil {
+				return err
+			}
+			mountDir := filepath.Join(sbxDir, "mounts", volID)
+			if d.isMountActive(mountDir) {
+				continue
+			}
+			if err := d.cfg.Mounter.MountLoop(ctx, vol.HostPath, mountDir, vol.ReadOnly); err != nil {
+				for _, mDir := range remountedDirs {
+					if uErr := d.cfg.Mounter.Unmount(context.WithoutCancel(ctx), mDir); uErr == nil {
+						d.markMounted(mDir, false)
+					}
+				}
+				return fmt.Errorf("podman remount volume %s for %s: %w", volID, sandboxID, err)
+			}
+			d.markMounted(mountDir, true)
+			remountedDirs = append(remountedDirs, mountDir)
+		}
+	}
 
 	res, err := d.cfg.Runner.Run(ctx, d.cfg.BinaryPath, []string{"start", handle.ContainerID}, nil)
 	if err != nil || res.ExitCode != 0 {
 		return fmt.Errorf("podman start %s failed: %s", sandboxID, cmdErrDetail(res, err))
 	}
 
-	pid, _ := d.inspectPID(ctx, handle.ContainerID)
+	pid, pidOK := d.inspectPID(ctx, handle.ContainerID)
+	needsNetNS := strings.TrimSpace(cfg.Network.BridgeName) != "" && strings.TrimSpace(cfg.Network.IP) != ""
+	if (!pidOK || pid <= 0) && needsNetNS {
+		_, _ = d.cfg.Runner.Run(context.WithoutCancel(ctx), d.cfg.BinaryPath, []string{"stop", "-t", "1", handle.ContainerID}, nil)
+		return fmt.Errorf("podman start %s: container PID unavailable for CNI netns attachment", sandboxID)
+	}
 	handle.PID = pid
 
 	// Attach CNI veth pair into container netns so Podman shares nftables/WireGuard policy.
 	// Only attach when both BridgeName and sandbox IP are known so cni.Manager.Reconcile()
 	// hits its idempotency fast-path with zero flap or error.
-	if strings.TrimSpace(cfg.Network.BridgeName) != "" && strings.TrimSpace(cfg.Network.IP) != "" && pid > 0 {
+	if needsNetNS && pid > 0 {
 		netCfg := cfg.Network
 		if strings.TrimSpace(netCfg.VethName) == "" {
 			netCfg.VethName = HostVethName(sandboxID)
@@ -574,6 +826,12 @@ func (d *Driver) Start(ctx context.Context, sandboxID string) error {
 
 // Stop stops the Podman container gracefully and detaches any host CNI veth.
 func (d *Driver) Stop(ctx context.Context, sandboxID string, timeout time.Duration) error {
+	if err := cri.ValidateSandboxID(sandboxID); err != nil {
+		return err
+	}
+	unlock := d.lockSandbox(sandboxID)
+	defer unlock()
+
 	if timeout <= 0 {
 		timeout = d.cfg.StopTimeout
 	}
@@ -595,14 +853,24 @@ func (d *Driver) Stop(ctx context.Context, sandboxID string, timeout time.Durati
 	if handle.HostVeth != "" {
 		_ = d.cfg.NetNS.Detach(ctx, handle.HostVeth)
 	}
-	d.unmountSandboxMounts(ctx, stateDir, sandboxID)
+	if err := d.unmountSandboxMounts(ctx, stateDir, sandboxID); err != nil {
+		return fmt.Errorf("podman stop %s: unmount volumes: %w", sandboxID, err)
+	}
 	handle.PID = 0
+	handle.HostVeth = ""
+	handle.NetNSPath = ""
 	handle.State = string(cri.StateStopped)
 	return cri.SaveHandle(stateDir, handle)
 }
 
 // Pause freezes container processes via `podman pause`.
 func (d *Driver) Pause(ctx context.Context, sandboxID string) error {
+	if err := cri.ValidateSandboxID(sandboxID); err != nil {
+		return err
+	}
+	unlock := d.lockSandbox(sandboxID)
+	defer unlock()
+
 	stateDir := d.resolveStateDir("")
 	handle, err := cri.LoadHandle(stateDir, sandboxID)
 	if err != nil {
@@ -618,6 +886,12 @@ func (d *Driver) Pause(ctx context.Context, sandboxID string) error {
 
 // Resume thaws paused container processes via `podman unpause`.
 func (d *Driver) Resume(ctx context.Context, sandboxID string) error {
+	if err := cri.ValidateSandboxID(sandboxID); err != nil {
+		return err
+	}
+	unlock := d.lockSandbox(sandboxID)
+	defer unlock()
+
 	stateDir := d.resolveStateDir("")
 	handle, err := cri.LoadHandle(stateDir, sandboxID)
 	if err != nil {
@@ -641,43 +915,126 @@ func (d *Driver) Restore(_ context.Context, _ cri.SandboxConfig, _ string) (*cri
 	return nil, fmt.Errorf("%w: podman does not support hibernate restore", cri.ErrNotSupported)
 }
 
-// Delete removes the container (`podman rm -f`), detaches CNI veth, and deletes node-local state.
+// Delete removes the container (`podman rm -f`), detaches CNI veth, unmounts loop volumes,
+// and deletes node-local state ONLY after all loop mounts are cleanly unmounted.
 func (d *Driver) Delete(ctx context.Context, sandboxID string) error {
+	if err := cri.ValidateSandboxID(sandboxID); err != nil {
+		return err
+	}
+	unlock := d.lockSandbox(sandboxID)
+	defer unlock()
+
 	stateDir := d.resolveStateDir("")
+	containerID := ContainerName(sandboxID)
+	hostVeth := HostVethName(sandboxID)
+
 	if handle, err := cri.LoadHandle(stateDir, sandboxID); err == nil {
+		if handle.Runtime != "" && handle.Runtime != model.RuntimePodman {
+			return cri.ErrNotFound
+		}
 		if handle.ContainerID != "" {
-			_, _ = d.cfg.Runner.Run(ctx, d.cfg.BinaryPath, []string{"rm", "-f", handle.ContainerID}, nil)
+			containerID = handle.ContainerID
 		}
 		if handle.HostVeth != "" {
-			_ = d.cfg.NetNS.Detach(ctx, handle.HostVeth)
+			hostVeth = handle.HostVeth
 		}
+	}
+
+	if containerID != "" {
+		res, err := d.cfg.Runner.Run(ctx, d.cfg.BinaryPath, []string{"rm", "-f", containerID}, nil)
+		if err != nil || (res.ExitCode != 0 && !isPodmanNotFound(res)) {
+			return fmt.Errorf("podman rm -f %s failed: %s", containerID, cmdErrDetail(res, err))
+		}
+	}
+	if hostVeth != "" {
+		_ = d.cfg.NetNS.Detach(ctx, hostVeth)
+	}
+
+	sbDir, err := cri.SandboxDir(stateDir, sandboxID)
+	if err != nil {
+		return err
+	}
+	// CRITICAL: Never call os.RemoveAll(sbDir) if any loop mount failed to unmount,
+	// or RemoveAll would traverse into the mounted persistent ext4 volume and wipe user data.
+	if err := d.unmountSandboxMounts(ctx, stateDir, sandboxID); err != nil {
+		return fmt.Errorf("podman delete %s: aborting directory removal because volume unmount failed: %w", sandboxID, err)
+	}
+	return os.RemoveAll(sbDir)
+}
+
+func (d *Driver) unmountSandboxMounts(ctx context.Context, stateDir, sandboxID string) error {
+	if stateDir == "" || d.cfg.Mounter == nil {
+		return nil
 	}
 	sbDir, err := cri.SandboxDir(stateDir, sandboxID)
 	if err != nil {
 		return err
 	}
-	d.unmountSandboxMounts(ctx, stateDir, sandboxID)
-	return os.RemoveAll(sbDir)
-}
-
-func (d *Driver) unmountSandboxMounts(ctx context.Context, stateDir, sandboxID string) {
-	if stateDir == "" || d.cfg.Mounter == nil {
-		return
-	}
-	sbDir, err := cri.SandboxDir(stateDir, sandboxID)
-	if err != nil {
-		return
-	}
 	mountsDir := filepath.Join(sbDir, "mounts")
 	entries, err := os.ReadDir(mountsDir)
 	if err != nil {
-		return
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
 	}
+	var errs []error
 	for _, entry := range entries {
-		if entry.IsDir() {
-			_ = d.cfg.Mounter.Unmount(ctx, filepath.Join(mountsDir, entry.Name()))
+		if !entry.IsDir() {
+			continue
+		}
+		target := filepath.Join(mountsDir, entry.Name())
+		if err := d.cfg.Mounter.Unmount(ctx, target); err != nil {
+			errs = append(errs, fmt.Errorf("unmount %s: %w", target, err))
+			continue
+		}
+		d.markMounted(target, false)
+	}
+	return errors.Join(errs...)
+}
+
+func (d *Driver) markMounted(mountDir string, active bool) {
+	clean := filepath.Clean(mountDir)
+	d.mu.Lock()
+	if active {
+		d.mounted[clean] = true
+	} else {
+		delete(d.mounted, clean)
+	}
+	d.mu.Unlock()
+}
+
+func (d *Driver) isMountActive(mountDir string) bool {
+	clean := filepath.Clean(mountDir)
+	d.mu.RLock()
+	active := d.mounted[clean]
+	d.mu.RUnlock()
+	if active {
+		return true
+	}
+	return isPathMountedOnHost(clean)
+}
+
+func isPathMountedOnHost(target string) bool {
+	data, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return false
+	}
+	clean := filepath.Clean(target)
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 5 && filepath.Clean(fields[4]) == clean {
+			return true
 		}
 	}
+	return false
+}
+
+func isPodmanNotFound(res CommandResult) bool {
+	detail := strings.ToLower(string(res.Stderr))
+	return strings.Contains(detail, "no such container") ||
+		strings.Contains(detail, "no container with name or id") ||
+		strings.Contains(detail, "not found")
 }
 
 func isLoopMountableImage(hostPath, fsType string) bool {
@@ -793,6 +1150,11 @@ func (d *Driver) ExecStream(ctx context.Context, sandboxID string, req cri.ExecS
 	if err != nil {
 		return err
 	}
+	if req.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, req.Timeout)
+		defer cancel()
+	}
 
 	args, err := BuildExecArgs(handle.ContainerID, req, true)
 	if err != nil {
@@ -811,22 +1173,85 @@ func (d *Driver) ExecStream(ctx context.Context, sandboxID string, req cri.ExecS
 			})
 			defer rs.SetResizeHandler(nil)
 		}
-		errCh := make(chan error, 2)
-		go func() { _, e := io.Copy(ptyConn, stream); errCh <- e }()
-		go func() { _, e := io.Copy(stream, ptyConn); errCh <- e }()
+		outDone := make(chan error, 1)
+		stdinErr := make(chan error, 1)
+		go func() {
+			_, e := io.Copy(ptyConn, stream)
+			if e != nil && !errors.Is(e, io.EOF) {
+				stdinErr <- e
+			}
+		}()
+		go func() {
+			_, e := io.Copy(stream, ptyConn)
+			outDone <- e
+		}()
 		select {
 		case <-ctx.Done():
+			_ = ptyConn.Close()
 			return ctx.Err()
-		case err := <-errCh:
+		case err := <-outDone:
+			_ = ptyConn.Close()
 			return err
+		case err := <-stdinErr:
+			select {
+			case oErr := <-outDone:
+				_ = ptyConn.Close()
+				return oErr
+			default:
+				_ = ptyConn.Close()
+				return err
+			}
 		}
 	}
 
 	cmd := exec.CommandContext(ctx, d.cfg.BinaryPath, args...)
-	cmd.Stdin = stream
-	cmd.Stdout = stream
-	cmd.Stderr = stream
-	return cmd.Run()
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = defaultWaitDelay
+
+	// Use StdinPipe + detached copy goroutine instead of cmd.Stdin = stream so
+	// cmd.Wait() does not deadlock waiting for a bidirectional stream's Read to
+	// return EOF after the remote command has already exited.
+	stdinPipe, err := cmd.StdinPipe()
+	if err != nil {
+		return fmt.Errorf("podman exec stdin pipe: %w", err)
+	}
+	lw := &lockedWriter{w: stream}
+	cmd.Stdout = lw
+	cmd.Stderr = lw
+
+	if err := cmd.Start(); err != nil {
+		_ = stdinPipe.Close()
+		return err
+	}
+
+	go func() {
+		_, _ = io.Copy(stdinPipe, stream)
+		_ = stdinPipe.Close()
+	}()
+
+	waitErr := cmd.Wait()
+	_ = stdinPipe.Close()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return waitErr
+}
+
+type lockedWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
 }
 
 // Console opens an interactive PTY shell inside the container via `podman exec -it`.
@@ -868,7 +1293,13 @@ func (d *Driver) inspectPID(ctx context.Context, containerID string) (int, bool)
 
 func (d *Driver) inspectState(ctx context.Context, containerID string) (cri.RuntimeState, int, bool) {
 	res, err := d.cfg.Runner.Run(ctx, d.cfg.BinaryPath, []string{"inspect", "--format", "json", containerID}, nil)
-	if err != nil || res.ExitCode != 0 {
+	if err != nil {
+		return cri.StateUnknown, 0, false
+	}
+	if res.ExitCode != 0 {
+		if isPodmanNotFound(res) {
+			return cri.StateStopped, 0, true
+		}
 		return cri.StateUnknown, 0, false
 	}
 	var items []struct {
@@ -903,6 +1334,15 @@ func (d *Driver) resolveStateDir(override string) string {
 		return d.cfg.StateDir
 	}
 	return "/var/lib/compute"
+}
+
+func (d *Driver) checkedStateDir(override string) (string, error) {
+	ov := strings.TrimSpace(override)
+	drv := strings.TrimSpace(d.cfg.StateDir)
+	if ov != "" && drv != "" && filepath.Clean(ov) != filepath.Clean(drv) {
+		return "", fmt.Errorf("%w: sandbox state_dir %q does not match driver state_dir %q", cri.ErrInvalidConfig, ov, drv)
+	}
+	return d.resolveStateDir(ov), nil
 }
 
 func sortedKeys(m map[string]string) []string {

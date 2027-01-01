@@ -28,15 +28,24 @@ func ProbeHostCapacity(stateDir string) (capacity, allocatable, actualUsage mode
 // stateDir (using csi.DiskStats(stateDir), NEVER "/"), and subtracts reserved to
 // compute allocatable capacity.
 func ProbeHostCapacityWithReserved(stateDir string, reserved model.ResourceVector) (capacity, allocatable, actualUsage model.ResourceVector) {
-	// 1. CPU: real logical CPUs in milliVCPU.
+	// 1. CPU: real logical CPUs in milliVCPU, clamped by container cgroup quota if present.
 	cpus := runtime.NumCPU()
 	if cpus < 1 {
 		cpus = 1
 	}
 	capacity.MilliVCPU = int64(cpus) * 1000
+	if cgCPU := probeCgroupMilliVCPU(); cgCPU > 0 && cgCPU < capacity.MilliVCPU {
+		capacity.MilliVCPU = cgCPU
+	}
 
-	// 2. Memory: /proc/meminfo on Linux, safe fallback on other platforms.
+	// 2. Memory: /proc/meminfo on Linux, clamped by container cgroup memory limit if present.
 	totalMemMB, usedMemMB := probeMemoryMB()
+	if cgMem := probeCgroupMemoryMB(); cgMem > 0 && cgMem < totalMemMB {
+		totalMemMB = cgMem
+		if usedMemMB > totalMemMB {
+			usedMemMB = totalMemMB
+		}
+	}
 	capacity.MemoryMB = totalMemMB
 	actualUsage.MemoryMB = usedMemMB
 
@@ -114,4 +123,57 @@ func probeKernelVersion() string {
 		return ""
 	}
 	return strings.TrimSpace(string(b))
+}
+
+func probeCgroupMilliVCPU() int64 {
+	if runtime.GOOS != "linux" {
+		return 0
+	}
+	// cgroup v2: /sys/fs/cgroup/cpu.max -> "<quota> <period>" or "max <period>"
+	if data, err := os.ReadFile("/sys/fs/cgroup/cpu.max"); err == nil {
+		fields := strings.Fields(string(data))
+		if len(fields) >= 2 && fields[0] != "max" {
+			quota, err1 := strconv.ParseInt(fields[0], 10, 64)
+			period, err2 := strconv.ParseInt(fields[1], 10, 64)
+			if err1 == nil && err2 == nil && quota > 0 && period > 0 {
+				return (quota * 1000) / period
+			}
+		}
+	}
+	// cgroup v1: cpu.cfs_quota_us / cpu.cfs_period_us
+	qData, err1 := os.ReadFile("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
+	pData, err2 := os.ReadFile("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
+	if err1 == nil && err2 == nil {
+		quota, e1 := strconv.ParseInt(strings.TrimSpace(string(qData)), 10, 64)
+		period, e2 := strconv.ParseInt(strings.TrimSpace(string(pData)), 10, 64)
+		if e1 == nil && e2 == nil && quota > 0 && period > 0 {
+			return (quota * 1000) / period
+		}
+	}
+	return 0
+}
+
+func probeCgroupMemoryMB() int64 {
+	if runtime.GOOS != "linux" {
+		return 0
+	}
+	// cgroup v2: /sys/fs/cgroup/memory.max
+	if data, err := os.ReadFile("/sys/fs/cgroup/memory.max"); err == nil {
+		s := strings.TrimSpace(string(data))
+		if s != "" && s != "max" {
+			if bytesVal, err := strconv.ParseInt(s, 10, 64); err == nil && bytesVal > 0 {
+				return bytesVal / bytesPerMB
+			}
+		}
+	}
+	// cgroup v1: /sys/fs/cgroup/memory/memory.limit_in_bytes
+	if data, err := os.ReadFile("/sys/fs/cgroup/memory/memory.limit_in_bytes"); err == nil {
+		if bytesVal, err := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64); err == nil && bytesVal > 0 {
+			// Ignore sentinel unlimited values (>= 1<<60).
+			if bytesVal < (1 << 60) {
+				return bytesVal / bytesPerMB
+			}
+		}
+	}
+	return 0
 }

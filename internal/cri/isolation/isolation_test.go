@@ -143,4 +143,45 @@ func TestParseXFSPQuotaFromMounts(t *testing.T) {
 	if isolation.ParseXFSPQuotaFromMounts(mounts, "/tmp/other") {
 		t.Errorf("expected pquota=false for ext4 root mount")
 	}
+
+	// Over-mounted root: rootfs / followed by real XFS pquota / must select the later mount.
+	overMount := strings.Join([]string{
+		"rootfs / rootfs rw 0 0",
+		"/dev/nvme0n1p1 / xfs rw,relatime,attr2,inode64,pquota 0 0",
+	}, "\n")
+	if !isolation.ParseXFSPQuotaFromMounts(overMount, "/var/lib/containers/storage") {
+		t.Errorf("expected pquota=true when XFS pquota over-mounts rootfs /")
+	}
+}
+
+func TestCgroupStatsMissingScopeReturnsError(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("linux only")
+	}
+	mgr := isolation.NewCgroupManager(filepath.Join(t.TempDir(), "compute.slice"))
+	if _, err := mgr.Stats("sb-nonexistent"); err == nil {
+		t.Fatalf("expected error for Stats on nonexistent scope, got nil")
+	}
+}
+
+func TestCgroupTeardownProcsFallback(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("linux only")
+	}
+	root := filepath.Join(t.TempDir(), "compute.slice")
+	mgr := isolation.NewCgroupManager(root)
+	scopePath, err := mgr.Setup("sb-procs-fb", isolation.CgroupLimits{MilliVCPU: 1000, MemoryMB: 256})
+	if err != nil {
+		t.Fatalf("Setup: %v", err)
+	}
+	// Write self PID and PID 1 to cgroup.procs (must be skipped safely) with no cgroup.kill file.
+	if err := os.WriteFile(filepath.Join(scopePath, "cgroup.procs"), []byte("1\n"), 0o644); err != nil {
+		t.Fatalf("write cgroup.procs: %v", err)
+	}
+	if err := mgr.Teardown("sb-procs-fb"); err != nil {
+		t.Fatalf("Teardown: %v", err)
+	}
+	if _, err := os.Stat(scopePath); !os.IsNotExist(err) {
+		t.Fatalf("expected scope dir removed, stat err=%v", err)
+	}
 }

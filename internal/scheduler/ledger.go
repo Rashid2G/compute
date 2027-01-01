@@ -94,7 +94,7 @@ func SandboxComputeResources(sbx *model.Sandbox) model.ResourceVector {
 	if sbx == nil {
 		return model.ResourceVector{}
 	}
-	req := sbx.Spec.Resources.Requests
+	req := sbx.Spec.Resources.Requests.ClampNonNegative()
 	return model.ResourceVector{
 		MilliVCPU: req.MilliVCPU,
 		MemoryMB:  req.MemoryMB,
@@ -104,24 +104,47 @@ func SandboxComputeResources(sbx *model.Sandbox) model.ResourceVector {
 	}
 }
 
+func isHibernatedSandbox(sbx *model.Sandbox) bool {
+	if sbx == nil {
+		return false
+	}
+	if sbx.Status.Phase == "Hibernated" {
+		return true
+	}
+	if sbx.Annotations != nil && sbx.Annotations["compute.io/suspend-mode"] == "hibernate" {
+		return true
+	}
+	return false
+}
+
 // SandboxAllocatedResources returns the authoritative ResourceVector currently allocated
-// by a bound, non-deleted sandbox:
-//   - DiskMB is always counted for bound sandboxes.
-//   - MilliVCPU, MemoryMB, IOPS, NetMbps, GPUs are counted when DesiredState == Running
-//     OR Status.Phase is in (Starting, Running, Suspending).
+// by a bound sandbox (including deleting sandboxes whose finalizers have not yet completed):
+//   - DiskMB is always counted until hard deletion.
+//   - MilliVCPU, MemoryMB, IOPS, NetMbps, GPUs are counted when DesiredState is Running (or
+//     empty while not stopped/exited/failed/deleting) OR Status.Phase is active.
+//   - Paused (non-hibernated Suspended) VMs continue to occupy MemoryMB and GPUs in host RAM.
 func SandboxAllocatedResources(sbx *model.Sandbox) model.ResourceVector {
-	if sbx == nil || sbx.IsDeleting() {
+	if sbx == nil {
 		return model.ResourceVector{}
 	}
-	req := sbx.Spec.Resources.Requests
+	req := sbx.Spec.Resources.Requests.ClampNonNegative()
 	allocated := model.ResourceVector{
 		DiskMB: req.DiskMB,
 	}
-	if sbx.Spec.DesiredState == model.DesiredStateRunning || IsActiveSandboxPhase(sbx.Status.Phase) {
+	activePhase := IsActiveSandboxPhase(sbx.Status.Phase)
+	wantRunning := !sbx.IsDeleting() && (sbx.Spec.DesiredState == model.DesiredStateRunning ||
+		(sbx.Spec.DesiredState == "" && sbx.Status.Phase != "Stopped" && sbx.Status.Phase != "Exited" && sbx.Status.Phase != "Failed"))
+	if wantRunning || activePhase {
 		allocated.MilliVCPU = req.MilliVCPU
 		allocated.MemoryMB = req.MemoryMB
 		allocated.IOPS = req.IOPS
 		allocated.NetMbps = req.NetMbps
+		allocated.GPUs = req.GPUs
+		return allocated
+	}
+	// Paused (non-hibernated) sandboxes keep RAM and GPUs pinned on the host.
+	if !sbx.IsDeleting() && (sbx.Spec.DesiredState == model.DesiredStateSuspended || sbx.Status.Phase == "Suspended" || sbx.Status.Phase == "Paused") && !isHibernatedSandbox(sbx) {
+		allocated.MemoryMB = req.MemoryMB
 		allocated.GPUs = req.GPUs
 	}
 	return allocated
@@ -132,7 +155,7 @@ func SandboxRequiredForBind(sbx *model.Sandbox) model.ResourceVector {
 	if sbx == nil {
 		return model.ResourceVector{}
 	}
-	req := sbx.Spec.Resources.Requests
+	req := sbx.Spec.Resources.Requests.ClampNonNegative()
 	res := model.ResourceVector{DiskMB: req.DiskMB}
 	if sbx.Spec.DesiredState == model.DesiredStateRunning || sbx.Spec.DesiredState == "" || IsActiveSandboxPhase(sbx.Status.Phase) {
 		res.MilliVCPU = req.MilliVCPU
@@ -159,12 +182,14 @@ func (l *Ledger) Allocatable(node *model.Node) model.ResourceVector {
 
 // ComputeAllAllocated computes the authoritative Allocated ResourceVector for every node
 // strictly from committed Sandboxes, Volumes, and active Migrations in Store.
+// Deleting sandboxes and volumes with pending finalizers still occupy host capacity until
+// hard-deleted.
 func (l *Ledger) ComputeAllAllocated(ctx context.Context) (map[string]model.ResourceVector, error) {
-	sandboxes, _, err := store.ListTyped[model.Sandbox](ctx, l.store, model.KindSandbox, store.ListFilter{})
+	sandboxes, _, err := store.ListTyped[model.Sandbox](ctx, l.store, model.KindSandbox, store.ListFilter{IncludeDeleting: true})
 	if err != nil {
 		return nil, fmt.Errorf("ledger list sandboxes: %w", err)
 	}
-	volumes, _, err := store.ListTyped[model.Volume](ctx, l.store, model.KindVolume, store.ListFilter{})
+	volumes, _, err := store.ListTyped[model.Volume](ctx, l.store, model.KindVolume, store.ListFilter{IncludeDeleting: true})
 	if err != nil {
 		return nil, fmt.Errorf("ledger list volumes: %w", err)
 	}
@@ -186,10 +211,9 @@ func computeAllocatedFromObjects(
 
 	for i := range sandboxes {
 		sbx := &sandboxes[i]
-		if sbx.IsDeleting() {
-			continue
+		if !sbx.IsDeleting() {
+			sbxByID[sbx.ID] = sbx
 		}
-		sbxByID[sbx.ID] = sbx
 		if sbx.Binding == nil || sbx.Binding.NodeID == "" {
 			continue
 		}
@@ -199,16 +223,20 @@ func computeAllocatedFromObjects(
 
 	for i := range volumes {
 		vol := &volumes[i]
-		if vol.IsDeleting() || vol.Binding == nil || vol.Binding.NodeID == "" {
+		if vol.Binding == nil || vol.Binding.NodeID == "" {
 			continue
 		}
+		sizeMB := vol.Spec.SizeMB
+		if sizeMB < 0 {
+			sizeMB = 0
+		}
 		nodeID := vol.Binding.NodeID
-		allocated[nodeID] = allocated[nodeID].Add(model.ResourceVector{DiskMB: vol.Spec.SizeMB})
+		allocated[nodeID] = allocated[nodeID].Add(model.ResourceVector{DiskMB: sizeMB})
 	}
 
 	for i := range migrations {
 		mig := &migrations[i]
-		if mig.IsDeleting() || mig.Status.TargetNodeID == "" || !IsActiveMigrationPhase(mig.Status.Phase) {
+		if mig.IsDeleting() || mig.Status.TargetNodeID == "" || mig.Status.TargetClaimID == "" || !IsActiveMigrationPhase(mig.Status.Phase) {
 			continue
 		}
 		sbx, ok := sbxByID[mig.Spec.SandboxID]
@@ -291,7 +319,7 @@ func (l *Ledger) ReserveStart(ctx context.Context, sandboxID string) error {
 		if err := l.store.Get(ctx, model.KindNode, nodeID, &node); err != nil {
 			return fmt.Errorf("reserve start get node %s: %w", nodeID, err)
 		}
-		if node.Status.Phase != "Ready" {
+		if node.IsDeleting() || node.Status.Phase != "Ready" {
 			return fmt.Errorf("%w: node %s phase=%q", ErrNodeNotReady, nodeID, node.Status.Phase)
 		}
 
@@ -303,7 +331,10 @@ func (l *Ledger) ReserveStart(ctx context.Context, sandboxID string) error {
 				return fmt.Errorf("reserve start compute allocated: %w", err)
 			}
 			avail := l.Allocatable(&node).Sub(allocated).ClampNonNegative()
-			need := SandboxComputeResources(&sbx)
+			// Subtract any resources already counted by a paused (non-hibernated) sandbox.
+			alreadyHeld := SandboxAllocatedResources(&sbx)
+			alreadyHeld.DiskMB = 0
+			need := SandboxComputeResources(&sbx).Sub(alreadyHeld).ClampNonNegative()
 			if !need.FitsIn(avail) {
 				return fmt.Errorf(
 					"%w: node %s needs cpu=%dm mem=%dMB iops=%d net=%dMbps gpus=%d, available cpu=%dm mem=%dMB iops=%d net=%dMbps gpus=%d",

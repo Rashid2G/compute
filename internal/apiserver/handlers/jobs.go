@@ -30,8 +30,20 @@ func (d *Deps) CreateJob(w http.ResponseWriter, r *http.Request) {
 		WriteJSON(w, http.StatusBadRequest, api.NewAPIError(api.ErrCodeBadRequest, "name is required", TraceID(r)))
 		return
 	}
+	if req.Spec.Retries < 0 || req.Spec.Retries > 10 {
+		WriteJSON(w, http.StatusBadRequest, api.NewAPIError(api.ErrCodeBadRequest, "spec.retries must be between 0 and 10", TraceID(r)))
+		return
+	}
+	if err := d.validateSandboxSpec(r.Context(), p, &req.Spec.Template, "", TraceID(r)); err != nil {
+		WriteError(w, r, err)
+		return
+	}
+
+	unlock := d.lockTenantQuota(p.TenantID)
+	defer unlock()
+
 	if d.Quotas != nil {
-		if err := d.Quotas.CheckSandboxQuota(r.Context(), p.TenantID, req.Spec.Template.Resources.Requests, TraceID(r)); err != nil {
+		if err := d.Quotas.CheckSandboxQuota(r.Context(), p.TenantID, effectiveResourceVector(req.Spec.Template.Resources), TraceID(r)); err != nil {
 			WriteError(w, r, err)
 			return
 		}
@@ -80,6 +92,12 @@ func (d *Deps) DeleteJob(w http.ResponseWriter, r *http.Request) {
 	}
 	if !d.RequireTenantAccess(w, r, job.TenantID) {
 		return
+	}
+	if job.Status.ActiveSandboxID != "" {
+		var activeSbx model.Sandbox
+		if err := d.Store.Get(r.Context(), model.KindSandbox, job.Status.ActiveSandboxID, &activeSbx); err == nil && activeSbx.TenantID == job.TenantID {
+			_, _, _ = d.requestSandboxDelete(r.Context(), &activeSbx)
+		}
 	}
 	deleted, rv, err := d.RequestDelete(r.Context(), model.KindJob, id, &job.ObjectMeta)
 	if err != nil {

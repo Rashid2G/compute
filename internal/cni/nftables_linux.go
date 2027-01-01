@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync"
 
 	"github.com/google/nftables"
 	"github.com/google/nftables/binaryutil"
@@ -19,9 +20,11 @@ const (
 	tcpOptMaxSeg        uint8  = 2
 	icmpTypeEchoRequest byte   = 8
 	ifNameSize                 = 16
+	ctStatusDstNAT      uint32 = 0x20
 )
 
 type linuxFirewall struct {
+	mu   sync.Mutex
 	conn *nftables.Conn
 }
 
@@ -41,6 +44,9 @@ func (f *linuxFirewall) Apply(state PolicyState) error {
 	if err != nil {
 		return err
 	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
 
 	wgIface := state.effectiveWGInterface()
 
@@ -176,6 +182,9 @@ func (f *linuxFirewall) Apply(state PolicyState) error {
 
 // FlushTable removes only table inet compute_cni and table bridge compute_cni_l2.
 func (f *linuxFirewall) FlushTable() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
 	tableBridge := &nftables.Table{Family: nftables.TableFamilyBridge, Name: BridgeTableName}
 	tableInet := &nftables.Table{Family: nftables.TableFamilyINet, Name: InetTableName}
 	f.conn.AddTable(tableBridge)
@@ -366,6 +375,23 @@ func compileRule(table *nftables.Table, chain *nftables.Chain, sp RuleSpec, wgIf
 		exprs = append(exprs, ifNameExprs(expr.MetaKeyIIFNAME, sp.InIface)...)
 		exprs = append(exprs, &expr.Verdict{Kind: expr.VerdictDrop})
 
+	case RuleKindInputDropWG:
+		exprs = append(exprs, ifNameExprs(expr.MetaKeyIIFNAME, sp.InIface)...)
+		if sp.NotSrcCIDR != "" {
+			cidrExprs, ok := ipCIDRExprsOp(sp.NotSrcCIDR, 12, expr.CmpOpNeq)
+			if !ok {
+				return nil, fmt.Errorf("cni: invalid WG input NotSrcCIDR %q", sp.NotSrcCIDR)
+			}
+			exprs = append(exprs, cidrExprs...)
+		} else if sp.SrcCIDR != "" {
+			cidrExprs, ok := ipSrcCIDRExprs(sp.SrcCIDR)
+			if !ok {
+				return nil, fmt.Errorf("cni: invalid WG input SrcCIDR %q", sp.SrcCIDR)
+			}
+			exprs = append(exprs, cidrExprs...)
+		}
+		exprs = append(exprs, &expr.Verdict{Kind: expr.VerdictDrop})
+
 	case RuleKindForwardMSSClamp:
 		dirKey := expr.MetaKeyOIFNAME
 		iface := sp.OutIface
@@ -381,6 +407,15 @@ func compileRule(table *nftables.Table, chain *nftables.Chain, sp RuleSpec, wgIf
 			return nil, fmt.Errorf("cni: invalid DNAT forward dst IP %q", sp.DstIP)
 		}
 		proto := l4ProtoByte(sp.Protocol)
+		if sp.InIface != "" {
+			exprs = append(exprs, ifNameExprs(expr.MetaKeyIIFNAME, sp.InIface)...)
+		}
+		if sp.NotInIface != "" {
+			exprs = append(exprs, ifNameNotExprs(expr.MetaKeyIIFNAME, sp.NotInIface)...)
+		}
+		if sp.MatchCTDNAT {
+			exprs = append(exprs, ctStatusDNATExprs()...)
+		}
 		exprs = append(exprs,
 			&expr.Meta{Key: expr.MetaKeyNFPROTO, Register: 1},
 			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.NFPROTO_IPV4}},
@@ -393,14 +428,29 @@ func compileRule(table *nftables.Table, chain *nftables.Chain, sp RuleSpec, wgIf
 			&expr.Verdict{Kind: expr.VerdictAccept},
 		)
 
-	case RuleKindForwardPeerIsolated, RuleKindForwardCrossBrDrop:
+	case RuleKindForwardPeerIsolated, RuleKindForwardCrossBrDrop, RuleKindForwardWGDrop:
 		exprs = append(exprs, ifNameExprs(expr.MetaKeyIIFNAME, sp.InIface)...)
 		exprs = append(exprs, ifNameExprs(expr.MetaKeyOIFNAME, sp.OutIface)...)
 		exprs = append(exprs, &expr.Verdict{Kind: expr.VerdictDrop})
 
+	case RuleKindForwardIPv6Drop:
+		exprs = append(exprs, ifNameExprs(expr.MetaKeyIIFNAME, sp.InIface)...)
+		exprs = append(exprs,
+			&expr.Meta{Key: expr.MetaKeyNFPROTO, Register: 1},
+			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.NFPROTO_IPV6}},
+			&expr.Verdict{Kind: expr.VerdictDrop},
+		)
+
 	case RuleKindForwardPeerShared, RuleKindForwardWGOverlay:
 		exprs = append(exprs, ifNameExprs(expr.MetaKeyIIFNAME, sp.InIface)...)
 		exprs = append(exprs, ifNameExprs(expr.MetaKeyOIFNAME, sp.OutIface)...)
+		if sp.SrcCIDR != "" {
+			srcExprs, ok := ipSrcCIDRExprs(sp.SrcCIDR)
+			if !ok {
+				return nil, fmt.Errorf("cni: invalid source CIDR %q", sp.SrcCIDR)
+			}
+			exprs = append(exprs, srcExprs...)
+		}
 		if sp.DstCIDR != "" {
 			cidrExprs, ok := ipDestCIDRExprs(sp.DstCIDR)
 			if !ok {
@@ -441,6 +491,26 @@ func compileRule(table *nftables.Table, chain *nftables.Chain, sp RuleSpec, wgIf
 			return nil, fmt.Errorf("cni: invalid DNAT target IP %q", sp.TargetIP)
 		}
 		proto := l4ProtoByte(sp.Protocol)
+		if sp.InIface != "" {
+			exprs = append(exprs, ifNameExprs(expr.MetaKeyIIFNAME, sp.InIface)...)
+		}
+		if sp.NotInIface != "" {
+			exprs = append(exprs, ifNameNotExprs(expr.MetaKeyIIFNAME, sp.NotInIface)...)
+		}
+		if sp.MatchLocalDst {
+			exprs = append(exprs,
+				&expr.Fib{
+					Register:       1,
+					FlagDADDR:      true,
+					ResultADDRTYPE: true,
+				},
+				&expr.Cmp{
+					Op:       expr.CmpOpEq,
+					Register: 1,
+					Data:     binaryutil.NativeEndian.PutUint32(unix.RTN_LOCAL),
+				},
+			)
+		}
 		exprs = append(exprs,
 			&expr.Meta{Key: expr.MetaKeyNFPROTO, Register: 1},
 			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.NFPROTO_IPV4}},
@@ -492,7 +562,10 @@ func l4ProtoByte(proto string) byte {
 
 func ifNameExprs(key expr.MetaKey, name string) []expr.Any {
 	if strings.HasSuffix(name, "*") {
-		return ifNamePrefixExprs(key, strings.TrimSuffix(name, "*"))
+		return ifNamePrefixExprsOp(key, strings.TrimSuffix(name, "*"), expr.CmpOpEq)
+	}
+	if len(name) > MaxIfNameLen {
+		name = name[:MaxIfNameLen]
 	}
 	return []expr.Any{
 		&expr.Meta{Key: key, Register: 1},
@@ -500,14 +573,24 @@ func ifNameExprs(key expr.MetaKey, name string) []expr.Any {
 	}
 }
 
+func ifNameNotExprs(key expr.MetaKey, name string) []expr.Any {
+	if strings.HasSuffix(name, "*") {
+		return ifNamePrefixExprsOp(key, strings.TrimSuffix(name, "*"), expr.CmpOpNeq)
+	}
+	return ifNameNotExactExprs(key, name)
+}
+
 func ifNameNotExactExprs(key expr.MetaKey, name string) []expr.Any {
+	if len(name) > MaxIfNameLen {
+		name = name[:MaxIfNameLen]
+	}
 	return []expr.Any{
 		&expr.Meta{Key: key, Register: 1},
 		&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: []byte(name + "\x00")},
 	}
 }
 
-func ifNamePrefixExprs(key expr.MetaKey, prefix string) []expr.Any {
+func ifNamePrefixExprsOp(key expr.MetaKey, prefix string, op expr.CmpOp) []expr.Any {
 	mask := make([]byte, ifNameSize)
 	data := make([]byte, ifNameSize)
 	for i := 0; i < len(prefix) && i < ifNameSize; i++ {
@@ -523,7 +606,23 @@ func ifNamePrefixExprs(key expr.MetaKey, prefix string) []expr.Any {
 			Mask:           mask,
 			Xor:            make([]byte, ifNameSize),
 		},
-		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: data},
+		&expr.Cmp{Op: op, Register: 1, Data: data},
+	}
+}
+
+func ctStatusDNATExprs() []expr.Any {
+	mask := binaryutil.NativeEndian.PutUint32(ctStatusDstNAT)
+	zero := binaryutil.NativeEndian.PutUint32(0)
+	return []expr.Any{
+		&expr.Ct{Register: 1, SourceRegister: false, Key: expr.CtKeySTATUS},
+		&expr.Bitwise{
+			SourceRegister: 1,
+			DestRegister:   1,
+			Len:            4,
+			Mask:           mask,
+			Xor:            zero,
+		},
+		&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: zero},
 	}
 }
 
@@ -552,6 +651,10 @@ func ipDestCIDRExprs(cidr string) ([]expr.Any, bool) {
 }
 
 func ipCIDRExprs(cidr string, offset uint32) ([]expr.Any, bool) {
+	return ipCIDRExprsOp(cidr, offset, expr.CmpOpEq)
+}
+
+func ipCIDRExprsOp(cidr string, offset uint32, op expr.CmpOp) ([]expr.Any, bool) {
 	_, ipNet, err := net.ParseCIDR(cidr)
 	if err != nil {
 		return nil, false
@@ -575,7 +678,7 @@ func ipCIDRExprs(cidr string, offset uint32) ([]expr.Any, bool) {
 			Mask:           []byte(ipNet.Mask),
 			Xor:            make([]byte, 4),
 		},
-		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: masked},
+		&expr.Cmp{Op: op, Register: 1, Data: masked},
 	}, true
 }
 

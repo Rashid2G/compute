@@ -9,6 +9,8 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/Rashid2G/compute/internal/artifact"
@@ -35,6 +37,16 @@ func (p *Principal) IsAdmin() bool {
 	return p != nil && p.Role == "admin"
 }
 
+// CanWrite reports whether p is permitted to perform mutating operations.
+func (p *Principal) CanWrite() bool {
+	return p != nil && (p.Role == "admin" || p.Role == "member")
+}
+
+// LoginRateLimiter throttles brute-force login attempts.
+type LoginRateLimiter interface {
+	AllowLogin(remoteAddr, username string) bool
+}
+
 // AuthService bridges authentication and secret generation helpers into handlers
 // without creating an import cycle with internal/apiserver.
 type AuthService interface {
@@ -49,8 +61,11 @@ type AuthService interface {
 // QuotaChecker validates resource quotas for a tenant prior to persistence.
 type QuotaChecker interface {
 	CheckSandboxQuota(ctx context.Context, tenantID string, req model.ResourceVector, traceID string) error
+	CheckSandboxUpdateQuota(ctx context.Context, tenantID, sandboxID string, req model.ResourceVector, traceID string) error
 	CheckVolumeQuota(ctx context.Context, tenantID string, sizeMB int64, traceID string) error
+	CheckVolumeResizeQuota(ctx context.Context, tenantID string, deltaMB int64, traceID string) error
 	CheckNetworkQuota(ctx context.Context, tenantID string, traceID string) error
+	LockTenant(tenantID string) func()
 }
 
 // Deps supplies shared control-plane dependencies to all domain handlers.
@@ -63,6 +78,8 @@ type Deps struct {
 	Logger        *slog.Logger
 	Auth          AuthService
 	Quotas        QuotaChecker
+	LoginLimiter  LoginRateLimiter
+	AllowedOrigin string
 	DownloadsDir  string
 	InstallScript []byte
 }
@@ -102,7 +119,7 @@ func WriteError(w http.ResponseWriter, r *http.Request, err error) {
 
 	switch {
 	case errors.Is(err, store.ErrNotFound):
-		WriteJSON(w, http.StatusNotFound, api.NewAPIError(api.ErrCodeNotFound, err.Error(), traceID))
+		WriteJSON(w, http.StatusNotFound, api.NewAPIError(api.ErrCodeNotFound, "resource not found", traceID))
 	case errors.Is(err, store.ErrConflict), errors.Is(err, store.ErrAlreadyExists):
 		WriteJSON(w, http.StatusConflict, api.NewAPIError(api.ErrCodeConflict, err.Error(), traceID))
 	case errors.Is(err, scheduler.ErrInsufficientCapacity):
@@ -112,23 +129,84 @@ func WriteError(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, scheduler.ErrResourceDeleting):
 		WriteJSON(w, http.StatusConflict, api.NewAPIError(api.ErrCodeConflict, err.Error(), traceID))
 	default:
-		WriteJSON(w, http.StatusInternalServerError, api.NewAPIError(api.ErrCodeInternalError, err.Error(), traceID))
+		WriteJSON(w, http.StatusInternalServerError, api.NewAPIError(api.ErrCodeInternalError, "internal server error", traceID))
 	}
 }
 
-// DecodeJSON decodes the JSON request body into dst, rejecting empty or malformed input.
+const maxJSONBodyBytes int64 = 1 << 20 // 1 MiB
+
+// DecodeJSON decodes the JSON request body into dst, enforcing a 1 MiB body limit
+// and rejecting empty or malformed input.
 func DecodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	if r.Body == nil {
 		WriteJSON(w, http.StatusBadRequest, api.NewAPIError(api.ErrCodeBadRequest, "empty request body", TraceID(r)))
 		return false
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	defer r.Body.Close()
 	dec := json.NewDecoder(r.Body)
 	if err := dec.Decode(dst); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			WriteJSON(w, http.StatusRequestEntityTooLarge, api.NewAPIError(api.ErrCodeBadRequest, "request body too large", TraceID(r)))
+			return false
+		}
 		WriteJSON(w, http.StatusBadRequest, api.NewAPIError(api.ErrCodeBadRequest, "invalid json: "+err.Error(), TraceID(r)))
 		return false
 	}
 	return true
+}
+
+// wsOriginPatterns builds safe WebSocket OriginPatterns from Deps.AllowedOrigin.
+// When AllowedOrigin is empty, coder/websocket enforces same-origin (matching r.Host)
+// for browser requests while allowing non-browser clients that omit Origin.
+func (d *Deps) wsOriginPatterns() []string {
+	allowed := strings.TrimSpace(d.AllowedOrigin)
+	if allowed == "" {
+		return nil
+	}
+	if allowed == "*" {
+		return []string{"*"}
+	}
+	var patterns []string
+	for _, cand := range strings.Split(allowed, ",") {
+		cand = strings.TrimSpace(cand)
+		if cand == "" {
+			continue
+		}
+		if u, err := url.Parse(cand); err == nil && u.Host != "" {
+			patterns = append(patterns, u.Host)
+		} else {
+			patterns = append(patterns, cand)
+		}
+	}
+	return patterns
+}
+
+// lockTenantQuota acquires the per-tenant quota mutex if a QuotaChecker is configured.
+func (d *Deps) lockTenantQuota(tenantID string) func() {
+	if d.Quotas == nil {
+		return func() {}
+	}
+	return d.Quotas.LockTenant(tenantID)
+}
+
+// effectiveResourceVector mirrors apiserver.EffectiveResourceVector for handler quota calls.
+func effectiveResourceVector(res model.ResourceRequirements) model.ResourceVector {
+	maxI64 := func(a, b int64) int64 {
+		if b > a {
+			return b
+		}
+		return a
+	}
+	return model.ResourceVector{
+		MilliVCPU: maxI64(res.Requests.MilliVCPU, res.Limits.MilliVCPU),
+		MemoryMB:  maxI64(res.Requests.MemoryMB, res.Limits.MemoryMB),
+		DiskMB:    maxI64(res.Requests.DiskMB, res.Limits.DiskMB),
+		IOPS:      maxI64(res.Requests.IOPS, res.Limits.IOPS),
+		NetMbps:   maxI64(res.Requests.NetMbps, res.Limits.NetMbps),
+		GPUs:      maxI64(res.Requests.GPUs, res.Limits.GPUs),
+	}
 }
 
 // PrincipalFrom returns the authenticated Principal from r's context.

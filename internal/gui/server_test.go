@@ -160,7 +160,7 @@ func TestGUIHandlerProxyFallbackAuth(t *testing.T) {
 	}))
 	defer mockDaemon.Close()
 
-	t.Setenv("COMPUTE_ADMIN_SECRET", "test-secret-123")
+	t.Setenv("COMPUTE_API_TOKEN", "test-secret-123")
 
 	handler, err := NewHandler(mockDaemon.URL)
 	if err != nil {
@@ -170,9 +170,9 @@ func TestGUIHandlerProxyFallbackAuth(t *testing.T) {
 	guiServer := httptest.NewServer(handler)
 	defer guiServer.Close()
 
-	// 1. Unauthenticated request receives fallback secret
+	// 1. Unauthenticated request receives fallback token
 	capturedAuth = ""
-	resp1, err := http.Get(guiServer.URL + "/api/v1/vms")
+	resp1, err := http.Get(guiServer.URL + "/api/v1/sandboxes")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,7 +183,7 @@ func TestGUIHandlerProxyFallbackAuth(t *testing.T) {
 
 	// 2. Request with explicit Authorization header preserves caller's header
 	capturedAuth = ""
-	req, _ := http.NewRequest("GET", guiServer.URL+"/api/v1/vms", nil)
+	req, _ := http.NewRequest("GET", guiServer.URL+"/api/v1/sandboxes", nil)
 	req.Header.Set("Authorization", "Bearer user-token-456")
 	resp2, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -192,5 +192,16 @@ func TestGUIHandlerProxyFallbackAuth(t *testing.T) {
 	defer resp2.Body.Close()
 	if capturedAuth != "Bearer user-token-456" {
 		t.Errorf("expected caller auth header 'Bearer user-token-456', got %q", capturedAuth)
+	}
+
+	// 3. Request with ?token= query param (WebSocket auth) must not be clobbered
+	capturedAuth = ""
+	resp3, err := http.Get(guiServer.URL + "/api/v1/watch?token=ws-token-789")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp3.Body.Close()
+	if capturedAuth != "" {
+		t.Errorf("expected no Authorization override when ?token= is set, got %q", capturedAuth)
 	}
 }

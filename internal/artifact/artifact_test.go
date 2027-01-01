@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/Rashid2G/compute/internal/store"
@@ -209,6 +210,10 @@ func TestServiceCommitManifestAndHTTPRoundTrip(t *testing.T) {
 	if committed.ID == "" || committed.Spec.Digest == "" || committed.Status.Phase != "Ready" {
 		t.Fatalf("unexpected committed manifest: %+v", committed)
 	}
+	wantDigest := sha256HexOf(append(append([]byte(nil), chunk1...), chunk2...))
+	if committed.Spec.Digest != wantDigest {
+		t.Fatalf("multi-chunk digest = %s, want SHA256(chunk1||chunk2) = %s", committed.Spec.Digest, wantDigest)
+	}
 
 	// HTTP GET /manifests/{id} -> 200.
 	resp, err = http.Get(ts.URL + "/manifests/" + committed.ID)
@@ -278,4 +283,108 @@ func assertNoTempFiles(t *testing.T, root string) {
 	if err != nil {
 		t.Fatalf("walk %s: %v", root, err)
 	}
+}
+
+func TestArtifactServiceHardeningDigestLimitsSweepAndRace(t *testing.T) {
+	dir := t.TempDir()
+	// Plant an orphaned temp file and verify NewLocalBlobStore sweeps it on startup.
+	shardDir := filepath.Join(dir, "blobs", "sha256", "aa")
+	if err := os.MkdirAll(shardDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	orphan := filepath.Join(shardDir, ".tmp-orphan-123")
+	if err := os.WriteFile(orphan, []byte("junk"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	bs, err := NewLocalBlobStore(dir)
+	if err != nil {
+		t.Fatalf("NewLocalBlobStore: %v", err)
+	}
+	assertNoTempFiles(t, dir)
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	svc := NewService(st, bs, nil)
+	svc.SetMaxChunkBytes(64)
+	svc.SetMaxManifestBytes(256)
+	ts := httptest.NewServer(svc.Handler())
+	defer ts.Close()
+
+	// Oversized chunk upload -> 413 Request Entity Too Large.
+	big := bytes.Repeat([]byte("A"), 128)
+	req, _ := http.NewRequest(http.MethodPut, ts.URL+"/chunks/"+sha256HexOf(big), bytes.NewReader(big))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized chunk, got %d", resp.StatusCode)
+	}
+
+	// Validation errors (missing kind) must return 400, not 500.
+	resp, err = http.Post(ts.URL+"/manifests", "application/json", strings.NewReader(`{"name":"bad"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for validation error, got %d", resp.StatusCode)
+	}
+
+	// Commit with empty ChunkHashes and missing blob must fail with ErrMissingChunk.
+	_, err = svc.CommitArtifact(context.Background(), &model.Artifact{
+		ObjectMeta: model.ObjectMeta{Name: "ghost", TenantID: "tnt_1"},
+		Spec:       model.ArtifactSpec{Kind: model.ArtifactKindRootFSExt4, Digest: sha256HexOf([]byte("absent"))},
+	})
+	if !errors.Is(err, ErrMissingChunk) {
+		t.Fatalf("expected ErrMissingChunk for missing single-blob digest, got %v", err)
+	}
+
+	// Declared digest mismatch on multi-chunk commit must fail with ErrHashMismatch.
+	c1 := []byte("part-1-")
+	c2 := []byte("part-2")
+	h1 := sha256HexOf(c1)
+	h2 := sha256HexOf(c2)
+	if err := bs.PutChunk(context.Background(), h1, bytes.NewReader(c1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := bs.PutChunk(context.Background(), h2, bytes.NewReader(c2)); err != nil {
+		t.Fatal(err)
+	}
+	_, err = svc.CommitArtifact(context.Background(), &model.Artifact{
+		ObjectMeta: model.ObjectMeta{Name: "bad-digest", TenantID: "tnt_1"},
+		Spec: model.ArtifactSpec{
+			Kind:        model.ArtifactKindRootFSExt4,
+			Digest:      h1, // wrong: should be SHA256(c1||c2)
+			ChunkHashes: []string{h1, h2},
+		},
+	})
+	if !errors.Is(err, ErrHashMismatch) {
+		t.Fatalf("expected ErrHashMismatch for mismatched declared digest, got %v", err)
+	}
+
+	// Concurrent CommitArtifact + DeleteChunk under -race.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = svc.CommitArtifact(context.Background(), &model.Artifact{
+				ObjectMeta: model.ObjectMeta{TenantID: "tnt_1"},
+				Spec:       model.ArtifactSpec{Kind: model.ArtifactKindRootFSExt4, ChunkHashes: []string{h1, h2}},
+			})
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_ = svc.DeleteChunk(context.Background(), h2)
+	}()
+	wg.Wait()
 }

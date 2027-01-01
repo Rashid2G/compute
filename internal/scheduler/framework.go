@@ -23,6 +23,9 @@ type ScoringStrategy string
 const (
 	StrategyLeastAllocated ScoringStrategy = "LeastAllocated"
 	StrategyBinPack        ScoringStrategy = "BinPack"
+
+	cycleKeyBoundVolumeNodes = "bound_volume_nodes"
+	cycleKeyArtifactArch     = "artifact_arch"
 )
 
 // CycleState holds per-scheduling-cycle shared data passed across PreFilter, Filter, and Score plugins.
@@ -188,6 +191,8 @@ func DefaultFilterPlugins() []FilterPlugin {
 		&TaintTolerationFilter{},
 		&RuntimeCapabilityFilter{},
 		&NodeSelectorAndPoolFilter{},
+		&VolumeLocalityFilter{},
+		&ArchFilter{},
 		&ResourcesFitFilter{},
 	}
 }
@@ -219,10 +224,12 @@ func (f *Framework) Schedule(ctx context.Context, req *ScheduleRequest) (*Schedu
 		}
 	}
 
-	nodeInfos, err := f.snapshotNodes(ctx)
+	nodeInfos, boundVolNodes, artArch, err := f.snapshotNodes(ctx)
 	if err != nil {
 		return nil, err
 	}
+	state.Write(cycleKeyBoundVolumeNodes, boundVolNodes)
+	state.Write(cycleKeyArtifactArch, artArch)
 	if len(nodeInfos) == 0 {
 		return nil, fmt.Errorf("%w: no nodes registered", ErrNoNodesAvailable)
 	}
@@ -292,29 +299,41 @@ func (f *Framework) Schedule(ctx context.Context, req *ScheduleRequest) (*Schedu
 	}, nil
 }
 
-func (f *Framework) snapshotNodes(ctx context.Context) ([]*NodeInfo, error) {
+func (f *Framework) snapshotNodes(ctx context.Context) ([]*NodeInfo, map[string]string, map[string]string, error) {
 	nodes, _, err := store.ListTyped[model.Node](ctx, f.store, model.KindNode, store.ListFilter{})
 	if err != nil {
-		return nil, fmt.Errorf("list nodes: %w", err)
+		return nil, nil, nil, fmt.Errorf("list nodes: %w", err)
 	}
 	allocatedMap, err := f.ledger.ComputeAllAllocated(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
 
-	// Load artifacts and volumes for LocalityAffinityScorer.
+	// Load artifacts and volumes for LocalityAffinityScorer, VolumeLocalityFilter, and ArchFilter.
 	artifacts, _, err := store.ListTyped[model.Artifact](ctx, f.store, model.KindArtifact, store.ListFilter{})
 	if err != nil {
-		return nil, fmt.Errorf("list artifacts: %w", err)
+		return nil, nil, nil, fmt.Errorf("list artifacts: %w", err)
 	}
-	volumes, _, err := store.ListTyped[model.Volume](ctx, f.store, model.KindVolume, store.ListFilter{})
+	volumes, _, err := store.ListTyped[model.Volume](ctx, f.store, model.KindVolume, store.ListFilter{IncludeDeleting: true})
 	if err != nil {
-		return nil, fmt.Errorf("list volumes: %w", err)
+		return nil, nil, nil, fmt.Errorf("list volumes: %w", err)
 	}
 
 	artifactsByNode := make(map[string]map[string]bool)
+	artifactArch := make(map[string]string)
 	for i := range artifacts {
 		art := &artifacts[i]
+		if art.Spec.Arch != "" {
+			if art.ID != "" {
+				artifactArch[art.ID] = art.Spec.Arch
+			}
+			if art.Name != "" {
+				artifactArch[art.Name] = art.Spec.Arch
+			}
+			if art.Spec.Digest != "" {
+				artifactArch[art.Spec.Digest] = art.Spec.Arch
+			}
+		}
 		for _, nodeID := range art.Status.CachedNodes {
 			if artifactsByNode[nodeID] == nil {
 				artifactsByNode[nodeID] = make(map[string]bool)
@@ -332,12 +351,14 @@ func (f *Framework) snapshotNodes(ctx context.Context) ([]*NodeInfo, error) {
 	}
 
 	volumesByNode := make(map[string]map[string]bool)
+	boundVolumeNodes := make(map[string]string)
 	for i := range volumes {
 		vol := &volumes[i]
 		if vol.Binding == nil || vol.Binding.NodeID == "" {
 			continue
 		}
 		nodeID := vol.Binding.NodeID
+		boundVolumeNodes[vol.ID] = nodeID
 		if volumesByNode[nodeID] == nil {
 			volumesByNode[nodeID] = make(map[string]bool)
 		}
@@ -358,7 +379,25 @@ func (f *Framework) snapshotNodes(ctx context.Context) ([]*NodeInfo, error) {
 			HostedVolumes:   volumesByNode[n.ID],
 		})
 	}
-	return infos, nil
+	return infos, boundVolumeNodes, artifactArch, nil
+}
+
+func validateNodeForBind(node *model.Node, placement model.PlacementSpec, rt model.RuntimeKind) error {
+	if node == nil || node.IsDeleting() || node.Status.Phase != "Ready" || node.Spec.Unschedulable {
+		nodeID := ""
+		if node != nil {
+			nodeID = node.ID
+		}
+		return fmt.Errorf("%w: node %s", ErrNodeNotReady, nodeID)
+	}
+	req := &ScheduleRequest{Placement: placement, Runtime: rt}
+	ni := &NodeInfo{Node: node}
+	for _, flt := range []FilterPlugin{&TaintTolerationFilter{}, &RuntimeCapabilityFilter{}, &NodeSelectorAndPoolFilter{}} {
+		if res := flt.Filter(context.Background(), nil, req, ni); res != nil && !res.Accepted {
+			return fmt.Errorf("%w: node %s (%s: %s)", ErrNodeNotReady, node.ID, res.Reason, res.Message)
+		}
+	}
+	return nil
 }
 
 // BindSandbox atomically re-checks Available(nodeID) inside store.WithTx and binds the sandbox
@@ -380,8 +419,19 @@ func (f *Framework) BindSandbox(ctx context.Context, sandboxID, nodeID string) e
 		if err := f.store.Get(ctx, model.KindNode, nodeID, &node); err != nil {
 			return err
 		}
-		if node.Status.Phase != "Ready" || node.Spec.Unschedulable {
-			return fmt.Errorf("%w: node %s", ErrNodeNotReady, nodeID)
+		if err := validateNodeForBind(&node, sbx.Spec.Placement, sbx.Spec.Runtime); err != nil {
+			return err
+		}
+		for _, v := range sbx.Spec.Volumes {
+			if v.VolumeID == "" {
+				continue
+			}
+			var vol model.Volume
+			if err := f.store.Get(ctx, model.KindVolume, v.VolumeID, &vol); err == nil {
+				if vol.Binding != nil && vol.Binding.NodeID != "" && vol.Binding.NodeID != nodeID {
+					return fmt.Errorf("%w: volume %s is bound to node %s, not %s", ErrNodeNotReady, vol.ID, vol.Binding.NodeID, nodeID)
+				}
+			}
 		}
 
 		allocated, err := f.ledger.AllocatedForNode(ctx, nodeID)
@@ -442,8 +492,8 @@ func (f *Framework) BindVolume(ctx context.Context, volumeID, nodeID string) err
 		if err := f.store.Get(ctx, model.KindNode, nodeID, &node); err != nil {
 			return err
 		}
-		if node.Status.Phase != "Ready" || node.Spec.Unschedulable {
-			return fmt.Errorf("%w: node %s", ErrNodeNotReady, nodeID)
+		if err := validateNodeForBind(&node, model.PlacementSpec{NodeID: vol.Spec.NodeAffinity}, ""); err != nil {
+			return err
 		}
 
 		allocated, err := f.ledger.AllocatedForNode(ctx, nodeID)
@@ -499,6 +549,9 @@ func (f *Framework) ReserveMigrationTarget(ctx context.Context, migrationID, tar
 		if mig.Status.TargetClaimID != "" && IsActiveMigrationPhase(mig.Status.Phase) {
 			return nil
 		}
+		if mig.Status.Phase != "" && mig.Status.Phase != "Pending" && mig.Status.Phase != "Reserving" {
+			return fmt.Errorf("scheduler: migration %s in phase %q cannot reserve target", migrationID, mig.Status.Phase)
+		}
 
 		var sbx model.Sandbox
 		if err := f.store.Get(ctx, model.KindSandbox, mig.Spec.SandboxID, &sbx); err != nil {
@@ -518,8 +571,17 @@ func (f *Framework) ReserveMigrationTarget(ctx context.Context, migrationID, tar
 		if err := f.store.Get(ctx, model.KindNode, targetNodeID, &node); err != nil {
 			return err
 		}
-		if node.Status.Phase != "Ready" || node.Spec.Unschedulable {
-			return fmt.Errorf("%w: node %s", ErrNodeNotReady, targetNodeID)
+		placement := sbx.Spec.Placement
+		if mig.Spec.TargetNodeID != "" {
+			placement.NodeID = mig.Spec.TargetNodeID
+		} else {
+			placement.NodeID = ""
+		}
+		if mig.Spec.TargetPoolID != "" {
+			placement.PoolID = mig.Spec.TargetPoolID
+		}
+		if err := validateNodeForBind(&node, placement, sbx.Spec.Runtime); err != nil {
+			return err
 		}
 
 		allocated, err := f.ledger.AllocatedForNode(ctx, targetNodeID)

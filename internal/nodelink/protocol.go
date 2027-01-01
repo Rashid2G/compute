@@ -284,10 +284,12 @@ type RegisterRequest struct {
 	Node model.Node `json:"node"`
 }
 
-// RegisterResponse returns the persisted Node and current global ResourceVersion.
+// RegisterResponse returns the persisted Node, current global ResourceVersion,
+// and an optional durable per-node credential token minted on enrollment.
 type RegisterResponse struct {
-	Node     model.Node `json:"node"`
-	LatestRV int64      `json:"latest_rv"`
+	Node      model.Node `json:"node"`
+	LatestRV  int64      `json:"latest_rv"`
+	NodeToken string     `json:"node_token,omitempty"`
 }
 
 // ListSnapshotRequest requests a node-scoped snapshot of desired objects.

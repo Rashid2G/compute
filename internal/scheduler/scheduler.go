@@ -115,12 +115,16 @@ func (s *Scheduler) Run(ctx context.Context) error {
 		model.KindMigration,
 	}
 
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
 	var wg sync.WaitGroup
 
 	// Start watch loops for all relevant resource kinds.
 	for _, kind := range watchKinds {
-		ch, err := s.store.Watch(ctx, store.WatchFilter{Kind: kind}, sinceRV)
+		ch, err := s.store.Watch(runCtx, store.WatchFilter{Kind: kind}, sinceRV)
 		if err != nil {
+			cancelRun()
 			s.queue.Close()
 			wg.Wait()
 			return fmt.Errorf("scheduler watch %s: %w", kind, err)
@@ -128,7 +132,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 		wg.Add(1)
 		go func(k model.ObjectKind, events <-chan model.WatchEvent) {
 			defer wg.Done()
-			s.runWatchLoop(ctx, k, events)
+			s.runWatchLoop(runCtx, k, events, sinceRV)
 		}(kind, ch)
 	}
 
@@ -140,10 +144,10 @@ func (s *Scheduler) Run(ctx context.Context) error {
 		defer ticker.Stop()
 		for {
 			select {
-			case <-ctx.Done():
+			case <-runCtx.Done():
 				return
 			case <-ticker.C:
-				if err := s.ledger.SyncNodeAllocatedStatus(ctx); err != nil && !errors.Is(err, context.Canceled) {
+				if err := s.ledger.SyncNodeAllocatedStatus(runCtx); err != nil && !errors.Is(err, context.Canceled) {
 					s.logger.Warn("periodic node allocated sync failed", slog.String("error", err.Error()))
 				}
 			}
@@ -154,10 +158,11 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		s.runWorker(ctx)
+		s.runWorker(runCtx)
 	}()
 
 	<-ctx.Done()
+	cancelRun()
 	s.queue.Close()
 	wg.Wait()
 	return nil
@@ -206,26 +211,54 @@ func (s *Scheduler) bootstrap(ctx context.Context) (int64, error) {
 	return minRV, nil
 }
 
-func (s *Scheduler) runWatchLoop(ctx context.Context, kind model.ObjectKind, ch <-chan model.WatchEvent) {
-	var lastRV int64
+func (s *Scheduler) runWatchLoop(ctx context.Context, kind model.ObjectKind, ch <-chan model.WatchEvent, initialRV int64) {
+	lastRV := initialRV
+	backoff := 100 * time.Millisecond
+	reconnect := func() (<-chan model.WatchEvent, bool) {
+		for {
+			if ctx.Err() != nil {
+				return nil, false
+			}
+			// Re-sync pending workloads and read latest RV on watch drop/eviction.
+			s.requeuePending(ctx)
+			nextCh, err := s.store.Watch(ctx, store.WatchFilter{Kind: kind}, lastRV)
+			if err == nil {
+				backoff = 100 * time.Millisecond
+				return nextCh, true
+			}
+			if errors.Is(err, store.ErrStoreClosed) || errors.Is(err, store.ErrWatchClosed) {
+				return nil, false
+			}
+			select {
+			case <-ctx.Done():
+				return nil, false
+			case <-time.After(backoff):
+				if backoff < 2*time.Second {
+					backoff *= 2
+				}
+			}
+		}
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case ev, ok := <-ch:
 			if !ok {
-				// Re-establish watch if closed unexpectedly while context is still active.
-				if ctx.Err() != nil {
-					return
-				}
-				nextCh, err := s.store.Watch(ctx, store.WatchFilter{Kind: kind}, lastRV)
-				if err != nil {
+				nextCh, ok := reconnect()
+				if !ok {
 					return
 				}
 				ch = nextCh
 				continue
 			}
 			if ev.Type == store.WatchEventClosed {
+				nextCh, ok := reconnect()
+				if !ok {
+					return
+				}
+				ch = nextCh
 				continue
 			}
 			if ev.ResourceVersion > lastRV {
@@ -268,7 +301,7 @@ func (s *Scheduler) handleWatchEvent(ctx context.Context, ev model.WatchEvent) {
 			s.maybeEnqueueSandbox(&sbx)
 		} else {
 			_ = s.ledger.SyncNodeAllocatedStatus(ctx)
-			if sbx.Spec.DesiredState == model.DesiredStateStopped {
+			if sbx.Spec.DesiredState == model.DesiredStateStopped || sbx.Spec.DesiredState == model.DesiredStateSuspended {
 				s.requeuePending(ctx)
 			}
 		}
@@ -349,9 +382,14 @@ func (s *Scheduler) maybeEnqueueVolume(vol *model.Volume) {
 	if vol == nil || vol.IsDeleting() || (vol.Binding != nil && vol.Binding.NodeID != "") {
 		return
 	}
-	cost := vol.Spec.SizeMB
+	// Normalize volume scheduling cost to the same scale as sandbox milli-vCPU requests
+	// so large disks don't starve small tenants in DRR virtual time.
+	cost := vol.Spec.SizeMB / 1024 * DefaultItemCost
 	if cost <= 0 {
 		cost = DefaultItemCost
+	}
+	if cost > 4000 {
+		cost = 4000
 	}
 	s.queue.Push(SchedulableItem{
 		Kind:       model.KindVolume,
@@ -451,8 +489,8 @@ func (s *Scheduler) scheduleSandbox(ctx context.Context, sandboxID string) error
 	}
 
 	if err := s.framework.BindSandbox(ctx, sbx.ID, res.NodeID); err != nil {
-		if errors.Is(err, store.ErrConflict) || errors.Is(err, ErrInsufficientCapacity) {
-			s.maybeEnqueueSandbox(&sbx)
+		if errors.Is(err, store.ErrConflict) || errors.Is(err, ErrInsufficientCapacity) || errors.Is(err, ErrNodeNotReady) {
+			s.requeueAfter(ctx, 75*time.Millisecond, func() { s.maybeEnqueueSandbox(&sbx) })
 		}
 		return err
 	}
@@ -471,6 +509,17 @@ func (s *Scheduler) scheduleVolume(ctx context.Context, volumeID string) error {
 		return nil
 	}
 
+	nodeAffinity := vol.Spec.NodeAffinity
+	if nodeAffinity == "" && vol.Spec.SourceSnapshotID != "" {
+		var snap model.VolumeSnapshot
+		if err := s.store.Get(ctx, model.KindVolumeSnapshot, vol.Spec.SourceSnapshotID, &snap); err == nil && snap.Spec.VolumeID != "" {
+			var srcVol model.Volume
+			if err := s.store.Get(ctx, model.KindVolume, snap.Spec.VolumeID, &srcVol); err == nil && srcVol.Binding != nil && srcVol.Binding.NodeID != "" {
+				nodeAffinity = srcVol.Binding.NodeID
+			}
+		}
+	}
+
 	req := &ScheduleRequest{
 		Kind:              model.KindVolume,
 		ID:                vol.ID,
@@ -478,7 +527,7 @@ func (s *Scheduler) scheduleVolume(ctx context.Context, volumeID string) error {
 		Volume:            &vol,
 		RequiredResources: model.ResourceVector{DiskMB: vol.Spec.SizeMB},
 		Placement: model.PlacementSpec{
-			NodeID: vol.Spec.NodeAffinity,
+			NodeID: nodeAffinity,
 		},
 		ImageRef: vol.Spec.SourceArtifactID,
 	}
@@ -493,8 +542,8 @@ func (s *Scheduler) scheduleVolume(ctx context.Context, volumeID string) error {
 	}
 
 	if err := s.framework.BindVolume(ctx, vol.ID, res.NodeID); err != nil {
-		if errors.Is(err, store.ErrConflict) || errors.Is(err, ErrInsufficientCapacity) {
-			s.maybeEnqueueVolume(&vol)
+		if errors.Is(err, store.ErrConflict) || errors.Is(err, ErrInsufficientCapacity) || errors.Is(err, ErrNodeNotReady) {
+			s.requeueAfter(ctx, 75*time.Millisecond, func() { s.maybeEnqueueVolume(&vol) })
 		}
 		return err
 	}
@@ -561,12 +610,22 @@ func (s *Scheduler) scheduleMigration(ctx context.Context, migrationID string) e
 	}
 
 	if err := s.framework.ReserveMigrationTarget(ctx, mig.ID, res.NodeID); err != nil {
-		if errors.Is(err, store.ErrConflict) || errors.Is(err, ErrInsufficientCapacity) {
-			s.maybeEnqueueMigration(&mig)
+		if errors.Is(err, store.ErrConflict) || errors.Is(err, ErrInsufficientCapacity) || errors.Is(err, ErrNodeNotReady) {
+			s.requeueAfter(ctx, 75*time.Millisecond, func() { s.maybeEnqueueMigration(&mig) })
 		}
 		return err
 	}
 	return s.ledger.SyncNodeAllocatedStatus(ctx)
+}
+
+func (s *Scheduler) requeueAfter(ctx context.Context, delay time.Duration, fn func()) {
+	go func() {
+		select {
+		case <-ctx.Done():
+		case <-time.After(delay):
+			fn()
+		}
+	}()
 }
 
 func (s *Scheduler) markSandboxUnschedulable(ctx context.Context, sbx *model.Sandbox, msg string) error {

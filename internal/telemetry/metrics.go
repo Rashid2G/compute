@@ -252,8 +252,11 @@ type Gauge struct {
 	bits atomic.Uint64
 }
 
-// Set sets the gauge to v.
+// Set sets the gauge to v. NaN values are ignored.
 func (g *Gauge) Set(v float64) {
+	if math.IsNaN(v) {
+		return
+	}
 	g.bits.Store(math.Float64bits(v))
 }
 
@@ -267,8 +270,11 @@ func (g *Gauge) Dec() {
 	g.Add(-1)
 }
 
-// Add adds delta to the gauge.
+// Add adds delta to the gauge. NaN deltas are ignored.
 func (g *Gauge) Add(delta float64) {
+	if math.IsNaN(delta) {
+		return
+	}
 	for {
 		old := g.bits.Load()
 		next := math.Float64bits(math.Float64frombits(old) + delta)
@@ -366,8 +372,11 @@ type Histogram struct {
 	count   uint64
 }
 
-// Observe records a single observation v.
+// Observe records a single observation v. NaN observations are ignored.
 func (h *Histogram) Observe(v float64) {
+	if math.IsNaN(v) {
+		return
+	}
 	h.mu.Lock()
 	h.count++
 	h.sum += v

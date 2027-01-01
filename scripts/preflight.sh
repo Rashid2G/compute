@@ -75,20 +75,19 @@ else
     DATA_DIR="${COMPUTE_HOST_DATA_DIR:-./data}"
 fi
 
-BIND_ADDRESS="${COMPUTE_BIND_ADDRESS:-127.0.0.1}"
-API_PORT="${COMPUTE_API_PORT:-8080}"
-if [ -n "${COMPUTE_LISTEN:-}" ]; then
-    case "${COMPUTE_LISTEN}" in
-        *:*)
-            BIND_ADDRESS="${COMPUTE_LISTEN%:*}"
-            [ -n "${BIND_ADDRESS}" ] || BIND_ADDRESS="0.0.0.0"
-            API_PORT="${COMPUTE_LISTEN##*:}"
-            ;;
-    esac
-fi
+LISTEN_ADDR="${COMPUTE_LISTEN:-127.0.0.1:8080}"
+BIND_ADDRESS="127.0.0.1"
+API_PORT="8080"
+case "${LISTEN_ADDR}" in
+    *:*)
+        BIND_ADDRESS="${LISTEN_ADDR%:*}"
+        [ -n "${BIND_ADDRESS}" ] || BIND_ADDRESS="0.0.0.0"
+        API_PORT="${LISTEN_ADDR##*:}"
+        ;;
+esac
 DNS_ENABLED="${COMPUTE_DNS_ENABLED:-false}"
 DNS_LISTEN="${COMPUTE_DNS_LISTEN:-127.0.0.1:1053}"
-INGRESS_LISTEN="${COMPUTE_INGRESS_LISTEN:-${COMPUTE_EDGE_LISTEN:-}}"
+INGRESS_LISTEN="${COMPUTE_INGRESS_LISTEN:-}"
 
 have_cmd() {
     command -v "$1" >/dev/null 2>&1 || [ -x "/sbin/$1" ] || [ -x "/usr/sbin/$1" ] || [ -x "/usr/local/bin/$1" ]

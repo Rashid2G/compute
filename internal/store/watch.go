@@ -45,6 +45,40 @@ func (f WatchFilter) Matches(ev model.WatchEvent) bool {
 	return true
 }
 
+type brokerEntry struct {
+	ev         model.WatchEvent
+	prevNodeID string
+}
+
+// matchEntry evaluates f against entry and returns the event to deliver to the subscriber.
+// When filtering by NodeID, if an object moved away from f.NodeID (prevNodeID == f.NodeID && ev.NodeID != f.NodeID),
+// a synthetic DELETED event is delivered so node-scoped watchers clean up local state.
+func (f WatchFilter) matchEntry(entry brokerEntry) (model.WatchEvent, bool) {
+	ev := entry.ev
+	if f.Kind != "" && ev.Kind != f.Kind {
+		return model.WatchEvent{}, false
+	}
+	if f.TenantID != "" && ev.TenantID != f.TenantID {
+		return model.WatchEvent{}, false
+	}
+	if f.ObjectID != "" && ev.ObjectID != f.ObjectID {
+		return model.WatchEvent{}, false
+	}
+	if f.NodeID == "" {
+		return ev, true
+	}
+	if ev.NodeID == f.NodeID {
+		return ev, true
+	}
+	if entry.prevNodeID != "" && entry.prevNodeID == f.NodeID {
+		delEv := ev
+		delEv.Type = model.WatchEventDeleted
+		delEv.NodeID = f.NodeID
+		return delEv, true
+	}
+	return model.WatchEvent{}, false
+}
+
 // EventReplayFunc queries historical events with rv > sinceRV from durable storage.
 type EventReplayFunc func(ctx context.Context, filter WatchFilter, sinceRV int64) ([]model.WatchEvent, error)
 
@@ -59,7 +93,7 @@ type watchSubscriber struct {
 // replays missed events from an in-memory ring buffer or SQLite outbox fallback.
 type WatchBroker struct {
 	mu          sync.Mutex
-	ring        []model.WatchEvent
+	ring        []brokerEntry
 	ringCap     int
 	ringHead    int // index of next write
 	ringCount   int
@@ -69,6 +103,7 @@ type WatchBroker struct {
 	nextSubID    uint64
 	subs         map[uint64]*watchSubscriber
 	closed       bool
+	closeCh      chan struct{}
 
 	replayFn EventReplayFunc
 }
@@ -82,10 +117,11 @@ func NewWatchBroker(replayFn EventReplayFunc, ringCap, watchBufSize int) *WatchB
 		watchBufSize = defaultWatchBufferSize
 	}
 	return &WatchBroker{
-		ring:         make([]model.WatchEvent, ringCap),
+		ring:         make([]brokerEntry, ringCap),
 		ringCap:      ringCap,
 		watchBufSize: watchBufSize,
 		subs:         make(map[uint64]*watchSubscriber),
+		closeCh:      make(chan struct{}),
 		replayFn:     replayFn,
 	}
 }
@@ -96,6 +132,17 @@ func (b *WatchBroker) Publish(events ...model.WatchEvent) {
 	if len(events) == 0 {
 		return
 	}
+	entries := make([]brokerEntry, len(events))
+	for i, ev := range events {
+		entries[i] = brokerEntry{ev: ev}
+	}
+	b.publishEntries(entries...)
+}
+
+func (b *WatchBroker) publishEntries(entries ...brokerEntry) {
+	if len(entries) == 0 {
+		return
+	}
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -103,21 +150,22 @@ func (b *WatchBroker) Publish(events ...model.WatchEvent) {
 		return
 	}
 
-	for _, ev := range events {
+	for _, entry := range entries {
 		if b.ringCount == b.ringCap {
 			b.ringEvicted = true
 		} else {
 			b.ringCount++
 		}
-		b.ring[b.ringHead] = ev
+		b.ring[b.ringHead] = entry
 		b.ringHead = (b.ringHead + 1) % b.ringCap
 
 		for id, sub := range b.subs {
-			if !sub.filter.Matches(ev) {
+			outEv, ok := sub.filter.matchEntry(entry)
+			if !ok {
 				continue
 			}
 			select {
-			case sub.ch <- ev:
+			case sub.ch <- outEv:
 			default:
 				// Slow subscriber: drop and close cleanly without blocking publishers.
 				sub.dropped = true
@@ -143,12 +191,13 @@ func (b *WatchBroker) Watch(ctx context.Context, filter WatchFilter, sinceRV int
 	}
 
 	// Determine whether we need SQLite outbox replay for events older than the ring buffer.
+	// Note: even when ringEvicted is false (e.g. shortly after restart with >= 1 new write),
+	// persisted outbox events with RV <= oldest.ResourceVersion-1 are not in the ring buffer.
 	needDB := false
 	if b.replayFn != nil {
 		if b.ringCount == 0 {
-			// Process may have restarted with persisted events in resource_events.
 			needDB = true
-		} else if b.ringEvicted {
+		} else {
 			oldest := b.oldestRingEventLocked()
 			if sinceRV < oldest.ResourceVersion-1 {
 				needDB = true
@@ -195,6 +244,8 @@ func (b *WatchBroker) Watch(ctx context.Context, filter WatchFilter, sinceRV int
 				return true
 			case <-ctx.Done():
 				return false
+			case <-b.closeCh:
+				return false
 			}
 		}
 
@@ -213,6 +264,8 @@ func (b *WatchBroker) Watch(ctx context.Context, filter WatchFilter, sinceRV int
 			select {
 			case <-ctx.Done():
 				return
+			case <-b.closeCh:
+				return
 			case ev, ok := <-sub.ch:
 				if !ok {
 					b.mu.Lock()
@@ -221,7 +274,8 @@ func (b *WatchBroker) Watch(ctx context.Context, filter WatchFilter, sinceRV int
 					if dropped {
 						select {
 						case out <- model.WatchEvent{Type: WatchEventClosed}:
-						default:
+						case <-ctx.Done():
+						case <-b.closeCh:
 						}
 					}
 					return
@@ -252,6 +306,7 @@ func (b *WatchBroker) Close() {
 		return
 	}
 	b.closed = true
+	close(b.closeCh)
 	for id, sub := range b.subs {
 		delete(b.subs, id)
 		close(sub.ch)
@@ -272,7 +327,7 @@ func (b *WatchBroker) oldestRingEventLocked() model.WatchEvent {
 		return model.WatchEvent{}
 	}
 	start := (b.ringHead - b.ringCount + b.ringCap) % b.ringCap
-	return b.ring[start]
+	return b.ring[start].ev
 }
 
 func (b *WatchBroker) snapshotRingLocked(filter WatchFilter, sinceRV int64) []model.WatchEvent {
@@ -282,12 +337,12 @@ func (b *WatchBroker) snapshotRingLocked(filter WatchFilter, sinceRV int64) []mo
 	start := (b.ringHead - b.ringCount + b.ringCap) % b.ringCap
 	var snap []model.WatchEvent
 	for i := 0; i < b.ringCount; i++ {
-		ev := b.ring[(start+i)%b.ringCap]
-		if ev.ResourceVersion <= sinceRV {
+		entry := b.ring[(start+i)%b.ringCap]
+		if entry.ev.ResourceVersion <= sinceRV {
 			continue
 		}
-		if filter.Matches(ev) {
-			snap = append(snap, ev)
+		if outEv, ok := filter.matchEntry(entry); ok {
+			snap = append(snap, outEv)
 		}
 	}
 	return snap
@@ -313,8 +368,8 @@ func (s *Store) queryEventsSince(ctx context.Context, filter WatchFilter, sinceR
 		args = append(args, filter.TenantID)
 	}
 	if filter.NodeID != "" {
-		conds = append(conds, "node_id = ?")
-		args = append(args, filter.NodeID)
+		conds = append(conds, "(node_id = ? OR prev_node_id = ?)")
+		args = append(args, filter.NodeID, filter.NodeID)
 	}
 	if filter.ObjectID != "" {
 		conds = append(conds, "object_id = ?")
@@ -322,7 +377,7 @@ func (s *Store) queryEventsSince(ctx context.Context, filter WatchFilter, sinceR
 	}
 
 	query := `
-		SELECT rv, event_type, kind, object_id, tenant_id, node_id, payload_json
+		SELECT rv, event_type, kind, object_id, tenant_id, node_id, prev_node_id, payload_json
 		FROM resource_events
 		WHERE ` + strings.Join(conds, " AND ") + `
 		ORDER BY rv ASC
@@ -339,18 +394,21 @@ func (s *Store) queryEventsSince(ctx context.Context, filter WatchFilter, sinceR
 			ev         model.WatchEvent
 			evTypeStr  string
 			kindStr    string
+			prevNodeID string
 			payloadStr string
 		)
 		if err := rows.Scan(
 			&ev.ResourceVersion, &evTypeStr, &kindStr,
-			&ev.ObjectID, &ev.TenantID, &ev.NodeID, &payloadStr,
+			&ev.ObjectID, &ev.TenantID, &ev.NodeID, &prevNodeID, &payloadStr,
 		); err != nil {
 			return nil, err
 		}
 		ev.Type = model.WatchEventType(evTypeStr)
 		ev.Kind = model.ObjectKind(kindStr)
 		ev.Object = json.RawMessage(payloadStr)
-		events = append(events, ev)
+		if outEv, ok := filter.matchEntry(brokerEntry{ev: ev, prevNodeID: prevNodeID}); ok {
+			events = append(events, outEv)
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

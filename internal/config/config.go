@@ -7,6 +7,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -107,13 +108,18 @@ type NodeConfig struct {
 
 // DefaultControlPlaneConfig returns sensible personal-machine defaults.
 func DefaultControlPlaneConfig() ControlPlaneConfig {
-	dataDir := DefaultDataDir
+	cfg := baseControlPlaneConfig()
+	cfg.NormalizeDerived()
+	return cfg
+}
+
+// baseControlPlaneConfig returns defaults with derived path fields left empty so
+// JSON and environment overrides to DataDir/StateDir propagate cleanly during Load*.
+func baseControlPlaneConfig() ControlPlaneConfig {
 	return ControlPlaneConfig{
 		Mode:           ModeAllInOne,
 		ListenAddr:     DefaultListenAddr,
-		DataDir:        dataDir,
-		DBPath:         filepath.Join(dataDir, "compute.db"),
-		ArtifactsDir:   filepath.Join(dataDir, "artifacts"),
+		DataDir:        DefaultDataDir,
 		AdminUsername:  "admin",
 		TokenTTL:       "24h",
 		RateLimitRPS:   100,
@@ -121,32 +127,59 @@ func DefaultControlPlaneConfig() ControlPlaneConfig {
 		DNSListenAddr:  "127.0.0.1:1053",
 		LogFormat:      DefaultLogFormat,
 		LogLevel:       DefaultLogLevel,
-		Node:           defaultNodeConfigForDir(filepath.Join(dataDir, "node")),
+		Node:           baseNodeConfig(),
 	}
 }
 
 // DefaultNodeConfig returns sensible defaults for a standalone compute-worker.
 func DefaultNodeConfig() NodeConfig {
-	return defaultNodeConfigForDir(filepath.Join(DefaultDataDir, "node"))
+	cfg := baseNodeConfig()
+	cfg.StateDir = filepath.Join(DefaultDataDir, "node")
+	cfg.NormalizeDerived()
+	return cfg
 }
 
-func defaultNodeConfigForDir(stateDir string) NodeConfig {
+func baseNodeConfig() NodeConfig {
 	host, _ := os.Hostname()
 	host = strings.TrimSpace(host)
 	if host == "" {
 		host = DefaultNodeName
 	}
 	return NodeConfig{
-		NodeName:         host,
-		PoolID:           DefaultPoolID,
-		StateDir:         stateDir,
-		FirecrackerBin:   "firecracker",
-		PodmanBin:        "podman",
-		PodmanStorageDir: filepath.Join(stateDir, "podman"),
-		CgroupRoot:       "/sys/fs/cgroup/compute.slice",
-		MinFreeDiskMB:    512,
-		LogFormat:        DefaultLogFormat,
-		LogLevel:         DefaultLogLevel,
+		NodeName:       host,
+		PoolID:         DefaultPoolID,
+		FirecrackerBin: "firecracker",
+		PodmanBin:      "podman",
+		CgroupRoot:     "/sys/fs/cgroup/compute.slice",
+		MinFreeDiskMB:  512,
+		LogFormat:      DefaultLogFormat,
+		LogLevel:       DefaultLogLevel,
+	}
+}
+
+// NormalizeDerived fills derived paths from StateDir when left unset.
+func (c *NodeConfig) NormalizeDerived() {
+	if c.StateDir == "" {
+		c.StateDir = filepath.Join(DefaultDataDir, "node")
+	}
+	if c.PodmanStorageDir == "" {
+		c.PodmanStorageDir = filepath.Join(c.StateDir, "podman")
+	}
+	if c.PoolID == "" {
+		c.PoolID = DefaultPoolID
+	}
+	if c.NodeName == "" {
+		if h, err := os.Hostname(); err == nil && strings.TrimSpace(h) != "" {
+			c.NodeName = strings.TrimSpace(h)
+		} else {
+			c.NodeName = DefaultNodeName
+		}
+	}
+	if c.LogFormat == "" {
+		c.LogFormat = DefaultLogFormat
+	}
+	if c.LogLevel == "" {
+		c.LogLevel = DefaultLogLevel
 	}
 }
 
@@ -247,6 +280,15 @@ func (c ControlPlaneConfig) Validate() error {
 	if (c.TLSCertFile == "") != (c.TLSKeyFile == "") {
 		return fmt.Errorf("both tls_cert_file and tls_key_file must be set together")
 	}
+	if math.IsNaN(c.RateLimitRPS) || math.IsInf(c.RateLimitRPS, 0) || c.RateLimitRPS < 0 {
+		return fmt.Errorf("rate_limit_rps must be a finite non-negative number, got %v", c.RateLimitRPS)
+	}
+	if c.RateLimitBurst < 0 {
+		return fmt.Errorf("rate_limit_burst must be non-negative, got %d", c.RateLimitBurst)
+	}
+	if c.Node.MinFreeDiskMB < 0 {
+		return fmt.Errorf("node.min_free_disk_mb must be non-negative, got %d", c.Node.MinFreeDiskMB)
+	}
 	return nil
 }
 
@@ -258,13 +300,16 @@ func (c NodeConfig) ValidateStandalone() error {
 	if strings.TrimSpace(c.StateDir) == "" {
 		return fmt.Errorf("state directory is required (--state-dir or COMPUTE_STATE_DIR)")
 	}
+	if c.MinFreeDiskMB < 0 {
+		return fmt.Errorf("min_free_disk_mb must be non-negative, got %d", c.MinFreeDiskMB)
+	}
 	return nil
 }
 
 // LoadControlPlaneConfig loads defaults, merges JSON file at configPath (if non-empty),
 // and applies COMPUTE_* environment variable overrides.
 func LoadControlPlaneConfig(configPath string) (ControlPlaneConfig, error) {
-	cfg := DefaultControlPlaneConfig()
+	cfg := baseControlPlaneConfig()
 	if strings.TrimSpace(configPath) != "" {
 		if err := readJSONFile(configPath, &cfg); err != nil {
 			return cfg, err
@@ -280,7 +325,7 @@ func LoadControlPlaneConfig(configPath string) (ControlPlaneConfig, error) {
 // LoadNodeConfig loads defaults, merges JSON file at configPath (if non-empty),
 // and applies COMPUTE_* environment variable overrides.
 func LoadNodeConfig(configPath string) (NodeConfig, error) {
-	cfg := DefaultNodeConfig()
+	cfg := baseNodeConfig()
 	if strings.TrimSpace(configPath) != "" {
 		if err := readJSONFile(configPath, &cfg); err != nil {
 			return cfg, err
@@ -289,9 +334,7 @@ func LoadNodeConfig(configPath string) (NodeConfig, error) {
 	if err := ApplyNodeEnv(&cfg); err != nil {
 		return cfg, err
 	}
-	if cfg.PodmanStorageDir == "" && cfg.StateDir != "" {
-		cfg.PodmanStorageDir = filepath.Join(cfg.StateDir, "podman")
-	}
+	cfg.NormalizeDerived()
 	return cfg, nil
 }
 

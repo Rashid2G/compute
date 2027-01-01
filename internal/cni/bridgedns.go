@@ -19,6 +19,8 @@ const (
 	DefaultBridgeDNSPort = 53
 	// DefaultBridgeDNSTTL is the TTL in seconds for internal sandbox DNS answers.
 	DefaultBridgeDNSTTL uint32 = 15
+	// maxBridgeDNSConcurrency bounds concurrent UDP/TCP query handlers per bridge.
+	maxBridgeDNSConcurrency = 128
 )
 
 // DNSRecord represents a sandbox DNS A record (local or remote cross-node peer over WireGuard).
@@ -51,12 +53,16 @@ type BridgeDNSServer struct {
 	ttl           uint32
 	records       map[string]net.IP // lowercase FQDN (no trailing dot) -> IPv4
 
-	udpConn net.PacketConn
-	tcpLn   net.Listener
-	udpAddr string
-	tcpAddr string
-	closed  bool
-	wg      sync.WaitGroup
+	udpConn     net.PacketConn
+	tcpLn       net.Listener
+	udpAddr     string
+	tcpAddr     string
+	closed      bool
+	ctx         context.Context
+	cancel      context.CancelFunc
+	sem         chan struct{}
+	activeConns map[net.Conn]struct{}
+	wg          sync.WaitGroup
 }
 
 // NewBridgeDNSServer validates cfg (rejecting wildcard bind addresses) and returns
@@ -92,6 +98,8 @@ func NewBridgeDNSServer(cfg BridgeDNSConfig) (*BridgeDNSServer, error) {
 		upstreams:     upstreams,
 		ttl:           ttl,
 		records:       make(map[string]net.IP),
+		sem:           make(chan struct{}, maxBridgeDNSConcurrency),
+		activeConns:   make(map[net.Conn]struct{}),
 	}, nil
 }
 
@@ -134,12 +142,16 @@ func (s *BridgeDNSServer) Start(port int, allowEphemeral bool) error {
 		return fmt.Errorf("cni: bridge dns tcp listen %s: %w", tcpBindAddr, err)
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
+
 	s.mu.Lock()
 	s.udpConn = udpConn
 	s.tcpLn = tcpLn
 	s.udpAddr = udpConn.LocalAddr().String()
 	s.tcpAddr = tcpLn.Addr().String()
 	s.closed = false
+	s.ctx = ctx
+	s.cancel = cancel
 	s.mu.Unlock()
 
 	s.wg.Add(2)
@@ -201,7 +213,7 @@ func (s *BridgeDNSServer) UpdateRecords(networkName, dnsZone string, records []D
 	s.mu.Unlock()
 }
 
-// Close stops both UDP and TCP listeners and waits for accept loops to exit.
+// Close stops both UDP and TCP listeners, aborts active TCP connections, and waits for goroutines to exit.
 func (s *BridgeDNSServer) Close() error {
 	s.mu.Lock()
 	if s.closed {
@@ -211,8 +223,16 @@ func (s *BridgeDNSServer) Close() error {
 	s.closed = true
 	udpConn := s.udpConn
 	tcpLn := s.tcpLn
+	cancel := s.cancel
+	conns := make([]net.Conn, 0, len(s.activeConns))
+	for c := range s.activeConns {
+		conns = append(conns, c)
+	}
 	s.mu.Unlock()
 
+	if cancel != nil {
+		cancel()
+	}
 	var firstErr error
 	if udpConn != nil {
 		if err := udpConn.Close(); err != nil {
@@ -223,6 +243,9 @@ func (s *BridgeDNSServer) Close() error {
 		if err := tcpLn.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
+	}
+	for _, c := range conns {
+		_ = c.Close()
 	}
 	s.wg.Wait()
 	return firstErr
@@ -246,13 +269,21 @@ func (s *BridgeDNSServer) serveUDP(conn net.PacketConn) {
 		}
 		query := make([]byte, n)
 		copy(query, buf[:n])
-		go func(a net.Addr, q []byte) {
-			resp, err := s.handleQuery(q)
-			if err != nil || len(resp) == 0 {
-				return
-			}
-			_, _ = conn.WriteTo(resp, a)
-		}(addr, query)
+		select {
+		case s.sem <- struct{}{}:
+			s.wg.Add(1)
+			go func(a net.Addr, q []byte) {
+				defer s.wg.Done()
+				defer func() { <-s.sem }()
+				resp, err := s.handleQuery(q, false)
+				if err != nil || len(resp) == 0 {
+					return
+				}
+				_, _ = conn.WriteTo(resp, a)
+			}(addr, query)
+		default:
+			// Drop packet when concurrency cap is reached to protect host FDs/CPU.
+		}
 	}
 }
 
@@ -265,7 +296,31 @@ func (s *BridgeDNSServer) serveTCP(ln net.Listener) {
 			}
 			continue
 		}
-		go s.serveTCPConn(c)
+		select {
+		case s.sem <- struct{}{}:
+			s.mu.Lock()
+			if s.closed {
+				s.mu.Unlock()
+				<-s.sem
+				_ = c.Close()
+				return
+			}
+			s.activeConns[c] = struct{}{}
+			s.mu.Unlock()
+			s.wg.Add(1)
+			go func(conn net.Conn) {
+				defer s.wg.Done()
+				defer func() { <-s.sem }()
+				defer func() {
+					s.mu.Lock()
+					delete(s.activeConns, conn)
+					s.mu.Unlock()
+				}()
+				s.serveTCPConn(conn)
+			}(c)
+		default:
+			_ = c.Close()
+		}
 	}
 }
 
@@ -285,7 +340,7 @@ func (s *BridgeDNSServer) serveTCPConn(c net.Conn) {
 		if _, err := io.ReadFull(c, query); err != nil {
 			return
 		}
-		resp, err := s.handleQuery(query)
+		resp, err := s.handleQuery(query, true)
 		if err != nil || len(resp) == 0 || len(resp) > 65535 {
 			return
 		}
@@ -300,7 +355,7 @@ func (s *BridgeDNSServer) serveTCPConn(c net.Conn) {
 	}
 }
 
-func (s *BridgeDNSServer) handleQuery(raw []byte) ([]byte, error) {
+func (s *BridgeDNSServer) handleQuery(raw []byte, isTCP bool) ([]byte, error) {
 	var msg dnsmessage.Message
 	if err := msg.Unpack(raw); err != nil {
 		return nil, err
@@ -317,7 +372,11 @@ func (s *BridgeDNSServer) handleQuery(raw []byte) ([]byte, error) {
 	allowInternet := s.allowInternet
 	upstreams := append([]string(nil), s.upstreams...)
 	ttl := s.ttl
+	parentCtx := s.ctx
 	s.mu.RUnlock()
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
 
 	if isInternal {
 		if !found {
@@ -334,7 +393,7 @@ func (s *BridgeDNSServer) handleQuery(raw []byte) ([]byte, error) {
 		return buildDNSResponse(msg, q, qname, nil, ttl, false, dnsmessage.RCodeRefused)
 	}
 
-	return forwardRawDNS(raw, upstreams)
+	return forwardRawDNS(parentCtx, raw, upstreams, isTCP)
 }
 
 func (s *BridgeDNSServer) isInternalNameLocked(qname string) bool {
@@ -355,18 +414,53 @@ func (s *BridgeDNSServer) isInternalNameLocked(qname string) bool {
 	return false
 }
 
-func forwardRawDNS(query []byte, upstreams []string) ([]byte, error) {
+func forwardRawDNS(parentCtx context.Context, query []byte, upstreams []string, isTCP bool) ([]byte, error) {
 	var lastErr error
 	for _, upstream := range upstreams {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		ctx, cancel := context.WithTimeout(parentCtx, 3*time.Second)
 		d := net.Dialer{Timeout: 2 * time.Second}
-		conn, err := d.DialContext(ctx, "udp", upstream)
+		network := "udp"
+		if isTCP {
+			network = "tcp"
+		}
+		conn, err := d.DialContext(ctx, network, upstream)
 		cancel()
 		if err != nil {
 			lastErr = err
 			continue
 		}
 		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		if isTCP {
+			frame := make([]byte, 2+len(query))
+			frame[0] = byte(len(query) >> 8)
+			frame[1] = byte(len(query))
+			copy(frame[2:], query)
+			if _, err := conn.Write(frame); err != nil {
+				_ = conn.Close()
+				lastErr = err
+				continue
+			}
+			var lenBuf [2]byte
+			if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
+				_ = conn.Close()
+				lastErr = err
+				continue
+			}
+			rlen := int(lenBuf[0])<<8 | int(lenBuf[1])
+			if rlen == 0 || rlen > 65535 {
+				_ = conn.Close()
+				lastErr = errors.New("cni: invalid upstream TCP DNS response length")
+				continue
+			}
+			resp := make([]byte, rlen)
+			if _, err := io.ReadFull(conn, resp); err != nil {
+				_ = conn.Close()
+				lastErr = err
+				continue
+			}
+			_ = conn.Close()
+			return resp, nil
+		}
 		if _, err := conn.Write(query); err != nil {
 			_ = conn.Close()
 			lastErr = err

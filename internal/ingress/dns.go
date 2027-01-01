@@ -22,6 +22,11 @@ import (
 // MaxLabelLength is the maximum length of a single DNS label.
 const MaxLabelLength = 63
 
+const (
+	maxEdgeDNSConcurrency = 128
+	maxUDPResponseBytes   = 512
+)
+
 // ReservedServiceLabels are zone-root labels that belong to the control plane
 // itself (API, GUI, www) and never resolve to a sandbox.
 var ReservedServiceLabels = map[string]bool{
@@ -57,12 +62,15 @@ type EdgeDNS struct {
 	forward   *net.Resolver
 	logger    *slog.Logger
 
-	mu        sync.RWMutex
-	sandboxes map[string]model.Sandbox
-	routes    map[string]model.IngressRoute
-	udp       net.PacketConn
-	tcp       net.Listener
-	closed    bool
+	mu          sync.RWMutex
+	sandboxes   map[string]model.Sandbox
+	routes      map[string]model.IngressRoute
+	udp         net.PacketConn
+	tcp         net.Listener
+	closed      bool
+	sem         chan struct{}
+	activeConns map[net.Conn]struct{}
+	wg          sync.WaitGroup
 }
 
 // NewEdgeDNS constructs an EdgeDNS server from cfg.
@@ -97,14 +105,16 @@ func NewEdgeDNS(cfg EdgeDNSConfig) *EdgeDNS {
 		}
 	}
 	return &EdgeDNS{
-		store:     cfg.Store,
-		zones:     cleaned,
-		ingressIP: ip4,
-		ttl:       ttl,
-		forward:   cfg.Forward,
-		logger:    logger,
-		sandboxes: make(map[string]model.Sandbox),
-		routes:    make(map[string]model.IngressRoute),
+		store:       cfg.Store,
+		zones:       cleaned,
+		ingressIP:   ip4,
+		ttl:         ttl,
+		forward:     cfg.Forward,
+		logger:      logger,
+		sandboxes:   make(map[string]model.Sandbox),
+		routes:      make(map[string]model.IngressRoute),
+		sem:         make(chan struct{}, maxEdgeDNSConcurrency),
+		activeConns: make(map[net.Conn]struct{}),
 	}
 }
 
@@ -290,36 +300,51 @@ func (d *EdgeDNS) ListenAndServeUDP(addr string) error {
 // ServeUDP serves DNS queries over an existing UDP packet connection.
 func (d *EdgeDNS) ServeUDP(conn net.PacketConn) error {
 	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		_ = conn.Close()
+		return nil
+	}
 	d.udp = conn
 	d.mu.Unlock()
 	defer func() {
 		d.mu.Lock()
-		d.closed = true
+		if d.udp == conn {
+			d.udp = nil
+		}
 		d.mu.Unlock()
 		_ = conn.Close()
 	}()
 
-	buf := make([]byte, 512)
+	buf := make([]byte, 4096)
 	for {
 		n, addr, err := conn.ReadFrom(buf)
 		if err != nil {
-			if d.isClosed() {
+			if d.isClosed() || errors.Is(err, net.ErrClosed) {
 				return nil
 			}
 			return fmt.Errorf("edge dns: udp read: %w", err)
 		}
 		query := make([]byte, n)
 		copy(query, buf[:n])
-		go func(a net.Addr) {
-			resp, err := d.handleQuery(query)
-			if err != nil {
-				d.logger.Debug("edge dns query error", slog.String("remote", a.String()), slog.String("error", err.Error()))
-				return
-			}
-			if _, err := conn.WriteTo(resp, a); err != nil {
-				d.logger.Debug("edge dns udp write error", slog.String("remote", a.String()), slog.String("error", err.Error()))
-			}
-		}(addr)
+		select {
+		case d.sem <- struct{}{}:
+			d.wg.Add(1)
+			go func(a net.Addr, q []byte) {
+				defer d.wg.Done()
+				defer func() { <-d.sem }()
+				resp, err := d.handleQuery(q, false)
+				if err != nil {
+					d.logger.Debug("edge dns query error", slog.String("remote", a.String()), slog.String("error", err.Error()))
+					return
+				}
+				if _, err := conn.WriteTo(resp, a); err != nil {
+					d.logger.Debug("edge dns udp write error", slog.String("remote", a.String()), slog.String("error", err.Error()))
+				}
+			}(addr, query)
+		default:
+			// Drop packet when concurrency cap is reached.
+		}
 	}
 }
 
@@ -335,11 +360,18 @@ func (d *EdgeDNS) ListenAndServeTCP(addr string) error {
 // ServeTCP serves DNS queries over an existing TCP listener.
 func (d *EdgeDNS) ServeTCP(l net.Listener) error {
 	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		_ = l.Close()
+		return nil
+	}
 	d.tcp = l
 	d.mu.Unlock()
 	defer func() {
 		d.mu.Lock()
-		d.closed = true
+		if d.tcp == l {
+			d.tcp = nil
+		}
 		d.mu.Unlock()
 		_ = l.Close()
 	}()
@@ -347,12 +379,36 @@ func (d *EdgeDNS) ServeTCP(l net.Listener) error {
 	for {
 		c, err := l.Accept()
 		if err != nil {
-			if d.isClosed() {
+			if d.isClosed() || errors.Is(err, net.ErrClosed) {
 				return nil
 			}
 			return fmt.Errorf("edge dns: tcp accept: %w", err)
 		}
-		go d.serveTCPConn(c)
+		select {
+		case d.sem <- struct{}{}:
+			d.mu.Lock()
+			if d.closed {
+				d.mu.Unlock()
+				<-d.sem
+				_ = c.Close()
+				return nil
+			}
+			d.activeConns[c] = struct{}{}
+			d.mu.Unlock()
+			d.wg.Add(1)
+			go func(conn net.Conn) {
+				defer d.wg.Done()
+				defer func() { <-d.sem }()
+				defer func() {
+					d.mu.Lock()
+					delete(d.activeConns, conn)
+					d.mu.Unlock()
+				}()
+				d.serveTCPConn(conn)
+			}(c)
+		default:
+			_ = c.Close()
+		}
 	}
 }
 
@@ -372,7 +428,7 @@ func (d *EdgeDNS) serveTCPConn(c net.Conn) {
 		if _, err := io.ReadFull(c, query); err != nil {
 			return
 		}
-		resp, err := d.handleQuery(query)
+		resp, err := d.handleQuery(query, true)
 		if err != nil || len(resp) > 65535 {
 			return
 		}
@@ -393,17 +449,28 @@ func (d *EdgeDNS) isClosed() bool {
 	return d.closed
 }
 
-// Shutdown stops both UDP and TCP listeners.
+// Shutdown stops both UDP and TCP listeners, closes active TCP connections, and waits for in-flight handlers.
 func (d *EdgeDNS) Shutdown() {
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	d.closed = true
-	if d.udp != nil {
-		_ = d.udp.Close()
+	udp := d.udp
+	tcp := d.tcp
+	conns := make([]net.Conn, 0, len(d.activeConns))
+	for c := range d.activeConns {
+		conns = append(conns, c)
 	}
-	if d.tcp != nil {
-		_ = d.tcp.Close()
+	d.mu.Unlock()
+
+	if udp != nil {
+		_ = udp.Close()
 	}
+	if tcp != nil {
+		_ = tcp.Close()
+	}
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	d.wg.Wait()
 }
 
 // ResolveA resolves an IPv4 answer for qname within the configured zones.
@@ -437,20 +504,35 @@ func (d *EdgeDNS) ResolveA(qname string) ([]net.IP, bool) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 
-	// Exact match against active IngressRoute hostnames.
+	sbxLabel, tenantLabel, isSandboxName := ParseSandboxName(labels)
+
+	// Exact match against Active, same-tenant IngressRoute hostnames.
+	// Routes matching <sandbox>.<tenant>.<zone> must belong to that tenant so a
+	// different tenant cannot hijack another tenant's sandbox DNS record.
 	if d.ingressIP != nil {
 		for _, r := range d.routes {
-			if !r.IsDeleting() && normalizeHost(r.Spec.Hostname) == name {
-				return []net.IP{d.ingressIP}, true
+			if r.IsDeleting() || r.Status.Phase != "Active" {
+				continue
 			}
+			if normalizeHost(r.Spec.Hostname) != name {
+				continue
+			}
+			sbx, exists := d.sandboxes[r.Spec.SandboxID]
+			if !exists || sbx.IsDeleting() || sbx.TenantID != r.TenantID {
+				continue
+			}
+			if isSandboxName && SanitizeLabel(r.TenantID, MaxLabelLength) != tenantLabel && strings.ToLower(r.TenantID) != tenantLabel {
+				continue
+			}
+			return []net.IP{d.ingressIP}, true
 		}
 	}
 
 	// Sandbox hostname: <sandbox>.<tenant>.<baseDomain>
-	sbxLabel, tenantLabel, ok := ParseSandboxName(labels)
-	if !ok {
+	if !isSandboxName {
 		return nil, false
 	}
+	var matched *model.Sandbox
 	for _, s := range d.sandboxes {
 		if s.IsDeleting() {
 			continue
@@ -461,20 +543,27 @@ func (d *EdgeDNS) ResolveA(qname string) ([]net.IP, bool) {
 		if SanitizeLabel(s.TenantID, MaxLabelLength) != tenantLabel && strings.ToLower(s.TenantID) != tenantLabel {
 			continue
 		}
-		if ip := net.ParseIP(strings.TrimSpace(s.Status.Endpoints.OverlayIP)); ip != nil {
-			if v4 := ip.To4(); v4 != nil {
-				return []net.IP{v4}, true
-			}
+		// Deterministic tie-breaking by lowest sandbox ID.
+		if matched == nil || s.ID < matched.ID {
+			cp := s
+			matched = &cp
 		}
-		if d.ingressIP != nil {
-			return []net.IP{d.ingressIP}, true
-		}
+	}
+	if matched == nil {
 		return nil, false
+	}
+	if ip := net.ParseIP(strings.TrimSpace(matched.Status.Endpoints.OverlayIP)); ip != nil {
+		if v4 := ip.To4(); v4 != nil {
+			return []net.IP{v4}, true
+		}
+	}
+	if d.ingressIP != nil {
+		return []net.IP{d.ingressIP}, true
 	}
 	return nil, false
 }
 
-func (d *EdgeDNS) handleQuery(query []byte) ([]byte, error) {
+func (d *EdgeDNS) handleQuery(query []byte, isTCP bool) ([]byte, error) {
 	var msg dnsmessage.Message
 	if err := msg.Unpack(query); err != nil {
 		return nil, fmt.Errorf("unpack: %w", err)
@@ -484,26 +573,45 @@ func (d *EdgeDNS) handleQuery(query []byte) ([]byte, error) {
 	}
 
 	q := msg.Questions[0]
+	if q.Class != dnsmessage.ClassINET && q.Class != dnsmessage.ClassANY {
+		return d.respond(msg, q, nil, false, dnsmessage.RCodeRefused, isTCP)
+	}
 	qname := strings.ToLower(strings.TrimSuffix(q.Name.String(), "."))
 
-	switch {
-	case q.Type != dnsmessage.TypeA && q.Type != dnsmessage.TypeAAAA:
-		return d.respond(msg, q, qname, nil, false, dnsmessage.RCodeSuccess)
-	case d.zoneFor(qname) != "":
+	// Evaluate authoritative zone BEFORE filtering q.Type so out-of-zone non-A queries
+	// return REFUSED and nonexistent in-zone names return authoritative NXDOMAIN.
+	if d.zoneFor(qname) != "" {
 		ips, ok := d.ResolveA(qname)
 		if !ok {
-			return d.respond(msg, q, qname, nil, false, dnsmessage.RCodeNameError)
+			return d.respond(msg, q, nil, true, dnsmessage.RCodeNameError, isTCP)
 		}
-		return d.respond(msg, q, qname, ips, true, dnsmessage.RCodeSuccess)
-	case d.forward != nil:
-		ips, ok := d.forwardLookup(qname)
-		if !ok {
-			return d.respond(msg, q, qname, nil, false, dnsmessage.RCodeNameError)
+		if q.Type != dnsmessage.TypeA {
+			// Authoritative NODATA for AAAA / TXT / other types on existing IPv4 name.
+			return d.respond(msg, q, nil, true, dnsmessage.RCodeSuccess, isTCP)
 		}
-		return d.respond(msg, q, qname, ips, false, dnsmessage.RCodeSuccess)
-	default:
-		return d.respond(msg, q, qname, nil, false, dnsmessage.RCodeRefused)
+		return d.respond(msg, q, ips, true, dnsmessage.RCodeSuccess, isTCP)
 	}
+
+	// Out-of-zone: only forward when a forwarder is configured AND client requested recursion (RD=1).
+	if d.forward != nil && msg.Header.RecursionDesired {
+		if q.Type == dnsmessage.TypeA {
+			ips, ok := d.forwardLookup(qname, "ip4")
+			if !ok {
+				return d.respond(msg, q, nil, false, dnsmessage.RCodeNameError, isTCP)
+			}
+			return d.respond(msg, q, ips, false, dnsmessage.RCodeSuccess, isTCP)
+		}
+		if q.Type == dnsmessage.TypeAAAA {
+			ips, ok := d.forwardLookup(qname, "ip6")
+			if !ok {
+				return d.respond(msg, q, nil, false, dnsmessage.RCodeNameError, isTCP)
+			}
+			return d.respond(msg, q, ips, false, dnsmessage.RCodeSuccess, isTCP)
+		}
+		return d.respond(msg, q, nil, false, dnsmessage.RCodeNotImplemented, isTCP)
+	}
+
+	return d.respond(msg, q, nil, false, dnsmessage.RCodeRefused, isTCP)
 }
 
 func (d *EdgeDNS) zoneFor(qname string) string {
@@ -515,30 +623,46 @@ func (d *EdgeDNS) zoneFor(qname string) string {
 	return ""
 }
 
-func (d *EdgeDNS) forwardLookup(qname string) ([]net.IP, bool) {
+func (d *EdgeDNS) forwardLookup(qname, network string) ([]net.IP, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
-	ips, err := d.forward.LookupNetIP(ctx, "ip4", qname)
+	ips, err := d.forward.LookupNetIP(ctx, network, qname)
 	if err != nil || len(ips) == 0 {
 		return nil, false
 	}
 	out := make([]net.IP, 0, len(ips))
 	for _, ip := range ips {
-		if ip.Is4() {
+		if network == "ip4" && ip.Is4() {
 			a := ip.As4()
 			out = append(out, net.IPv4(a[0], a[1], a[2], a[3]))
+		} else if network == "ip6" && ip.Is6() {
+			a := ip.As16()
+			cp := make(net.IP, 16)
+			copy(cp, a[:])
+			out = append(out, cp)
 		}
 	}
 	return out, len(out) > 0
 }
 
-func (d *EdgeDNS) respond(msg dnsmessage.Message, q dnsmessage.Question, qname string, ips []net.IP, authoritative bool, rcode dnsmessage.RCode) ([]byte, error) {
-	wantAAAA := q.Type == dnsmessage.TypeAAAA
+func (d *EdgeDNS) respond(msg dnsmessage.Message, q dnsmessage.Question, ips []net.IP, authoritative bool, rcode dnsmessage.RCode, isTCP bool) ([]byte, error) {
+	raw, err := d.buildResponsePacket(msg, q, ips, authoritative, rcode, false)
+	if err != nil {
+		return nil, err
+	}
+	if !isTCP && len(raw) > maxUDPResponseBytes {
+		return d.buildResponsePacket(msg, q, nil, authoritative, rcode, true)
+	}
+	return raw, nil
+}
+
+func (d *EdgeDNS) buildResponsePacket(msg dnsmessage.Message, q dnsmessage.Question, ips []net.IP, authoritative bool, rcode dnsmessage.RCode, truncated bool) ([]byte, error) {
 	header := dnsmessage.Header{
 		ID:                 msg.Header.ID,
 		Response:           true,
 		OpCode:             msg.Header.OpCode,
 		Authoritative:      authoritative,
+		Truncated:          truncated,
 		RecursionDesired:   msg.Header.RecursionDesired,
 		RecursionAvailable: d.forward != nil && !authoritative,
 		RCode:              rcode,
@@ -551,16 +675,13 @@ func (d *EdgeDNS) respond(msg dnsmessage.Message, q dnsmessage.Question, qname s
 	if err := b.Question(q); err != nil {
 		return nil, err
 	}
-	if rcode == dnsmessage.RCodeSuccess {
+	if rcode == dnsmessage.RCodeSuccess && !truncated {
 		if err := b.StartAnswers(); err != nil {
 			return nil, err
 		}
-		if !wantAAAA {
-			name, err := dnsmessage.NewName(qname + ".")
-			if err != nil {
-				return nil, err
-			}
-			for _, ip := range ips {
+		for _, ip := range ips {
+			switch q.Type {
+			case dnsmessage.TypeA:
 				v4 := ip.To4()
 				if v4 == nil {
 					continue
@@ -568,11 +689,26 @@ func (d *EdgeDNS) respond(msg dnsmessage.Message, q dnsmessage.Question, qname s
 				var a [4]byte
 				copy(a[:], v4)
 				if err := b.AResource(dnsmessage.ResourceHeader{
-					Name:  name,
+					Name:  q.Name,
 					Type:  dnsmessage.TypeA,
 					Class: dnsmessage.ClassINET,
 					TTL:   d.ttl,
 				}, dnsmessage.AResource{A: a}); err != nil {
+					return nil, err
+				}
+			case dnsmessage.TypeAAAA:
+				v16 := ip.To16()
+				if v16 == nil || ip.To4() != nil {
+					continue
+				}
+				var aaaa [16]byte
+				copy(aaaa[:], v16)
+				if err := b.AAAAResource(dnsmessage.ResourceHeader{
+					Name:  q.Name,
+					Type:  dnsmessage.TypeAAAA,
+					Class: dnsmessage.ClassINET,
+					TTL:   d.ttl,
+				}, dnsmessage.AAAAResource{AAAA: aaaa}); err != nil {
 					return nil, err
 				}
 			}
@@ -598,9 +734,14 @@ func SplitZoneLabels(qname, zone string) ([]string, bool) {
 		return nil, false
 	}
 	prefix := strings.TrimSuffix(qname, "."+zone)
+	if prefix == "" {
+		return nil, false
+	}
 	labels := strings.Split(prefix, ".")
-	if len(labels) == 1 && labels[0] == "" {
-		return nil, true
+	for _, lbl := range labels {
+		if lbl == "" {
+			return nil, false
+		}
 	}
 	return labels, true
 }

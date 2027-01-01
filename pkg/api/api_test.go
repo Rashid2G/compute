@@ -43,6 +43,14 @@ func TestAPIErrorHTTPStatus(t *testing.T) {
 	if quota.Code != ErrCodeQuotaExceeded || quota.Details["limit"] != int64(1024) {
 		t.Fatalf("unexpected quota error: %+v", quota)
 	}
+
+	var nilErr *APIError
+	if nilErr.Error() != "" {
+		t.Fatalf("(*APIError)(nil).Error() = %q, want empty", nilErr.Error())
+	}
+	if nilErr.HTTPStatus() != http.StatusInternalServerError {
+		t.Fatalf("(*APIError)(nil).HTTPStatus() = %d, want 500", nilErr.HTTPStatus())
+	}
 }
 
 func TestSandboxListJSONRoundTrip(t *testing.T) {

@@ -747,12 +747,19 @@ func TestDiskTransferPullMissingRootfsCleanEOF(t *testing.T) {
 	if _, err := stream.Write([]byte{DiskTransferModePull}); err != nil {
 		t.Fatalf("write pull mode: %v", err)
 	}
+	status, err := ReadDiskTransferPullStatus(stream)
+	if err != nil {
+		t.Fatalf("ReadDiskTransferPullStatus on missing rootfs pull: %v", err)
+	}
+	if status != DiskTransferPullStatusNoDisk {
+		t.Fatalf("expected DiskTransferPullStatusNoDisk (%d) for missing rootfs.ext4, got %d", DiskTransferPullStatusNoDisk, status)
+	}
 	data, err := io.ReadAll(stream)
 	if err != nil {
-		t.Fatalf("ReadAll on missing rootfs pull: %v", err)
+		t.Fatalf("ReadAll after no-disk status: %v", err)
 	}
 	if len(data) != 0 {
-		t.Fatalf("expected 0-byte clean EOF for missing rootfs.ext4, got %d bytes", len(data))
+		t.Fatalf("expected 0 trailing bytes after no-disk status, got %d bytes", len(data))
 	}
 }
 

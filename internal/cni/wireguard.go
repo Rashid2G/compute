@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -151,21 +152,47 @@ func LoadOrGenerateWireGuardKey(path string) (privateKey, publicKey string, err 
 	}
 	if raw, readErr := os.ReadFile(path); readErr == nil {
 		priv := strings.TrimSpace(string(raw))
-		if pub, pubErr := WireGuardPublicKey(priv); pubErr == nil {
-			return priv, pub, nil
+		pub, pubErr := WireGuardPublicKey(priv)
+		if pubErr != nil {
+			return "", "", fmt.Errorf("cni: corrupt wireguard key at %s: %w", path, pubErr)
 		}
+		_ = os.Chmod(path, 0o600)
+		return priv, pub, nil
+	} else if !errors.Is(readErr, os.ErrNotExist) {
+		return "", "", fmt.Errorf("cni: read wireguard key %s: %w", path, readErr)
 	}
 
 	priv, pub, err := GenerateWireGuardKeyPair()
 	if err != nil {
 		return "", "", err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return "", "", fmt.Errorf("cni: create wireguard key dir: %w", err)
 	}
-	tmpPath := path + ".tmp"
-	if err := os.WriteFile(tmpPath, []byte(priv+"\n"), 0o600); err != nil {
+	tmpFile, err := os.CreateTemp(dir, ".wg-key-*.tmp")
+	if err != nil {
+		return "", "", fmt.Errorf("cni: create temp wireguard key: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	if err := tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return "", "", fmt.Errorf("cni: chmod temp wireguard key: %w", err)
+	}
+	if _, err := tmpFile.WriteString(priv + "\n"); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
 		return "", "", fmt.Errorf("cni: write wireguard key: %w", err)
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return "", "", fmt.Errorf("cni: sync wireguard key: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", "", fmt.Errorf("cni: close wireguard key: %w", err)
 	}
 	if err := os.Rename(tmpPath, path); err != nil {
 		_ = os.Remove(tmpPath)
@@ -246,6 +273,11 @@ func (m *WireGuardManager) ReconcilePeers(peers []WireGuardPeer) error {
 
 	desiredPeers := make(map[string]WireGuardPeer, len(peers))
 	desiredRoutes := make(map[string]struct{})
+	type claimedPrefix struct {
+		prefix netip.Prefix
+		pubKey string
+	}
+	var claimed []claimedPrefix
 
 	for _, raw := range peers {
 		norm, err := normalizeWireGuardPeer(raw, m.cfg.DefaultKeepalive)
@@ -259,10 +291,20 @@ func (m *WireGuardManager) ReconcilePeers(peers []WireGuardPeer) error {
 		if _, dup := desiredPeers[norm.PublicKey]; dup {
 			return fmt.Errorf("cni: duplicate wireguard peer public key %q", norm.PublicKey)
 		}
-		desiredPeers[norm.PublicKey] = norm
 		for _, cidr := range norm.AllowedIPs {
+			pfx, err := netip.ParsePrefix(cidr)
+			if err != nil {
+				return fmt.Errorf("cni: wireguard peer %s invalid allowed IP %q: %w", norm.PublicKey, cidr, err)
+			}
+			for _, prev := range claimed {
+				if prev.pubKey != norm.PublicKey && prev.prefix.Overlaps(pfx) {
+					return fmt.Errorf("cni: conflicting wireguard AllowedIPs %s (peer %s) overlaps %s (peer %s)", cidr, norm.PublicKey, prev.prefix.String(), prev.pubKey)
+				}
+			}
+			claimed = append(claimed, claimedPrefix{prefix: pfx, pubKey: norm.PublicKey})
 			desiredRoutes[cidr] = struct{}{}
 		}
+		desiredPeers[norm.PublicKey] = norm
 	}
 
 	iface := m.cfg.InterfaceName

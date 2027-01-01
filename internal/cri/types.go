@@ -178,8 +178,7 @@ type Runtime interface {
 
 // ValidateSandboxID ensures sandboxID is non-empty and free of path traversal characters.
 func ValidateSandboxID(sandboxID string) error {
-	id := strings.TrimSpace(sandboxID)
-	if id == "" || !validSandboxIDRe.MatchString(id) || strings.Contains(id, "..") {
+	if sandboxID == "" || strings.TrimSpace(sandboxID) != sandboxID || !validSandboxIDRe.MatchString(sandboxID) || strings.Contains(sandboxID, "..") {
 		return fmt.Errorf("%w: invalid sandbox id %q", ErrInvalidConfig, sandboxID)
 	}
 	return nil
@@ -223,14 +222,44 @@ func SaveHandle(stateDir string, h *Handle) error {
 		return fmt.Errorf("marshal handle: %w", err)
 	}
 	data = append(data, '\n')
-	tmpPath := path + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0o600); err != nil {
-		return fmt.Errorf("write temp handle %s: %w", tmpPath, err)
+	if err := atomicWriteFile(path, data, 0o600); err != nil {
+		return fmt.Errorf("write handle %s: %w", path, err)
+	}
+	return nil
+}
+
+func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
 	}
 	if err := os.Rename(tmpPath, path); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("rename handle %s: %w", path, err)
+		return err
 	}
+	cleanup = false
 	return nil
 }
 
@@ -281,13 +310,8 @@ func SaveSandboxConfig(stateDir string, cfg SandboxConfig) error {
 	}
 	data = append(data, '\n')
 	path := filepath.Join(dir, "launch.json")
-	tmpPath := path + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0o600); err != nil {
+	if err := atomicWriteFile(path, data, 0o600); err != nil {
 		return fmt.Errorf("write launch config: %w", err)
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("rename launch config: %w", err)
 	}
 	return nil
 }

@@ -14,10 +14,20 @@ const NODES_TSX = path.join(WEB_DIR, 'src', 'pages', 'nodes.tsx');
 
 test('types.ts re-exports generated declarative types', async () => {
   const src = await fs.readFile(TYPES_TS, 'utf8');
+  const gen = await fs.readFile(path.join(WEB_DIR, 'src', 'lib', 'types.generated.ts'), 'utf8');
   assert.match(src, /export \* from '\.\/types\.generated'/);
-  assert.match(src, /export interface ClusterOverview/);
-  assert.match(src, /export interface CreateSandboxRequest/);
-  assert.match(src, /export interface ConsoleResizeMessage/);
+  assert.match(gen, /export interface ClusterOverview/);
+  assert.match(gen, /export interface CreateSandboxRequest/);
+  assert.match(gen, /export interface ConsoleResizeMessage/);
+});
+
+test('use-cluster.ts gates admin-only listNodes and nodes.tsx uses ws nodelink URL', async () => {
+  const hookSrc = await fs.readFile(HOOK_TS, 'utf8');
+  assert.match(hookSrc, /isAdmin/);
+  assert.match(hookSrc, /err\.status === 403/);
+  const nodesSrc = await fs.readFile(NODES_TSX, 'utf8');
+  assert.match(nodesSrc, /\/api\/v1\/nodelink/);
+  assert.match(nodesSrc, /replace\(\/\^http\/, 'ws'\)/);
 });
 
 test('api.ts exposes all declarative /api/v1/ endpoints and compute_token storage', async () => {

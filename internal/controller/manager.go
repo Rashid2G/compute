@@ -107,7 +107,7 @@ func (m *Manager) Controllers() []Controller {
 }
 
 // Run starts all 7 controllers concurrently under errgroup.WithContext(ctx) and blocks
-// until ctx is cancelled or any controller returns a fatal error.
+// until ctx is cancelled (including DeadlineExceeded) or any controller returns a fatal error.
 func (m *Manager) Run(ctx context.Context) error {
 	log := m.deps.Log()
 	g, gctx := errgroup.WithContext(ctx)
@@ -116,7 +116,7 @@ func (m *Manager) Run(ctx context.Context) error {
 		g.Go(func() error {
 			log.Info("starting controller", "controller", ctrl.Name())
 			err := ctrl.Run(gctx)
-			if err != nil && !errors.Is(err, context.Canceled) {
+			if err != nil && !reconcile.IsContextDone(ctx, err) {
 				log.Error("controller stopped with error", "controller", ctrl.Name(), "error", err)
 				return err
 			}
@@ -127,7 +127,7 @@ func (m *Manager) Run(ctx context.Context) error {
 	g.Go(func() error {
 		return m.runSandboxTTLSweeper(gctx)
 	})
-	if err := g.Wait(); err != nil && !errors.Is(err, context.Canceled) {
+	if err := g.Wait(); err != nil && !reconcile.IsContextDone(ctx, err) {
 		return err
 	}
 	return nil
@@ -150,7 +150,7 @@ func (m *Manager) runSandboxTTLSweeper(ctx context.Context) error {
 func (m *Manager) sweepExpiredSandboxes(ctx context.Context) {
 	items, _, err := store.ListTyped[model.Sandbox](ctx, m.deps.Store, model.KindSandbox, store.ListFilter{})
 	if err != nil {
-		if !errors.Is(err, context.Canceled) {
+		if !reconcile.IsContextDone(ctx, err) {
 			m.deps.Log().Warn("sandbox TTL sweep list failed", "error", err)
 		}
 		return

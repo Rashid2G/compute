@@ -1,13 +1,45 @@
 package handlers
 
 import (
+	"fmt"
+	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 
 	"github.com/Rashid2G/compute/internal/store"
 	"github.com/Rashid2G/compute/pkg/api"
 	"github.com/Rashid2G/compute/pkg/model"
 )
+
+var restrictedNonAdminPrefixes = func() []netip.Prefix {
+	raw := []string{
+		"127.0.0.0/8",
+		"169.254.0.0/16",
+		"10.0.0.0/8",
+		"172.16.0.0/12",
+		"192.168.0.0/16",
+		"100.64.0.0/10",
+		"0.0.0.0/8",
+	}
+	out := make([]netip.Prefix, 0, len(raw))
+	for _, s := range raw {
+		out = append(out, netip.MustParsePrefix(s))
+	}
+	return out
+}()
+
+func overlapsRestrictedPrefix(pfx netip.Prefix) bool {
+	if pfx.Bits() == 0 {
+		return true
+	}
+	for _, r := range restrictedNonAdminPrefixes {
+		if pfx.Overlaps(r) {
+			return true
+		}
+	}
+	return false
+}
 
 // ListNetworks handles GET /api/v1/networks.
 func (d *Deps) ListNetworks(w http.ResponseWriter, r *http.Request) {
@@ -34,9 +66,90 @@ func (d *Deps) CreateNetwork(w http.ResponseWriter, r *http.Request) {
 		WriteJSON(w, http.StatusBadRequest, api.NewAPIError(api.ErrCodeBadRequest, "spec.cidr is required", TraceID(r)))
 		return
 	}
+	pfx, err := netip.ParsePrefix(strings.TrimSpace(req.Spec.CIDR))
+	if err != nil || !pfx.Addr().Is4() || pfx.Bits() > 30 {
+		WriteJSON(w, http.StatusBadRequest, api.NewAPIError(api.ErrCodeBadRequest, "spec.cidr must be a valid IPv4 CIDR with prefix <= /30", TraceID(r)))
+		return
+	}
+	pfx = pfx.Masked()
+	if gw := strings.TrimSpace(req.Spec.Gateway); gw != "" {
+		gwAddr, gwErr := netip.ParseAddr(gw)
+		if gwErr != nil || !gwAddr.Is4() || !pfx.Contains(gwAddr) {
+			WriteJSON(w, http.StatusBadRequest, api.NewAPIError(api.ErrCodeBadRequest, "spec.gateway must be an IPv4 address within spec.cidr", TraceID(r)))
+			return
+		}
+	}
+	if req.Spec.MTU != 0 && (req.Spec.MTU < 576 || req.Spec.MTU > 9000) {
+		WriteJSON(w, http.StatusBadRequest, api.NewAPIError(api.ErrCodeBadRequest, "spec.mtu must be between 576 and 9000", TraceID(r)))
+		return
+	}
 	if req.Spec.Mode == "" {
 		req.Spec.Mode = model.NetworkModeIsolated
 	}
+	switch req.Spec.Mode {
+	case model.NetworkModeIsolated, model.NetworkModeShared, model.NetworkModeOverlay:
+	default:
+		WriteJSON(w, http.StatusBadRequest, api.NewAPIError(api.ErrCodeBadRequest, "invalid spec.mode", TraceID(r)))
+		return
+	}
+	if req.Spec.VNI != 0 && !p.IsAdmin() {
+		WriteJSON(w, http.StatusForbidden, api.NewAPIError(api.ErrCodePermissionDenied, "admin role required to specify explicit VNI", TraceID(r)))
+		return
+	}
+	if !p.IsAdmin() {
+		if req.Spec.EgressPolicy.AllowIMDS {
+			WriteJSON(w, http.StatusForbidden, api.NewAPIError(api.ErrCodePermissionDenied, "admin role required to enable allow_imds", TraceID(r)))
+			return
+		}
+		if req.Spec.EgressPolicy.AllowLAN {
+			WriteJSON(w, http.StatusForbidden, api.NewAPIError(api.ErrCodePermissionDenied, "admin role required to enable allow_lan", TraceID(r)))
+			return
+		}
+	}
+	for _, rawCIDR := range req.Spec.EgressPolicy.AllowedCIDRs {
+		rawCIDR = strings.TrimSpace(rawCIDR)
+		if rawCIDR == "" {
+			continue
+		}
+		if _, _, parseErr := net.ParseCIDR(rawCIDR); parseErr != nil {
+			WriteJSON(w, http.StatusBadRequest, api.NewAPIError(api.ErrCodeBadRequest, fmt.Sprintf("invalid allowed_cidr %q", rawCIDR), TraceID(r)))
+			return
+		}
+		allowPfx, pfxErr := netip.ParsePrefix(rawCIDR)
+		if pfxErr != nil || !allowPfx.Addr().Is4() {
+			WriteJSON(w, http.StatusBadRequest, api.NewAPIError(api.ErrCodeBadRequest, fmt.Sprintf("invalid IPv4 allowed_cidr %q", rawCIDR), TraceID(r)))
+			return
+		}
+		if !p.IsAdmin() && overlapsRestrictedPrefix(allowPfx.Masked()) {
+			WriteJSON(w, http.StatusForbidden, api.NewAPIError(api.ErrCodePermissionDenied, fmt.Sprintf("admin role required to allow private/link-local/loopback CIDR %q", rawCIDR), TraceID(r)))
+			return
+		}
+	}
+
+	unlock := d.lockTenantQuota(p.TenantID)
+	defer unlock()
+
+	// Reject overlapping CIDRs and duplicate VNIs across existing networks.
+	existingNets, _, err := store.ListTyped[model.Network](r.Context(), d.Store, model.KindNetwork, store.ListFilter{})
+	if err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	for i := range existingNets {
+		en := &existingNets[i]
+		if en.IsDeleting() {
+			continue
+		}
+		if req.Spec.VNI != 0 && en.Spec.VNI == req.Spec.VNI {
+			WriteJSON(w, http.StatusConflict, api.NewAPIError(api.ErrCodeConflict, fmt.Sprintf("VNI %d is already in use", req.Spec.VNI), TraceID(r)))
+			return
+		}
+		if epfx, pErr := netip.ParsePrefix(strings.TrimSpace(en.Spec.CIDR)); pErr == nil && epfx.Masked().Overlaps(pfx) {
+			WriteJSON(w, http.StatusConflict, api.NewAPIError(api.ErrCodeConflict, fmt.Sprintf("spec.cidr %s overlaps existing network %s", req.Spec.CIDR, en.Spec.CIDR), TraceID(r)))
+			return
+		}
+	}
+
 	if d.Quotas != nil {
 		if err := d.Quotas.CheckNetworkQuota(r.Context(), p.TenantID, TraceID(r)); err != nil {
 			WriteError(w, r, err)

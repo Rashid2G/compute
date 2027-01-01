@@ -35,6 +35,29 @@ func newMockServer(t *testing.T) *httptest.Server {
 	mux.HandleFunc("GET /api/v1/version", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, api.VersionInfo{Version: "0.2.0", APIVersion: "v1"})
 	})
+	mux.HandleFunc("GET /api/v1/capabilities", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, api.ClusterCapabilitiesResponse{
+			NodesTotal:        2,
+			NodesReady:        2,
+			SupportsWireGuard: true,
+			SupportsOverlay:   true,
+			Features:          []string{"watch", "volumes", "artifacts"},
+		})
+	})
+	mux.HandleFunc("GET /api/v1/api-keys", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, api.APIKeyList{Total: 1, Items: []model.APIKey{{ObjectMeta: model.ObjectMeta{ID: "ak-1", Name: "ci"}, Scopes: []string{"read", "write"}}}})
+	})
+	mux.HandleFunc("POST /api/v1/api-keys", func(w http.ResponseWriter, r *http.Request) {
+		var req api.CreateAPIKeyRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		writeJSON(w, 201, api.CreateAPIKeyResponse{
+			APIKey: model.APIKey{ObjectMeta: model.ObjectMeta{ID: "ak-1", Name: req.Name}, Scopes: req.Scopes},
+			Secret: "cmp_secret_123",
+		})
+	})
+	mux.HandleFunc("DELETE /api/v1/api-keys/{id}", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, api.ActionResponse{OK: true, Action: "delete", ResourceID: r.PathValue("id")})
+	})
 	mux.HandleFunc("GET /api/v1/overview", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, api.ClusterOverview{
 			NodesTotal:       2,
@@ -104,6 +127,19 @@ func newMockServer(t *testing.T) *httptest.Server {
 		out.ID = r.PathValue("id")
 		writeJSON(w, 200, out)
 	})
+	mux.HandleFunc("PATCH /api/v1/sandboxes/{id}", func(w http.ResponseWriter, r *http.Request) {
+		var req api.UpdateSandboxRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		out := sbx
+		out.ID = r.PathValue("id")
+		if req.Name != nil {
+			out.Name = *req.Name
+		}
+		if req.Spec != nil {
+			out.Spec = *req.Spec
+		}
+		writeJSON(w, 200, out)
+	})
 	for _, act := range []string{"start", "stop", "pause", "resume", "hibernate"} {
 		a := act
 		mux.HandleFunc("POST /api/v1/sandboxes/{id}/"+a, func(w http.ResponseWriter, r *http.Request) {
@@ -116,7 +152,15 @@ func newMockServer(t *testing.T) *httptest.Server {
 	mux.HandleFunc("POST /api/v1/sandboxes/{id}/exec", func(w http.ResponseWriter, r *http.Request) {
 		var req api.ExecRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
-		writeJSON(w, 200, api.ExecResponse{ExitCode: 0, Stdout: []byte(strings.Join(req.Command, " ") + "\n")})
+		if len(req.Command) > 0 && req.Command[0] == "timeout-me" {
+			writeJSON(w, 200, api.ExecResponse{ExitCode: 0, TimedOut: true})
+			return
+		}
+		prefix := ""
+		if req.User != "" {
+			prefix = req.User + ":"
+		}
+		writeJSON(w, 200, api.ExecResponse{ExitCode: 0, Stdout: []byte(prefix + strings.Join(req.Command, " ") + "\n")})
 	})
 	mux.HandleFunc("GET /api/v1/watch", func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, nil)
@@ -159,7 +203,11 @@ func newMockServer(t *testing.T) *httptest.Server {
 		writeJSON(w, 200, out)
 	})
 	mux.HandleFunc("DELETE /api/v1/nodes/{id}", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, api.ActionResponse{OK: true, Action: "delete", ResourceID: r.PathValue("id")})
+		msg := ""
+		if r.URL.Query().Get("force") == "true" {
+			msg = "forced"
+		}
+		writeJSON(w, 200, api.ActionResponse{OK: true, Action: "delete", ResourceID: r.PathValue("id"), Message: msg})
 	})
 	mux.HandleFunc("POST /api/v1/node-tokens", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 201, api.CreateNodeTokenResponse{Token: model.NodeToken{ObjectMeta: model.ObjectMeta{ID: "nt-1", Name: "join"}}, Secret: "join-secret"})
@@ -250,6 +298,19 @@ func newMockServer(t *testing.T) *httptest.Server {
 	})
 	mux.HandleFunc("DELETE /api/v1/artifacts/{id}", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, api.ActionResponse{OK: true, Action: "delete", ResourceID: r.PathValue("id")})
+	})
+	mux.HandleFunc("HEAD /api/v1/artifacts/blobs/chunks/{hash}", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	})
+	mux.HandleFunc("PUT /api/v1/artifacts/blobs/chunks/{hash}", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+	})
+	mux.HandleFunc("POST /api/v1/artifacts/blobs/manifests", func(w http.ResponseWriter, r *http.Request) {
+		var art model.Artifact
+		_ = json.NewDecoder(r.Body).Decode(&art)
+		art.ID = "art-push-1"
+		art.Status.Phase = "Ready"
+		writeJSON(w, 201, art)
 	})
 
 	mux.HandleFunc("GET /api/v1/migrations", func(w http.ResponseWriter, r *http.Request) {
@@ -665,5 +726,64 @@ func TestClusterSystemdHardeningAndHelpers(t *testing.T) {
 	}
 	if got := advertiseURLForJoin("https://cp.example.com:8443", fakeDetect); got != "https://cp.example.com:8443" {
 		t.Fatalf("advertiseURLForJoin(https://cp.example.com:8443) = %q, want https://cp.example.com:8443", got)
+	}
+}
+
+func TestCLIAudit5FixesAndArtifactPush(t *testing.T) {
+	srv := newMockServer(t)
+	defer srv.Close()
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+
+	// 1. Subcommand --help must show subcommand flags, not top-level usage, and exit 0.
+	code, out, stderr := runCLI(t, srv.URL, cfgPath, "sandbox", "create", "--help")
+	if code != 0 || !strings.Contains(stderr, "-milli-vcpu") {
+		t.Fatalf("sandbox create --help: code=%d stdout=%q stderr=%q", code, out, stderr)
+	}
+
+	// 2. sandbox exec supports flags after <sandbox-id> and fails on timeout.
+	code, out, stderr = runCLI(t, srv.URL, cfgPath, "sandbox", "exec", "sbx-1", "--user", "root", "--", "echo", "ok")
+	if code != 0 || strings.TrimSpace(out) != "root:echo ok" {
+		t.Fatalf("sandbox exec flags after id: code=%d out=%q err=%q", code, out, stderr)
+	}
+	code, _, stderr = runCLI(t, srv.URL, cfgPath, "sandbox", "exec", "sbx-1", "--", "timeout-me")
+	if code == 0 || !strings.Contains(stderr, "timed out") {
+		t.Fatalf("sandbox exec timeout should fail: code=%d err=%q", code, stderr)
+	}
+
+	// 3. node delete --force passes ?force=true and node token delete works.
+	code, out, stderr = runCLI(t, srv.URL, cfgPath, "node", "delete", "node-1", "--force", "--json")
+	if code != 0 || !strings.Contains(out, `"message": "forced"`) {
+		t.Fatalf("node delete --force: code=%d out=%q err=%q", code, out, stderr)
+	}
+	code, out, stderr = runCLI(t, srv.URL, cfgPath, "node", "token", "delete", "nt-1", "--json")
+	if code != 0 || !strings.Contains(out, `"ok": true`) {
+		t.Fatalf("node token delete: code=%d out=%q err=%q", code, out, stderr)
+	}
+
+	// 4. sandbox update, api-key CRUD, and capabilities.
+	code, out, stderr = runCLI(t, srv.URL, cfgPath, "sandbox", "update", "sbx-1", "--name", "renamed", "--json")
+	if code != 0 || !strings.Contains(out, `"name": "renamed"`) {
+		t.Fatalf("sandbox update: code=%d out=%q err=%q", code, out, stderr)
+	}
+	for _, cmd := range [][]string{
+		{"api-key", "list"},
+		{"api-key", "create", "--name", "ci", "--scopes", "read,write"},
+		{"api-key", "delete", "ak-1"},
+		{"capabilities", "--json"},
+	} {
+		code, out, stderr = runCLI(t, srv.URL, cfgPath, cmd...)
+		if code != 0 {
+			t.Fatalf("command %v failed (%d): out=%q err=%q", cmd, code, out, stderr)
+		}
+	}
+
+	// 5. artifact push uploads chunks and commits manifest.
+	imgPath := filepath.Join(t.TempDir(), "custom.ext4")
+	if err := os.WriteFile(imgPath, []byte("fake-rootfs-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, stderr = runCLI(t, srv.URL, cfgPath, "artifact", "push", imgPath, "--name", "custom-img", "--kind", "rootfs-ext4", "--json")
+	if code != 0 || !strings.Contains(out, `"id": "art-push-1"`) || !strings.Contains(out, `"name": "custom-img"`) {
+		t.Fatalf("artifact push: code=%d out=%q err=%q", code, out, stderr)
 	}
 }

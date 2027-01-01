@@ -14,18 +14,73 @@ import (
 	"github.com/Rashid2G/compute/pkg/model"
 )
 
+// isAdminOnlyWatchKind reports whether kind is restricted strictly to administrators.
+func isAdminOnlyWatchKind(k model.ObjectKind) bool {
+	switch k {
+	case model.KindUser, model.KindNode, model.KindNodeToken, model.KindNodeLease:
+		return true
+	default:
+		return false
+	}
+}
+
+// sanitizeWatchObject strips secret credential hashes from all serialized watch
+// objects before emitting frames on the wire, even for administrators.
+func sanitizeWatchObject(kind model.ObjectKind, raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 {
+		return raw
+	}
+	switch kind {
+	case model.KindUser, model.KindAPIKey, model.KindNodeToken:
+	default:
+		return raw
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return raw
+	}
+	delete(obj, "password_hash")
+	delete(obj, "key_hash")
+	delete(obj, "token_hash")
+	cleaned, err := json.Marshal(obj)
+	if err != nil {
+		return raw
+	}
+	return cleaned
+}
+
 // Watch handles GET /api/v1/watch over WebSocket, streaming model.WatchEvent frames
-// from store.Watch(ctx, filter, sinceRV). Non-admins are strictly scoped to their tenant.
+// from store.Watch(ctx, filter, sinceRV). Non-admins are strictly scoped to their tenant
+// and blocked from admin-only kinds; credential hashes are always stripped.
 func (d *Deps) Watch(w http.ResponseWriter, r *http.Request) {
 	p := d.PrincipalFrom(r)
+	// Fail closed when principal is absent or a non-admin lacks a tenant scope.
+	if p == nil {
+		WriteJSON(w, http.StatusUnauthorized, api.NewAPIError(api.ErrCodeUnauthenticated, "authentication required", TraceID(r)))
+		return
+	}
+	if !p.IsAdmin() && p.TenantID == "" {
+		WriteJSON(w, http.StatusForbidden, api.NewAPIError(api.ErrCodePermissionDenied, "tenant scope required", TraceID(r)))
+		return
+	}
+
 	q := r.URL.Query()
+	reqKind := model.ObjectKind(q.Get("kind"))
+	if !p.IsAdmin() && reqKind != "" && isAdminOnlyWatchKind(reqKind) {
+		WriteJSON(w, http.StatusForbidden, api.NewAPIError(api.ErrCodePermissionDenied, "admin role required to watch "+string(reqKind), TraceID(r)))
+		return
+	}
 
 	filter := store.WatchFilter{
-		Kind:     model.ObjectKind(q.Get("kind")),
+		Kind:     reqKind,
 		NodeID:   q.Get("node_id"),
 		ObjectID: q.Get("object_id"),
 	}
-	if p != nil && !p.IsAdmin() {
+	if !p.IsAdmin() {
+		if reqTenant := q.Get("tenant_id"); reqTenant != "" && reqTenant != p.TenantID {
+			WriteJSON(w, http.StatusForbidden, api.NewAPIError(api.ErrCodePermissionDenied, "cross-tenant watch forbidden", TraceID(r)))
+			return
+		}
 		filter.TenantID = p.TenantID
 	} else if t := q.Get("tenant_id"); t != "" {
 		filter.TenantID = t
@@ -41,9 +96,11 @@ func (d *Deps) Watch(w http.ResponseWriter, r *http.Request) {
 		sinceRV = parsed
 	}
 
-	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		InsecureSkipVerify: true,
-	})
+	var acceptOpts *websocket.AcceptOptions
+	if patterns := d.wsOriginPatterns(); len(patterns) > 0 {
+		acceptOpts = &websocket.AcceptOptions{OriginPatterns: patterns}
+	}
+	conn, err := websocket.Accept(w, r, acceptOpts)
 	if err != nil {
 		return
 	}
@@ -76,11 +133,29 @@ func (d *Deps) Watch(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				return
 			}
+			// Enforce per-event RBAC for wildcard watches by non-admins.
+			if !p.IsAdmin() {
+				if isAdminOnlyWatchKind(ev.Kind) {
+					continue
+				}
+				if ev.Kind == model.KindAPIKey && len(ev.Object) > 0 {
+					var keyMeta struct {
+						UserID string `json:"user_id"`
+					}
+					if err := json.Unmarshal(ev.Object, &keyMeta); err != nil || keyMeta.UserID != p.UserID {
+						continue
+					}
+				}
+				if ev.Kind == model.KindTenant && ev.ObjectID != "" && ev.ObjectID != p.TenantID {
+					continue
+				}
+			}
+
 			frame := api.WatchFrame{
 				Type:            ev.Type,
 				Kind:            ev.Kind,
 				ResourceVersion: ev.ResourceVersion,
-				Object:          ev.Object,
+				Object:          sanitizeWatchObject(ev.Kind, ev.Object),
 				ObjectID:        ev.ObjectID,
 				TenantID:        ev.TenantID,
 				NodeID:          ev.NodeID,

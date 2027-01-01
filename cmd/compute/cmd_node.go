@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
+	"strings"
 
 	"github.com/Rashid2G/compute/pkg/api"
 	"github.com/Rashid2G/compute/pkg/model"
@@ -14,6 +16,9 @@ func (a *app) cmdNode(ctx context.Context, args []string) error {
 	}
 	sub, rest := args[0], args[1:]
 	switch sub {
+	case "-h", "--help", "help":
+		fmt.Fprintln(a.stdout, "usage: compute node <list|get|cordon|uncordon|delete|token>")
+		return flag.ErrHelp
 	case "list", "ls":
 		return a.cmdNodeList(ctx, rest)
 	case "get", "inspect":
@@ -131,19 +136,29 @@ func (a *app) cmdNodeSetSchedulable(ctx context.Context, args []string, unsched 
 }
 
 func (a *app) cmdNodeDelete(ctx context.Context, args []string) error {
-	id, rest, err := requireArg(args, "node-id")
-	if err != nil {
+	fs := a.newFlagSet("node delete")
+	force := fs.Bool("force", false, "Force delete node even if sandboxes are bound")
+	var id string
+	parseArgs := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		id = args[0]
+		parseArgs = args[1:]
+	}
+	if err := fs.Parse(parseArgs); err != nil {
 		return err
 	}
-	fs := a.newFlagSet("node delete")
-	if err := fs.Parse(rest); err != nil {
-		return err
+	if id == "" {
+		var err error
+		id, _, err = requireArg(fs.Args(), "node-id")
+		if err != nil {
+			return err
+		}
 	}
 	c, err := a.ensureClient()
 	if err != nil {
 		return err
 	}
-	res, err := c.DeleteNode(ctx, id)
+	res, err := c.DeleteNodeWithForce(ctx, id, *force)
 	if err != nil {
 		return err
 	}
@@ -156,10 +171,13 @@ func (a *app) cmdNodeDelete(ctx context.Context, args []string) error {
 
 func (a *app) cmdNodeToken(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return errUsage("usage: compute node token <create|list>")
+		return errUsage("usage: compute node token <create|list|delete>")
 	}
 	sub, rest := args[0], args[1:]
 	switch sub {
+	case "-h", "--help", "help":
+		fmt.Fprintln(a.stdout, "usage: compute node token <create|list|delete>")
+		return flag.ErrHelp
 	case "create":
 		fs := a.newFlagSet("node token create")
 		name := fs.String("name", "", "Token name")
@@ -231,6 +249,28 @@ func (a *app) cmdNodeToken(ctx context.Context, args []string) error {
 				tok.ID, tok.Name, tok.PoolID, tok.SingleUse, used, tok.ExpiresAt.Format("2006-01-02T15:04:05Z"))
 		}
 		return tw.Flush()
+	case "delete", "rm":
+		id, r, err := requireArg(rest, "token-id")
+		if err != nil {
+			return err
+		}
+		fs := a.newFlagSet("node token delete")
+		if err := fs.Parse(r); err != nil {
+			return err
+		}
+		c, err := a.ensureClient()
+		if err != nil {
+			return err
+		}
+		res, err := c.DeleteNodeToken(ctx, id)
+		if err != nil {
+			return err
+		}
+		if a.jsonOut {
+			return a.printJSON(res)
+		}
+		fmt.Fprintf(a.stdout, "delete %s: ok=%t\n", id, res.OK)
+		return nil
 	default:
 		return errUsage("unknown node token subcommand: " + sub)
 	}

@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -17,11 +18,24 @@ func ApplyControlPlaneEnv(cfg *ControlPlaneConfig) error {
 	r := envReader{}
 
 	if dataDir := r.str("COMPUTE_DATA_DIR"); dataDir != "" {
+		oldDataDir := cfg.DataDir
+		if oldDataDir == "" {
+			oldDataDir = DefaultDataDir
+		}
+		oldNodeState := filepath.Join(oldDataDir, "node")
 		cfg.DataDir = dataDir
-		cfg.DBPath = filepath.Join(dataDir, "compute.db")
-		cfg.ArtifactsDir = filepath.Join(dataDir, "artifacts")
-		cfg.Node.StateDir = filepath.Join(dataDir, "node")
-		cfg.Node.PodmanStorageDir = filepath.Join(dataDir, "node", "podman")
+		if cfg.DBPath == "" || cfg.DBPath == filepath.Join(oldDataDir, "compute.db") {
+			cfg.DBPath = filepath.Join(dataDir, "compute.db")
+		}
+		if cfg.ArtifactsDir == "" || cfg.ArtifactsDir == filepath.Join(oldDataDir, "artifacts") {
+			cfg.ArtifactsDir = filepath.Join(dataDir, "artifacts")
+		}
+		if cfg.Node.StateDir == "" || cfg.Node.StateDir == oldNodeState {
+			cfg.Node.StateDir = filepath.Join(dataDir, "node")
+		}
+		if cfg.Node.PodmanStorageDir == "" || cfg.Node.PodmanStorageDir == filepath.Join(oldNodeState, "podman") {
+			cfg.Node.PodmanStorageDir = filepath.Join(cfg.Node.StateDir, "podman")
+		}
 	}
 
 	if rawMode := r.str("COMPUTE_MODE"); rawMode != "" {
@@ -74,7 +88,16 @@ func ApplyNodeEnv(cfg *NodeConfig) error {
 	r.strInto("COMPUTE_NODE_ID", &cfg.NodeID)
 	r.strInto("COMPUTE_NODE_NAME", &cfg.NodeName)
 	r.strInto("COMPUTE_NODE_POOL", &cfg.PoolID)
-	r.strInto("COMPUTE_STATE_DIR", &cfg.StateDir)
+	if stateDir := r.str("COMPUTE_STATE_DIR"); stateDir != "" {
+		oldStateDir := cfg.StateDir
+		if oldStateDir == "" {
+			oldStateDir = filepath.Join(DefaultDataDir, "node")
+		}
+		cfg.StateDir = stateDir
+		if cfg.PodmanStorageDir == "" || cfg.PodmanStorageDir == filepath.Join(oldStateDir, "podman") {
+			cfg.PodmanStorageDir = filepath.Join(stateDir, "podman")
+		}
+	}
 	r.strInto("COMPUTE_WIREGUARD_ENDPOINT", &cfg.WireGuardEndpoint)
 	r.strInto("COMPUTE_HOST_UPLINK_IFACE", &cfg.HostUplinkIface)
 	r.boolInto("COMPUTE_NO_CNI", &cfg.NoCNI)
@@ -189,8 +212,8 @@ func (e *envReader) floatInto(name string, dst *float64) {
 		return
 	}
 	v, err := strconv.ParseFloat(raw, 64)
-	if err != nil || v < 0 {
-		e.fail(name, "a non-negative number", raw)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		e.fail(name, "a finite non-negative number", raw)
 		return
 	}
 	*dst = v

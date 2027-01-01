@@ -4,10 +4,13 @@
 package nodeagent
 
 import (
+	"context"
 	"crypto/tls"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/Rashid2G/compute/internal/csi"
@@ -55,8 +58,34 @@ type Config struct {
 	LeaseDurationSec  int
 
 	// Optional overrides for testing or custom artifact fetching.
-	ChunkFetcher csi.ChunkFetcher
-	HTTPClient   *http.Client
+	ChunkFetcher         csi.ChunkFetcher
+	HTTPClient           *http.Client
+	GuestVolumeMounter   func(ctx context.Context, sbx model.Sandbox, device, mountPath, fstype string, readOnly bool) error
+	GuestVolumeUnmounter func(ctx context.Context, sbx model.Sandbox, mountPath string) error
+}
+
+// DeriveArtifactBaseURL converts a control-plane WebSocket or HTTP URL into
+// the base HTTP(S) origin used for artifact chunk pulls.
+func DeriveArtifactBaseURL(controlPlaneURL string) string {
+	raw := strings.TrimSpace(controlPlaneURL)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	switch scheme {
+	case "ws":
+		scheme = "http"
+	case "wss":
+		scheme = "https"
+	case "http", "https":
+	default:
+		return ""
+	}
+	return scheme + "://" + u.Host
 }
 
 func (c Config) withDefaults() Config {
@@ -82,6 +111,9 @@ func (c Config) withDefaults() Config {
 		} else {
 			c.NodeName = c.NodeID
 		}
+	}
+	if strings.TrimSpace(c.ArtifactBaseURL) == "" && strings.TrimSpace(c.ControlPlaneURL) != "" {
+		c.ArtifactBaseURL = DeriveArtifactBaseURL(c.ControlPlaneURL)
 	}
 	if c.HTTPClient == nil {
 		c.HTTPClient = &http.Client{

@@ -7,7 +7,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -31,11 +34,14 @@ import (
 type reconcileKind string
 
 const (
-	keySandbox        reconcileKind = "sandbox"
-	keyNetwork        reconcileKind = "network"
-	keyVolume         reconcileKind = "volume"
-	keyVolumeSnapshot reconcileKind = "volume_snapshot"
-	keyArtifact       reconcileKind = "artifact"
+	keySandbox          reconcileKind = "sandbox"
+	keyNetwork          reconcileKind = "network"
+	keyVolume           reconcileKind = "volume"
+	keyVolumeSnapshot   reconcileKind = "volume_snapshot"
+	keyVolumeAttachment reconcileKind = "volume_attachment"
+	keyArtifact         reconcileKind = "artifact"
+
+	defaultReconcileWorkers = 4
 )
 
 type reconcileKey struct {
@@ -82,6 +88,13 @@ type Agent struct {
 	watchMu     sync.Mutex
 	watchCancel context.CancelFunc
 	watchWG     sync.WaitGroup
+
+	tokenMu     sync.RWMutex
+	activeToken string
+
+	initialSyncOnce sync.Once
+	initialSynced   chan struct{}
+	hasSyncedOnce   bool
 }
 
 // New constructs a nodeagent Agent with the provided configuration.
@@ -118,12 +131,17 @@ func (a *Agent) ensureInit() {
 		a.activeMigrations = make(map[string]struct{})
 		a.activeSandboxMigrations = make(map[string]int)
 		a.startupScriptDone = make(map[string]struct{})
+		a.initialSynced = make(chan struct{})
+		a.activeToken = a.loadSavedToken()
 
 		a.client = nodelink.NewClient(nodelink.ClientConfig{
 			NodeID:             a.Config.NodeID,
 			Logger:             a.Logger,
 			EndpointAuthorizer: a.authorizeTunnelEndpoints,
 		})
+		if a.activeToken != "" {
+			a.client.SetToken(a.activeToken)
+		}
 		a.registerStreamHandlers()
 	})
 }
@@ -185,7 +203,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		})
 	} else {
 		g.Go(func() error {
-			err := a.client.RunWebSocket(gctx, a.Config.ControlPlaneURL, a.Config.Token, a.Config.TLSConfig, func(connCtx context.Context) error {
+			err := a.client.RunWebSocket(gctx, a.Config.ControlPlaneURL, a.currentToken(), a.Config.TLSConfig, func(connCtx context.Context) error {
 				if err := a.onConnected(connCtx); err != nil {
 					return err
 				}
@@ -237,10 +255,13 @@ func (a *Agent) onConnected(ctx context.Context) error {
 		return fmt.Errorf("register node: %w", err)
 	}
 
+	if regResp.NodeToken != "" {
+		a.saveNodeToken(regResp.NodeToken)
+	}
+
 	a.cacheMu.Lock()
 	a.selfNode = regResp.Node
 	a.nodes[regResp.Node.ID] = regResp.Node
-	needSnapshot := a.lastRV == 0
 	a.cacheMu.Unlock()
 
 	a.recordAllocatableMetrics(node.Status.Allocatable)
@@ -250,12 +271,102 @@ func (a *Agent) onConnected(ctx context.Context) error {
 		a.Logger.Warn("nodeagent initial lease renewal failed", slog.String("error", err.Error()))
 	}
 
-	if needSnapshot {
-		if err := a.syncSnapshot(ctx); err != nil {
-			return fmt.Errorf("list initial snapshot: %w", err)
-		}
+	// Always perform a full snapshot sync on every connect/reconnect so objects
+	// created, deleted, or migrated while disconnected are converged cleanly.
+	if err := a.syncSnapshot(ctx); err != nil {
+		return fmt.Errorf("list initial snapshot: %w", err)
 	}
 	return nil
+}
+
+type nodeCredentialsFile struct {
+	NodeID          string `json:"node_id"`
+	ControlPlaneURL string `json:"control_plane_url,omitempty"`
+	Token           string `json:"token"`
+}
+
+func (a *Agent) credentialsPath() string {
+	if strings.TrimSpace(a.Config.StateDir) == "" {
+		return ""
+	}
+	return filepath.Join(a.Config.StateDir, "credentials.json")
+}
+
+func (a *Agent) loadSavedToken() string {
+	path := a.credentialsPath()
+	if path != "" {
+		if data, err := os.ReadFile(path); err == nil {
+			var creds nodeCredentialsFile
+			if json.Unmarshal(data, &creds) == nil && strings.TrimSpace(creds.Token) != "" {
+				if creds.NodeID == "" || creds.NodeID == a.Config.NodeID {
+					return strings.TrimSpace(creds.Token)
+				}
+			}
+		}
+	}
+	return strings.TrimSpace(a.Config.Token)
+}
+
+func (a *Agent) currentToken() string {
+	a.tokenMu.RLock()
+	tok := a.activeToken
+	a.tokenMu.RUnlock()
+	if tok != "" {
+		return tok
+	}
+	return strings.TrimSpace(a.Config.Token)
+}
+
+func (a *Agent) saveNodeToken(token string) {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return
+	}
+	a.tokenMu.Lock()
+	a.activeToken = token
+	a.tokenMu.Unlock()
+	if a.client != nil {
+		a.client.SetToken(token)
+	}
+
+	path := a.credentialsPath()
+	if path == "" {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		return
+	}
+	payload, err := json.MarshalIndent(nodeCredentialsFile{
+		NodeID:          a.Config.NodeID,
+		ControlPlaneURL: a.Config.ControlPlaneURL,
+		Token:           token,
+	}, "", "  ")
+	if err != nil {
+		return
+	}
+	payload = append(payload, '\n')
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".credentials-*.tmp")
+	if err != nil {
+		return
+	}
+	tmpPath := tmp.Name()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if _, err := tmp.Write(payload); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+	}
 }
 
 func (a *Agent) buildNodeRegistration(ctx context.Context) model.Node {
@@ -312,6 +423,13 @@ func (a *Agent) syncSnapshot(ctx context.Context) error {
 	}
 
 	a.cacheMu.Lock()
+	prevSandboxes := make(map[string]struct{}, len(a.sandboxes))
+	for id := range a.sandboxes {
+		prevSandboxes[id] = struct{}{}
+	}
+	firstSync := !a.hasSyncedOnce
+	a.hasSyncedOnce = true
+
 	a.sandboxes = make(map[string]model.Sandbox)
 	a.networks = make(map[string]model.Network)
 	a.endpoints = make(map[string]model.NetworkEndpoint)
@@ -366,6 +484,7 @@ func (a *Agent) syncSnapshot(ctx context.Context) error {
 				var obj model.VolumeAttachment
 				if json.Unmarshal(raw, &obj) == nil && obj.ID != "" {
 					a.attachments[obj.ID] = obj
+					enqueue = append(enqueue, reconcileKey{kind: keyVolumeAttachment, id: obj.ID})
 					if obj.Spec.SandboxID != "" {
 						enqueue = append(enqueue, reconcileKey{kind: keySandbox, id: obj.Spec.SandboxID})
 					}
@@ -395,10 +514,42 @@ func (a *Agent) syncSnapshot(ctx context.Context) error {
 		}
 	}
 
-	if snap.ResourceVersion > a.lastRV {
-		a.lastRV = snap.ResourceVersion
+	// Detect sandboxes that were deleted or migrated away while disconnected
+	// and enqueue cleanup so orphaned local VMs/containers are torn down.
+	for oldID := range prevSandboxes {
+		if _, stillPresent := a.sandboxes[oldID]; !stillPresent {
+			enqueue = append(enqueue, reconcileKey{kind: keySandbox, id: oldID})
+			needNetwork = true
+		}
 	}
+
+	// Always set lastRV unconditionally from the snapshot (even if master restarted).
+	a.lastRV = snap.ResourceVersion
 	a.cacheMu.Unlock()
+
+	// On initial boot snapshot, also scan CRI for any locally-running orphans not in the snapshot.
+	if firstSync && a.CRI != nil {
+		for _, rt := range a.CRI.List() {
+			if list, listErr := rt.List(ctx); listErr == nil {
+				for _, st := range list {
+					if st.SandboxID == "" {
+						continue
+					}
+					a.cacheMu.RLock()
+					_, tracked := a.sandboxes[st.SandboxID]
+					a.cacheMu.RUnlock()
+					if !tracked {
+						enqueue = append(enqueue, reconcileKey{kind: keySandbox, id: st.SandboxID})
+						needNetwork = true
+					}
+				}
+			}
+		}
+	}
+
+	a.initialSyncOnce.Do(func() {
+		close(a.initialSynced)
+	})
 
 	if needNetwork {
 		a.queue.Add(reconcileKey{kind: keyNetwork, id: "all"})
@@ -420,7 +571,7 @@ func (a *Agent) startSessionWatch(parentCtx context.Context) {
 	go func() {
 		defer a.watchWG.Done()
 		defer cancel()
-		_ = a.consumeWatchOnce(wCtx)
+		_ = a.runWatchLoop(wCtx)
 	}()
 }
 
@@ -570,14 +721,18 @@ func (a *Agent) applyWatchEvent(ev model.WatchEvent) {
 
 	case model.KindVolumeAttachment:
 		if ev.Type == model.WatchEventDeleted {
-			if prev, ok := a.attachments[ev.ObjectID]; ok && prev.Spec.SandboxID != "" {
-				enqueue = append(enqueue, reconcileKey{kind: keySandbox, id: prev.Spec.SandboxID})
+			if prev, ok := a.attachments[ev.ObjectID]; ok {
+				if prev.Spec.SandboxID != "" {
+					enqueue = append(enqueue, reconcileKey{kind: keySandbox, id: prev.Spec.SandboxID})
+				}
+				enqueue = append(enqueue, reconcileKey{kind: keyVolumeAttachment, id: prev.ID})
 			}
 			delete(a.attachments, ev.ObjectID)
 		} else {
 			var obj model.VolumeAttachment
 			if json.Unmarshal(ev.Object, &obj) == nil && obj.ID != "" {
 				a.attachments[obj.ID] = obj
+				enqueue = append(enqueue, reconcileKey{kind: keyVolumeAttachment, id: obj.ID})
 				if obj.Spec.SandboxID != "" {
 					enqueue = append(enqueue, reconcileKey{kind: keySandbox, id: obj.Spec.SandboxID})
 				}
@@ -704,10 +859,23 @@ func (a *Agent) recordAllocatableMetrics(alloc model.ResourceVector) {
 }
 
 func (a *Agent) runReconcileLoop(ctx context.Context) error {
+	var wg sync.WaitGroup
+	for i := 0; i < defaultReconcileWorkers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			a.reconcileWorker(ctx)
+		}()
+	}
+	wg.Wait()
+	return nil
+}
+
+func (a *Agent) reconcileWorker(ctx context.Context) {
 	for {
 		key, ok := a.queue.Get(ctx)
 		if !ok {
-			return nil
+			return
 		}
 		start := time.Now()
 		err := a.reconcileKey(ctx, key)
@@ -769,6 +937,11 @@ func (a *Agent) checkSandboxLiveness(ctx context.Context) {
 		if sbx.Spec.DesiredState != model.DesiredStateRunning && sbx.Spec.DesiredState != "" {
 			continue
 		}
+		// Only liveness-check sandboxes that have already reached Running so
+		// starting sandboxes are never prematurely marked Failed/Exited.
+		if sbx.Status.Phase != "Running" {
+			continue
+		}
 		candidates = append(candidates, sbx)
 	}
 	a.cacheMu.RUnlock()
@@ -808,6 +981,14 @@ func (a *Agent) checkSandboxLiveness(ctx context.Context) {
 }
 
 func (a *Agent) runJanitorLoop(ctx context.Context) error {
+	// Wait until the initial snapshot sync has completed before sweeping host
+	// resources so active sandboxes are never misclassified as orphans on boot.
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-a.initialSynced:
+	}
+
 	ticker := time.NewTicker(a.Config.JanitorInterval)
 	defer ticker.Stop()
 
@@ -825,13 +1006,13 @@ func (a *Agent) runJanitorLoop(ctx context.Context) error {
 func (a *Agent) currentActiveSet() janitor.ActiveSet {
 	a.cacheMu.RLock()
 	sbxIDs := make(map[string]struct{}, len(a.sandboxes))
-	for id, sbx := range a.sandboxes {
-		if !sbx.IsDeleting() {
-			sbxIDs[id] = struct{}{}
-		}
+	// Include IsDeleting() sandboxes in ActiveSet so janitor does not race
+	// with graceful runtime/CNI teardown.
+	for id := range a.sandboxes {
+		sbxIDs[id] = struct{}{}
 	}
 	for _, ep := range a.endpoints {
-		if !ep.IsDeleting() && ep.Spec.NodeID == a.Config.NodeID && ep.Spec.SandboxID != "" {
+		if ep.Spec.NodeID == a.Config.NodeID && ep.Spec.SandboxID != "" {
 			sbxIDs[ep.Spec.SandboxID] = struct{}{}
 		}
 	}
@@ -863,23 +1044,35 @@ func (a *Agent) chunkFetcher() csi.ChunkFetcher {
 	}
 	return csi.ChunkFetcherFunc(func(ctx context.Context, art model.Artifact, chunkHash string) (io.ReadCloser, error) {
 		base := strings.TrimRight(strings.TrimSpace(a.Config.ArtifactBaseURL), "/")
-		var url string
+		var targetURL string
+		fromControlPlane := false
 		if base != "" {
-			url = fmt.Sprintf("%s/api/v1/artifacts/%s/chunks/%s", base, art.ID, chunkHash)
+			targetURL = fmt.Sprintf("%s/api/v1/artifacts/blobs/chunks/%s", base, chunkHash)
+			fromControlPlane = true
 		} else if strings.TrimSpace(art.Spec.SourceURL) != "" {
-			url = strings.TrimSpace(art.Spec.SourceURL)
+			targetURL = strings.TrimSpace(art.Spec.SourceURL)
+			if err := validateExternalSourceURL(targetURL); err != nil {
+				return nil, fmt.Errorf("artifact %s source_url rejected: %w", art.ID, err)
+			}
 		} else {
 			return nil, fmt.Errorf("nodeagent: no ArtifactBaseURL or SourceURL configured for artifact %s", art.ID)
 		}
 
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 		if err != nil {
 			return nil, err
 		}
-		if a.Config.Token != "" {
-			req.Header.Set("Authorization", "Bearer "+a.Config.Token)
+		// SECURITY: ONLY send the cluster node bearer token to the control-plane
+		// ArtifactBaseURL — NEVER to external user-controlled SourceURLs.
+		httpClient := a.Config.HTTPClient
+		if fromControlPlane {
+			if tok := a.currentToken(); tok != "" {
+				req.Header.Set("Authorization", "Bearer "+tok)
+			}
+		} else {
+			httpClient = newSSRFSafeHTTPClient(a.Config.HTTPClient)
 		}
-		resp, err := a.Config.HTTPClient.Do(req)
+		resp, err := httpClient.Do(req)
 		if err != nil {
 			return nil, err
 		}
@@ -889,6 +1082,90 @@ func (a *Agent) chunkFetcher() csi.ChunkFetcher {
 		}
 		return resp.Body, nil
 	})
+}
+
+func validateExternalSourceURL(rawURL string) error {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("invalid URL: %w", err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("disallowed scheme %q", u.Scheme)
+	}
+	host := u.Hostname()
+	if host == "" {
+		return errors.New("empty host")
+	}
+	if strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".localhost") {
+		return fmt.Errorf("disallowed host %q", host)
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if isDisallowedExternalIP(addr) {
+			return fmt.Errorf("disallowed IP %s", addr)
+		}
+	}
+	return nil
+}
+
+func isDisallowedExternalIP(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	if !addr.IsValid() ||
+		addr.IsLoopback() ||
+		addr.IsPrivate() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsMulticast() ||
+		addr.IsUnspecified() {
+		return true
+	}
+	// Block CGNAT / Tailscale 100.64.0.0/10 and cloud metadata 169.254.0.0/16.
+	cgnat := netip.MustParsePrefix("100.64.0.0/10")
+	if cgnat.Contains(addr) {
+		return true
+	}
+	return false
+}
+
+func newSSRFSafeHTTPClient(base *http.Client) *http.Client {
+	dialer := &net.Dialer{Timeout: 15 * time.Second}
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+			if err != nil {
+				return nil, err
+			}
+			for _, ip := range ips {
+				if isDisallowedExternalIP(ip) {
+					return nil, fmt.Errorf("ssrf guard: resolved IP %s for %q is disallowed", ip, host)
+				}
+			}
+			if len(ips) == 0 {
+				return nil, fmt.Errorf("ssrf guard: no IP resolved for %q", host)
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].String(), port))
+		},
+	}
+	timeout := 5 * time.Minute
+	if base != nil && base.Timeout > 0 {
+		timeout = base.Timeout
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("too many redirects")
+			}
+			// Never leak Authorization across redirects.
+			req.Header.Del("Authorization")
+			return validateExternalSourceURL(req.URL.String())
+		},
+	}
 }
 
 func (a *Agent) acquireSandboxArtifact(sandboxID, digest string) {
@@ -901,9 +1178,9 @@ func (a *Agent) acquireSandboxArtifact(sandboxID, digest string) {
 		if prev == digest {
 			return
 		}
-		a.Artifacts.Release(prev)
+		a.Artifacts.ReleaseOwner(sandboxID, prev)
 	}
-	if err := a.Artifacts.Acquire(digest); err == nil {
+	if err := a.Artifacts.AcquireOwner(sandboxID, digest); err == nil {
 		a.acquiredArtifacts[sandboxID] = digest
 	}
 }
@@ -913,12 +1190,7 @@ func (a *Agent) releaseSandboxArtifact(sandboxID string) {
 		return
 	}
 	a.localMu.Lock()
-	digest, ok := a.acquiredArtifacts[sandboxID]
-	if ok {
-		delete(a.acquiredArtifacts, sandboxID)
-	}
+	delete(a.acquiredArtifacts, sandboxID)
 	a.localMu.Unlock()
-	if ok && digest != "" {
-		a.Artifacts.Release(digest)
-	}
+	a.Artifacts.ReleaseAllForOwner(sandboxID)
 }

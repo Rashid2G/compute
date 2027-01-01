@@ -7,16 +7,17 @@
 #   build-rootfs-chroot.sh <output.ext4|images_dir> [size_mb] [ssh_pubkey_path]
 set -euo pipefail
 
-TARGET="${1:-/var/lib/compute/images/ubuntu-24.04.ext4}"
+TARGET="${1:-/var/lib/compute/images/rootfs.ext4}"
 IMAGE_SIZE_MB="${2:-${COMPUTE_ROOTFS_SIZE_MB:-2048}}"
 SSH_PUBKEY_PATH="${3:-}"
+ALLOW_MISSING_AGENT="${ALLOW_MISSING_AGENT:-0}"
 
 if [[ "${TARGET}" == *.ext4 ]] || [[ "${TARGET}" == *.img ]]; then
     EXT4_PATH="${TARGET}"
     DEST_DIR="$(dirname "${EXT4_PATH}")"
 else
     DEST_DIR="${TARGET}"
-    EXT4_PATH="${DEST_DIR}/ubuntu-24.04.ext4"
+    EXT4_PATH="${DEST_DIR}/rootfs.ext4"
 fi
 
 if ! [[ "${IMAGE_SIZE_MB}" =~ ^[0-9]+$ ]] || [ "${IMAGE_SIZE_MB}" -lt 1536 ]; then
@@ -48,10 +49,11 @@ TMP_EXT4="${DEST_DIR}/.$(basename "${EXT4_PATH}").part.$$"
 
 unmount_chroot() {
     if [ -n "${WORKDIR}" ] && [ -d "${WORKDIR}" ]; then
-        umount -lf "${WORKDIR}/dev/pts" 2>/dev/null || umount "${WORKDIR}/dev/pts" 2>/dev/null || true
-        umount -lf "${WORKDIR}/dev" 2>/dev/null || umount "${WORKDIR}/dev" 2>/dev/null || true
-        umount -lf "${WORKDIR}/sys" 2>/dev/null || umount "${WORKDIR}/sys" 2>/dev/null || true
-        umount -lf "${WORKDIR}/proc" 2>/dev/null || umount "${WORKDIR}/proc" 2>/dev/null || true
+        for sub in dev/pts dev sys proc; do
+            if mountpoint -q "${WORKDIR}/${sub}" 2>/dev/null; then
+                umount "${WORKDIR}/${sub}" 2>/dev/null || umount -l "${WORKDIR}/${sub}" 2>/dev/null || true
+            fi
+        done
     fi
 }
 
@@ -60,7 +62,18 @@ cleanup() {
     rm -f "${TMP_EXT4}" 2>/dev/null || true
     rm -f "${TMP_TARBALL}" 2>/dev/null || true
     if [ -n "${WORKDIR}" ] && [ -d "${WORKDIR}" ]; then
-        rm -rf "${WORKDIR}" 2>/dev/null || true
+        # CRITICAL: Never run rm -rf over WORKDIR if any bind mount (especially /dev)
+        # is still active, or host device nodes could be destroyed.
+        local still_mounted=0
+        for sub in dev/pts dev sys proc; do
+            if mountpoint -q "${WORKDIR}/${sub}" 2>/dev/null; then
+                echo "WARNING: ${WORKDIR}/${sub} is still mounted; refusing to rm -rf ${WORKDIR}" >&2
+                still_mounted=1
+            fi
+        done
+        if [ "${still_mounted}" -eq 0 ]; then
+            rm -rf "${WORKDIR}" 2>/dev/null || true
+        fi
     fi
 }
 trap cleanup EXIT
@@ -222,15 +235,31 @@ chmod 700 "${WORKDIR}/root/.ssh" "${WORKDIR}/home/compute/.ssh"
 [ -f "${WORKDIR}/home/compute/.ssh/authorized_keys" ] && chmod 600 "${WORKDIR}/home/compute/.ssh/authorized_keys"
 chown -R 1000:1000 "${WORKDIR}/home/compute"
 
-COMPUTE_AGENT_BIN="${COMPUTE_AGENT_BIN:-./bin/compute-agent}"
-if [ ! -f "${COMPUTE_AGENT_BIN}" ] && command -v go >/dev/null 2>&1; then
-    echo "==> Building compute-agent binary (${COMPUTE_AGENT_BIN})..."
-    CGO_ENABLED=0 GOOS=linux GOARCH="${UBUNTU_ARCH}" go build -ldflags="-s -w" -o "${COMPUTE_AGENT_BIN}" ./cmd/compute-agent 2>/dev/null || true
+resolve_agent_bin() {
+    if [ -n "${COMPUTE_AGENT_BIN:-}" ] && [ -f "${COMPUTE_AGENT_BIN}" ]; then
+        printf '%s\n' "${COMPUTE_AGENT_BIN}"
+        return 0
+    fi
+    for cand in ./bin/compute-agent /usr/local/bin/compute-agent /usr/local/libexec/compute/compute-agent /usr/bin/compute-agent; do
+        if [ -f "${cand}" ]; then
+            printf '%s\n' "${cand}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+RESOLVED_AGENT="$(resolve_agent_bin || true)"
+if [ -z "${RESOLVED_AGENT}" ] && command -v go >/dev/null 2>&1 && [ -f ./cmd/compute-agent/main.go ]; then
+    RESOLVED_AGENT="${COMPUTE_AGENT_BIN:-./bin/compute-agent}"
+    mkdir -p "$(dirname "${RESOLVED_AGENT}")"
+    echo "==> Building compute-agent binary (${RESOLVED_AGENT}, arch=${UBUNTU_ARCH})..."
+    CGO_ENABLED=0 GOOS=linux GOARCH="${UBUNTU_ARCH}" go build -ldflags="-s -w" -o "${RESOLVED_AGENT}" ./cmd/compute-agent
 fi
 
-if [ -f "${COMPUTE_AGENT_BIN}" ]; then
+if [ -n "${RESOLVED_AGENT}" ] && [ -f "${RESOLVED_AGENT}" ]; then
     mkdir -p "${WORKDIR}/usr/local/bin" "${WORKDIR}/etc/systemd/system/multi-user.target.wants"
-    cp "${COMPUTE_AGENT_BIN}" "${WORKDIR}/usr/local/bin/compute-agent"
+    cp "${RESOLVED_AGENT}" "${WORKDIR}/usr/local/bin/compute-agent"
     chmod 0755 "${WORKDIR}/usr/local/bin/compute-agent"
     cat << 'SVCEOF' > "${WORKDIR}/etc/systemd/system/compute-agent.service"
 [Unit]
@@ -239,7 +268,7 @@ After=network.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/compute-agent
+ExecStart=/usr/local/bin/compute-agent -port 1024
 Restart=always
 RestartSec=1
 
@@ -247,6 +276,9 @@ RestartSec=1
 WantedBy=multi-user.target
 SVCEOF
     ln -sf /etc/systemd/system/compute-agent.service "${WORKDIR}/etc/systemd/system/multi-user.target.wants/compute-agent.service"
+elif [ "${ALLOW_MISSING_AGENT}" != "1" ]; then
+    echo "compute-agent binary not found (searched COMPUTE_AGENT_BIN, ./bin/compute-agent, /usr/local/bin/compute-agent); install it or set ALLOW_MISSING_AGENT=1" >&2
+    exit 1
 fi
 
 mkdir -p "${WORKDIR}/etc/profile.d"
@@ -307,10 +339,42 @@ mount -t devpts devpts /dev/pts -o mode=620,ptmxmode=666,gid=5 2>/dev/null || tr
 sysctl -w net.ipv4.ping_group_range="0 2147483647" >/dev/null 2>&1 || echo "0 2147483647" > /proc/sys/net/ipv4/ping_group_range 2>/dev/null || true
 
 ip link set lo up 2>/dev/null || true
-
-# Parse kernel ip= parameters (static or DHCP from main router)
 ip link set eth0 up 2>/dev/null || true
-if grep -q "ip=" /proc/cmdline; then
+
+# Parse compute.* kernel parameters (current CRI boot protocol) and fall back
+# to legacy ip=<cip>::<gw>:<mask>:<hst>:<dev> parameters.
+GUEST_HOST=""
+GUEST_IP=""
+GUEST_GW=""
+GUEST_DNS=""
+if [ -r /proc/cmdline ]; then
+    for arg in $(cat /proc/cmdline); do
+        case "$arg" in
+            compute.hostname=*) GUEST_HOST="${arg#compute.hostname=}" ;;
+            compute.ip=*)       GUEST_IP="${arg#compute.ip=}" ;;
+            compute.gw=*)       GUEST_GW="${arg#compute.gw=}" ;;
+            compute.dns=*)      GUEST_DNS="${arg#compute.dns=}" ;;
+        esac
+    done
+fi
+
+if [ -n "$GUEST_HOST" ]; then
+    hostname "$GUEST_HOST" 2>/dev/null || true
+    echo "$GUEST_HOST" > /etc/hostname
+    printf '127.0.0.1 localhost %s\n' "$GUEST_HOST" > /etc/hosts
+fi
+
+if [ -n "$GUEST_IP" ]; then
+    case "$GUEST_IP" in
+        */*) ;;
+        *)   GUEST_IP="${GUEST_IP}/24" ;;
+    esac
+    ip addr flush dev eth0 2>/dev/null || true
+    ip addr add "$GUEST_IP" dev eth0 2>/dev/null || true
+    if [ -n "$GUEST_GW" ]; then
+        ip route replace default via "$GUEST_GW" dev eth0 2>/dev/null || ip route add default via "$GUEST_GW" dev eth0 2>/dev/null || true
+    fi
+elif grep -q "ip=" /proc/cmdline 2>/dev/null; then
     IP_SPEC=$(grep -o "ip=[^ ]*" /proc/cmdline | head -n1 | cut -d= -f2)
     if [ "$IP_SPEC" = "dhcp" ] || [ "$IP_SPEC" = ":::::eth0:dhcp" ] || echo "$IP_SPEC" | grep -q "dhcp"; then
         udhcpc -i eth0 -n -q 2>/dev/null || dhclient -1 eth0 2>/dev/null || true
@@ -323,9 +387,9 @@ if grep -q "ip=" /proc/cmdline; then
         [ -z "$DEV" ] && DEV="eth0"
 
         if [ -n "$KHST" ]; then
-            hostname "$KHST"
+            hostname "$KHST" 2>/dev/null || true
             echo "$KHST" > /etc/hostname
-            echo "127.0.0.1 localhost $KHST" > /etc/hosts
+            printf '127.0.0.1 localhost %s\n' "$KHST" > /etc/hosts
         fi
 
         if [ -n "$CIP" ] && [ "$CIP" != "dhcp" ]; then
@@ -341,14 +405,20 @@ if grep -q "ip=" /proc/cmdline; then
             ip addr flush dev "$DEV" 2>/dev/null || true
             ip addr add "${CIP}/${PREFIX}" dev "$DEV" 2>/dev/null || true
             if [ -n "$GW" ]; then
-                ip route add default via "$GW" dev "$DEV" 2>/dev/null || true
+                ip route replace default via "$GW" dev "$DEV" 2>/dev/null || ip route add default via "$GW" dev "$DEV" 2>/dev/null || true
             fi
-        else
-            udhcpc -i eth0 -n -q 2>/dev/null || dhclient -1 eth0 2>/dev/null || true
         fi
     fi
-else
-    udhcpc -i eth0 -n -q 2>/dev/null || dhclient -1 eth0 2>/dev/null || true
+fi
+
+if [ -n "$GUEST_DNS" ]; then
+    : > /etc/resolv.conf
+    OLD_IFS="$IFS"
+    IFS=','
+    for ns in $GUEST_DNS; do
+        [ -n "$ns" ] && echo "nameserver $ns" >> /etc/resolv.conf
+    done
+    IFS="$OLD_IFS"
 fi
 
 # Ensure host keys exist
@@ -356,15 +426,15 @@ if [ ! -f /etc/ssh/ssh_host_ed25519_key ]; then
     ssh-keygen -A 2>/dev/null || true
 fi
 
-# Start compute-agent if installed
+# Start SSH daemon
+/usr/sbin/sshd 2>/dev/null || true
+
+# Exec compute-agent as PID 1 so it reaps orphaned children cleanly over vsock.
 if [ -x /usr/local/bin/compute-agent ]; then
-    /usr/local/bin/compute-agent &
+    exec /usr/local/bin/compute-agent -port 1024
 fi
 
-# Start SSH daemon
-/usr/sbin/sshd
-
-# Serial console getty loop
+# Fallback serial console getty loop when compute-agent is absent
 GETTY_BIN="/sbin/getty"
 [ -x "${GETTY_BIN}" ] || GETTY_BIN="/sbin/agetty"
 while true; do
@@ -384,7 +454,10 @@ mkfs.ext4 -F -q -d "${WORKDIR}" -L "rootfs" "${TMP_EXT4}"
 chmod 644 "${TMP_EXT4}"
 mv -f "${TMP_EXT4}" "${EXT4_PATH}"
 
-if [ "$(basename "${EXT4_PATH}")" = "ubuntu-24.04.ext4" ]; then
+if [ "$(basename "${EXT4_PATH}")" = "rootfs.ext4" ]; then
+    ln -sf rootfs.ext4 "${DEST_DIR}/ubuntu-24.04.ext4"
+    ln -sf rootfs.ext4 "${DEST_DIR}/ubuntu-24.ext4"
+elif [ "$(basename "${EXT4_PATH}")" = "ubuntu-24.04.ext4" ]; then
     ln -sf ubuntu-24.04.ext4 "${DEST_DIR}/ubuntu-24.ext4"
 fi
 

@@ -234,6 +234,12 @@ func (j *HostJanitor) Run(ctx context.Context, interval time.Duration) error {
 	}
 }
 
+// SandboxProcessKiller is an optional HostOps extension that verifies process ownership
+// against sandboxID before killing a PID to protect against PID reuse.
+type SandboxProcessKiller interface {
+	KillSandboxProcess(pid int, sandboxID string) error
+}
+
 // Sweep executes a single deterministic garbage-collection pass using active.
 func (j *HostJanitor) Sweep(ctx context.Context, active ActiveSet) SweepReport {
 	if ctx == nil {
@@ -242,10 +248,26 @@ func (j *HostJanitor) Sweep(ctx context.Context, active ActiveSet) SweepReport {
 	report := SweepReport{StartedAt: j.cfg.Now().UTC()}
 	now := report.StartedAt
 
-	j.sweepInterfaces(ctx, active, &report)
-	j.sweepCgroups(ctx, active, &report)
-	j.sweepSandboxes(ctx, active, now, &report)
-	j.sweepStaging(ctx, active, now, &report)
+	// Sweep sandboxes first so orphaned hypervisor PIDs are reaped BEFORE
+	// attempting to remove cgroup directories (which fails with EBUSY while live),
+	// and collect freshly-created sandbox dirs within GracePeriod so their
+	// interfaces/cgroups are not prematurely deleted during startup races.
+	graceProtected := j.sweepSandboxes(ctx, active, now, &report)
+	effectiveActive := active
+	if len(graceProtected) > 0 {
+		merged := make(map[string]struct{}, len(active.SandboxIDs)+len(graceProtected))
+		for id := range active.SandboxIDs {
+			merged[id] = struct{}{}
+		}
+		for id := range graceProtected {
+			merged[id] = struct{}{}
+		}
+		effectiveActive.SandboxIDs = merged
+	}
+
+	j.sweepInterfaces(ctx, effectiveActive, &report)
+	j.sweepCgroups(ctx, effectiveActive, &report)
+	j.sweepStaging(ctx, effectiveActive, now, &report)
 
 	report.CompletedAt = j.cfg.Now().UTC()
 	j.cfg.Logger.Info("host janitor sweep complete",
@@ -315,11 +337,6 @@ func isOrphanManagedInterface(name string, active ActiveSet) bool {
 		vni := strings.TrimPrefix(name, "cmpbr-")
 		return vni != "" && !active.HasVNI(vni)
 	default:
-		for _, p := range managedInterfacePrefixes {
-			if strings.HasPrefix(name, p) {
-				return true
-			}
-		}
 		return false
 	}
 }
@@ -353,23 +370,34 @@ func (j *HostJanitor) sweepCgroups(ctx context.Context, active ActiveSet, report
 	}
 }
 
-func (j *HostJanitor) sweepSandboxes(ctx context.Context, active ActiveSet, now time.Time, report *SweepReport) {
+func (j *HostJanitor) sweepSandboxes(ctx context.Context, active ActiveSet, now time.Time, report *SweepReport) map[string]struct{} {
 	if j.cfg.SandboxesDir == "" {
-		return
+		return nil
 	}
 	dirs, err := j.cfg.Ops.ListSandboxDirs(ctx, j.cfg.SandboxesDir)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			report.Errors = append(report.Errors, fmt.Sprintf("list sandbox dirs: %v", err))
 		}
-		return
+		return nil
 	}
 
+	var graceProtected map[string]struct{}
 	for _, sd := range dirs {
 		if ctx.Err() != nil {
-			return
+			return graceProtected
 		}
 		if sd.ID == "" || active.HasSandbox(sd.ID) {
+			continue
+		}
+
+		// Enforce GracePeriod BEFORE killing any process or removing directories so
+		// freshly-starting sandboxes not yet reflected in ActiveSet are never killed.
+		if now.Sub(sd.ModTime) < j.cfg.GracePeriod {
+			if graceProtected == nil {
+				graceProtected = make(map[string]struct{})
+			}
+			graceProtected[sd.ID] = struct{}{}
 			continue
 		}
 
@@ -378,7 +406,13 @@ func (j *HostJanitor) sweepSandboxes(ctx context.Context, active ActiveSet, now 
 		if handle, err := j.cfg.Ops.ReadHandle(ctx, handlePath); err == nil {
 			if handle.PID > 1 && (handle.SandboxID == "" || handle.SandboxID == sd.ID) {
 				if j.cfg.Ops.IsProcessAlive(handle.PID) {
-					if killErr := j.cfg.Ops.KillProcess(handle.PID); killErr != nil {
+					var killErr error
+					if verifier, ok := j.cfg.Ops.(SandboxProcessKiller); ok {
+						killErr = verifier.KillSandboxProcess(handle.PID, sd.ID)
+					} else {
+						killErr = j.cfg.Ops.KillProcess(handle.PID)
+					}
+					if killErr != nil {
 						report.Errors = append(report.Errors, fmt.Sprintf("kill orphan pid %d (%s): %v", handle.PID, sd.ID, killErr))
 					} else {
 						report.KilledPIDs = append(report.KilledPIDs, handle.PID)
@@ -387,15 +421,13 @@ func (j *HostJanitor) sweepSandboxes(ctx context.Context, active ActiveSet, now 
 			}
 		}
 
-		if now.Sub(sd.ModTime) < j.cfg.GracePeriod {
-			continue
-		}
 		if err := j.cfg.Ops.RemoveDir(ctx, sd.Path); err != nil {
 			report.Errors = append(report.Errors, fmt.Sprintf("remove sandbox dir %s: %v", sd.Path, err))
 			continue
 		}
 		report.DeletedSandboxDirs = append(report.DeletedSandboxDirs, sd.Path)
 	}
+	return graceProtected
 }
 
 func (j *HostJanitor) sweepStaging(ctx context.Context, active ActiveSet, now time.Time, report *SweepReport) {

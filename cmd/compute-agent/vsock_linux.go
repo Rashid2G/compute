@@ -42,7 +42,7 @@ func listenVsock(port uint32) (net.Listener, error) {
 		return nil, fmt.Errorf("bind vsock failed: %w", err)
 	}
 
-	if err := unix.Listen(fd, 32); err != nil {
+	if err := unix.Listen(fd, 128); err != nil {
 		_ = unix.Close(fd)
 		return nil, fmt.Errorf("listen vsock failed: %w", err)
 	}
@@ -66,11 +66,16 @@ func (l *vsockListener) Accept() (net.Conn, error) {
 		acceptErr error
 	)
 	if err := rc.Read(func(fd uintptr) bool {
-		nfd, rsa, acceptErr = unix.Accept4(int(fd), unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC)
-		if acceptErr == unix.EINTR || acceptErr == unix.EAGAIN || acceptErr == unix.EWOULDBLOCK {
-			return false
+		for {
+			nfd, rsa, acceptErr = unix.Accept4(int(fd), unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC)
+			if acceptErr == unix.EINTR {
+				continue
+			}
+			if acceptErr == unix.EAGAIN || acceptErr == unix.EWOULDBLOCK {
+				return false
+			}
+			return true
 		}
-		return true
 	}); err != nil {
 		return nil, err
 	}

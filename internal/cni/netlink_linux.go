@@ -76,6 +76,12 @@ func (defaultNetlinkClient) EnsureBridge(vni uint32, gatewayCIDR string, mtu int
 		return "", fmt.Errorf("cni: bring bridge %s up: %w", brName, err)
 	}
 
+	// Disable IPv6 on compute bridges to prevent link-local/SLAAC leaks.
+	disableIPv6Path := filepath.Join("/proc/sys/net/ipv6/conf", brName, "disable_ipv6")
+	if _, statErr := os.Stat(disableIPv6Path); statErr == nil {
+		_ = os.WriteFile(disableIPv6Path, []byte("1\n"), 0o644)
+	}
+
 	// Enable proxy_arp on the bridge so sandboxes in a shared subnet can reach
 	// remote peers across the WireGuard overlay via host /32 routes.
 	proxyARPPath := filepath.Join("/proc/sys/net/ipv4/conf", brName, "proxy_arp")
@@ -104,6 +110,7 @@ func (defaultNetlinkClient) EnsureTAP(sandboxID, bridgeName string, mtu int) (st
 	}
 
 	tapName := TAPName(sandboxID)
+	created := false
 	link, err := netlink.LinkByName(tapName)
 	if err != nil {
 		var notFound netlink.LinkNotFoundError
@@ -120,11 +127,18 @@ func (defaultNetlinkClient) EnsureTAP(sandboxID, bridgeName string, mtu int) (st
 		if addErr := netlink.LinkAdd(tap); addErr != nil {
 			return "", fmt.Errorf("cni: create TAP %s: %w", tapName, addErr)
 		}
+		created = true
 		link, err = netlink.LinkByName(tapName)
 		if err != nil {
 			return "", fmt.Errorf("cni: lookup created TAP %s: %w", tapName, err)
 		}
 	}
+	cleanup := created
+	defer func() {
+		if cleanup && link != nil {
+			_ = netlink.LinkDel(link)
+		}
+	}()
 
 	if mtu > 0 {
 		if err := netlink.LinkSetMTU(link, mtu); err != nil {
@@ -138,6 +152,7 @@ func (defaultNetlinkClient) EnsureTAP(sandboxID, bridgeName string, mtu int) (st
 		return "", fmt.Errorf("cni: bring TAP %s up: %w", tapName, err)
 	}
 
+	cleanup = false
 	return tapName, nil
 }
 
@@ -258,7 +273,14 @@ func containerHasConfiguredEth0(targetNS netns.NsHandle, wantAddr *netlink.Addr)
 	okCh := make(chan bool, 1)
 	go func() {
 		runtime.LockOSThread()
-		defer runtime.UnlockOSThread()
+		restored := true
+		defer func() {
+			// Only unlock the OS thread if we successfully restored the host netns;
+			// otherwise leave it locked so the Go runtime discards the poisoned thread.
+			if restored {
+				runtime.UnlockOSThread()
+			}
+		}()
 
 		origNS, err := netns.Get()
 		if err != nil {
@@ -266,7 +288,9 @@ func containerHasConfiguredEth0(targetNS netns.NsHandle, wantAddr *netlink.Addr)
 			return
 		}
 		defer func() {
-			_ = netns.Set(origNS)
+			if setErr := netns.Set(origNS); setErr != nil {
+				restored = false
+			}
 			_ = origNS.Close()
 		}()
 
@@ -300,7 +324,12 @@ func configureContainerNetns(targetNS netns.NsHandle, tmpPeer string, addr *netl
 	errCh := make(chan error, 1)
 	go func() {
 		runtime.LockOSThread()
-		defer runtime.UnlockOSThread()
+		restored := true
+		defer func() {
+			if restored {
+				runtime.UnlockOSThread()
+			}
+		}()
 
 		origNS, err := netns.Get()
 		if err != nil {
@@ -308,7 +337,9 @@ func configureContainerNetns(targetNS netns.NsHandle, tmpPeer string, addr *netl
 			return
 		}
 		defer func() {
-			_ = netns.Set(origNS)
+			if setErr := netns.Set(origNS); setErr != nil {
+				restored = false
+			}
 			_ = origNS.Close()
 		}()
 

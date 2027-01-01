@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -17,6 +18,162 @@ import (
 	"github.com/Rashid2G/compute/pkg/api"
 	"github.com/Rashid2G/compute/pkg/model"
 )
+
+const maxExecOutputBytes = 4 << 20 // 4 MiB cap per stream (stdout/stderr)
+
+func validateMountPath(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || !strings.HasPrefix(trimmed, "/") {
+		return fmt.Errorf("mount_path %q must be an absolute path", raw)
+	}
+	if strings.Contains(trimmed, "..") || strings.ContainsRune(trimmed, '\x00') {
+		return fmt.Errorf("mount_path %q contains disallowed path segments", raw)
+	}
+	if path.Clean(trimmed) == "/" {
+		return fmt.Errorf("mount_path cannot be root /")
+	}
+	return nil
+}
+
+// validateResourceRequirements rejects negative resources and Requests > Limits.
+func validateResourceRequirements(res model.ResourceRequirements, traceID string) error {
+	if res.Requests.HasNegative() || res.Limits.HasNegative() {
+		return api.NewAPIError(api.ErrCodeBadRequest, "resource requests and limits must be non-negative", traceID)
+	}
+	checkPair := func(name string, req, lim int64) error {
+		if lim > 0 && req > lim {
+			return api.NewAPIError(api.ErrCodeBadRequest, fmt.Sprintf("resource request %s (%d) exceeds limit (%d)", name, req, lim), traceID)
+		}
+		return nil
+	}
+	if err := checkPair("milli_vcpu", res.Requests.MilliVCPU, res.Limits.MilliVCPU); err != nil {
+		return err
+	}
+	if err := checkPair("memory_mb", res.Requests.MemoryMB, res.Limits.MemoryMB); err != nil {
+		return err
+	}
+	if err := checkPair("disk_mb", res.Requests.DiskMB, res.Limits.DiskMB); err != nil {
+		return err
+	}
+	if err := checkPair("gpus", res.Requests.GPUs, res.Limits.GPUs); err != nil {
+		return err
+	}
+	return nil
+}
+
+// validateSandboxSpec validates resource bounds, cross-tenant Volume/Network/Artifact
+// references (IDOR prevention), RWO volume exclusion, and non-admin placement restrictions.
+func (d *Deps) validateSandboxSpec(ctx context.Context, p *Principal, spec *model.SandboxSpec, excludeSandboxID, traceID string) error {
+	if p == nil {
+		return api.NewAPIError(api.ErrCodeUnauthenticated, "authentication required", traceID)
+	}
+	if err := validateResourceRequirements(spec.Resources, traceID); err != nil {
+		return err
+	}
+	if !p.IsAdmin() {
+		if strings.TrimSpace(spec.Placement.NodeID) != "" {
+			return api.NewAPIError(api.ErrCodePermissionDenied, "admin role required to pin placement.node_id", traceID)
+		}
+		if len(spec.Placement.Tolerations) > 0 {
+			return api.NewAPIError(api.ErrCodePermissionDenied, "admin role required to specify placement.tolerations", traceID)
+		}
+	}
+
+	// Validate cross-tenant Network references.
+	for _, nref := range spec.Networks {
+		netID := strings.TrimSpace(nref.NetworkID)
+		if netID == "" {
+			return api.NewAPIError(api.ErrCodeBadRequest, "spec.networks[].network_id is required", traceID)
+		}
+		var nw model.Network
+		if err := d.Store.Get(ctx, model.KindNetwork, netID, &nw); err != nil {
+			return err
+		}
+		if !p.IsAdmin() && nw.TenantID != p.TenantID {
+			return api.NewAPIError(api.ErrCodePermissionDenied, "access denied for network "+netID, traceID)
+		}
+	}
+
+	// Validate cross-tenant Volume references, mount paths, and RWO exclusion.
+	if len(spec.Volumes) > 0 {
+		allSandboxes, _, err := store.ListTyped[model.Sandbox](ctx, d.Store, model.KindSandbox, store.ListFilter{})
+		if err != nil {
+			return err
+		}
+		allAtts, _, err := store.ListTyped[model.VolumeAttachment](ctx, d.Store, model.KindVolumeAttachment, store.ListFilter{})
+		if err != nil {
+			return err
+		}
+		seenVols := make(map[string]struct{}, len(spec.Volumes))
+		for _, vref := range spec.Volumes {
+			volID := strings.TrimSpace(vref.VolumeID)
+			if volID == "" {
+				return api.NewAPIError(api.ErrCodeBadRequest, "spec.volumes[].volume_id is required", traceID)
+			}
+			if _, dup := seenVols[volID]; dup {
+				return api.NewAPIError(api.ErrCodeBadRequest, "duplicate volume_id "+volID+" in spec.volumes", traceID)
+			}
+			seenVols[volID] = struct{}{}
+			if err := validateMountPath(vref.MountPath); err != nil {
+				return api.NewAPIError(api.ErrCodeBadRequest, err.Error(), traceID)
+			}
+			var vol model.Volume
+			if err := d.Store.Get(ctx, model.KindVolume, volID, &vol); err != nil {
+				return err
+			}
+			if !p.IsAdmin() && vol.TenantID != p.TenantID {
+				return api.NewAPIError(api.ErrCodePermissionDenied, "access denied for volume "+volID, traceID)
+			}
+			if err := checkVolumeRWOConflict(volID, vref.ReadOnly, excludeSandboxID, allSandboxes, allAtts, traceID); err != nil {
+				return err
+			}
+		}
+	}
+
+	// Validate ImageRef format (block CLI flag injection like "--privileged") and
+	// private Artifact references (when referencing an artifact ID).
+	imgRef := strings.TrimSpace(spec.ImageRef)
+	if imgRef != "" {
+		if strings.HasPrefix(imgRef, "-") || strings.ContainsAny(imgRef, " \t\r\n\x00") {
+			return api.NewAPIError(api.ErrCodeBadRequest, "invalid image_ref: must not start with '-' or contain whitespace", traceID)
+		}
+		var art model.Artifact
+		if err := d.Store.Get(ctx, model.KindArtifact, imgRef, &art); err == nil {
+			if !p.IsAdmin() && art.Spec.Visibility != "public" && art.TenantID != p.TenantID {
+				return api.NewAPIError(api.ErrCodePermissionDenied, "access denied for private artifact "+imgRef, traceID)
+			}
+		}
+	}
+
+	return nil
+}
+
+func checkVolumeRWOConflict(volID string, wantReadOnly bool, excludeSandboxID string, sandboxes []model.Sandbox, atts []model.VolumeAttachment, traceID string) error {
+	for i := range sandboxes {
+		s := &sandboxes[i]
+		if s.IsDeleting() || s.ID == excludeSandboxID {
+			continue
+		}
+		for _, v := range s.Spec.Volumes {
+			if v.VolumeID != volID {
+				continue
+			}
+			if !wantReadOnly || !v.ReadOnly {
+				return api.NewAPIError(api.ErrCodeConflict, fmt.Sprintf("volume %s is already mounted by sandbox %s (RWO conflict)", volID, s.ID), traceID)
+			}
+		}
+	}
+	for i := range atts {
+		a := &atts[i]
+		if a.IsDeleting() || a.Spec.VolumeID != volID || a.Spec.SandboxID == excludeSandboxID {
+			continue
+		}
+		if !wantReadOnly || !a.Spec.ReadOnly {
+			return api.NewAPIError(api.ErrCodeConflict, fmt.Sprintf("volume %s is already attached to sandbox %s (RWO conflict)", volID, a.Spec.SandboxID), traceID)
+		}
+	}
+	return nil
+}
 
 // ListSandboxes handles GET /api/v1/sandboxes.
 func (d *Deps) ListSandboxes(w http.ResponseWriter, r *http.Request) {
@@ -45,8 +202,16 @@ func (d *Deps) CreateSandbox(w http.ResponseWriter, r *http.Request) {
 	if req.Spec.DesiredState == "" {
 		req.Spec.DesiredState = model.DesiredStateRunning
 	}
+	if err := d.validateSandboxSpec(r.Context(), p, &req.Spec, "", TraceID(r)); err != nil {
+		WriteError(w, r, err)
+		return
+	}
+
+	unlock := d.lockTenantQuota(p.TenantID)
+	defer unlock()
+
 	if d.Quotas != nil {
-		if err := d.Quotas.CheckSandboxQuota(r.Context(), p.TenantID, req.Spec.Resources.Requests, TraceID(r)); err != nil {
+		if err := d.Quotas.CheckSandboxQuota(r.Context(), p.TenantID, effectiveResourceVector(req.Spec.Resources), TraceID(r)); err != nil {
 			WriteError(w, r, err)
 			return
 		}
@@ -96,15 +261,31 @@ func (d *Deps) BulkCreateSandboxes(w http.ResponseWriter, r *http.Request) {
 	if req.Spec.DesiredState == "" {
 		req.Spec.DesiredState = model.DesiredStateRunning
 	}
+	if err := d.validateSandboxSpec(r.Context(), p, &req.Spec, "", TraceID(r)); err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	if len(req.Spec.Volumes) > 0 && req.Count > 1 {
+		for _, v := range req.Spec.Volumes {
+			if !v.ReadOnly {
+				WriteJSON(w, http.StatusConflict, api.NewAPIError(api.ErrCodeConflict, "cannot attach read-write volume "+v.VolumeID+" to multiple sandboxes in bulk create", TraceID(r)))
+				return
+			}
+		}
+	}
+
+	unlock := d.lockTenantQuota(p.TenantID)
+	defer unlock()
 
 	resp := api.BulkCreateSandboxesResponse{
 		Created: make([]model.Sandbox, 0, req.Count),
 	}
 	traceID := TraceID(r)
+	effReq := effectiveResourceVector(req.Spec.Resources)
 	for i := 1; i <= req.Count; i++ {
 		name := fmt.Sprintf("%s-%d", prefix, i)
 		if d.Quotas != nil {
-			if err := d.Quotas.CheckSandboxQuota(r.Context(), p.TenantID, req.Spec.Resources.Requests, traceID); err != nil {
+			if err := d.Quotas.CheckSandboxQuota(r.Context(), p.TenantID, effReq, traceID); err != nil {
 				resp.Errors = append(resp.Errors, api.BulkItemError{Name: name, Error: err.Error()})
 				continue
 			}
@@ -184,7 +365,7 @@ func (d *Deps) BulkSandboxAction(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if !p.IsAdmin() && (sbx.TenantID == "" || p.TenantID != sbx.TenantID) {
-			resp.Errors = append(resp.Errors, api.BulkItemError{ID: id, Name: sbx.Name, Error: "access denied for tenant"})
+			resp.Errors = append(resp.Errors, api.BulkItemError{ID: id, Error: "access denied for tenant"})
 			continue
 		}
 
@@ -222,6 +403,10 @@ func (d *Deps) BulkSandboxAction(w http.ResponseWriter, r *http.Request) {
 				return spec, nil
 			})
 		case "hibernate":
+			if err := d.checkHibernateSupported(ctx, &sbx); err != nil {
+				opErr = err
+				break
+			}
 			newRV, err := d.Store.UpdateMeta(ctx, model.KindSandbox, id, sbx.ResourceVersion, func(m *model.ObjectMeta) error {
 				if m.Annotations == nil {
 					m.Annotations = make(map[string]string)
@@ -279,6 +464,7 @@ func (d *Deps) GetSandbox(w http.ResponseWriter, r *http.Request) {
 
 // UpdateSandbox handles PATCH /api/v1/sandboxes/{id}.
 func (d *Deps) UpdateSandbox(w http.ResponseWriter, r *http.Request) {
+	p := d.PrincipalFrom(r)
 	id := r.PathValue("id")
 	var req api.UpdateSandboxRequest
 	if !DecodeJSON(w, r, &req) {
@@ -292,6 +478,22 @@ func (d *Deps) UpdateSandbox(w http.ResponseWriter, r *http.Request) {
 	if !d.RequireTenantAccess(w, r, sbx.TenantID) {
 		return
 	}
+
+	if req.Spec != nil {
+		if err := d.validateSandboxSpec(r.Context(), p, req.Spec, id, TraceID(r)); err != nil {
+			WriteError(w, r, err)
+			return
+		}
+		unlock := d.lockTenantQuota(sbx.TenantID)
+		defer unlock()
+		if d.Quotas != nil {
+			if err := d.Quotas.CheckSandboxUpdateQuota(r.Context(), sbx.TenantID, id, effectiveResourceVector(req.Spec.Resources), TraceID(r)); err != nil {
+				WriteError(w, r, err)
+				return
+			}
+		}
+	}
+
 	rv := sbx.ResourceVersion
 	if req.ResourceVersion != nil {
 		rv = *req.ResourceVersion
@@ -456,6 +658,23 @@ func (d *Deps) ResumeSandbox(w http.ResponseWriter, r *http.Request) {
 	d.StartSandbox(w, r)
 }
 
+func (d *Deps) checkHibernateSupported(ctx context.Context, sbx *model.Sandbox) error {
+	if sbx.Spec.Runtime == model.RuntimePodman {
+		return fmt.Errorf("runtime podman does not support hibernate")
+	}
+	if sbx.Binding != nil && sbx.Binding.NodeID != "" {
+		var node model.Node
+		if err := d.Store.Get(ctx, model.KindNode, sbx.Binding.NodeID, &node); err == nil {
+			for _, rc := range node.Status.Runtimes {
+				if rc.Name == sbx.Spec.Runtime && !rc.SupportsHibernate {
+					return fmt.Errorf("runtime %s does not support hibernate", sbx.Spec.Runtime)
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // HibernateSandbox handles POST /api/v1/sandboxes/{id}/hibernate.
 func (d *Deps) HibernateSandbox(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
@@ -467,20 +686,9 @@ func (d *Deps) HibernateSandbox(w http.ResponseWriter, r *http.Request) {
 	if !d.RequireTenantAccess(w, r, sbx.TenantID) {
 		return
 	}
-	if sbx.Spec.Runtime == model.RuntimePodman {
-		WriteJSON(w, http.StatusBadRequest, api.NewAPIError(api.ErrCodeBadRequest, "runtime podman does not support hibernate", TraceID(r)))
+	if err := d.checkHibernateSupported(r.Context(), &sbx); err != nil {
+		WriteJSON(w, http.StatusBadRequest, api.NewAPIError(api.ErrCodeBadRequest, err.Error(), TraceID(r)))
 		return
-	}
-	if sbx.Binding != nil && sbx.Binding.NodeID != "" {
-		var node model.Node
-		if err := d.Store.Get(r.Context(), model.KindNode, sbx.Binding.NodeID, &node); err == nil {
-			for _, rc := range node.Status.Runtimes {
-				if rc.Name == sbx.Spec.Runtime && !rc.SupportsHibernate {
-					WriteJSON(w, http.StatusBadRequest, api.NewAPIError(api.ErrCodeBadRequest, fmt.Sprintf("runtime %s does not support hibernate", sbx.Spec.Runtime), TraceID(r)))
-					return
-				}
-			}
-		}
 	}
 	rv := sbx.ResourceVersion
 	newRV, err := d.Store.UpdateMeta(r.Context(), model.KindSandbox, id, rv, func(m *model.ObjectMeta) error {
@@ -539,12 +747,22 @@ func (d *Deps) ExecSandbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if req.Rows < 0 || req.Rows > 1000 || req.Cols < 0 || req.Cols > 1000 {
+		WriteJSON(w, http.StatusBadRequest, api.NewAPIError(api.ErrCodeBadRequest, "rows and cols must be between 0 and 1000", TraceID(r)))
+		return
+	}
+
 	timeout := 60 * time.Second
 	if req.TimeoutSec > 0 {
+		if req.TimeoutSec > 3600 {
+			req.TimeoutSec = 3600
+		}
 		timeout = time.Duration(req.TimeoutSec) * time.Second
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
+
+	d.RecordAudit(r, "sandbox.exec", model.KindSandbox, id, "ok", map[string]any{"command": req.Command[0]})
 
 	start := time.Now()
 	stream, err := d.Hub.OpenExec(ctx, sbx.Binding.NodeID, nodelink.StreamHeader{
@@ -564,6 +782,12 @@ func (d *Deps) ExecSandbox(w http.ResponseWriter, r *http.Request) {
 	}
 	defer stream.Close()
 
+	// Ensure stream unblocks immediately if ctx times out or client disconnects.
+	stopClose := context.AfterFunc(ctx, func() {
+		_ = stream.Close()
+	})
+	defer stopClose()
+
 	if len(req.Stdin) > 0 {
 		if err := nodelink.WriteFrame(stream, nodelink.FrameStdin, req.Stdin); err != nil {
 			WriteError(w, r, err)
@@ -577,11 +801,11 @@ func (d *Deps) ExecSandbox(w http.ResponseWriter, r *http.Request) {
 	for {
 		typ, payload, err := nodelink.ReadFrame(stream)
 		if err != nil {
-			if err == io.EOF {
-				break
-			}
 			if ctx.Err() == context.DeadlineExceeded {
 				resp.TimedOut = true
+				break
+			}
+			if err == io.EOF {
 				break
 			}
 			WriteJSON(w, http.StatusBadGateway, api.NewAPIError(api.ErrCodeServiceUnavailable, err.Error(), TraceID(r)))
@@ -589,9 +813,19 @@ func (d *Deps) ExecSandbox(w http.ResponseWriter, r *http.Request) {
 		}
 		switch typ {
 		case nodelink.FrameStdout:
-			resp.Stdout = append(resp.Stdout, payload...)
+			if rem := maxExecOutputBytes - len(resp.Stdout); rem > 0 {
+				if len(payload) > rem {
+					payload = payload[:rem]
+				}
+				resp.Stdout = append(resp.Stdout, payload...)
+			}
 		case nodelink.FrameStderr:
-			resp.Stderr = append(resp.Stderr, payload...)
+			if rem := maxExecOutputBytes - len(resp.Stderr); rem > 0 {
+				if len(payload) > rem {
+					payload = payload[:rem]
+				}
+				resp.Stderr = append(resp.Stderr, payload...)
+			}
 		case nodelink.FrameExit:
 			if code, decErr := nodelink.DecodeExitPayload(payload); decErr == nil {
 				resp.ExitCode = int(code)
@@ -631,12 +865,14 @@ func (d *Deps) ConsoleSandbox(w http.ResponseWriter, r *http.Request) {
 
 	rows, _ := strconv.Atoi(r.URL.Query().Get("rows"))
 	cols, _ := strconv.Atoi(r.URL.Query().Get("cols"))
-	if rows <= 0 {
+	if rows <= 0 || rows > 1000 {
 		rows = 24
 	}
-	if cols <= 0 {
+	if cols <= 0 || cols > 1000 {
 		cols = 80
 	}
+
+	d.RecordAudit(r, "sandbox.console", model.KindSandbox, id, "ok", nil)
 
 	stream, err := d.Hub.OpenConsole(r.Context(), sbx.Binding.NodeID, nodelink.StreamHeader{
 		Type:      nodelink.StreamConsole,
@@ -652,9 +888,11 @@ func (d *Deps) ConsoleSandbox(w http.ResponseWriter, r *http.Request) {
 	}
 	defer stream.Close()
 
-	ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		InsecureSkipVerify: true,
-	})
+	var acceptOpts *websocket.AcceptOptions
+	if patterns := d.wsOriginPatterns(); len(patterns) > 0 {
+		acceptOpts = &websocket.AcceptOptions{OriginPatterns: patterns}
+	}
+	ws, err := websocket.Accept(w, r, acceptOpts)
 	if err != nil {
 		return
 	}
@@ -662,6 +900,13 @@ func (d *Deps) ConsoleSandbox(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
+
+	// Close the yamux stream as soon as the WebSocket or HTTP request ends so
+	// ReadFrame unblocks promptly without leaking goroutines or remote PTYs.
+	stopClose := context.AfterFunc(ctx, func() {
+		_ = stream.Close()
+	})
+	defer stopClose()
 
 	// WebSocket -> nodelink console stream
 	go func() {
@@ -673,7 +918,7 @@ func (d *Deps) ConsoleSandbox(w http.ResponseWriter, r *http.Request) {
 			}
 			if msgType == websocket.MessageText {
 				var resize api.ConsoleResizeMessage
-				if err := json.Unmarshal(data, &resize); err == nil && resize.Rows > 0 && resize.Cols > 0 {
+				if err := json.Unmarshal(data, &resize); err == nil && resize.Rows > 0 && resize.Rows <= 1000 && resize.Cols > 0 && resize.Cols <= 1000 {
 					if err := nodelink.WriteResizeFrame(stream, uint16(resize.Rows), uint16(resize.Cols)); err != nil {
 						return
 					}

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -105,5 +106,74 @@ func TestRepoDaemonJSONValidates(t *testing.T) {
 	}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("Validate(config/daemon.json): %v", err)
+	}
+}
+
+func TestConfigDerivedPathsAndValidation(t *testing.T) {
+	tmp := t.TempDir()
+
+	// 1. JSON setting only data_dir must update all derived paths.
+	cfgPath := filepath.Join(tmp, "only-datadir.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"data_dir": "/var/lib/custom"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadControlPlaneConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadControlPlaneConfig: %v", err)
+	}
+	if cfg.DBPath != "/var/lib/custom/compute.db" ||
+		cfg.ArtifactsDir != "/var/lib/custom/artifacts" ||
+		cfg.Node.StateDir != "/var/lib/custom/node" ||
+		cfg.Node.PodmanStorageDir != "/var/lib/custom/node/podman" {
+		t.Fatalf("derived paths did not follow JSON data_dir: db=%q art=%q state=%q podman=%q",
+			cfg.DBPath, cfg.ArtifactsDir, cfg.Node.StateDir, cfg.Node.PodmanStorageDir)
+	}
+
+	// 2. COMPUTE_DATA_DIR must NOT clobber explicit db_path set in JSON.
+	cfgExplicit := filepath.Join(tmp, "explicit-db.json")
+	if err := os.WriteFile(cfgExplicit, []byte(`{"data_dir": "/var/lib/file", "db_path": "/mnt/fast/compute.db"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("COMPUTE_DATA_DIR", "/var/lib/envdata")
+	cfg2, err := LoadControlPlaneConfig(cfgExplicit)
+	if err != nil {
+		t.Fatalf("LoadControlPlaneConfig(explicit): %v", err)
+	}
+	if cfg2.DBPath != "/mnt/fast/compute.db" {
+		t.Fatalf("COMPUTE_DATA_DIR clobbered explicit JSON db_path: got %q", cfg2.DBPath)
+	}
+	if cfg2.ArtifactsDir != "/var/lib/envdata/artifacts" {
+		t.Fatalf("non-explicit artifacts_dir did not follow COMPUTE_DATA_DIR: got %q", cfg2.ArtifactsDir)
+	}
+
+	// 3. LoadNodeConfig with COMPUTE_STATE_DIR derives PodmanStorageDir.
+	t.Setenv("COMPUTE_STATE_DIR", "/var/lib/worker-node")
+	ncfg, err := LoadNodeConfig("")
+	if err != nil {
+		t.Fatalf("LoadNodeConfig: %v", err)
+	}
+	if ncfg.PodmanStorageDir != "/var/lib/worker-node/podman" {
+		t.Fatalf("PodmanStorageDir = %q, want /var/lib/worker-node/podman", ncfg.PodmanStorageDir)
+	}
+
+	// 4. Validate rejects negative/NaN/Inf rate limits and negative min_free_disk_mb.
+	bad := DefaultControlPlaneConfig()
+	bad.RateLimitRPS = -1
+	if err := bad.Validate(); err == nil {
+		t.Fatal("expected Validate error for negative rate_limit_rps")
+	}
+	bad.RateLimitRPS = math.NaN()
+	if err := bad.Validate(); err == nil {
+		t.Fatal("expected Validate error for NaN rate_limit_rps")
+	}
+	bad.RateLimitRPS = 10
+	bad.RateLimitBurst = -5
+	if err := bad.Validate(); err == nil {
+		t.Fatal("expected Validate error for negative rate_limit_burst")
+	}
+	bad.RateLimitBurst = 10
+	bad.Node.MinFreeDiskMB = -1
+	if err := bad.Validate(); err == nil {
+		t.Fatal("expected Validate error for negative min_free_disk_mb")
 	}
 }

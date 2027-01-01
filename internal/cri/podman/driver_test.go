@@ -101,8 +101,8 @@ func TestBuildCreateArgs(t *testing.T) {
 		if !strings.Contains(joined, DefaultImageRef) {
 			t.Errorf("expected default image %q in %v", DefaultImageRef, args)
 		}
-		if !strings.Contains(joined, "--entrypoint  "+DefaultImageRef+" /bin/sleep infinity") {
-			t.Errorf("expected default sleep infinity command in %q", joined)
+		if !strings.Contains(joined, "--entrypoint  -- "+DefaultImageRef+" /bin/sleep infinity") {
+			t.Errorf("expected default sleep infinity command with -- separator in %q", joined)
 		}
 	})
 

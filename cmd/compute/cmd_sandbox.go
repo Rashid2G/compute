@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -12,21 +13,27 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/Rashid2G/compute/pkg/api"
+	"github.com/Rashid2G/compute/pkg/client"
 	"github.com/Rashid2G/compute/pkg/model"
 )
 
 func (a *app) cmdSandbox(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return errUsage("usage: compute sandbox <list|create|get|start|stop|pause|resume|hibernate|delete|exec|console|ssh|watch>")
+		return errUsage("usage: compute sandbox <list|create|get|update|start|stop|pause|resume|hibernate|delete|exec|console|ssh|watch>")
 	}
 	sub, rest := args[0], args[1:]
 	switch sub {
+	case "-h", "--help", "help":
+		fmt.Fprintln(a.stdout, "usage: compute sandbox <list|create|get|update|start|stop|pause|resume|hibernate|delete|exec|console|ssh|watch>")
+		return flag.ErrHelp
 	case "list", "ls":
 		return a.cmdSandboxList(ctx, rest)
 	case "create":
 		return a.cmdSandboxCreate(ctx, rest)
 	case "get", "inspect":
 		return a.cmdSandboxGet(ctx, rest)
+	case "update":
+		return a.cmdSandboxUpdate(ctx, rest)
 	case "start":
 		return a.cmdSandboxAction(ctx, "start", rest)
 	case "stop":
@@ -281,6 +288,87 @@ func (a *app) cmdSandboxAction(ctx context.Context, action string, args []string
 	return nil
 }
 
+func (a *app) cmdSandboxUpdate(ctx context.Context, args []string) error {
+	id, rest, err := requireArg(args, "sandbox-id")
+	if err != nil {
+		return err
+	}
+	fs := a.newFlagSet("sandbox update")
+	name := fs.String("name", "", "New sandbox name")
+	desiredState := fs.String("desired-state", "", "Desired state (Running|Stopped|Paused|Hibernated)")
+	milliVCPU := fs.Int64("milli-vcpu", 0, "CPU request/limit in milli-vCPU")
+	memoryMB := fs.Int64("memory-mb", 0, "Memory request/limit in MB")
+	diskMB := fs.Int64("disk-mb", 0, "Disk request/limit in MB")
+	var labels stringSliceFlag
+	fs.Var(&labels, "label", "Label key=value (repeatable)")
+	if err := fs.Parse(rest); err != nil {
+		return err
+	}
+	lm, err := parseKeyValuePairs(labels)
+	if err != nil {
+		return err
+	}
+	c, err := a.ensureClient()
+	if err != nil {
+		return err
+	}
+	existing, err := c.GetSandbox(ctx, id)
+	if err != nil {
+		return err
+	}
+	rv := existing.ResourceVersion
+	req := api.UpdateSandboxRequest{
+		ResourceVersion: &rv,
+	}
+	if strings.TrimSpace(*name) != "" {
+		n := strings.TrimSpace(*name)
+		req.Name = &n
+	}
+	if len(lm) > 0 {
+		merged := make(map[string]string, len(existing.Labels)+len(lm))
+		for k, v := range existing.Labels {
+			merged[k] = v
+		}
+		for k, v := range lm {
+			merged[k] = v
+		}
+		req.Labels = merged
+	}
+	specChanged := false
+	spec := existing.Spec
+	if strings.TrimSpace(*desiredState) != "" {
+		spec.DesiredState = model.DesiredState(strings.TrimSpace(*desiredState))
+		specChanged = true
+	}
+	if *milliVCPU > 0 {
+		spec.Resources.Requests.MilliVCPU = *milliVCPU
+		spec.Resources.Limits.MilliVCPU = *milliVCPU
+		specChanged = true
+	}
+	if *memoryMB > 0 {
+		spec.Resources.Requests.MemoryMB = *memoryMB
+		spec.Resources.Limits.MemoryMB = *memoryMB
+		specChanged = true
+	}
+	if *diskMB > 0 {
+		spec.Resources.Requests.DiskMB = *diskMB
+		spec.Resources.Limits.DiskMB = *diskMB
+		specChanged = true
+	}
+	if specChanged {
+		req.Spec = &spec
+	}
+	updated, err := c.UpdateSandbox(ctx, id, req)
+	if err != nil {
+		return err
+	}
+	if a.jsonOut {
+		return a.printJSON(updated)
+	}
+	fmt.Fprintf(a.stdout, "updated %s (%s)\n", updated.ID, updated.Name)
+	return nil
+}
+
 func (a *app) cmdSandboxExec(ctx context.Context, args []string) error {
 	fs := a.newFlagSet("sandbox exec")
 	user := fs.String("user", "", "User to run command as")
@@ -288,17 +376,39 @@ func (a *app) cmdSandboxExec(ctx context.Context, args []string) error {
 	timeoutSec := fs.Int("timeout", 0, "Command timeout in seconds")
 	var envPairs stringSliceFlag
 	fs.Var(&envPairs, "env", "Environment variable KEY=VALUE (repeatable)")
-	if err := fs.Parse(args); err != nil {
-		return err
+
+	// Split on "--" first so flags may appear either before or after <sandbox-id>.
+	beforeDash := args
+	var afterDash []string
+	for i, arg := range args {
+		if arg == "--" {
+			beforeDash = args[:i]
+			afterDash = args[i+1:]
+			break
+		}
 	}
-	rest := fs.Args()
-	id, cmdArgs, err := requireArg(rest, "sandbox-id")
-	if err != nil {
-		return err
+
+	var id string
+	var cmdArgs []string
+	if len(beforeDash) > 0 && !strings.HasPrefix(beforeDash[0], "-") {
+		id = beforeDash[0]
+		if err := fs.Parse(beforeDash[1:]); err != nil {
+			return err
+		}
+		cmdArgs = append(fs.Args(), afterDash...)
+	} else {
+		if err := fs.Parse(beforeDash); err != nil {
+			return err
+		}
+		rest := fs.Args()
+		var err error
+		id, cmdArgs, err = requireArg(rest, "sandbox-id")
+		if err != nil {
+			return err
+		}
+		cmdArgs = append(cmdArgs, afterDash...)
 	}
-	if len(cmdArgs) > 0 && cmdArgs[0] == "--" {
-		cmdArgs = cmdArgs[1:]
-	}
+
 	if len(cmdArgs) == 0 {
 		return errUsage("missing command to execute")
 	}
@@ -329,6 +439,9 @@ func (a *app) cmdSandboxExec(ctx context.Context, args []string) error {
 	if len(resp.Stderr) > 0 {
 		_, _ = a.stderr.Write(resp.Stderr)
 	}
+	if resp.TimedOut {
+		return fmt.Errorf("remote command timed out")
+	}
 	if resp.ExitCode != 0 {
 		return fmt.Errorf("remote command exited with code %d", resp.ExitCode)
 	}
@@ -336,21 +449,61 @@ func (a *app) cmdSandboxExec(ctx context.Context, args []string) error {
 }
 
 func (a *app) cmdSandboxConsole(ctx context.Context, args []string) error {
-	id, rest, err := requireArg(args, "sandbox-id")
-	if err != nil {
-		return err
-	}
 	fs := a.newFlagSet("sandbox console")
-	rows := fs.Int("rows", 24, "Terminal rows")
-	cols := fs.Int("cols", 80, "Terminal columns")
-	if err := fs.Parse(rest); err != nil {
+	rows := fs.Int("rows", 0, "Terminal rows (default: auto-detect or 24)")
+	cols := fs.Int("cols", 0, "Terminal columns (default: auto-detect or 80)")
+	user := fs.String("user", "", "Guest user to start shell as")
+
+	var id string
+	parseArgs := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		id = args[0]
+		parseArgs = args[1:]
+	}
+	if err := fs.Parse(parseArgs); err != nil {
 		return err
 	}
+	if id == "" {
+		var err error
+		id, _, err = requireArg(fs.Args(), "sandbox-id")
+		if err != nil {
+			return err
+		}
+	}
+
+	initRows, initCols := *rows, *cols
+	var stdinFD int
+	var hasFD bool
+	if f, ok := a.stdin.(*os.File); ok {
+		stdinFD = int(f.Fd())
+		hasFD = true
+		if initRows <= 0 || initCols <= 0 {
+			if tr, tc, ok := getTerminalSize(stdinFD); ok {
+				if initRows <= 0 {
+					initRows = tr
+				}
+				if initCols <= 0 {
+					initCols = tc
+				}
+			}
+		}
+	}
+	if initRows <= 0 {
+		initRows = 24
+	}
+	if initCols <= 0 {
+		initCols = 80
+	}
+
 	c, err := a.ensureClient()
 	if err != nil {
 		return err
 	}
-	sess, err := c.OpenConsole(ctx, id, *rows, *cols)
+	sess, err := c.OpenConsoleWithOptions(ctx, id, client.ConsoleOptions{
+		Rows: initRows,
+		Cols: initCols,
+		User: *user,
+	})
 	if err != nil {
 		return err
 	}
@@ -358,6 +511,16 @@ func (a *app) cmdSandboxConsole(ctx context.Context, args []string) error {
 
 	cctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+
+	if hasFD {
+		restore, isTTY := makeRawTerminal(stdinFD)
+		if isTTY {
+			defer restore()
+			watchTerminalResize(cctx, stdinFD, func(r, c int) {
+				_ = sess.Resize(cctx, r, c)
+			})
+		}
+	}
 
 	// Forward stdin to console WebSocket.
 	go func() {

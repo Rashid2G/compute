@@ -57,6 +57,9 @@ func (c *Controller) Run(ctx context.Context) error {
 
 	rv, err := c.resync(ctx)
 	if err != nil {
+		if reconcile.IsContextDone(ctx, err) {
+			return nil
+		}
 		return err
 	}
 
@@ -70,6 +73,10 @@ func (c *Controller) Run(ctx context.Context) error {
 	})
 	g.Go(func() error {
 		return reconcile.WatchKind(gctx, c.deps, model.KindNode, rv, func(ev model.WatchEvent) {
+			// Only prune CachedNodes when a Node is actually deleted (avoid O(Nodes*Artifacts) churn on heartbeats).
+			if ev.Type != model.WatchEventDeleted {
+				return
+			}
 			arts, _, err := store.ListTyped[model.Artifact](gctx, c.deps.Store, model.KindArtifact, store.ListFilter{})
 			if err != nil {
 				return
@@ -83,7 +90,7 @@ func (c *Controller) Run(ctx context.Context) error {
 		return reconcile.ReconcileLoop(gctx, c.deps, ControllerName, c.queue, c.Reconcile)
 	})
 
-	if err := g.Wait(); err != nil && !errors.Is(err, context.Canceled) {
+	if err := g.Wait(); err != nil && !reconcile.IsContextDone(ctx, err) {
 		return err
 	}
 	return nil
@@ -158,8 +165,8 @@ func (c *Controller) Reconcile(ctx context.Context, artifactID string) error {
 	status := art.Status
 	statusChanged := false
 
-	// Prune deleted nodes from CachedNodes when nodes exist in the cluster.
-	if len(status.CachedNodes) > 0 && len(liveNodes) > 0 {
+	// Prune deleted nodes from CachedNodes (including when the last node is removed).
+	if len(status.CachedNodes) > 0 {
 		pruned := make([]string, 0, len(status.CachedNodes))
 		for _, nodeID := range status.CachedNodes {
 			if _, ok := liveNodes[nodeID]; ok {
@@ -171,10 +178,10 @@ func (c *Controller) Reconcile(ctx context.Context, artifactID string) error {
 		status.CachedNodes = pruned
 	}
 
-	if status.Phase == "" {
+	if status.Phase == "" || status.Phase == "Pending" || (status.Phase == PhaseBuilding && art.Spec.Digest != "") {
 		if art.Spec.Digest != "" {
 			status.Phase = PhaseReady
-		} else {
+		} else if status.Phase == "" {
 			status.Phase = PhaseBuilding
 		}
 		statusChanged = true

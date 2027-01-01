@@ -51,6 +51,9 @@ func (c *Controller) Run(ctx context.Context) error {
 
 	rv, err := c.resync(ctx)
 	if err != nil {
+		if reconcile.IsContextDone(ctx, err) {
+			return nil
+		}
 		return err
 	}
 
@@ -87,6 +90,10 @@ func (c *Controller) Run(ctx context.Context) error {
 	})
 	g.Go(func() error {
 		return reconcile.WatchKind(gctx, c.deps, model.KindNode, rv, func(ev model.WatchEvent) {
+			// Only enqueue networks when nodes are added or removed (avoid re-enqueuing on every heartbeat).
+			if ev.Type != model.WatchEventAdded && ev.Type != model.WatchEventDeleted {
+				return
+			}
 			nets, _, err := store.ListTyped[model.Network](gctx, c.deps.Store, model.KindNetwork, store.ListFilter{})
 			if err != nil {
 				return
@@ -100,7 +107,7 @@ func (c *Controller) Run(ctx context.Context) error {
 		return reconcile.ReconcileLoop(gctx, c.deps, ControllerName, c.queue, c.Reconcile)
 	})
 
-	if err := g.Wait(); err != nil && !errors.Is(err, context.Canceled) {
+	if err := g.Wait(); err != nil && !reconcile.IsContextDone(ctx, err) {
 		return err
 	}
 	return nil
@@ -255,6 +262,26 @@ func (c *Controller) ReconcileNetwork(ctx context.Context, networkID string) err
 		}
 		spec.VNI = vni
 		specChanged = true
+	} else {
+		// Validate user-supplied VNI is unique across all networks so tenant bridge isolation holds.
+		dup, err := c.isDuplicateVNI(ctx, netObj.ID, spec.VNI)
+		if err != nil {
+			return err
+		}
+		if dup {
+			status := netObj.Status
+			status.Phase = "Invalid"
+			model.SetCondition(&status.Conditions, model.Condition{
+				Type:               "Ready",
+				Status:             model.ConditionFalse,
+				Reason:             "DuplicateVNI",
+				Message:            fmt.Sprintf("VNI %d is already in use by another network", spec.VNI),
+				ObservedGeneration: netObj.Generation,
+				LastTransitionTime: now,
+			})
+			_, uerr := c.deps.Store.UpdateStatus(ctx, model.KindNetwork, netObj.ID, rv, status, status.Phase)
+			return uerr
+		}
 	}
 
 	if specChanged {
@@ -347,9 +374,13 @@ func (c *Controller) ReconcileNetwork(ctx context.Context, networkID string) err
 		}
 
 		// Allocate a new unique IP & deterministic locally-administered MAC (02:42:...).
+		// Isolate per-sandbox static IP errors so one misconfigured sandbox doesn't stall IPAM
+		// for every other healthy sandbox on the network.
 		ipAddr, err := allocateIP(prefix, ref.StaticIP, usedIPs)
 		if err != nil {
-			return fmt.Errorf("allocate ip on network %s for sandbox %s: %w", netObj.ID, sbx.ID, err)
+			c.deps.Log().Warn("skipping sandbox IP allocation due to invalid/conflicting address",
+				"network_id", netObj.ID, "sandbox_id", sbx.ID, "static_ip", ref.StaticIP, "error", err)
+			continue
 		}
 		usedIPs[ipAddr] = struct{}{}
 		mac := deterministicMAC(ipAddr)
@@ -494,6 +525,24 @@ func (c *Controller) ReconcileSandbox(ctx context.Context, sandboxID string) err
 	return nil
 }
 
+func (c *Controller) isDuplicateVNI(ctx context.Context, excludeID string, vni uint32) (bool, error) {
+	nets, _, err := store.ListTyped[model.Network](ctx, c.deps.Store, model.KindNetwork, store.ListFilter{
+		IncludeDeleting: true,
+	})
+	if err != nil {
+		return false, err
+	}
+	for _, n := range nets {
+		if n.ID == excludeID {
+			continue
+		}
+		if n.Spec.VNI == vni {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (c *Controller) allocateVNI(ctx context.Context, excludeID string) (uint32, error) {
 	nets, _, err := store.ListTyped[model.Network](ctx, c.deps.Store, model.KindNetwork, store.ListFilter{
 		IncludeDeleting: true,
@@ -542,6 +591,9 @@ func firstUsableIP(prefix netip.Prefix) (netip.Addr, bool) {
 
 func allocateIP(prefix netip.Prefix, staticIP string, used map[netip.Addr]struct{}) (netip.Addr, error) {
 	prefix = prefix.Masked()
+	netAddr := prefix.Addr()
+	bcast := broadcastAddr(prefix)
+
 	if staticIP != "" {
 		addr, err := netip.ParseAddr(staticIP)
 		if err != nil {
@@ -550,14 +602,17 @@ func allocateIP(prefix netip.Prefix, staticIP string, used map[netip.Addr]struct
 		if !prefix.Contains(addr) {
 			return netip.Addr{}, fmt.Errorf("static IP %s is outside prefix %s", staticIP, prefix)
 		}
+		if addr == netAddr {
+			return netip.Addr{}, fmt.Errorf("static IP %s cannot be the network address", staticIP)
+		}
+		if bcast.IsValid() && addr == bcast {
+			return netip.Addr{}, fmt.Errorf("static IP %s cannot be the broadcast address", staticIP)
+		}
 		if _, taken := used[addr]; taken {
 			return netip.Addr{}, fmt.Errorf("static IP %s is already allocated", staticIP)
 		}
 		return addr, nil
 	}
-
-	netAddr := prefix.Addr()
-	bcast := broadcastAddr(prefix)
 
 	for addr := netAddr.Next(); addr.IsValid() && prefix.Contains(addr); addr = addr.Next() {
 		if bcast.IsValid() && addr == bcast {

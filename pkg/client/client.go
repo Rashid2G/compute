@@ -275,6 +275,40 @@ func (c *Client) Overview(ctx context.Context) (*api.ClusterOverview, error) {
 	return &res, nil
 }
 
+func (c *Client) Capabilities(ctx context.Context) (*api.ClusterCapabilitiesResponse, error) {
+	var res api.ClusterCapabilitiesResponse
+	if err := c.doJSON(ctx, http.MethodGet, "/api/v1/capabilities", nil, nil, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+// --- API Keys ---
+
+func (c *Client) ListAPIKeys(ctx context.Context) (*api.APIKeyList, error) {
+	var res api.APIKeyList
+	if err := c.doJSON(ctx, http.MethodGet, "/api/v1/api-keys", nil, nil, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *Client) CreateAPIKey(ctx context.Context, req api.CreateAPIKeyRequest) (*api.CreateAPIKeyResponse, error) {
+	var res api.CreateAPIKeyResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/api/v1/api-keys", nil, req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *Client) DeleteAPIKey(ctx context.Context, id string) (*api.ActionResponse, error) {
+	var res api.ActionResponse
+	if err := c.doJSON(ctx, http.MethodDelete, "/api/v1/api-keys/"+url.PathEscape(id), nil, nil, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
 func (c *Client) Login(ctx context.Context, req api.LoginRequest) (*api.LoginResponse, error) {
 	var res api.LoginResponse
 	if err := c.doJSON(ctx, http.MethodPost, "/api/v1/auth/login", nil, req, &res); err != nil {
@@ -318,8 +352,16 @@ func (c *Client) UpdateNode(ctx context.Context, id string, req api.UpdateNodeRe
 }
 
 func (c *Client) DeleteNode(ctx context.Context, id string) (*api.ActionResponse, error) {
+	return c.DeleteNodeWithForce(ctx, id, false)
+}
+
+func (c *Client) DeleteNodeWithForce(ctx context.Context, id string, force bool) (*api.ActionResponse, error) {
+	var q url.Values
+	if force {
+		q = url.Values{"force": {"true"}}
+	}
 	var res api.ActionResponse
-	if err := c.doJSON(ctx, http.MethodDelete, "/api/v1/nodes/"+url.PathEscape(id), nil, nil, &res); err != nil {
+	if err := c.doJSON(ctx, http.MethodDelete, "/api/v1/nodes/"+url.PathEscape(id), q, nil, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -738,6 +780,9 @@ func (c *Client) Watch(ctx context.Context, kind model.ObjectKind, sinceRV int64
 	if sinceRV > 0 {
 		q.Set("since_rv", strconv.FormatInt(sinceRV, 10))
 	}
+	if c.tenant != "" {
+		q.Set("tenant_id", c.tenant)
+	}
 
 	target, err := c.wsURL("/api/v1/watch", q)
 	if err != nil {
@@ -781,14 +826,30 @@ type ConsoleSession struct {
 	closed bool
 }
 
+// ConsoleOptions configures an interactive sandbox console WebSocket session.
+type ConsoleOptions struct {
+	Rows int
+	Cols int
+	User string
+}
+
 // OpenConsole connects to /api/v1/sandboxes/{id}/console over WebSocket.
 func (c *Client) OpenConsole(ctx context.Context, sandboxID string, rows, cols int) (*ConsoleSession, error) {
+	return c.OpenConsoleWithOptions(ctx, sandboxID, ConsoleOptions{Rows: rows, Cols: cols})
+}
+
+// OpenConsoleWithOptions connects to /api/v1/sandboxes/{id}/console over WebSocket
+// with optional terminal dimensions and guest user.
+func (c *Client) OpenConsoleWithOptions(ctx context.Context, sandboxID string, opts ConsoleOptions) (*ConsoleSession, error) {
 	q := make(url.Values)
-	if rows > 0 {
-		q.Set("rows", strconv.Itoa(rows))
+	if opts.Rows > 0 {
+		q.Set("rows", strconv.Itoa(opts.Rows))
 	}
-	if cols > 0 {
-		q.Set("cols", strconv.Itoa(cols))
+	if opts.Cols > 0 {
+		q.Set("cols", strconv.Itoa(opts.Cols))
+	}
+	if strings.TrimSpace(opts.User) != "" {
+		q.Set("user", strings.TrimSpace(opts.User))
 	}
 
 	path := "/api/v1/sandboxes/" + url.PathEscape(sandboxID) + "/console"

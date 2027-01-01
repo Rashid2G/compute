@@ -176,6 +176,37 @@ func TestSetConditionTransitions(t *testing.T) {
 	if SetCondition(nil, Condition{Type: "Ignored", Status: ConditionUnknown}) {
 		t.Fatalf("expected nil slice pointer to return false")
 	}
+	if SetCondition(&conds, Condition{Type: "", Status: ConditionTrue}) {
+		t.Fatalf("expected empty condition Type to return false")
+	}
+	if SetCondition(&conds, Condition{Type: "   ", Status: ConditionTrue}) {
+		t.Fatalf("expected whitespace condition Type to return false")
+	}
+}
+
+func TestResourceVectorFitsInNegativeAndWatchEventClosed(t *testing.T) {
+	avail := ResourceVector{MilliVCPU: 2000, MemoryMB: 4096, DiskMB: 10240}
+	negReq := ResourceVector{MilliVCPU: -100, MemoryMB: 512, DiskMB: 1024}
+	if negReq.FitsIn(avail) {
+		t.Fatal("negative request must not fit in avail")
+	}
+	negAvail := ResourceVector{MilliVCPU: 2000, MemoryMB: -1, DiskMB: 10240}
+	if (ResourceVector{MilliVCPU: 100}).FitsIn(negAvail) {
+		t.Fatal("request must not fit in negative avail")
+	}
+
+	ev := WatchEvent{Type: WatchEventClosed, Kind: KindSandbox, ResourceVersion: 99}
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatalf("marshal WatchEventClosed: %v", err)
+	}
+	var got WatchEvent
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal WatchEventClosed: %v", err)
+	}
+	if got.Type != WatchEventClosed || got.ResourceVersion != 99 {
+		t.Fatalf("unexpected decoded WatchEventClosed: %+v", got)
+	}
 }
 
 func TestAllObjectsJSONRoundTrip(t *testing.T) {
